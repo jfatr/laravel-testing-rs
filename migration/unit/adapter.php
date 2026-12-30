@@ -2327,7 +2327,9 @@ function rowsMade(string $code, array $args, bool $strict, \Closure $php): mixed
     $made = RustData::create($code,$args,$strict);
     if ($made!==null) return $made[0];
     // Part of the step has run in PHP already.
-    return $code===$step ? $php() : expression($code,$strict)($args);
+    if ($code===$step) return $php();
+    $steps = expression($code,$strict,true);
+    return \str_contains($code,"\2") ? inTest($steps)($args) : $steps($args);
 }
 
 function testingStep(int $step, array $args): mixed
@@ -2364,7 +2366,8 @@ function testingStep(int $step, array $args): mixed
             [$code,$given] = [$args[0],\array_slice($args,2)];
             // Only the runner of a suite with rust_data has it.
             if (\class_exists(RustData::class,false) && ($made = RustData::create($code,$given,$args[1]))!==null) return $made[0];
-            $steps = expression($code,$args[1]);
+            // A whole factory comes here when Rust refused it.
+            $steps = expression($code,$args[1],\preg_match('/^\\\\?[\w\\\\]+::factory\(.*->(?:create|createOne|createMany)\([^()]*(?:\([^()]*\)[^()]*)*\)$/s',$code)===1);
             $answer = static fn(): mixed => (\str_contains($code,"\2") ? inTest($steps) : $steps)($given);
             return \class_exists(RustData::class,false) && RustData::asks($code) ? rowsOf($step,[$code,$args[1],...$given],$answer) : $answer();
         case 21:
@@ -2403,10 +2406,10 @@ function callWith(object $object, string $method, array $values): array
 
 // An expression of a test, as testing.rs's Php writes it: the byte 1 is each argument in turn and
 // the byte 2 the test. A test repeats few of them, so each one compiles once per process.
-function expression(string $code, bool $strict): \Closure
+function expression(string $code, bool $strict, bool $refused = false): \Closure
 {
     static $known = [];
-    return $known[$strict][$code] ??= (static function () use ($code,$strict): \Closure {
+    return $known[$strict][$refused][$code] ??= (static function () use ($code,$strict,$refused): \Closure {
         // Laravel's once() remembers nothing for evaluated code, and tells calls apart by the variables
         // that the closure uses: each value has its own. Mockery's ->once() does not matter.
         $once = \preg_match('/(?<![>:\w$])once\(/',$code)===1;
@@ -2418,6 +2421,7 @@ function expression(string $code, bool $strict): \Closure
             if ($m[0]==="\3") return $once ? \implode(',',\array_map(static fn($i)=>"\$_arg_$i",\range(0,$count-1))) : '$args';
             return $once ? '$_arg_'.$argument++ : '$args['.$argument++.']';
         },$code);
+        if (\class_exists(RustData::class,false)) $php = RustData::inside($php,$strict,$refused);
         $values = $once ? "\\extract(\$args,EXTR_PREFIX_ALL,'_arg'); " : '';
         // A job passed to dispatch() can be serialized long after this step.
         // Laravel reads its source from the start line of the closure. Keep

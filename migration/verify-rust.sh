@@ -59,6 +59,29 @@ rust() { env -u CARGO_BUILD_BUILD_DIR "$bin" laravel-test suite rust "$@"; }
 rust | tee rust.log
 grep -q 'test result: ok. 17 passed; 0 failed; 0 ignored' rust.log
 
+# The application in PHP and the rows of its tests in Rust, but for the ones that the factory goes on with after it
+# creates them, and those whose events a case hears.
+cp data/RowsTest.php app/tests/Feature/
+cp app/database/factories/UserFactory.php factory.php
+cp data/UserFactory.php app/database/factories/
+cp data/2026_01_01_000000_add_seen_at_to_users.php app/database/migrations/
+cp app/config/app.php app.php
+cp app/config/database.php database.php
+sed "s|'timezone' => 'UTC'|'timezone' => 'Europe/Madrid'|" app.php > app/config/app.php
+sed "s|'sslmode' =>|'timezone' => 'Europe/Madrid', 'sslmode' =>|" database.php > app/config/database.php
+grep -q Madrid app/config/app.php && grep -q Madrid app/config/database.php
+{ echo 'rust_data = true'; cat laravel-testing.toml; } > data.toml
+suite translate
+suite contexts
+env -u CARGO_BUILD_BUILD_DIR LARAVEL_TESTING_RS_DATA_CHECK=1 "$bin" laravel-test suite test --config data.toml --output data-out | tee data.log
+grep -q '25 passed, 0 skipped, 0 failed of 25 cases' data.log
+grep -qE '^Factories: [1-9][0-9]* in Rust, 1 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 1 in PHP' data.log
+if grep -q 'Differs' data.log; then exit 1; fi
+rm app/tests/Feature/RowsTest.php
+mv factory.php app/database/factories/UserFactory.php
+rm app/database/migrations/2026_01_01_000000_add_seen_at_to_users.php
+mv app.php database.php app/config/
+
 # Cases that expect of a fake what the application didn't do fail on both. Those that ask what
 # laravel-rust's fakes don't tell pass on PHP and need it on Rust.
 cp fakes/*.php app/tests/Feature/
@@ -82,4 +105,4 @@ found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
 found 2 "^it .*: needs PHP \(.* doesn't tell the PHP class of"
 found 2 '^it .*: needs PHP \(.*Bus::fake\(\).* after the application dispatched'
 found 4 "^it .*: needs PHP \(.*(which have one short name|their names don't tell)"
-echo 'Verified 17 cases on PHP and on laravel-rust with PostgreSQL, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP'
+echo 'Verified 17 cases on PHP and on laravel-rust with PostgreSQL, 25 on PHP with their rows in Rust, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP'

@@ -45,13 +45,24 @@ impl Changed {
 
 /// The process that has PHP on the other side.
 pub struct Backend {
+    /// What the factory does to a row with `afterMaking()`.
+    pub making: fn(Given) -> Waiting<Changed>,
     /// `saving` and `creating`.
     pub before: fn(Given) -> Waiting<Changed>,
     /// `created` and `saved`, of the row with this key.
     pub after: fn(Given) -> Waiting<()>,
+    /// The hash of a text that a static property of PHP keeps.
+    pub password: fn(&str, &str) -> Option<String>,
 }
 
 pub static BACKEND: OnceLock<Backend> = OnceLock::new();
+
+pub async fn making(given: Given) -> laravel::Result<Changed> {
+    match BACKEND.get() {
+        Some(backend) => (backend.making)(given).await,
+        None => Ok(Changed::default()),
+    }
+}
 
 pub async fn before(given: Given) -> laravel::Result<Changed> {
     match BACKEND.get() {
@@ -65,4 +76,13 @@ pub async fn after(given: Given) -> laravel::Result<()> {
         Some(backend) => (backend.after)(given).await,
         None => Ok(()),
     }
+}
+
+/// `static::$password ??= Hash::make($plain)`: the value of `property` in PHP.
+pub fn password(plain: &str, property: &str) -> laravel::hash::PasswordHash {
+    BACKEND
+        .get()
+        .and_then(|backend| (backend.password)(plain, property))
+        .expect("PHP says the hash of its factory")
+        .into()
 }

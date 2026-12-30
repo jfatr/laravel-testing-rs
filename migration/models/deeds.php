@@ -53,6 +53,8 @@ trait Deeds
                 $rust = $this->deeds($does->stmts, [$does->params[0]->var->name=>['row:'.$m['class'],'draft']]);
                 $making[] = [$rust,[...$this->wanted,...$this->uses]];
             } catch (Throwable $e) {
+                // PHP completes the rows itself, where it runs their events.
+                if (getenv('LARAVEL_TEST_MODELS_EVENTS')==='php' && $does instanceof E\Closure && $this->marks($m)) { $making = [['/*PHP*/',[]]]; break; }
                 $this->skip($m['class'], 'state', 'configure', 'it completes each row before saving it: '.self::why($e));
             }
         }

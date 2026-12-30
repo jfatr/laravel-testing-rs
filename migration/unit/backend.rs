@@ -1876,6 +1876,7 @@ pub mod rust_backend {
             ("whereKey", [value]) => conditions.push(condition(&text(&key_column), if matches!(value, Array(_)) { "in" } else { "=" }, value.clone())),
             ("whereNull", [column]) => conditions.push(condition(column, "=", Null)),
             ("whereNotNull", [column]) => conditions.push(condition(column, "!=", Null)),
+            ("whereIn" | "whereNotIn", [_, values]) if !matches!(values, Array(_)) => return Err(format!("needs PHP ({name}() of {})", shown(values)).into()),
             ("whereIn", [column, values]) => conditions.push(condition(column, "in", values.clone())),
             ("whereNotIn", [column, values]) => conditions.push(condition(column, "not in", values.clone())),
             ("orderBy", [column]) => orders.push(list![column.clone(), "asc"]),
@@ -5054,6 +5055,8 @@ pub mod rust_backend {
             // ASCII letters only, since PHP 8: mb_strtoupper() reads the others.
             ("strtoupper", [value]) => Text(bytes_of(value)?.to_ascii_uppercase()),
             ("strtolower", [value]) => Text(bytes_of(value)?.to_ascii_lowercase()),
+            ("mb_strtoupper", [value]) => text(&string(value)?.to_uppercase()),
+            ("mb_strtolower", [value]) => text(&string(value)?.to_lowercase()),
             ("ucfirst", [value]) => ucfirst(value)?,
             ("str_repeat", [value, Int(times)]) => Text(bytes_of(value)?.repeat(usize::try_from(*times).map_err(|_| "str_repeat() of a negative count, which throws")?)),
             ("array_merge", arrays) => {

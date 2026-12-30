@@ -44,11 +44,31 @@ final class RustData
         $why = null;
         $connection = self::connection($match[1],$why);
         if (!$connection) return self::refuse($step,$why,false);
+        if ($why = self::scoped($code,$match[1])) return self::refuse($step,$why,false);
         [$code,$args] = self::called($code,array_values($args),$strict);
         try {
-            [$told,$given] = self::told($code,$args);
-            $answer = self::exchange($connection,$path,20,[$told,$given]);
-            if ($answer===null) return null;
+            [$code,$args] = self::states($code,$args,$strict);
+            if ($valued = isset(self::$valued[$step])) [$code,$args] = self::values($code,$args,$strict);
+            do {
+                [$told,$given] = self::told($code,$args);
+                $answer = self::exchange($connection,$path,20,[$told,$given]);
+                if ($answer===null) return null;
+                // Rust said a state that it does not have: PHP says what the state gives, and Rust makes the row.
+                $again = false;
+                if (preg_match('/the factory of (\w+) in Rust has no state (\w+)/',$answer['php'] ?? '',$no) && !isset(self::$unknown[$no[1]][$no[2]])) {
+                    self::$unknown[$no[1]][$no[2]] = true;
+                    $before = $code;
+                    [$code,$args] = self::states($code,$args,$strict);
+                    $again = $code!==$before;
+                }
+                // A value that it does not know how to make, such as Str::slug($name), is one that PHP gives.
+                elseif (!$valued && str_contains($answer['php'] ?? '','needs PHP')) {
+                    $valued = self::$valued[$step] = true;
+                    $before = $code;
+                    [$code,$args] = self::values($code,$args,$strict);
+                    $again = $code!==$before;
+                }
+            } while ($again);
         } catch (\UnexpectedValueException $value) {
             return self::refuse($step,$value->getMessage(),false);
         }
@@ -57,10 +77,78 @@ final class RustData
         return [self::in($answer['value'])];
     }
 
+    /**
+     * The code of a step with the factories inside of it, such as the one of `$this->user = User::factory()->create()`,
+     * as steps of their own: rowsMade() makes the rows of each when PHP gets there.
+     *
+     * @param bool $whole whether the code is one factory that Rust refused already
+     */
+    public static function inside(string $php, bool $strict, bool $whole): string
+    {
+        if (!str_contains($php,'::factory(')) return $php;
+        $tokens = \PhpToken::tokenize('<?php '.$php);
+        array_shift($tokens);
+        $out = '';
+        for ($i = 0; $i<count($tokens); $i++) {
+            if (!$whole && $made = self::chain($tokens,$i)) {
+                [$end,$code,$values] = $made;
+                $own = implode('',array_map(strval(...),array_slice($tokens,$i,$end-$i)));
+                $out .= '\PestRustUnit\rowsMade('.var_export($code,true).',['.implode(',',$values).'],'.($strict ? 'true' : 'false').',static fn()=>'.self::inside($own,$strict,true).')';
+                $i = $end-1;
+                continue;
+            }
+            if ($tokens[$i]->text==='factory') $whole = false;
+            $out .= $tokens[$i]->text;
+        }
+        return $out;
+    }
+
+    /**
+     * The factory that starts at this token: where it ends, its code with a mark for each value, and the values.
+     *
+     * @param list<\PhpToken> $tokens
+     * @return array{int, string, list<string>}|null
+     */
+    private static function chain(array $tokens, int $from): ?array
+    {
+        if (!$tokens[$from]->is(T_NAME_FULLY_QUALIFIED) || ($tokens[$from+1] ?? null)?->text!=='::' || $tokens[$from+2]->text!=='factory') return null;
+        [$code,$values,$depth,$method] = ['',[],0,''];
+        for ($i = $from; $token = $tokens[$i] ?? null; $i++) {
+            $text = $token->text;
+            if ($token->is([T_FN,T_FUNCTION,T_MATCH,T_NEW,T_STATIC,T_YIELD,T_INC,T_DEC,T_COMMENT,T_DOC_COMMENT,T_START_HEREDOC,T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG,T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG,'"','`','='])
+                || $token->is(T_STRING) && in_array($text,['self','parent','compact'],true) || $text==='$this' || strlen($text)>1 && str_ends_with($text,'=') && !in_array($text,['==','===','!=','!==','<=','>='],true)) return null;
+            if ($depth===0 && $token->is(T_STRING)) $method = $text;
+            if ($token->is(T_VARIABLE)) {
+                if ($text==='$args' && $tokens[$i+1]->text==='[') {
+                    $text .= '['.$tokens[$i+2]->text.']';
+                    $i += 3;
+                }
+                $values[] = $text;
+                $code .= "\1";
+                continue;
+            }
+            // The test of an adapter.
+            if ($text==='context' && ($tokens[$i+1] ?? null)?->text==='(' && $tokens[$i+2]->text===')') {
+                $code .= "\2";
+                $i += 2;
+                continue;
+            }
+            $code .= $text;
+            if (in_array($text,['(','[','{'],true)) $depth++;
+            if (!in_array($text,[')',']','}'],true) || --$depth>0) continue;
+            if ($depth<0) return null;
+            if (in_array($method,['create','createOne','createMany'],true)) return [$i+1,$code,$values];
+            for ($next = $i+1; ($tokens[$next] ?? null)?->is(T_WHITESPACE);) $next++;
+            if (($tokens[$next] ?? null)?->text!=='->') return null;
+        }
+        return null;
+    }
+
     /** Asks Rust for a step, and runs in PHP the events that it says meanwhile. */
     private static function exchange(\Illuminate\Database\PostgresConnection $connection, string $path, int $step, array $args): ?array
     {
         self::$held = [];
+        self::$reading = $step!==20 || self::asks($args[0]);
         $values = array_map(self::out(...),array_values($args));
         if (self::$lent!==$connection->getPdo() && !self::lend($connection,$path)) return null;
         $now = \Carbon\Carbon::hasTestNow() ? now()->utc()->format('Y-m-d\TH:i:s.u\Z') : null;
@@ -69,9 +157,11 @@ final class RustData
             try {
                 $columns = self::columns($answer['columns']);
                 $told = match ($answer['event']) {
+                    'making'=>self::making($answer['class'],$columns),
                     'before'=>self::before($answer['class'],$columns),
                     'after'=>self::after($answer['class'],$columns),
                     'set'=>self::set($answer['class'],$columns),
+                    'password'=>self::password($answer['class'],$columns['password']),
                 };
             } catch (\Throwable $e) {
                 self::$thrown = $e;
@@ -103,11 +193,12 @@ final class RustData
             if (preg_match('/->value\(\s*(?:(\x01)|[\'"](\w+)[\'"])\s*\)$/',$args[0],$column)) {
                 $key = ($column[1] ?? '')!=='' ? end($args) : $column[2];
                 $row = new $model;
-                if (is_string($key) && ($row->hasCast($key) || $row->hasGetMutator($key) || $row->hasAttributeGetMutator($key))) return self::refuse($name,'value() of a column with a cast',false,'reads');
+                if (is_string($key) && (!str_starts_with((string)(new \ReflectionMethod($row,'getAttributeValue'))->getFileName(),self::framework()) || $row->hasCast($key) || $row->hasGetMutator($key) || $row->hasAttributeGetMutator($key))) return self::refuse($name,'value() of a column with a cast',false,'reads');
             }
         }
         $connection = self::connection($model,$why);
         if (!$connection) return self::refuse($name,$why,false,'reads');
+        if ($step===20 && $why = self::scoped($args[0])) return self::refuse($name,$why,false,'reads');
         try {
             if ($step===20) {
                 [$code,$given] = self::told($args[0],array_slice($args,2));
@@ -150,7 +241,67 @@ final class RustData
             }
             return "\1";
         },$code);
-        return [$code,$values];
+        // An attribute is what the model of PHP shows, with its casts and accessors.
+        $at = 0;
+        $shown = [];
+        $code = preg_replace_callback('/\x01((?:\??->\w+(?![\w(]))*)/',static function (array $found) use ($values, &$at, &$shown): string {
+            $value = $values[$at++];
+            if ($found[1]==='' || !$value instanceof Model) {
+                $shown[] = $value;
+                return $found[0];
+            }
+            foreach (preg_split('/\??->/',$found[1],-1,PREG_SPLIT_NO_EMPTY) as $name) $value = $value?->$name;
+            $shown[] = $value;
+            return "\1";
+        },$code);
+        return [$code,$shown];
+    }
+
+    /**
+     * Why the rows that a step asks for are PHP's: a global scope of their model has conditions for its queries
+     * now, such as the one of who is logged in, and Rust knows the scopes of the code of the model only.
+     *
+     * @param class-string|null $factory the model whose factory makes rows
+     */
+    private static function scoped(string $code, ?string $factory = null): ?string
+    {
+        $all = array_filter(array_map(static fn(array $own): array => array_diff(array_keys($own),[\Illuminate\Database\Eloquent\SoftDeletingScope::class]),Model::getAllGlobalScopes()));
+        if (!$all) return null;
+        $says = static function (iterable $classes) use ($all): ?string {
+            foreach ($classes as $class) if (isset($all[$class]) && self::limits($class)) return class_basename($class).' has the global scope '.reset($all[$class]);
+            return null;
+        };
+        // The relations of a query have theirs.
+        if (preg_match('/->(?:or)?where\w*(?:Has|Have|Relation|Morph)\w*\(/i',$code) || $factory===null && preg_match('/->(?:has|doesntHave|orHas|with|load)(?!outGlobalScope|Trashed)\w*\(/',$code)) return $says(array_keys($all));
+        preg_match_all('/(?<![\w\\\\])\\\\?((?:\w+\\\\)*\w+)::(\w+)\(/',$code,$found,PREG_SET_ORDER|PREG_OFFSET_CAPTURE);
+        $asked = [];
+        foreach ($found as $at=>$one) {
+            if ($one[2][0]==='factory' || !isset($all[$one[1][0]])) continue;
+            $chain = substr($code,$one[0][1],($found[$at+1][0][1] ?? strlen($code))-$one[0][1]);
+            if (!str_contains($chain,'withoutGlobalScopes()')) $asked[] = $one[1][0];
+        }
+        // The factory asks for rows itself.
+        static $asks = [];
+        if ($factory!==null) $asks[$factory] ??= preg_match_all('/(\w+)::(?:query|where\w*|first\w*|find\w*|all|inRandomOrder|latest|pluck)\(/',(string)file_get_contents((string)(new \ReflectionClass($factory::factory()))->getFileName()),$names) ? $names[1] : [];
+        if ($factory!==null && $asks[$factory]) array_push($asked,...array_filter(array_keys($all),static fn(string $class): bool => in_array(class_basename($class),$asks[$factory],true)));
+        return $says($asked);
+    }
+
+    // Whether the global scopes of a model change its queries now.
+    private static function limits(string $class): bool
+    {
+        try {
+            $query = (new $class)->newQuery()->withoutGlobalScope(\Illuminate\Database\Eloquent\SoftDeletingScope::class)->toBase();
+            return $query->toSql()!==(new $class)->newQueryWithoutScopes()->toBase()->toSql();
+        } catch (\Throwable) {
+            return true;
+        }
+    }
+
+    private static function framework(): string
+    {
+        static $folder = null;
+        return $folder ??= dirname((string)(new \ReflectionClass(Model::class))->getFileName(),4);
     }
 
     // The step with what the methods and the functions of the test give, and the facades: PHP calls them before
@@ -182,10 +333,153 @@ final class RustData
         return [$code,$args];
     }
 
+    /** The states that a factory in Rust does not have, by the name of its model. */
+    private static array $unknown = [];
+    /** The steps whose values Rust does not know how to make. */
+    private static array $valued = [];
+
+    // The step with `->state([...])` in the place of the states that Rust does not have. PHP runs only them.
+    private static function states(string $code, array $args, bool $strict): array
+    {
+        if (!self::$unknown || preg_match('/\b(?:fn|function|match)\b|\x03/',$code)) return [$code,$args];
+        $tokens = \PhpToken::tokenize('<?php '.str_replace(["\1","\2"],['$_1','$_2'],$code));
+        array_shift($tokens);
+        $source = static fn(array $tokens): string => str_replace(['$_1','$_2'],["\1","\2"],implode('',array_map(strval(...),$tokens)));
+        $out = [];
+        $at = 0;
+        for ($i = 0; $i<count($tokens); $i++) {
+            $out[] = $tokens[$i];
+            if ($tokens[$i]->text==='$_1') $at++;
+            $class = ltrim($tokens[$i]->text,'\\');
+            if (($tokens[$i+1] ?? null)?->text!=='::' || $tokens[$i+2]->text!=='factory' || ($tokens[$i+4] ?? null)?->text!==')' || !isset(self::$unknown[class_basename($class)])) continue;
+            array_push($out,...array_slice($tokens,$i+1,4));
+            $i += 4;
+            $calls = self::calls($tokens,$i+1);
+            // Each row of many may have other values.
+            if (array_intersect(array_column($calls,0),['count','times','sequence','forEachSequence','createMany'])) continue;
+            $known = self::$unknown[class_basename($class)];
+            foreach ($calls as [$name,$own]) {
+                $values = count(array_filter($own,static fn(\PhpToken $token): bool => $token->text==='$_1'));
+                $text = $source($own);
+                if (!isset($known[$name]) || str_contains($text,'::factory(')) {
+                    // The factories inside of it have their states too.
+                    [$inner,$given] = str_contains($text,'::factory(') ? self::states($text,array_slice($args,$at,$values),$strict) : [$text,null];
+                    if ($given!==null && $inner!==$text) {
+                        array_splice($args,$at,$values,$given);
+                        $values = count($given);
+                    }
+                    $out[] = $inner;
+                } else {
+                    $steps = expression("\1".$text,$strict,true);
+                    $plain = $class::factory();
+                    $made = (str_contains($text,"\2") ? inTest($steps) : $steps)([$plain,...array_slice($args,$at,$values)]);
+                    $gives = self::gives($plain,$made);
+                    if ($gives===null) $out[] = $text;
+                    else {
+                        array_splice($args,$at,$values,[$gives]);
+                        $values = 1;
+                        $out[] = "->state(\1)";
+                    }
+                }
+                $at += $values;
+                $i += count($own);
+            }
+        }
+        return [str_replace(['$_1','$_2'],["\1","\2"],implode('',array_map(strval(...),$out))),$args];
+    }
+
+    /**
+     * The calls of the chain that goes on at this token: the name and the tokens of each.
+     *
+     * @param list<\PhpToken> $tokens
+     * @return list<array{string, list<\PhpToken>}>
+     */
+    private static function calls(array $tokens, int $next): array
+    {
+        $calls = [];
+        for (; ($tokens[$next] ?? null)?->text==='->' && ($tokens[$next+2] ?? null)?->text==='('; $next = $end+1) {
+            for ($end = $next+2, $depth = 0; $token = $tokens[$end] ?? null; $end++) {
+                if (in_array($token->text,['(','[','{'],true)) $depth++;
+                elseif (in_array($token->text,[')',']','}'],true) && --$depth===0) break;
+            }
+            $calls[] = [$tokens[$next+1]->text,array_slice($tokens,$next,$end+1-$next)];
+        }
+        return $calls;
+    }
+
+    // The step with the arguments of its factory as PHP gives them, which it does before the factory makes a row.
+    // Those with a factory or a closure stay: they wait for the row.
+    private static function values(string $code, array $args, bool $strict): array
+    {
+        $tokens = \PhpToken::tokenize('<?php '.str_replace(["\1","\2"],['$_1','$_2'],$code));
+        array_shift($tokens);
+        for ($start = 0; ($tokens[$start] ?? null) && $tokens[$start]->text!=='factory'; $start++);
+        // Only the arguments of factory() itself are before the chain.
+        if (($tokens[$start+2] ?? null)?->text!==')') return [$code,$args];
+        $source = static fn(array $tokens): string => implode('',array_map(strval(...),$tokens));
+        $out = $source(array_slice($tokens,0,$start+3));
+        $at = $done = 0;
+        foreach (self::calls($tokens,$start+3) as [$name,$own]) {
+            $done += count($own);
+            $count = count(array_filter($own,static fn(\PhpToken $token): bool => $token->text==='$_1'));
+            $text = $source(array_slice($own,3,-1));
+            if (!preg_match('/^(?:\s*\$_1\s*,?)*$/',$text) && !preg_match('/::factory\(|\b(?:fn|function|match)\b|\x03|(?<![:?\w$])\w+:(?!:)/',$text)) {
+                $steps = expression('['.str_replace(['$_1','$_2'],["\1","\2"],$text).']',$strict,true);
+                $given = (str_contains($text,'$_2') ? inTest($steps) : $steps)(array_slice($args,$at,$count));
+                if (array_is_list($given)) {
+                    array_splice($args,$at,$count,$given);
+                    $count = count($given);
+                    $own = [...array_slice($own,0,3),new \PhpToken(T_STRING,implode(',',array_fill(0,$count,'$_1'))),end($own)];
+                } else {
+                    // Named arguments: PHP goes on with what it has already.
+                    array_splice($args,$at,$count,[$given]);
+                    $count = 1;
+                    $own = [...array_slice($own,0,3),new \PhpToken(T_STRING,'...$_1'),end($own)];
+                }
+            }
+            $at += $count;
+            $out .= $source($own);
+        }
+        return [str_replace(['$_1','$_2'],["\1","\2"],$out.$source(array_slice($tokens,$start+3+$done))),$args];
+    }
+
+    /** What a state gives to the columns, or null when it does something else or reads the other columns. */
+    private static function gives(\Illuminate\Database\Eloquent\Factories\Factory $plain, mixed $made): ?array
+    {
+        if (!is_object($made) || $made::class!==$plain::class) return null;
+        $had = $new = [];
+        foreach ((new \ReflectionObject($made))->getProperties() as $property) {
+            if ($property->isStatic() || $property->getName()==='faker') continue;
+            [$one,$two] = array_map(static fn(object $of): mixed => $property->isInitialized($of) ? $property->getValue($of) : null,[$plain,$made]);
+            if ($one instanceof \Illuminate\Support\Collection && $two instanceof \Illuminate\Support\Collection) [$one,$two] = [$one->all(),$two->all()];
+            if ($property->getName()==='states') [$had,$new] = [$one,$two];
+            elseif ($one!==$two) return null;
+        }
+        if (count($new)<=count($had) || array_slice($new,0,count($had))!==$had) return null;
+        $gives = [];
+        foreach (array_slice($new,count($had)) as $state) {
+            if (!$state instanceof \Closure) return null;
+            $function = new \ReflectionFunction($state);
+            if ($function->getNumberOfParameters()>0) {
+                if (!$function->getFileName()) return null;
+                $lines = implode('',array_slice(file($function->getFileName()),$function->getStartLine()-1,$function->getEndLine()-$function->getStartLine()+1));
+                foreach ($function->getParameters() as $parameter) if (preg_match_all('/\$'.$parameter->getName().'\b/',$lines)!==1) return null;
+            }
+            $gives = [...$gives,...(@$state->bindTo($made) ?: $state)([],null)];
+        }
+        foreach ($gives as $name=>&$value) {
+            if (!is_string($name) || str_contains($name,'->') || $value instanceof \Closure || $value instanceof \Illuminate\Database\Eloquent\Factories\Factory) return null;
+            if ($value instanceof Model) $value = $value->getKey();
+        }
+        return $gives;
+    }
+
     /** The models whose events began, the last one last, and those with their row, by class and key. */
     private static array $pending = [];
     private static array $made = [];
     private static ?\Throwable $thrown = null;
+
+    private static bool $reading = false;
 
     /** The objects of the step that Rust gives back as they are. */
     private static array $held = [];
@@ -194,6 +488,8 @@ final class RustData
     private static function set(string $class, array $columns): array
     {
         $model = new $class;
+        // It is not a failure of the case: the whole step goes to PHP.
+        foreach ($columns as $name=>$value) if (self::depends($model,(string)$name)) return ['error'=>"needs PHP (what $class stores in $name depends on its other columns)"];
         $had = $model->getAttributes();
         foreach ($columns as $name=>$value) $model->setAttribute($name,$value);
         $changed = [];
@@ -201,6 +497,44 @@ final class RustData
             if (isset($columns[$name]) || !array_key_exists($name,$had) || $value!==$had[$name]) $changed[] = [$name,self::column($value)];
         }
         return ['columns'=>['array'=>$changed]];
+    }
+
+    // Whether the cast or the mutator of a column reads the other columns, which it does not have yet.
+    private static function depends(Model $model, string $column): bool
+    {
+        static $known = [];
+        return $known[$model::class][$column] ??= (static function () use ($model,$column): bool {
+            $code = static function (\ReflectionMethod $method): string {
+                $file = $method->getFileName();
+                return $file ? implode('',array_slice(file($file),$method->getStartLine()-1,$method->getEndLine()-$method->getStartLine()+1)) : '';
+            };
+            $cast = explode(':',(string)($model->getCasts()[$column] ?? ''))[0];
+            if ($cast!=='' && class_exists($cast) && method_exists($cast,'set')) {
+                $set = new \ReflectionMethod($cast,'set');
+                $body = $code($set);
+                foreach ([0,3] as $place) {
+                    $parameter = $set->getParameters()[$place] ?? null;
+                    if ($parameter && preg_match_all('/\$'.$parameter->getName().'\b/',$body)>1) return true;
+                }
+            }
+            $studly = \Illuminate\Support\Str::studly($column);
+            foreach (["set{$studly}Attribute",\Illuminate\Support\Str::camel($column)] as $at=>$name) {
+                if (!method_exists($model,$name) || $at===1 && !$model->hasAttributeMutator($column)) continue;
+                $body = $code(new \ReflectionMethod($model,$name));
+                if ($at===1 && preg_match('/set:\s*(?:static\s+)?(?:fn|function)\s*\([^()]*,[^()]*\$(\w+)\)/',$body,$second) && preg_match_all('/\$'.$second[1].'\b/',$body)>1) return true;
+                if (preg_match('/\$this->(?!attributes\[[\'"]'.preg_quote($column,'/').'[\'"]\])\w+(?![\w(])/',$body)) return true;
+            }
+            return false;
+        })();
+    }
+
+    // static::$password ??= Hash::make('password'), of a factory.
+    private static function password(string $property, string $plain): array
+    {
+        $kept = new \ReflectionProperty(...explode('::',$property));
+        $hash = $kept->isInitialized() ? $kept->getValue() : null;
+        if ($hash===null) $kept->setValue(null,$hash = \Illuminate\Support\Facades\Hash::make($plain));
+        return ['columns'=>['array'=>[['password',$hash]]]];
     }
 
     // What PDO sends for an attribute of a model: the text of an object that has one.
@@ -229,6 +563,21 @@ final class RustData
         if ($model->usesUniqueIds()) $model->setUniqueIds();
         if ($fire('creating')===false) throw new \LogicException("An event of $class stopped the insert, which rust_data does not follow");
         self::$pending[] = $model;
+        return self::changed($model,$columns);
+    }
+
+    // The afterMaking() that the factory gives to all of its rows, on the row that Rust is about to insert.
+    private static function making(string $class, array $columns): array
+    {
+        $model = new $class;
+        $model->setRawAttributes($columns);
+        $factory = $class::factory();
+        (static fn() => $factory->callAfterMaking(collect([$model])))->bindTo(null,\Illuminate\Database\Eloquent\Factories\Factory::class)();
+        return self::changed($model,$columns);
+    }
+
+    private static function changed(Model $model, array $columns): array
+    {
         $changed = [];
         foreach ($model->getAttributes() as $name=>$value) {
             if (!array_key_exists($name,$columns) || $value!==$columns[$name]) $changed[] = [$name,self::column($value)];
@@ -359,6 +708,8 @@ final class RustData
             return ['array'=>$items];
         }
         if (is_scalar($value) || $value===null) return $value;
+        // whereIn('id',$ids) takes a collection as its array.
+        if ($value instanceof \Illuminate\Support\Collection && !$value instanceof \Illuminate\Database\Eloquent\Collection && self::$reading) return self::out($value->all());
         self::$held[] = $value;
         return ['held'=>count(self::$held)-1];
     }

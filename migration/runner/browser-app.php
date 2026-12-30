@@ -98,6 +98,7 @@ foreach (array_unique($classes) as $class) {
     $gap ??= $first('column', 'a column') ?? $first('default', 'a default');
     // With the events in PHP, what a test gives to a column goes through the model of PHP too.
     if (!$remote) $gap ??= $first('setter', 'a setter');
+    foreach ($remote ? $of['stored'] ?? [] : [] as [$name]) $setters[] = '    ('.rust($class).', '.rust($name).'),';
     foreach ($remote ? $of['setter'] ?? [] : [] as [$name, $why]) {
         $setters[] = '    ('.rust($class).', '.rust($name).'),';
         $file = method_exists($class, 'factory') ? (static function () use ($class) { try { return (new ReflectionClass($class::factory()))->getFileName(); } catch (Throwable) { return false; } })() : false;

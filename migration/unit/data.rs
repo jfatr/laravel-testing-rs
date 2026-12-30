@@ -5,6 +5,7 @@
 // step such as `Issue::factory()->create()`. While Rust works, PHP waits for the answer, so both take turns on
 // one session: the rows are in the transaction of the case, PHP sees them, and its rollback takes them away.
 use super::*;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -56,13 +57,20 @@ fn written(kind: u8, body: &[u8]) -> Vec<u8> {
 
 /// The session that PHP lent, and what Rust did on it.
 struct Session {
-    server: TcpStream,
+    /// None after PHP leaves: PostgreSQL ends a session, and its locks, when nobody has its socket open.
+    server: Option<TcpStream>,
     /// How many transactions of Rust are open: each one is a savepoint in that of PHP.
     depth: usize,
     /// The columns of each INSERT of this request, by table.
     inserted: Vec<(String, Vec<String>)>,
     /// The first thing that PostgreSQL refused in this request.
     refused: Option<String>,
+}
+
+impl Session {
+    fn server(&mut self) -> Io<&mut TcpStream> {
+        self.server.as_mut().ok_or_else(|| broken("PHP left"))
+    }
 }
 
 /// Rust's turn on the session: PHP holds the lock while no request runs.
@@ -132,11 +140,11 @@ async fn relay(mut client: TcpStream, session: Shared) -> Io<()> {
                     session.inserted.push(insert);
                 }
             }
-            session.server.write_all(message).await?;
+            session.server()?.write_all(message).await?;
         }
-        session.server.write_all(&last).await?;
+        session.server()?.write_all(&last).await?;
         loop {
-            let answer = message(&mut session.server).await?;
+            let answer = message(session.server()?).await?;
             if answer[0] == b'E' && session.refused.is_none() {
                 session.refused = answer[5..].split(|byte| *byte == 0).find_map(|field| field.strip_prefix(b"M")).map(|text| String::from_utf8_lossy(text).into_owned());
             }
@@ -148,17 +156,17 @@ async fn relay(mut client: TcpStream, session: Shared) -> Io<()> {
     }
 }
 
-/// Declares the instants of a Parse message as times without a zone. laravel-rust means a session in UTC, and
-/// this one has the zone of PHP: a column takes the date and time that Eloquent would write, in any zone.
+/// Leaves to PostgreSQL the type of the instants of a Parse message, which is the one of their column. laravel-rust
+/// means a session in UTC, and this one has the zone of PHP: an instant for a column without a zone, which holds
+/// the date and time that Eloquent writes, would take that zone away.
 fn wall_clock(parse: &mut [u8]) {
-    const TIMESTAMP: [u8; 4] = 1114u32.to_be_bytes();
     const TIMESTAMPTZ: [u8; 4] = 1184u32.to_be_bytes();
     // The type and the length, two texts that end in zero, and the number of the types.
     let Some(sql) = parse.iter().skip(5).position(|byte| *byte == 0).map(|end| end + 6) else { return };
     let Some(types) = parse.iter().skip(sql).position(|byte| *byte == 0).map(|end| sql + end + 3) else { return };
     for kind in parse.get_mut(types..).unwrap_or_default().chunks_exact_mut(4) {
         if kind == TIMESTAMPTZ {
-            kind.copy_from_slice(&TIMESTAMP);
+            kind.fill(0);
         }
     }
 }
@@ -175,10 +183,10 @@ fn inserted(parse: &[u8]) -> Option<(String, Vec<String>)> {
 /// Runs statements of this process itself, in Rust's turn.
 async fn run(session: &Shared, sql: &str) -> Result<()> {
     let mut session = session.lock().await;
-    session.server.write_all(&written(b'Q', format!("{sql}\0").as_bytes())).await?;
+    session.server()?.write_all(&written(b'Q', format!("{sql}\0").as_bytes())).await?;
     let mut failed = false;
     loop {
-        let answer = message(&mut session.server).await?;
+        let answer = message(session.server()?).await?;
         failed |= answer[0] == b'E';
         if answer[0] == b'Z' {
             break;
@@ -223,6 +231,20 @@ pub fn stored(class: &str, column: &str, value: Value) -> Result<Vec<(String, Va
     events("set", class, &[(column.to_owned(), value)])
 }
 
+/// The hash that a factory of PHP keeps in a static property, which is the one of its whole process.
+fn password(plain: &str, property: &str) -> Option<String> {
+    thread_local! {
+        static KNOWN: std::cell::RefCell<HashMap<String, String>> = std::cell::RefCell::new(HashMap::new());
+    }
+    if let Some(hash) = KNOWN.with_borrow(|known| known.get(property).cloned()) {
+        return Some(hash);
+    }
+    let (_, hash) = events("password", property, &[("password".to_owned(), crate::text(plain))]).ok()?.pop()?;
+    let hash = rust_backend::string(&hash).ok()?;
+    KNOWN.with_borrow_mut(|known| known.insert(property.to_owned(), hash.clone()));
+    Some(hash)
+}
+
 fn failed(error: Box<dyn std::error::Error>) -> laravel::Error {
     laravel::Error::msg(error.to_string())
 }
@@ -230,10 +252,10 @@ fn failed(error: Box<dyn std::error::Error>) -> laravel::Error {
 fn backend() -> app::backend::Backend {
     use app::backend::{Backend, Changed, Given};
     use rust_backend::data;
-    fn before(given: Given) -> Result<Changed> {
+    fn changed(event: &str, given: Given) -> Result<Changed> {
         let table = rust_backend::info(given.class)?.table;
         let columns = data::encoded(table, given.columns)?;
-        let changed = events("before", given.class, &columns)?;
+        let changed = events(event, given.class, &columns)?;
         if changed.is_empty() {
             return Ok(Changed::default());
         }
@@ -249,8 +271,10 @@ fn backend() -> app::backend::Backend {
         events("after", class, &written_columns(info, &row, &inserted)).map(drop)
     }
     Backend {
-        before: |given| Box::pin(std::future::ready(before(given).map_err(failed))),
+        making: |given| Box::pin(std::future::ready(changed("making", given).map_err(failed))),
+        before: |given| Box::pin(std::future::ready(changed("before", given).map_err(failed))),
         after: |given| Box::pin(std::future::ready(after(given).map_err(failed))),
+        password,
     }
 }
 
@@ -349,6 +373,19 @@ fn json_of(value: &Value, inserted: &[(String, Vec<String>)]) -> Result<serde_js
     })
 }
 
+/// Closes this process's side of the connection of PHP, however its turn ends.
+struct Leaving {
+    session: Shared,
+    relays: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        self.relays.abort();
+        rust_backend::block_on(self.session.lock()).server = None;
+    }
+}
+
 /// One PHP process, until it ends.
 fn serve(mut php: UnixStream) -> Result<()> {
     let hello = read(&mut php)?.ok_or("PHP left")?;
@@ -357,20 +394,21 @@ fn serve(mut php: UnixStream) -> Result<()> {
     let key = hello["key"].as_str().unwrap_or_default().to_owned();
     // Those of the driver of PHP are the same: both processes have one open socket.
     server.set_nonblocking(true)?;
-    let (session, url) = rust_backend::block_on(async {
-        let session: Shared = Arc::new(tokio::sync::Mutex::new(Session { server: TcpStream::from_std(server)?, depth: 0, inserted: Vec::new(), refused: None }));
+    let (session, url, relays) = rust_backend::block_on(async {
+        let session: Shared = Arc::new(tokio::sync::Mutex::new(Session { server: Some(TcpStream::from_std(server)?), depth: 0, inserted: Vec::new(), refused: None }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         // A case ends with DISCARD ALL, which takes the prepared statements that the driver would remember.
         let url = format!("postgres://php@{}/php?sslmode=disable&statement_cache_capacity=0", listener.local_addr()?);
         let lent = session.clone();
-        tokio::spawn(async move {
+        let relays = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let _ = client.set_nodelay(true);
                 tokio::spawn(relay(client, lent.clone()));
             }
         });
-        Ok::<_, std::io::Error>((session, url))
+        Ok::<_, std::io::Error>((session, url, relays))
     })?;
+    let _end = Leaving { session: session.clone(), relays };
     ASKING.set(Some(Asking { php: php.try_clone()?, session: session.clone() }));
     let app = rust_backend::block_on(async {
         laravel::Application::configure()

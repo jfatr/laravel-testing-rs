@@ -415,6 +415,7 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 | `cached_boot` | `true` | Cases boot from configuration, routes, event listeners, commands and `blade-icons` sets read once. A folder of the application, but not `storage/`, that a package lists while it boots is listed once for each process. Laravel does not load the route files then: when they register anything else, such as a `Route::bind()` or a middleware, the run says so and each case loads them. |
 | `split_isolated` | `false` | In a `shared` folder, only the cases that need their own process run alone. The others of their files reuse one, as in the rest of the folder. Off, a case that needs its own process gives one to every case of its batch. |
 | `codegen` | `"forge"` | The code generator of the compiled tests. With `"forge"`, [Forge](https://github.com/0xtlt/forge) generates the code instead of LLVM where a release of it is known (Apple silicon and Linux with glibc on x86_64 or aarch64): a build takes about a third less CPU. The first build of a machine installs Rust 1.100.1 with rustup and downloads the release into `~/.cache/laravel-testing-rs/forge`, checked against its digest. When any of it is missing, or cannot compile a small program, the batches compile with the `rustc` on PATH, as with `"llvm"`. If Forge fails later, on a batch, the run stops: set `"llvm"`. On a CI that starts each job with an empty home, keep that folder and rustup's toolchains between jobs, or the archive (45–71 MB) and the toolchain are downloaded each time. `suite rust` builds its crate the same way, in `.laravel-test/rust/target/forge`: a cold build takes about half the time and a third of the CPU, and the tests run as fast. It uses Rust 1.100.1 also when there is a `rust-toolchain.toml`, and LLVM when a cargo configuration has `rustflags`. `LARAVEL_TESTING_CODEGEN` overrides it. |
+| `rust_data` | `false` | `suite test` makes the rows of the factories, and asks for those of `assertDatabaseHas()` and the like, in Rust. PostgreSQL only. See [The data in Rust](#the-data-in-rust). |
 | `reuse_postgres` | `true` | Each connection name of the worker database keeps its PostgreSQL session between cases, after `DISCARD ALL`. It also applies when a package binds its own connector. |
 | `[template]` | none | Build the suite database once and copy it for each worker, without hooks. See below. |
 | `parallel_prepare` | `false` | The `prepare` hook copies the worker databases at the same time, in one child process per worker. Turn it on only when the hook does not lock the database. |
@@ -969,6 +970,55 @@ what they change: `refresh()` it.
 
 In a hook nobody is logged in, so what it takes from
 `Auth::user()` stays empty, and rows that it locks are read without a lock: both are a `difference`.
+
+## The data in Rust
+
+With `rust_data = true`, `suite test` runs the application in PHP and the data of its tests in Rust: the
+models and factories of [`models`](#models-in-rust), as `suite rust` and `suite browser` use them. The same
+line of a test, `Issue::factory()->for($project)->create()` or `assertDatabaseHas('issues', [...])`, then does
+the same with both backends.
+
+```toml
+rust_data = true
+```
+
+The first run writes the models and compiles one more program, in `.laravel-test/data/`; later runs compile it
+again only when the models, the factories or the schema change. One process of it serves all the workers. PHP
+lends it the connection of the case, so its rows are in the transaction of the case, PHP sees them at once and
+the rollback takes them away.
+
+What belongs to the application stays in PHP, around each row: the events of the model and its observers, its
+mutators and casts for what a test gives, its unique ids, and the `afterMaking()` of a factory's `configure()`
+when it calls the application. Also what a step calls before the factory: `$this->owner()`, a function of the
+test file, a facade.
+
+When a state has no form in Rust and only gives values to columns, PHP says those values and Rust makes the row
+with them. It is the same with a value that Rust does not know how to make, such as `Str::slug($name)`.
+
+A step that Rust cannot make runs in PHP, as without `rust_data`. This is the case of:
+
+- a factory whose `definition()` `models` does not translate (`report.json` says why), and a state that it does
+  not translate and does more than give values, such as one with `afterCreating()`;
+- a model with a `$dateFormat` of its own, on another connection than the default one, or with a global scope
+  that limits its queries at that moment;
+- a case that counts or logs its queries, listens to the events of models, replaces the database with a mock, or
+  has no transaction;
+- the rows that the application itself makes, and those of the classes and traits under `tests/`.
+
+The run ends with the numbers of both, and the most common reasons for PHP:
+
+```text
+Factories: 10270 in Rust, 432 in PHP. Questions about the rows: 2096 in Rust, 216 in PHP
+  73 in PHP: ...
+  All of them: .../.laravel-test/data/steps.jsonl
+```
+
+Each line of `steps.jsonl` has who answered (`rust` or `php`), the step, the reason and its kind (`rows` or
+`reads`). `LARAVEL_TESTING_RS_DATA_CHECK=1` asks each question about the rows to both, and adds a `differs` line
+when their answers are not the same.
+
+It does not make a run faster: a suite of 9,116 cases took 36 s without it and 40 s with it. It is there so that
+the data of a test is the same code with the application in PHP and in Rust.
 
 ## Against the application in Rust
 

@@ -401,6 +401,20 @@ final class ModelWriter
         return $this->enums[$class] = $name;
     }
 
+    // The afterMaking() of configure(), run in PHP on the row as the factory gives it: without the dates that mark it.
+    private function completed(array $m): string
+    {
+        $puts = $sets = '';
+        foreach ($m['fields'] as $column=>$field) {
+            $own = "{$m['name']}::".self::ident($field['field']);
+            $marks = $field['type']==='Timestamp' && in_array($column, [$m['model']->getCreatedAtColumn(),$m['model']->getUpdatedAtColumn(),$m['soft']], true);
+            $mark = $field['nullable'] ? 'Some(crate::dates::MARK)' : 'crate::dates::MARK';
+            $puts .= 'given.put('.quote((string)$column).", draft.get($own)".($marks ? ".filter(|value| **value != $mark)" : '').");\n";
+            $sets .= "changed.set(draft, $own, ".quote((string)$column).")?;\n";
+        }
+        return "{\nlet mut given = crate::backend::Given::new(".quote($m['class']).");\n{$puts}let changed = crate::backend::making(given).await?;\n$sets}\n";
+    }
+
     // The current time for a column, with the fraction of a second only if the model's format has it.
     private static function nowFor(array $field): string
     {
@@ -1009,6 +1023,8 @@ final class ModelWriter
         // second are often sorted by them, and orderedUuid() and uuid7() have no order between them.
         $remote = getenv('LARAVEL_TEST_MODELS_EVENTS')==='php';
         // PHP and Rust tell each other the dates to the second, on the clock of the application.
+        // What a test gives to such a column goes through the model of PHP, as with a mutator.
+        if ($remote) foreach (array_keys($m['fields']) as $column) if ($this->rewrites($m, (string)$column)) $this->skip($class, 'stored', (string)$column, "the model's own setAttribute() changes it");
         if ($remote && $m['model']->getDateFormat()!=='Y-m-d H:i:s') $this->skip($class, 'events', 'created', 'its model stores dates in a format of its own');
         if ($remote && ($m['model']->usesUniqueIds() || array_any(['saving','creating','created','saved'], static fn($event)=>app('events')->hasListeners("eloquent.$event: $class")))) {
             $key = $m['fields'][$m['key']] ?? null;
@@ -2736,7 +2752,15 @@ final class ModelWriter
             return ['column:'.($field['nullable'] ? '?' : '').$field['type'], self::ident($name).'.clone()'];
         }
         if ($this->async && ($found=$this->asked($x, $scope))) return $found;
-        if ($x instanceof E\AssignOp\Coalesce) return $this->typed($x->expr, $scope);
+        if ($x instanceof E\AssignOp\Coalesce) {
+            $found = $this->typed($x->expr, $scope);
+            // static::$password ??= Hash::make('password'): the rows that PHP makes have the same hash.
+            if ($found[0]==='password' && getenv('LARAVEL_TEST_MODELS_EVENTS')==='php' && $x->var instanceof E\StaticPropertyFetch && $x->var->class instanceof Node\Name && $x->var->name instanceof Node\VarLikeIdentifier) {
+                $class = in_array((string)$x->var->class, ['static','self'], true) ? $this->self : (string)$x->var->class;
+                if (property_exists($class, (string)$x->var->name)) return ['password',"crate::backend::password($found[1], ".quote("$class::{$x->var->name}").')'];
+            }
+            return $found;
+        }
         if ($x instanceof E\Cast\String_) {
             $found = $this->typed($x->expr, $scope);
             return str_starts_with($found[0], 'found:') || in_array($found[0], ['uuid','column:Uuid','column:String','str'], true) || $this->async && in_array($found[0], ['column:?Uuid','column:?String'], true) ? $found : ['str', $text($x->expr)];
@@ -4140,7 +4164,7 @@ final class ModelWriter
                     $this->skip($class, 'state', 'configure', "it needs {$need[0]}'s {$need[1]}, which is not translated");
                     continue 2;
                 }
-                $made .= $this->placed($rust);
+                $made .= $rust==='/*PHP*/' ? $this->completed($m) : $this->placed($rust);
                 $m['factory']['definition'][1] = [...$m['factory']['definition'][1],...$needs];
                 $this->done('afterMaking');
             }
@@ -4153,7 +4177,7 @@ final class ModelWriter
                 $this->done('afterCreating');
             }
             if (isset($m['factory'])) $m['factory']['definition'][0] = str_replace('/*MARKS*/', $marks, $m['factory']['definition'][0]);
-            if (isset($m['hooks'])) $m['hooks'] = str_replace('/*MADE*/', $made==='' ? '' : "        // A row of the factory, which marks it with a date that no row has: what PHP's afterMaking() does.\n        if $test { $clear$made}\n", $m['hooks']);
+            if (isset($m['hooks'])) $m['hooks'] = str_replace('/*MADE*/', $made==='' ? '' : "        // A row of the factory, which marks it with a date that no row has: what PHP's afterMaking() does.\n        if $test { ".(isset($m['making'][0]) && $m['making'][0][0]==='/*PHP*/' ? $made.$clear : $clear.$made)."}\n", $m['hooks']);
         }
         unset($m);
         foreach ($this->models as &$m) if (isset($m['factory'])) {

@@ -423,7 +423,7 @@ fn columns(table: &str) -> Result<std::sync::Arc<Vec<ColumnType>>> {
     }
     let rows = match driver()? {
         Driver::Postgres => select(
-            "SELECT a.attname::text, format_type(a.atttypid, NULL)::text FROM pg_attribute a WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+            "SELECT a.attname::text, CASE a.atttypid WHEN 'bpchar'::regtype THEN 'bpchar' WHEN 'bit'::regtype THEN 'varbit' ELSE format_type(a.atttypid, NULL) END::text FROM pg_attribute a WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
             vec![text(&quoted(table)?)],
         )?,
         Driver::Sqlite => select("SELECT name, lower(type) FROM pragma_table_info(?)", vec![text(table)])?,
@@ -745,6 +745,8 @@ pub fn cast_set(info: &ModelInfo, column: &str, value: Value) -> Result<Value> {
         }
         kind if DATES.contains(&kind) => match &value {
             Int(seconds) => text(&format_time(laravel::time::Timestamp::from_second(*seconds)?)),
+            // Eloquent leaves the text of a cast with a format of its own, such as `datetime:Y-m-d H:i:s.v`, as it is.
+            Text(_) if cast.contains(':') => value,
             // fromDateTime(): a day alone starts at midnight.
             Text(_) => text(&format_time(parse_time(&string(&value)?)?)),
             other => return Err(format!("{} in the date {column}", shown(other)).into()),
@@ -1516,6 +1518,19 @@ fn create_all(info: &'static ModelInfo, states: &Value, relations: &Value, count
                 }
                 _ => Layer::Columns(stored(info, array_items(state[1].clone()))?),
             });
+        }
+        // PHP merges the states before any of their values reaches the database: one that the next takes the place
+        // of may not even be of the type of its column.
+        let mut later = given.iter().map(|(column, _)| string(column)).collect::<Result<Vec<String>>>()?;
+        for layer in layers.iter_mut().rev() {
+            match layer {
+                Layer::Columns(row) => {
+                    row.retain(|(column, _)| !later.contains(column));
+                    later.extend(row.iter().map(|(column, _)| column.clone()));
+                }
+                // What a state gives may come from the columns before it.
+                Layer::State(..) => later.clear(),
+            }
         }
         let made = insert_model(info.class, true, layers, given.clone())?;
         for relation in relations.iter().filter(|relation| relation[0] == text("has")) {
