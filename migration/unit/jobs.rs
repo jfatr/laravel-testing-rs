@@ -33,6 +33,10 @@ fn plain(name: &str) -> String {
     name.strip_suffix("job").filter(|name| !name.is_empty()).map(str::to_owned).unwrap_or(name)
 }
 
+pub fn all() -> impl Iterator<Item = &'static AppJob> {
+    crate::app_jobs::JOBS.iter()
+}
+
 /// The job in Rust of a class: the one whose documentation names it, or the one that is called as it.
 pub fn app_job(class: &str) -> Option<&'static AppJob> {
     let class = short(class.trim_start_matches('\\'));
@@ -260,9 +264,44 @@ fn run(target: &Value, class: &str, properties: &[(String, Value)], error: Optio
     set_property(target, "deleted", Bool(deleted));
     set_property(target, "failure", failed.map_or(Null, |error| text(&error.to_string())));
     match thrown {
-        Some(error) => Err(Box::new(ServiceException { binding: None, code: None, classes: list!["Exception", "Throwable"], message: text(&error.to_string()), exception: Null })),
+        Some(error) => Err(Box::new(exception_of(class, error)?)),
         None => Ok(()),
     }
+}
+
+/// `$job->failed($error)` for a helper `SendInvoiceJob->failed`, with the error that the application itself would give it.
+pub fn fail(target: &Value, error: laravel::Error) -> Result<()> {
+    let (class, properties) = plain_object(target).ok_or("a job")?;
+    run(target, &class, &properties, Some(error))
+}
+
+thread_local! {
+    static ERROR: std::cell::RefCell<Option<laravel::Error>> = const { std::cell::RefCell::new(None) };
+}
+
+/// For a helper `SendInvoiceJob::exception`: the error that the job ended with, whose type says what it is.
+pub fn with_error<T>(read: impl FnOnce(&laravel::Error) -> T) -> Option<T> {
+    ERROR.with_borrow(|error| error.as_ref().map(read))
+}
+
+/// What the test catches of the error of a job in Rust. Its class in PHP is told by the project's helper
+/// `SendInvoiceJob::exception`, which gives null for an error that is no class of its own.
+fn exception_of(class: &str, error: laravel::Error) -> Result<ServiceException> {
+    let message = text(&error.to_string());
+    let mut classes = vec![text("Exception"), text("Throwable")];
+    if let Some(helper) = helper(&format!("{}::exception", short(class))) {
+        ERROR.set(Some(error));
+        let own = helper(vec![message.clone()]);
+        ERROR.set(None);
+        if let Text(own) = own? {
+            let own = String::from_utf8(own)?;
+            let own = own.trim_start_matches('\\');
+            let parents = crate::factories::EXCEPTIONS.iter().find(|(known, ..)| *known == own).map_or(&[][..], |(_, parents, _)| parents);
+            classes = std::iter::once(own).chain(parents.iter().copied()).chain(["Exception", "Throwable"]).map(text).collect();
+        }
+    }
+    let classes = Array(classes.into_iter().enumerate().map(|(index, class)| (Int(index as i64), class)).collect());
+    Ok(ServiceException { binding: None, code: None, classes, message, exception: Null })
 }
 
 fn send(target: &Value, now: bool) -> Result<Value> {

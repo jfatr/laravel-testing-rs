@@ -1888,6 +1888,26 @@ fn a_date_keeps_the_fraction_that_the_test_writes() {
 }
 
 #[test]
+fn a_date_is_read_in_the_timezone_that_the_test_names() {
+    let php = |code: &str| rust_backend::php(code, vec![]);
+    let madrid = "\\Carbon\\CarbonImmutable::parse('2026-10-28 23:30', 'Europe/Madrid')";
+    assert_eq!(
+        php(&format!("{madrid}->utc()")).unwrap(),
+        text("2026-10-28 22:30:00")
+    );
+    assert_eq!(
+        php("Carbon::parse('2026-07-28 23:30', 'Europe/Madrid')->utc()->toDateTimeString()").unwrap(),
+        text("2026-07-28 21:30:00")
+    );
+    assert_eq!(
+        php("Carbon::parse('2026-10-28T23:30:00Z', 'Europe/Madrid')->toDateTimeString()").unwrap(),
+        text("2026-10-28 23:30:00")
+    );
+    // Its text has no place for the timezone in the rest of the methods.
+    assert!(php(&format!("{madrid}->toDateTimeString()")).is_err());
+}
+
+#[test]
 fn a_callback_reads_what_a_request_of_the_http_client_sent() {
     let read = |method: &str, url: &str, body: &str, kind: &str, key: &str| {
         let headers = array!["Content-Type" => kind];

@@ -967,6 +967,13 @@ pub mod rust_backend {
             })
         }
 
+        /// `TestResponse::fromBaseResponse($response)`: what a request that got this answer gives to the test.
+        pub fn tested(answer: Value) -> Result<Value> {
+            let (status, headers, body) = whole(answer)?;
+            let headers = headers.into_iter().map(|(name, value)| (text(&name.to_ascii_lowercase()), text(&value))).collect();
+            remembered(i64::from(status), headers, body)
+        }
+
         /// `response($body, $status, $headers)`, and the methods of `response()`.
         pub fn response(name: &str, args: &[Value]) -> Result<Value> {
             let made = |body: Value, status: Option<&Value>, headers: Option<&Value>| {
@@ -1693,16 +1700,20 @@ pub mod rust_backend {
             facades::answered(&headers, response.session("_auth.web"), response.session("_token").is_some(), own_token)?;
             (i64::from(response.status().as_u16()), headers, response.bytes().to_vec())
         };
-        let id = STATE.with_borrow_mut(|state| {
-            state.responses += 1;
-            state.responses
-        });
         #[cfg(not(php_application))]
         if let Some(language) = language.map(|language| string(&language)).transpose()? {
             STATE.with_borrow_mut(|state| state.locale = Some(language));
         }
-        let parts = list![Int(status), Array(headers), Text(body)];
-        Response::remember(id, parts)?;
+        remembered(status, headers, body)
+    }
+
+    /// A response that the steps read.
+    fn remembered(status: i64, headers: Vec<(Value, Value)>, body: Vec<u8>) -> Result<Value> {
+        let id = STATE.with_borrow_mut(|state| {
+            state.responses += 1;
+            state.responses
+        });
+        Response::remember(id, list![Int(status), Array(headers), Text(body)])?;
         Ok(Object(id))
     }
 
@@ -3642,6 +3653,21 @@ pub mod rust_backend {
             rest = unit[end..].trim_start();
         }
         Some(time)
+    }
+
+    /// The date and hour that a text says, when it is a whole one and says no timezone.
+    fn local_time(value: &str) -> Option<laravel::time::civil::DateTime> {
+        let value = value.trim();
+        let hour = value.get(10..).unwrap_or_default();
+        if hour.contains(['Z', '+', '-']) || !value.get(..10)?.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-') {
+            return None;
+        }
+        if hour.is_empty() { format!("{value}T00:00:00") } else { value.replacen(' ', "T", 1) }.parse().ok()
+    }
+
+    /// A date that `Carbon::parse($text, 'Europe/Madrid')` gave: `2026-10-28 23:30:00+01:00`.
+    fn told_with_offset(time: &[u8]) -> bool {
+        matches!(time, [.., b' ', _, _, b':', _, _, b':', _, _, b'+' | b'-', _, _, b':', _, _]) && time.len() == 25
     }
 
     pub fn parse_time(value: &str) -> Result<laravel::time::Timestamp> {
@@ -7146,6 +7172,8 @@ pub mod rust_backend {
             return Ok(value);
         }
         Ok(match (short(class), name, args.as_slice()) {
+            #[cfg(rust_data)]
+            ("TestResponse", "fromBaseResponse", [answer]) if response_of(answer).is_none() => routes::tested(answer.clone())?,
             // getenv() of the test, with false for a variable that isn't there.
             ("FixtureEnvironment", "read", [name]) => std::env::var(string(name)?).map_or(Bool(false), |value| text(&value)),
             // Memoized values live in PHP; the Rust application keeps none between steps.
@@ -7323,6 +7351,14 @@ pub mod rust_backend {
             (_, method, _) if QUERY_METHODS.contains(&method) && info(class).is_ok() => {
                 let query = query_new(text(info(class)?.class), info(class)?.table);
                 query_method(&query, name, &args)?
+            }
+            // Told in its own timezone, as PHP keeps it, unless the text says another.
+            ("Date" | "Carbon" | "CarbonImmutable", "parse", [value, other @ Text(_)]) if local_time(&string(value)?).is_some() && zone().iana_name() != Some(string(other)?.as_str()) => {
+                let named = string(other)?;
+                let other = laravel::time::tz::TimeZone::get(&named).map_err(|_| format!("the timezone {named}"))?;
+                let local = local_time(&string(value)?).ok_or("a date")?;
+                let time = other.to_ambiguous_timestamp(local).compatible()?;
+                text(&time.to_zoned_datetime(other).strftime("%Y-%m-%d %H:%M:%S%:z").to_string())
             }
             ("Date" | "Carbon" | "CarbonImmutable", "parse", [value, ..]) => {
                 let time = parse_time(&string(value)?)?;
@@ -7666,7 +7702,12 @@ pub mod rust_backend {
         fn caught(&self) -> Result<Vec<Caught>> {
             let Some(queue) = &self.queue else { return Ok(Vec::new()) };
             let recorded = debug_strings(&format!("{queue:?}"), "recorded_jobs")?;
-            let mut caught = recorded.into_iter().map(in_php).map(|job| self.catch(job, false)).collect::<Result<Vec<Caught>>>()?;
+            // What Mail::fake() and Notification::fake() have, PHP pushes to no queue.
+            #[cfg(rust_data)]
+            let recorded = recorded.into_iter().filter(|job| !self.carries(job));
+            #[cfg(not(rust_data))]
+            let recorded = recorded.into_iter();
+            let mut caught = recorded.map(in_php).map(|job| self.catch(job, false)).collect::<Result<Vec<Caught>>>()?;
             for batch in queue.batches() {
                 if format!("{batch:?}").contains("continuation: Some(") {
                     // A chain that starts with a batch, which PHP dispatches as a job, ChainedBatch.
@@ -7699,6 +7740,11 @@ pub mod rust_backend {
         }
 
         fn catch_unnamed(&self, job: String) -> Caught {
+            // SendQueuedMailable and SendQueuedNotifications in PHP.
+            #[cfg(rust_data)]
+            if CARRIERS.iter().any(|carrier| carried_by(&job, carrier)) {
+                return self.held(job);
+            }
             // Any other name may be the one that a job of the application has of its own.
             if FRAMEWORK_JOBS.contains(&job.as_str()) || names_listener(&job) { self.held(job) } else { Caught::Loose(job) }
         }
@@ -7744,6 +7790,88 @@ pub mod rust_backend {
             }
             Ok(false)
         }
+    }
+
+    // An application may send its mails and its notifications in jobs of its own, which laravel-rust's fakes of both don't
+    // record. The project's helper `SendWelcome::mail` or `Notify::notification` says so: it gets the fields of the job,
+    // and gives the mailable or the notification that PHP has for it, or null when it is none. `hasTo()` among the
+    // properties of a mailable has its addresses; `notifiable()` and `channels()` of a notification, whom it reaches and how.
+    #[cfg(rust_data)]
+    const CARRIERS: [&str; 2] = ["mail", "notification"];
+
+    #[cfg(rust_data)]
+    fn carried_by(job: &str, carrier: &str) -> bool {
+        helper(&format!("{}::{carrier}", job.rsplit("::").next().unwrap_or(job))).is_some()
+    }
+
+    #[cfg(rust_data)]
+    fn carriers(carrier: &'static str) -> impl Iterator<Item = &'static crate::app_jobs::AppJob> {
+        jobs::all().filter(move |job| carried_by(job.name, carrier))
+    }
+
+    #[cfg(rust_data)]
+    impl Fakes {
+        /// The carriers that the fakes of the case take in.
+        fn faked(&self) -> impl Iterator<Item = &'static str> {
+            CARRIERS.into_iter().zip([self.mail.is_some(), self.notification.is_some()]).filter(|(_, is_faked)| *is_faked).map(|(carrier, _)| carrier)
+        }
+
+        fn carries(&self, job: &str) -> bool {
+            self.faked().any(|carrier| carried_by(job, carrier))
+        }
+
+        /// The jobs that a fake of the queue takes in for them.
+        fn with_carriers(&self, fake: laravel::queue::QueueFake) -> laravel::queue::QueueFake {
+            self.faked().flat_map(carriers).fold(fake, |fake, job| (job.only)(fake))
+        }
+
+        /// After Mail::fake() or Notification::fake(): from now on those jobs are recorded and don't run.
+        fn carry(&mut self) -> Result<()> {
+            if self.faked().flat_map(carriers).next().is_none() {
+                return Ok(());
+            }
+            let some = [&self.pushed, &self.bus].into_iter().flatten().any(|selection| !selection.all());
+            if self.queue.is_some() && (some || self.pushed.is_none() && self.bus.is_none()) {
+                let queue = self.queue.as_ref().map(|queue| debug_strings(&format!("{queue:?}"), "recorded_jobs")).transpose()?.unwrap_or_default();
+                if some || !queue.is_empty() {
+                    return Err("needs PHP (Mail::fake() or Notification::fake() after another fake of the queue)".into());
+                }
+                self.queue = None;
+            }
+            if self.queue.is_none() {
+                self.queue = Some(self.with_carriers(laravel::queue::fake()));
+            }
+            Ok(())
+        }
+
+        /// What the jobs recorded carry.
+        fn carried(&self, carrier: &'static str) -> Result<Vec<serde_json::Value>> {
+            let Some(queue) = &self.queue else { return Ok(Vec::new()) };
+            let mut found = Vec::new();
+            for job in carriers(carrier) {
+                let jobs = (job.recorded)(queue).map_err(|error| error.to_string())?;
+                found.extend(jobs.into_iter().map(|(fields, ..)| serde_json::json!([job.name, fields])));
+            }
+            Ok(found)
+        }
+    }
+
+    /// The mailables or the notifications that the application sent in jobs of its own, each with its class.
+    #[cfg(rust_data)]
+    fn carried(carrier: &'static str) -> Result<Vec<(String, Value)>> {
+        let jobs = FAKES.with_borrow(|fakes| fakes.carried(carrier))?;
+        let mut found = Vec::new();
+        for job in jobs {
+            let name = job[0].as_str().unwrap_or_default();
+            let helper = helper(&format!("{}::{carrier}", name.rsplit("::").next().unwrap_or(name))).ok_or("a helper")?;
+            let value = helper(vec![parse_json(job[1].to_string().as_bytes()).ok_or("the fields of a job")?])?;
+            if value == Null {
+                continue;
+            }
+            let (class, _) = plain_object(&value).ok_or_else(|| format!("{name}::{carrier} gives {}", shown(&value)))?;
+            found.push((class, value));
+        }
+        Ok(found)
     }
 
     /// The class in PHP of a job that laravel-rust names, when its name alone doesn't say it.
@@ -7943,6 +8071,8 @@ pub mod rust_backend {
     struct RecordedNotification {
         name: String,
         mail: Option<Vec<String>>,
+        /// The notification, its channels and whom it reaches, when they are told: what a callback gets.
+        value: Option<[Value; 3]>,
     }
 
     fn recorded_notifications(fake: &laravel::notification::NotificationFake) -> Result<Vec<RecordedNotification>> {
@@ -7958,7 +8088,7 @@ pub mod rust_backend {
                     let list = &record[at + start + " by mail to [".len()..];
                     addresses(&list[..list.find("]: ").unwrap_or(list.len())])
                 });
-                Ok(RecordedNotification { name: record[..at].to_owned(), mail })
+                Ok(RecordedNotification { name: record[..at].to_owned(), mail, value: None })
             })
             .collect()
     }
@@ -8054,11 +8184,15 @@ pub mod rust_backend {
             ("Mail", "fake", []) => {
                 let fake = laravel::mail::fake();
                 FAKES.with_borrow_mut(|fakes| fakes.mail = Some(fake));
+                #[cfg(rust_data)]
+                FAKES.with_borrow_mut(Fakes::carry)?;
                 return Ok(Null);
             }
             ("Notification", "fake", []) => {
                 let fake = laravel::notification::fake();
                 FAKES.with_borrow_mut(|fakes| fakes.notification = Some(fake));
+                #[cfg(rust_data)]
+                FAKES.with_borrow_mut(Fakes::carry)?;
                 return Ok(Null);
             }
             // laravel-rust selects the jobs a fake records by their Rust type only: the fake
@@ -8068,6 +8202,10 @@ pub mod rust_backend {
                 let selection = Selection { only: name == "fake" && !classes.is_empty(), classes };
                 let bus = facade == "Bus";
                 if !FAKES.with_borrow(|fakes| fakes.goes_on(bus))? {
+                    #[cfg(rust_data)]
+                    if FAKES.with_borrow(|fakes| fakes.faked().map(|carrier| fakes.carried(carrier)).collect::<Result<Vec<_>>>())?.iter().any(|jobs| !jobs.is_empty()) {
+                        return Err(format!("needs PHP ({facade}::fake() after the application sent a mail or a notification, which its new fake doesn't have)").into());
+                    }
                     let fake = laravel::queue::fake();
                     // The jobs it doesn't take run, when the application in Rust has those of the list.
                     #[cfg(rust_data)]
@@ -8075,6 +8213,8 @@ pub mod rust_backend {
                         Some(jobs) => jobs.into_iter().fold(fake, |fake, job| if selection.only { (job.only)(fake) } else { (job.except)(fake) }),
                         None => fake,
                     };
+                    #[cfg(rust_data)]
+                    let fake = if selection.only { FAKES.with_borrow(|fakes| fakes.with_carriers(fake)) } else { fake };
                     FAKES.with_borrow_mut(|fakes| fakes.queue = Some(fake));
                 }
                 FAKES.with_borrow_mut(|fakes| *(if bus { &mut fakes.bus } else { &mut fakes.pushed }) = Some(selection));
@@ -8228,6 +8368,8 @@ pub mod rust_backend {
                 let emails = FAKES.with_borrow(|fakes| fakes.mail.as_ref().map(recorded_emails));
                 #[cfg(not(all(rust_data, php_application)))]
                 let emails = emails.ok_or_else(|| format!("Mail::{name}() without Mail::fake()"))??;
+                #[cfg(all(rust_data, not(php_application)))]
+                let emails: Vec<RecordedEmail> = emails.into_iter().chain(carried("mail")?.into_iter().map(|(name, value)| RecordedEmail { name, queued: true, value })).collect();
                 // The callback of the assertion, which reads the mail.
                 let filter = match args {
                     [_, filter @ Callback(_)] => Some(filter),
@@ -8281,15 +8423,36 @@ pub mod rust_backend {
             "Notification" => {
                 // A check that nothing was sent would pass whatever the application does.
                 #[cfg(not(all(rust_data, php_application)))]
-                if std::env::var_os("UNIT_NO_NOTIFICATIONS").is_some() {
+                let is_told = std::env::var_os("UNIT_NO_NOTIFICATIONS").is_none();
+                #[cfg(all(rust_data, not(php_application)))]
+                let is_told = is_told || carriers("notification").next().is_some();
+                #[cfg(not(all(rust_data, php_application)))]
+                if !is_told {
                     return Err(format!("needs PHP (Notification::{name}(): the application in Rust sends none through laravel-rust, whose fake is what a test can read)").into());
                 }
                 #[cfg(all(rust_data, php_application))]
-                let recorded: Vec<RecordedNotification> = caught_in_php(facade)?.into_iter().map(|(class, _, to, _)| RecordedNotification { name: class, mail: (!to.is_empty()).then_some(to) }).collect();
+                let recorded: Vec<RecordedNotification> = caught_in_php(facade)?.into_iter().map(|(class, _, to, _)| RecordedNotification { name: class, mail: (!to.is_empty()).then_some(to), value: None }).collect();
                 #[cfg(not(all(rust_data, php_application)))]
                 let recorded = FAKES.with_borrow(|fakes| fakes.notification.as_ref().map(recorded_notifications));
                 #[cfg(not(all(rust_data, php_application)))]
                 let recorded = recorded.ok_or_else(|| format!("Notification::{name}() without Notification::fake()"))??;
+                #[cfg(all(rust_data, not(php_application)))]
+                let recorded = {
+                    let mut recorded = recorded;
+                    for (name, value) in carried("notification")? {
+                        let (_, properties) = plain_object(&value).ok_or("a notification")?;
+                        let part = |name: &str| properties.iter().find(|(own, _)| own == name).map_or(Null, |(_, value)| value.clone());
+                        let notifiable = part("notifiable()");
+                        let mail = Some(vec![string(&attribute(&notifiable, "email")?)?]);
+                        recorded.push(RecordedNotification { name, mail, value: Some([value, part("channels()"), notifiable]) });
+                    }
+                    recorded
+                };
+                // The callback of an assertion, which reads the notification.
+                let (filter, args) = match args {
+                    [rest @ .., filter @ Callback(_)] if matches!(name, "assertSentTo" | "assertNotSentTo" | "sent") => (Some(filter), rest),
+                    args => (None, args),
+                };
                 // A notifiable is a model the notification reached through its mail address; one
                 // the fake recorded without a mail address can't be told apart.
                 let notifiables = |value: &Value| -> Result<Vec<String>> {
@@ -8311,7 +8474,14 @@ pub mod rust_backend {
                         let Some(addresses) = &sent.mail else {
                             return Err(format!("needs PHP (Notification::{name}(): {} reached a notifiable without a mail address)", short(class)).into());
                         };
-                        count += usize::from(addresses.iter().any(|address| address.eq_ignore_ascii_case(notifiable)));
+                        if !addresses.iter().any(|address| address.eq_ignore_ascii_case(notifiable)) {
+                            continue;
+                        }
+                        count += usize::from(match (filter, &sent.value) {
+                            (Some(filter), Some(given)) => invoke(filter, given.to_vec())?.truthy(),
+                            (Some(_), None) => return Err(format!("needs PHP (Notification::{name}() with a callback: it reads the PHP notification)").into()),
+                            (None, _) => true,
+                        });
                     }
                     Ok(count)
                 };
@@ -8367,9 +8537,20 @@ pub mod rust_backend {
                     ("assertCount", [count]) => return count_of(recorded.len(), count),
                     ("sent", [notifiable, class]) => {
                         let class = string(class)?;
+                        let mut values: Vec<Value> = Vec::new();
                         let mut count = 0;
                         for address in notifiables(notifiable)? {
                             count += to(&address, &class)?;
+                            let own = |sent: &&RecordedNotification| sent.mail.iter().flatten().any(|own| own.eq_ignore_ascii_case(&address));
+                            for sent in of(&class)?.into_iter().filter(own) {
+                                let Some(given) = &sent.value else { continue };
+                                if filter.map(|filter| invoke(filter, given.to_vec())).transpose()?.is_none_or(|kept| kept.truthy()) {
+                                    values.push(given[0].clone());
+                                }
+                            }
+                        }
+                        if values.len() == count {
+                            return Ok(Array(values.into_iter().enumerate().map(|(index, value)| (Int(index as i64), value)).collect()));
                         }
                         return Ok(Array((0..count as i64).map(|index| (Int(index), object(&class, Vec::new()))).collect()));
                     }
@@ -9298,6 +9479,14 @@ pub mod rust_backend {
             });
         }
         if let Text(time) = target {
+            if told_with_offset(time) && !matches!(name, "copy" | "toImmutable") {
+                let instant = parse_time(&String::from_utf8_lossy(time))?;
+                return match name {
+                    "utc" if zone() == laravel::time::tz::TimeZone::UTC => Ok(text(&instant.strftime("%Y-%m-%d %H:%M:%S").to_string())),
+                    "getTimestamp" => Ok(Int(instant.as_second())),
+                    _ => Err(format!("needs PHP (->{name}() of a date of another timezone)").into()),
+                };
+            }
             #[cfg(rust_data)]
             if name == "utc" && zone() != laravel::time::tz::TimeZone::UTC {
                 return Err("needs PHP (->utc() of a date of another timezone)".into());

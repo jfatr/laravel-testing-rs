@@ -12,6 +12,8 @@ const CONNECTION: &str = "Illuminate\\Database\\Connection";
 const COOKIE: &str = "Symfony\\Component\\HttpFoundation\\Cookie";
 const GATEWAY: &str = "Laravel\\Ai\\Gateway\\FakeEmbeddingGateway";
 const FAILED_CONNECTION: &str = "a connection that fails";
+pub const HTTP_FACTORY: &str = "Illuminate\\Http\\Client\\Factory";
+const MAILER: &str = "Illuminate\\Mail\\Mailer";
 const PROMPT: &str = "Laravel\\Ai\\Prompts\\EmbeddingsPrompt";
 
 /// What a case holds of the session that the application gave it, and of these fakes.
@@ -794,6 +796,20 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             Null
         }
         ("Http", "preventStrayRequests", _) if held(|held| held.strays) => return Err("needs PHP (Http::preventStrayRequests() after Embeddings::fake() or Event::fake())".into()),
+        // A client as it was made: without fakes nor the requests that it recorded.
+        ("Http", "swap", [factory]) if cfg!(not(php_application)) && plain_object(factory).is_some_and(|(class, _)| class == HTTP_FACTORY) => {
+            if held(|held| held.embeds || held.broadcasts) {
+                return Err("needs PHP (Http::swap() after Embeddings::fake() or Event::fake())".into());
+            }
+            HTTP.with_borrow_mut(|fake| *fake = None);
+            held(|held| held.strays = false);
+            STATE.with_borrow_mut(|state| state.http_patterns = false);
+            Null
+        }
+        // What `$mail->send($mailer)` gets, which the application's helper of that mail answers.
+        ("Mail", "mailer", [] | [Text(_)]) if cfg!(not(php_application)) && FAKES.with_borrow(|fakes| fakes.mail.is_none()) => {
+            object(MAILER, vec![("name".into(), args.first().cloned().unwrap_or(Null))])
+        }
         ("URL", "temporarySignedRoute", [route, expiration, rest @ ..]) if rest.len() <= 2 => signed_route(route, rest.first(), Some(expiration), rest.get(1))?,
         ("URL", "signedRoute", [route, rest @ ..]) if rest.len() <= 3 => signed_route(route, rest.first(), rest.get(1).filter(|expiration| **expiration != Null), rest.get(2))?,
         ("Session", ..) => session(name, args)?,

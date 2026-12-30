@@ -443,6 +443,7 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
         ("PendingCommand", [_, _, command, arguments]) => pending(command, arguments),
         ("IsEqualCanonicalizing", [wanted]) => object(CANONICALIZING, vec![("wanted".into(), wanted.clone())]),
         ("stdClass", []) => object("stdClass", Vec::new()),
+        ("Factory", []) if class.trim_start_matches('\\') == super::facades::HTTP_FACTORY => object(super::facades::HTTP_FACTORY, Vec::new()),
         _ => match jobs::construct(class, args)?.or_else(|| jobs::thrown(class, args)) {
             Some(value) => value,
             None => return Ok(None),
@@ -665,6 +666,16 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             wait(laravel::cache::flush()).map_err(|error| format!("Cache::flush(): {error:#}"))?;
             Bool(true)
         }
+        // The locks of the store that the application in Rust locks in.
+        ("Cache", "lock", [name, seconds]) if cfg!(not(php_application)) => {
+            app()?;
+            let ttl = laravel::time::SignedDuration::from_secs(int_of(seconds)?);
+            let lock = laravel::cache::lock(&string(name)?, ttl).map_err(|error| format!("Cache::lock(): {error:#}"))?;
+            LOCKS.with_borrow_mut(|locks| {
+                locks.push(lock);
+                object(LOCK, vec![("index".into(), Int(locks.len() as i64 - 1))])
+            })
+        }
         ("DB", "listen", [listener @ Callback(_)]) => {
             queries()?;
             listen()?;
@@ -796,6 +807,12 @@ fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> 
     Ok(target.clone())
 }
 
+const LOCK: &str = "Illuminate\\Cache\\Lock";
+
+thread_local! {
+    static LOCKS: std::cell::RefCell<Vec<laravel::cache::Lock>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 const CANONICALIZING: &str = "PHPUnit\\Framework\\Constraint\\IsEqualCanonicalizing";
 
 /// The arrays with their items in order, at every depth, as PHPUnit compares them without theirs.
@@ -813,6 +830,16 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
     Ok(Some(match class {
         FILES => factory(name, args)?,
         SEQUENCE => sequence_method(target, name, args)?,
+        LOCK => {
+            let index = int_of(property(properties, "index"))? as usize;
+            let lock = LOCKS.with_borrow(|locks| locks.get(index).cloned()).ok_or("a lock")?;
+            let done = match (name, args) {
+                ("get" | "acquire", []) => wait(lock.acquire()),
+                ("release", []) => wait(lock.release()),
+                _ => return Err(format!("->{name}() of a lock").into()),
+            };
+            Bool(done.map_err(|error| format!("Cache::lock(): {error:#}"))?)
+        }
         CANONICALIZING => match (name, args) {
             ("evaluate", [value, rest @ ..]) => {
                 let holds = equal(&canonical(property(properties, "wanted")), &canonical(value))?;
