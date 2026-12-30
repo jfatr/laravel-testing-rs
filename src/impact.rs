@@ -1758,6 +1758,11 @@ fn ignored<'a>(root: &Path, paths: impl Iterator<Item = &'a String>) -> Vec<Stri
         .collect()
 }
 
+/// Where each item is among them.
+fn positions<T: Eq + std::hash::Hash>(items: impl Iterator<Item = T>) -> HashMap<T, u32> {
+    items.zip(0..).collect()
+}
+
 /// In the map's reads, any file: the test started a process, which can read them all.
 const ANY: &str = "*";
 
@@ -1955,11 +1960,7 @@ pub fn record(
         .filter(|path| path != ANY && !path.ends_with(".php") && !path.ends_with('/'))
         .collect();
     let paths: BTreeSet<&String> = known_reads.values().flatten().collect();
-    let path_ids: HashMap<&str, u32> = paths
-        .iter()
-        .enumerate()
-        .map(|(at, path)| (path.as_str(), at as u32))
-        .collect();
+    let path_ids = positions(paths.iter().copied());
     // The map keeps the files and functions some test still runs, in order.
     let used: BTreeSet<u32> = known.values().flatten().copied().collect();
     let mut order: Vec<u32> = used.into_iter().collect();
@@ -1970,16 +1971,8 @@ pub fn record(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let file_ids: HashMap<&str, u32> = files
-        .iter()
-        .enumerate()
-        .map(|(at, file)| (file.as_str(), at as u32))
-        .collect();
-    let renumber: HashMap<u32, u32> = order
-        .iter()
-        .enumerate()
-        .map(|(at, id)| (*id, at as u32))
-        .collect();
+    let file_ids = positions(files.iter());
+    let renumber = positions(order.iter());
     let map_functions = order
         .iter()
         .map(|id| {
@@ -1991,7 +1984,7 @@ pub fn record(
                     name.clone()
                 },
                 spans: vec![tia::Span {
-                    file: file_ids[file.as_str()],
+                    file: file_ids[file],
                     start: *start,
                     end: *end,
                 }],
@@ -2011,7 +2004,7 @@ pub fn record(
                 js_gaps: Vec::new(),
                 reads: known_reads[&name]
                     .iter()
-                    .map(|path| path_ids[path.as_str()])
+                    .map(|path| path_ids[path])
                     .collect(),
                 name,
             }
