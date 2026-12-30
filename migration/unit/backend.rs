@@ -55,6 +55,13 @@ pub mod rust_backend {
         include!("facades.rs");
     }
 
+    /// What the application writes to its log.
+    #[cfg(rust_data)]
+    pub mod logs {
+        use super::*;
+        include!("logs.rs");
+    }
+
     /// The events of the models, and what listens to them.
     pub mod events {
         use super::*;
@@ -480,6 +487,8 @@ pub mod rust_backend {
                     };
                     // The fakes go before the application's scope ends.
                     HTTP.with_borrow_mut(Option::take);
+                    #[cfg(rust_data)]
+                    crate::browser_data::forget_logs();
                     let outcome = match FAKES.with_borrow_mut(|fakes| std::mem::take(fakes)).let_run() {
                         // A job that PHP runs went to the fake instead.
                         Some(reason) if !outcome_needs_php(&outcome) => Ok(Err(reason.into())),
@@ -1212,6 +1221,8 @@ pub mod rust_backend {
         pub address: Option<String>,
         /// DB::listen() and DB::enableQueryLog(): what they get, and what waits for them.
         pub query_listeners: Vec<Value>,
+        #[cfg(rust_data)]
+        pub logs: logs::Logs,
         pub query_log: Option<Vec<Value>>,
         pub listening: bool,
         #[cfg(rust_data)]
@@ -3981,6 +3992,7 @@ pub mod rust_backend {
     #[cfg(rust_data)]
     pub fn hear() -> Result<()> {
         steps::queries()?;
+        logs::tell()?;
         let listeners = STATE.with_borrow(|state| state.listeners.clone());
         if listeners.is_empty() {
             return Ok(());
@@ -6642,6 +6654,10 @@ pub mod rust_backend {
             return Ok(value);
         }
         #[cfg(rust_data)]
+        if let Some(value) = logs::function(name, &args)? {
+            return Ok(value);
+        }
+        #[cfg(rust_data)]
         if let Some(value) = facades::function(name, &args)? {
             return Ok(value);
         }
@@ -7178,6 +7194,10 @@ pub mod rust_backend {
         }
         #[cfg(rust_data)]
         if let Some(value) = steps::static_call_of(class, name, &args)? {
+            return Ok(value);
+        }
+        #[cfg(rust_data)]
+        if let Some(value) = logs::static_call(class, name, &args)? {
             return Ok(value);
         }
         #[cfg(rust_data)]
@@ -9200,6 +9220,9 @@ pub mod rust_backend {
         if let Some((class, properties)) = plain_object(target) {
             if class == HANDLED {
                 return handled_method(&properties, name, &args);
+            }
+            if let Some(value) = logs::method(target, &class, &properties, name, &args)? {
+                return Ok(value);
             }
             if class == URI {
                 return uri_method(&properties, name, &args);
