@@ -7910,7 +7910,11 @@ pub mod rust_backend {
                 }
                 merged
             }
-            ("collect", [value]) => value.clone(),
+            ("collect", [value]) => match value {
+                Null => list![],
+                Bool(_) | Int(_) | Float(_) | Text(_) => list![value.clone()],
+                value => value.clone(),
+            },
             // The adapter's guard for the assertions of Laravel's TestResponse: the response itself.
             ("httpResponse" | "apiResponse", [value]) if response_of(value).is_some() => value.clone(),
             #[cfg(rust_data)]
@@ -11086,11 +11090,9 @@ pub mod rust_backend {
         Ok(Some(match (name, args) {
             ("map", [Callback(_)]) => Array(items.iter().map(|entry| Ok((entry.0.clone(), part(chosen, entry)?))).collect::<Result<_>>()?),
             ("flatMap", [Callback(_)]) => {
-                let mut found = Vec::new();
-                for entry in items {
-                    found.extend(array_items(unwrapped(part(chosen, entry)?)).into_iter().map(|(_, item)| item));
-                }
-                listed(found)
+                // map() and then collapse(), which skips what is no array.
+                let made = items.iter().map(|entry| Ok((entry.0.clone(), unwrapped(part(chosen, entry)?)))).collect::<Result<Vec<_>>>()?;
+                return collected(&made, "collapse", &[]);
             }
             // [$key => $value] pairs of the result; a later key replaces an earlier one.
             ("mapWithKeys", [Callback(_)]) => {

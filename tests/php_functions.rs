@@ -1278,6 +1278,17 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("(fn (...$a) => $a)(...[3 => 'x', 1 => 'y'])", Some(r#"["x","y"]"#)),
     ("(fn (...$a) => $a)(...['b' => 1])", None),
     ("(fn ($a, $b) => $a)(...['b' => 1, 'a' => 2])", None),
+    // collect() of one value is a list of it, and of null an empty one.
+    ("collect('x')", Some(r#"["x"]"#)),
+    ("collect(null)", Some("[]")),
+    ("collect(0)->count()", Some("1")),
+    ("collect(false)->all()", Some("[false]")),
+    ("collect([1])", Some("[1]")),
+    // flatMap() merges the arrays: the names stay and the last of each wins.
+    ("collect(['a' => 1, 'b' => 2])->flatMap(fn ($v, $k) => [$k => $v])", Some(r#"{"a":1,"b":2}"#)),
+    ("collect([['t' => ['x' => 1, 5]], ['t' => ['x' => 2, 6]]])->flatMap(fn ($r) => $r['t'])", Some(r#"{"x":2,"0":5,"1":6}"#)),
+    ("collect([1, 2])->flatMap(fn ($v) => $v)->all()", Some("[]")),
+    ("collect([[1, 2], [3]])->flatMap(fn ($v) => collect($v))", Some("[1,2,3]")),
 ];
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.
