@@ -72,6 +72,24 @@ fn the_assertions_of_a_response_use_these_rules() {
 }
 
 #[test]
+fn a_body_that_is_one_value_and_keys_in_another_order() {
+    // As the TestResponse of Laravel 13 does with each of these bodies.
+    response_with("0").assert_exact_json(json("[0]"));
+    response_with("[-1,1]").assert_exact_json(json(r#"{"1":1,"0":-1}"#));
+    assert!(fails(|| {
+        response_with("[-1,1]").assert_exact_json(json(r#"{"1":1,"2":-1}"#));
+    }));
+    assert!(fails(|| {
+        response_with("true").assert_json(json("[1]"));
+    }));
+    response_with("[10]").assert_json_structure(json(r#"["0"]"#));
+    response_with(r#"{"a":null,"b":1}"#).assert_json_structure(json(r#"{"a":["b"]}"#));
+    assert!(fails(|| {
+        response_with("[10]").assert_json_structure(json(r#"["1"]"#));
+    }));
+}
+
+#[test]
 fn an_empty_prefix_or_suffix_is_an_error() {
     for matcher in ["toStartWith", "toEndWith"] {
         assert!(text("abc").check(matcher, &text("")).is_err());

@@ -2474,7 +2474,8 @@ impl Value {
             assert_object_json(response.json(), expected, false);
             return self;
         }
-        assert!(contains(response.json(), &expected), "expected the JSON response to contain {}\n\n{}", shown(&expected), response.excerpt());
+        // Laravel throws for a body that is a single value.
+        assert!(matches!(response.json(), Array(_)) && contains(response.json(), &expected), "expected the JSON response to contain {}\n\n{}", shown(&expected), response.excerpt());
         self
     }
 
@@ -2485,7 +2486,12 @@ impl Value {
             assert_object_json(response.json(), expected, true);
             return self;
         }
-        assert!(same_json(response.json(), &expected), "expected the JSON response to be exactly {}\n\n{}", shown(&expected), response.excerpt());
+        // Laravel makes a list of a body that is a single value.
+        let actual = match response.json() {
+            array @ Array(_) => array.clone(),
+            value => Array(vec![(Int(0), value.clone())]),
+        };
+        assert!(same_json(&actual, &expected), "expected the JSON response to be exactly {}\n\n{}", shown(&expected), response.excerpt());
         self
     }
 
@@ -2639,8 +2645,10 @@ pub fn contains(actual: &Value, expected: &Value) -> bool {
 }
 
 pub fn same_json(actual: &Value, expected: &Value) -> bool {
+    // Laravel sorts the keys first, so a list may have been written in another order.
+    let is_list = |value: &Value, size: usize| (0..size).all(|key| value.plain_entry(&Int(key as i64)).is_some());
     match (actual, expected) {
-        (Array(a), Array(b)) => a.len() == b.len() && actual.is_list() == expected.is_list() && b.iter().all(|(key, item)| actual.plain_entry(key).is_some_and(|found| same_json(found, item))),
+        (Array(a), Array(b)) => a.len() == b.len() && is_list(actual, a.len()) == is_list(expected, b.len()) && b.iter().all(|(key, item)| actual.plain_entry(key).is_some_and(|found| same_json(found, item))),
         // Laravel compares the JSON that PHP writes: 1000.0 is 1000, 1e17 is 1.0e+17 and -0.0 is -0.
         (Int(a), Float(b)) | (Float(b), Int(a)) => b.abs() < 1e17 && b.to_string() == a.to_string(),
         (Float(a), Float(b)) => a.to_bits() == b.to_bits(),
@@ -2650,24 +2658,28 @@ pub fn same_json(actual: &Value, expected: &Value) -> bool {
 
 pub fn missing_key(actual: &Value, structure: &Value) -> Option<String> {
     let Array(keys) = structure else { return Some("a list of keys".into()) };
+    // For an item that is null, Laravel looks in the whole that has it.
+    let within = |item: &Value, structure: &Value| missing_key(if *item == Null { actual } else { item }, structure);
     for (key, item) in keys {
         match item {
             Array(_) if *key == text("*") => {
                 let Array(items) = actual else { return Some("a list".into()) };
-                if let Some(missing) = items.iter().find_map(|(_, entry)| missing_key(entry, item)) {
+                if let Some(missing) = items.iter().find_map(|(_, entry)| within(entry, item)) {
                     return Some(missing);
                 }
             }
             Array(_) => match actual.plain_entry(key) {
                 None => return Some(shown(key)),
                 Some(entry) => {
-                    if let Some(missing) = missing_key(entry, item) {
+                    if let Some(missing) = within(entry, item) {
                         return Some(missing);
                     }
                 }
             },
             name => {
-                if actual.plain_entry(name).is_none() {
+                // The name "0" is the key 0.
+                let key = if let Text(bytes) = name { std::str::from_utf8(bytes).map(key_of).unwrap_or_else(|_| name.clone()) } else { name.clone() };
+                if actual.plain_entry(&key).is_none() {
                     return Some(shown(name));
                 }
             }
