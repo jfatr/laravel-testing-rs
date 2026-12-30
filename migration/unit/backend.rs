@@ -11054,16 +11054,6 @@ pub mod rust_backend {
         value: Value,
     }
 
-    impl RecordedEmail {
-        fn mailable_name(&self) -> &str {
-            &self.name
-        }
-
-        fn queued(&self) -> bool {
-            self.queued
-        }
-    }
-
     fn recorded_emails(fake: &laravel::mail::MailFake) -> Result<Vec<RecordedEmail>> {
         debug_strings(&format!("{fake:?}"), "recorded")?
             .into_iter()
@@ -11412,8 +11402,8 @@ pub mod rust_backend {
                 let of = |class: &Value, queued: Option<bool>| -> Result<usize> {
                     let class = string(class)?;
                     let mut count = 0;
-                    for email in emails.iter().filter(|email| queued.is_none_or(|queued| email.queued() == queued)) {
-                        let mailable = email.mailable_name();
+                    for email in emails.iter().filter(|email| queued.is_none_or(|queued| email.queued == queued)) {
+                        let mailable = &email.name;
                         let is = is_a(mailable, &class, Kind::Mailable).ok_or_else(|| format!("needs PHP (Mail::{name}(): whether {mailable} is a {class}, which their names don't tell)"))?;
                         count += usize::from(is && filter.map(|filter| invoke(filter, vec![email.value.clone()])).transpose().map_err(|error| -> Box<dyn std::error::Error> {
                             // laravel-rust lists of a mail whom it goes to: its fields are of its Rust type.
@@ -11422,7 +11412,7 @@ pub mod rust_backend {
                     }
                     Ok(count)
                 };
-                let total = |queued: bool| emails.iter().filter(|email| email.queued() == queued).count();
+                let total = |queued: bool| emails.iter().filter(|email| email.queued == queued).count();
                 match (name, args) {
                     ("assertSent" | "assertQueued", [class]) => {
                         if of(class, Some(name == "assertQueued"))? == 0 {
