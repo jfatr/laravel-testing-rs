@@ -9444,6 +9444,7 @@ pub mod rust_backend {
                 let mut all = vec![target.clone()];
                 all.extend(args);
                 let answer = helper(all)?;
+                #[cfg(rust_data)]
                 data::objects::answered(&answer);
                 return Ok(answer);
             }
