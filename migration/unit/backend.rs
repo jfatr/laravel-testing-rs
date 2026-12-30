@@ -2790,6 +2790,16 @@ pub mod rust_backend {
             ("whereKey", [value]) => conditions.push(condition(&text(&key_column), if matches!(value, Array(_)) { "in" } else { "=" }, value.clone())),
             ("whereNull", [column]) => conditions.push(condition(column, "=", Null)),
             ("whereNotNull", [column]) => conditions.push(condition(column, "!=", Null)),
+            // The rows of another query, which has only the column that it selects.
+            ("whereIn" | "whereNotIn", [column, query]) if query.plain_entry(&text("__query")).is_some() => {
+                let (of, from, rows, order, most) = query_parts(query)?;
+                let (selected, rows): (Vec<Value>, Vec<Value>) =
+                    rows.into_iter().partition(|condition| matches!(condition, Array(parts) if matches!(parts.as_slice(), [_, (_, kind), _] if *kind == text("reads the column"))));
+                let [Array(selected)] = selected.as_slice() else { return Err(format!("needs PHP ({name}() of a query that doesn't select one column)").into()) };
+                let values = query_method(&query_with(of, &from, rows, order, most), "pluck", &[selected[0].1.clone()])?;
+                let values = Array(array_items(values));
+                conditions.push(condition(column, if name == "whereIn" { "in" } else { "not in" }, values));
+            }
             ("whereIn" | "whereNotIn", [_, values]) if !matches!(values, Array(_)) => return Err(format!("needs PHP ({name}() of {})", shown(values)).into()),
             ("whereIn", [column, values]) => conditions.push(condition(column, "in", values.clone())),
             ("whereNotIn", [column, values]) => conditions.push(condition(column, "not in", values.clone())),
@@ -6679,6 +6689,8 @@ pub mod rust_backend {
             ("resolve" | "app", [Text(class)]) => {
                 return Err(format!("needs PHP (resolve({}): a PHP service of the application, which the application in Rust doesn't have)", short(&String::from_utf8_lossy(class))).into());
             }
+            // The adapter's own check of the disk, before it asserts on it.
+            ("filesystemAdapter", [disk]) => disk.clone(),
             // The adapter's wrappers of a closure: the closure itself here.
             ("asClosure" | "bindContext", [function @ Callback(_)]) => function.clone(),
             // Its checks of a by-reference parameter, about classes that need PHP anyway.
@@ -9126,6 +9138,12 @@ pub mod rust_backend {
             ("value" | "toString" | "__toString", []) => text(&address),
             _ => return Err(format!("needs PHP (->{name}() of a Uri)").into()),
         })
+    }
+
+    /// The method of this name, for a caller that read the name as the case ran.
+    #[cfg(rust_data)]
+    pub fn call_method(target: &Value, name: &str, args: Vec<Value>) -> Result<Value> {
+        method(target, &Expr::Literal(target.clone()), name, args)
     }
 
     fn method(target: &Value, source: &Expr, name: &str, args: Vec<Value>) -> Result<Value> {

@@ -1882,3 +1882,79 @@ fn a_callback_reads_what_a_request_of_the_http_client_sent() {
     );
     assert!(rust_backend::http_request_entry(&list!["a"], &Int(0)).is_none());
 }
+
+#[test]
+fn a_class_that_the_step_names_as_it_runs_is_made_and_thrown() {
+    let php = |code: &str| rust_backend::php(code, vec![]);
+    assert_eq!(
+        php("(function ($class) { return (new $class('tray'))->add('a', 2)->shown(); })('Tests\\Support\\Basket')")
+            .unwrap(),
+        text("tray:a,a")
+    );
+    assert_eq!(
+        php("(new ('Tests\\Support\\Bas' . 'ket'))->shown()").unwrap(),
+        text("basket:")
+    );
+    assert_eq!(php("throw_if(0, 'never')").unwrap(), Int(0));
+    assert_eq!(php("throw_unless('yes', 'never')").unwrap(), text("yes"));
+    for code in [
+        "throw_if(true, 'too late')",
+        "throw_unless(false, 'RuntimeException', 'too late')",
+        "throw_if(1, new \\RuntimeException('too late'))",
+    ] {
+        let error = php(code).unwrap_err();
+        let thrown = error.downcast_ref::<ServiceException>().expect(code);
+        assert_eq!(thrown.message, text("too late"), "{code}");
+    }
+}
+
+#[test]
+fn a_date_of_another_timezone_tells_its_moment() {
+    let php = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    // One in summer time and one in winter time.
+    for (written, moment) in [
+        ("2026-07-01 09:00", "2026-07-01T07:00:00+00:00"),
+        ("2026-01-15 09:00", "2026-01-15T08:00:00+00:00"),
+    ] {
+        assert_eq!(
+            php(&format!(
+                "Carbon::parse('{written}', 'Europe/Madrid')->utc()->toIso8601String()"
+            )),
+            text(moment)
+        );
+    }
+}
+
+#[test]
+fn a_null_that_keys_a_plucked_value_is_the_empty_key() {
+    let php = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    assert_eq!(
+        php("collect([['a' => 1, 'b' => null], ['a' => 2, 'b' => 'x']])->pluck('a', 'b')->all()"),
+        php("['' => 1, 'x' => 2]")
+    );
+}
+
+/// A case within an application that has nothing of its own, as the fakes of the framework need one.
+fn within_an_application(name: &'static str, case: fn() -> Result<()>) {
+    let application = |_: &[(String, Value)]| {
+        laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create()
+    };
+    rust_backend::run(name, application, &[], case);
+}
+
+#[test]
+fn the_application_tells_what_it_slept_after_sleep_fake() {
+    within_an_application("what it slept", || {
+        let php = |code: &str| rust_backend::php(code, vec![]);
+        php("Sleep::fake()")?;
+        php("Sleep::assertNeverSlept()")?;
+        rust_backend::wait(laravel::task::sleep(std::time::Duration::from_millis(1500)));
+        php("Sleep::assertSleptTimes(1)")?;
+        php("Sleep::assertSlept(fn ($slept) => $slept->totalMilliseconds === 1500.0)")?;
+        assert!(php("Sleep::assertNeverSlept()").is_err());
+        assert!(php("Sleep::assertSlept(fn ($slept) => $slept->totalSeconds > 2)").is_err());
+        Ok(())
+    });
+}

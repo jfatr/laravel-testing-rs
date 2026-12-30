@@ -352,6 +352,33 @@ fn jpeg(width: i64, height: i64) -> Result<Vec<u8>> {
     Ok(image)
 }
 
+/// A black GIF. Its codes stay of 8 bits, one byte each, as a clear goes before they would need another bit.
+fn gif(width: i64, height: i64) -> Result<Vec<u8>> {
+    const CLEAR: u8 = 128;
+    const END: u8 = 129;
+    let (across, down) = (u16::try_from(width)?.to_le_bytes(), u16::try_from(height)?.to_le_bytes());
+    let mut image = b"GIF89a".to_vec();
+    // The size, and a table of 128 colors, all black.
+    image.extend(across.iter().chain(&down).chain(&[0xf6, 0, 0]));
+    image.extend([0; 128 * 3]);
+    image.push(b',');
+    image.extend([0; 4]);
+    image.extend(across.iter().chain(&down).chain(&[0, 7]));
+    let pixels = usize::try_from(width * height)?;
+    let mut codes = Vec::with_capacity(pixels + pixels / 100 + 2);
+    for row in vec![0; pixels].chunks(100) {
+        codes.push(CLEAR);
+        codes.extend_from_slice(row);
+    }
+    codes.push(END);
+    for block in codes.chunks(255) {
+        image.push(u8::try_from(block.len())?);
+        image.extend_from_slice(block);
+    }
+    image.extend(b"\0;");
+    Ok(image)
+}
+
 // --- Files that a request uploads ------------------------------------------------------
 
 fn file(name: &Value, content: Vec<u8>, mime: Value) -> Value {
@@ -391,6 +418,7 @@ fn factory(name: &str, args: &[Value]) -> Result<Value> {
             let content = match path_parts(&string(name)?)[2].as_deref() {
                 Some("png") => png(side(0)?, side(1)?)?,
                 None | Some("jpg" | "jpeg") => jpeg(side(0)?, side(1)?)?,
+                Some("gif") => gif(side(0)?, side(1)?)?,
                 Some(other) => return Err(format!("an image of the type {other}").into()),
             };
             file(name, content, Null)
@@ -445,6 +473,9 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
         ("IsEqualWithDelta", [wanted, delta]) => object(WITHIN, vec![("wanted".into(), wanted.clone()), ("delta".into(), delta.clone())]),
         // A route that the test makes, for a request that it makes too.
         ("Route", [_, uri, _]) if class.trim_start_matches('\\') == ROUTE => object(ROUTE, vec![("uri".into(), uri.clone()), ("parameters".into(), list![])]),
+        // A test calls a method that isn't public with it: the project's helper for the method has it too.
+        ("ReflectionMethod", [_, name]) => object(REFLECTED, vec![("name".into(), name.clone())]),
+        ("ReflectionClass", [_]) => object(REFLECTED_CLASS, Vec::new()),
         ("Factory", []) if class.trim_start_matches('\\') == CLIENT => object(CLIENT, Vec::new()),
         ("stdClass", []) => object("stdClass", Vec::new()),
         _ => match jobs::construct(class, args)?.or_else(|| jobs::thrown(class, args)) {
@@ -804,6 +835,8 @@ fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> 
 const CANONICALIZING: &str = "PHPUnit\\Framework\\Constraint\\IsEqualCanonicalizing";
 
 const WITHIN: &str = "PHPUnit\\Framework\\Constraint\\IsEqualWithDelta";
+const REFLECTED: &str = "ReflectionMethod";
+const REFLECTED_CLASS: &str = "ReflectionClass";
 pub const CLIENT: &str = "Illuminate\\Http\\Client\\Factory";
 const ROUTE: &str = "Illuminate\\Routing\\Route";
 const REQUEST: &str = "Illuminate\\Http\\Request";
@@ -857,6 +890,15 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
     Ok(Some(match class {
         FILES => factory(name, args)?,
         SEQUENCE => sequence_method(target, name, args)?,
+        REFLECTED_CLASS => match (name, args) {
+            ("getMethod", [name]) => object(REFLECTED, vec![("name".into(), name.clone())]),
+            _ => return Ok(None),
+        },
+        REFLECTED => match (name, args) {
+            ("setAccessible", [_]) => Null,
+            ("invoke", [on, args @ ..]) => super::rust_backend::call_method(on, &string(property(properties, "name"))?, args.to_vec())?,
+            _ => return Ok(None),
+        },
         CANONICALIZING => match (name, args) {
             ("evaluate", [value, rest @ ..]) => {
                 let holds = equal(&canonical(property(properties, "wanted")), &canonical(value))?;
