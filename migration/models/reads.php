@@ -11,6 +11,8 @@ trait Reads
 {
     private array $asked = [];
 
+    private array $ordinary = [];    // class => column => whether the model's own setAttribute() does nothing of its own to it
+
     // The columns that setting this one reads, [] when nothing of the application is asked for it.
     private function reading(array $m, string $name): ?array
     {
@@ -18,7 +20,11 @@ trait Reads
         $apart = $this->mutates($m, $name) || str_starts_with($field['type'], 'Encrypted') || $field['enum'];
         $class = explode(':', (string)($m['model']->getCasts()[$name] ?? ''))[0];
         $cast = !$apart && ucfirst($class)===$class && class_exists($class);
-        return $cast || $own ? $this->siblings($m, $name, $cast, $own) : [];
+        if (!$cast && !$own) return [];
+        $reads = $this->siblings($m, $name, $cast, $own);
+        // Its own setAttribute() is for other columns: this one is stored as any would be.
+        if ($reads===null && !$cast && ($this->ordinary[$m['class']][$name] ??= !$this->rewrites($m, $name) && array_all(self::samples($field), fn($value): bool => $this->alone($m, $name, $value)))) return [];
+        return $reads;
     }
 
     // The columns, or null when it gives the row to something that is not followed, and may read any.

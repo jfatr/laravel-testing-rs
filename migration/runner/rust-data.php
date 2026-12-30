@@ -28,7 +28,6 @@ final class RustData
     {
         $step = $code;
         if (self::$off) return null;
-        if (isset(self::$php[$step])) return self::refuse($step,self::$php[$step],false);
         // From here on the case hears its models itself, or stops hearing them.
         if (preg_match('/::(?:creating|created|saving|saved|observe|withoutEvents|flushEventListeners|unsetEventDispatcher|listen)\(|\bEvent::|DB::(?:enableQueryLog|listen)|expectsDatabaseQueryCount/',$code)) {
             self::$changed = app();
@@ -41,6 +40,7 @@ final class RustData
             return null;
         }
         if (self::$changed===app()) return null;
+        if (isset(self::$php[$step])) return self::refuse($step,self::$php[$step],false);
         $why = null;
         $connection = self::connection($match[1],$why);
         if (!$connection) return self::refuse($step,$why,false);
@@ -225,7 +225,9 @@ final class RustData
         // As Factory::store() names it, for Model::is().
         $model->setConnection($model->getConnection()->getName());
         $fire = (static fn(string $event) => $model->fireModelEvent($event))->bindTo(null,$class);
-        if ($fire('saving')===false || $fire('creating')===false) throw new \LogicException("An event of $class stopped the insert, which rust_data does not follow");
+        if ($fire('saving')===false) throw new \LogicException("An event of $class stopped the insert, which rust_data does not follow");
+        if ($model->usesUniqueIds()) $model->setUniqueIds();
+        if ($fire('creating')===false) throw new \LogicException("An event of $class stopped the insert, which rust_data does not follow");
         self::$pending[] = $model;
         $changed = [];
         foreach ($model->getAttributes() as $name=>$value) {

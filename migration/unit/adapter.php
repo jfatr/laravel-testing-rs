@@ -2319,6 +2319,17 @@ function rowsOf(int $step, array $args, \Closure $php): mixed
     return $answer;
 }
 
+// The rows that a helper function of the tests makes. $php is the same step, for what stays in PHP.
+function rowsMade(string $code, array $args, bool $strict, \Closure $php): mixed
+{
+    if (!\class_exists(RustData::class,false)) return $php();
+    $step = $code;
+    $made = RustData::create($code,$args,$strict);
+    if ($made!==null) return $made[0];
+    // Part of the step has run in PHP already.
+    return $code===$step ? $php() : expression($code,$strict)($args);
+}
+
 function testingStep(int $step, array $args): mixed
 {
     $test = context();

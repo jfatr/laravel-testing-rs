@@ -68,7 +68,7 @@ trait Deeds
             $own = self::ident($field['field'] ?? $column);
             if (($field['type'] ?? null)!=='Timestamp' || str_contains($m['factory']['definition'][0] ?? '', "\n            $own: ")) continue;
             $mark = $field['nullable'] ? 'Some(crate::dates::MARK)' : 'crate::dates::MARK';
-            $now = $field['zone'] ? 'laravel::now().timestamp()' : 'crate::dates::now_as_stored()';
+            $now = self::nowFor($field);
             $gone = $column===$m['soft'] ? 'None' : ($field['nullable'] ? "Some($now)" : $now);
             $give .= "            $own: crate::dates::MARK,\n";
             $tests[] = "draft.get({$m['name']}::$own) == Some(&$mark)";

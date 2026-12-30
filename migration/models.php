@@ -373,7 +373,7 @@ final class ModelWriter
             }
             $field = isset($this->generated[$name]) ? $name.'_' : $name;
             if (!preg_match('/^[a-z_]\w*$/i', $field)) $field = 'n'.preg_replace('/\W+/', '_', $field);
-            $m['fields'][$name] = ['column'=>$name,'text'=>$text,'zone'=>$column->udt_name==='timestamptz' || config('app.timezone')==='UTC','field'=>$field,'type'=>$type,'nullable'=>(bool)$column->nullable && $name!==$m['key'],'default'=>(bool)$column->has_default || $column->generated,
+            $m['fields'][$name] = ['column'=>$name,'text'=>$text,'zone'=>$column->udt_name==='timestamptz' || config('app.timezone')==='UTC','fine'=>(bool)preg_match('/[uv]/', $m['model']->getDateFormat()),'field'=>$field,'type'=>$type,'nullable'=>(bool)$column->nullable && $name!==$m['key'],'default'=>(bool)$column->has_default || $column->generated,
                 'hidden'=>isset($hidden[$name]) || $type==='PasswordHash' || str_starts_with($type, 'Encrypted'),'enum'=>$enum];
             $this->done('columns');
             if ($enum) $this->done('enum columns');
@@ -399,6 +399,19 @@ final class ModelWriter
         $name = class_basename($class);
         if (in_array($name, $this->enums, true) || in_array($name, array_column($this->models, 'name'), true)) $name = Str::studly(str_replace(['App\\Enums\\','\\'], '', $class));
         return $this->enums[$class] = $name;
+    }
+
+    // The current time for a column, with the fraction of a second only if the model's format has it.
+    private static function nowFor(array $field): string
+    {
+        if ($field['fine'] ?? false) return $field['zone'] ? 'laravel::now().timestamp()' : 'crate::dates::finely(&crate::dates::now())';
+        return $field['zone'] ? 'crate::dates::now_as_instant()' : 'crate::dates::now_as_stored()';
+    }
+
+    private static function dateFor(array $field, string $at): string
+    {
+        if ($field['fine'] ?? false) return $field['zone'] ? "($at).timestamp()" : "crate::dates::finely($at)";
+        return ($field['zone'] ? 'crate::dates::instant(' : 'crate::dates::stored(')."$at)";
     }
 
     private static function variant(string $case): string
@@ -992,9 +1005,12 @@ final class ModelWriter
         $listeners = app('events')->getRawListeners();
         $deeds = ['saving'=>['',''],'creating'=>['',''],'updating'=>['','']];
         $acts = [];
-        // The events run in PHP, around each row that Rust inserts.
+        // The events run in PHP, around each row that Rust inserts. PHP gives the unique ids too: rows of the same
+        // second are often sorted by them, and orderedUuid() and uuid7() have no order between them.
         $remote = getenv('LARAVEL_TEST_MODELS_EVENTS')==='php';
-        if ($remote && array_any(['saving','creating','created','saved'], static fn($event)=>app('events')->hasListeners("eloquent.$event: $class"))) {
+        // PHP and Rust tell each other the dates to the second, on the clock of the application.
+        if ($remote && $m['model']->getDateFormat()!=='Y-m-d H:i:s') $this->skip($class, 'events', 'created', 'its model stores dates in a format of its own');
+        if ($remote && ($m['model']->usesUniqueIds() || array_any(['saving','creating','created','saved'], static fn($event)=>app('events')->hasListeners("eloquent.$event: $class")))) {
             $key = $m['fields'][$m['key']] ?? null;
             if ($m['whole']!==null || !$key) $this->skip($class, 'events', 'created', 'PHP has to find the row that it hears of, and the table has no key of one column');
             else {
@@ -1071,11 +1087,11 @@ final class ModelWriter
             }
         }
         // Eloquent says `saving` first. A row that changes says `updating` after it.
-        $creating .= $deeds['saving'][0].$this->ids($m).$deeds['creating'][0]; $updating .= $deeds['saving'][1].$deeds['updating'][1];
+        $creating .= $deeds['saving'][0].($remote ? '' : $this->ids($m)).$deeds['creating'][0]; $updating .= $deeds['saving'][1].$deeds['updating'][1];
         foreach (['created_at'=>$m['model']->usesTimestamps() ? $m['model']->getCreatedAtColumn() : null,'updated_at'=>$m['model']->usesTimestamps() ? $m['model']->getUpdatedAtColumn() : null] as $stamp=>$column) {
             $field = $m['fields'][$column] ?? null;
-            if (!$field || $field['type']!=='Timestamp' || $field['zone'] && $column===$stamp) continue;
-            $now = $field['zone'] ? 'laravel::now().timestamp()' : 'crate::dates::now_as_stored()';
+            if (!$field || $field['type']!=='Timestamp') continue;
+            $now = self::nowFor($field);
             if ($field['nullable']) $now = "Some($now)";
             $rust = "$name::".self::ident($field['field']);
             $creating .= "        if draft.get($rust).is_none() {\n            draft.set($rust, $now);\n        }\n";
@@ -1593,7 +1609,7 @@ final class ModelWriter
                 if ($after===null || $after!==(isset($own[$name], $own[$other]) ? ($this->rank[$other] ?? -1)>($this->rank[$name] ?? -1) : isset($own[$other]))) throw new NoRust('it gives '.(isset($own[$other]) ? $other : $name).", and the cast of $name writes $other");
             }
             $reads = $this->reading($m, (string)$name);
-            if ($reads===[]) continue;
+            if ($reads===[] || $reads===null && ($this->regardless[$m['class']][(string)$name] ?? false)) continue;
             $how = $reads===null ? 'may read' : 'reads'; $before = $this->before($class, (string)$name, $columns);
             // What a cast wrote is what this one finds: a state that gives that column gives it after.
             if ($first=array_intersect($before, array_keys($m['wrote'] ?? []))) {
@@ -3226,6 +3242,27 @@ final class ModelWriter
         return $values===null ? $this->rewritten[$m['class']][$name] = $differs : $differs;
     }
 
+    private array $regardless = [];  // class => column => whether its cast stored the same beside any others, for all the values it was given
+
+    // Whether a cast that is not followed stores the same for this value with other columns in the row, with others, and with none.
+    private function alone(array $m, string $name, mixed $value): bool
+    {
+        $rest = array_diff_key($m['fields'], [$name=>true]);
+        $left = static function (?int $which) use ($m, $name, $value, $rest): ?array {
+            $given = [];
+            if ($which!==null) foreach ($rest as $column=>$field) if ($samples=array_values(array_filter(self::samples($field), is_scalar(...)))) $given[$column] = $samples[$which%count($samples)];
+            $row = $m['model']->newInstance();
+            $row->setRawAttributes($given+$row->getAttributes());
+            $before = $row->getAttributes();
+            $row->$name = $value;
+            $after = $row->getAttributes();
+            return [$after[$name] ?? null,array_filter($after, static fn($one, $column)=>$column!==$name && (!array_key_exists($column, $before) || $before[$column]!==$one), ARRAY_FILTER_USE_BOTH)];
+        };
+        try { $none = $left(null); $alone = $none[1]===[] && $left(0)===$none && $left(1)===$none; } catch (Throwable) { $alone = false; }
+        $this->regardless[$m['class']][$name] = $alone && ($this->regardless[$m['class']][$name] ?? true);
+        return $alone;
+    }
+
     private ?string $within = null;  // the model whose factory gives the columns, once its definition is written
     private array $besides = [];     // the columns that the casts of others wrote => the first that did
     private array $unseen = [];      // the ones that the row has and whose value is not known here
@@ -3262,6 +3299,7 @@ final class ModelWriter
         }
         $stored = function (mixed $value) use ($m, $name, $plain, $unseen): mixed {
             $reads = $this->reading($m, $name);
+            if ($reads===null && $this->alone($m, $name, $value)) $reads = [];
             // The value that stays and the place that it takes are of different items.
             if ($this->twice && $reads!==[] && $found=array_key_first(isset($this->twice[$name]) ? [$name=>true] : array_intersect_key($this->twice, $m['fields'], $reads===null ? $this->twice : array_flip($reads)))) throw new NoRust("it gives $found twice, and the cast of $name ".($reads===null ? 'may read' : 'reads').' another column');
             $of = static fn(array $columns): array => array_intersect_key($columns, $m['fields'], $reads===null ? $columns : array_flip($reads));
@@ -3677,7 +3715,7 @@ final class ModelWriter
     {
         $length = ['md5'=>32,'sha1'=>40,'sha256'=>64][$how] ?? throw new NoRust("hash() by $how");
         if (preg_match('/(?<![\w:|])fake\b(?!::)|crate::fake::faker\(/', $text)) return "crate::fake::hex(fake, $length)";
-        return $how==='sha256' ? "crate::fake::sha256(&$text)" : throw new NoRust("$how() of what is not random");
+        return $how==='sha1' ? throw new NoRust('sha1() of what is not random') : "crate::fake::$how(&$text)";
     }
 
     // A number as PHP's arithmetic takes it once one of its sides has decimals.
@@ -4047,7 +4085,7 @@ final class ModelWriter
             $type==='int' && $column==='Decimal'=>"Decimal::from($value)", $type==='int' && $column==='String'=>"$value.to_string()",
             $type==='str' && $column==='Json<Value>'=>"json!($value)", $type==='int' && $column==='Json<Value>'=>"json!($value)",
             $type==='json' && $column==='Json<Value>'=>$value,
-            $type==='zoned' && $column==='Timestamp'=>($field['zone'] ? 'crate::dates::instant(' : 'crate::dates::stored(')."&$value)",
+            $type==='zoned' && $column==='Timestamp'=>self::dateFor($field, "&$value"),
             $type==='zoned' && $column==='Date'=>"$value.date()",
             $type==='date' && $column==='Timestamp' && (!$field['zone'] || config('app.timezone')==='UTC')=>"crate::dates::midnight($value)",
             $type==='int' && $column==='f64'=>"($value) as f64", $type==='int' && $column==='bool'=>"($value) != 0", $type==='uuid' && $column==='Json<Value>'=>"json!($value)",
