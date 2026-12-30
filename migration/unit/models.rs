@@ -3371,6 +3371,9 @@ pub mod objects {
 
     thread_local! {
         static HELD: std::cell::RefCell<Vec<Held>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The dates among them that no method changes, and those that one did, by their place.
+        static FIXED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        static CHANGED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
         static LAST: std::cell::RefCell<Kind> = const { std::cell::RefCell::new(Kind::Plain) };
         /// The dates and the cases that the step read, as the evaluator has them.
         static SEEN: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3537,6 +3540,36 @@ pub mod objects {
             Held::Date(_) => matches!(short(kind), "Carbon" | "CarbonImmutable" | "CarbonInterface" | "DateTimeInterface"),
             Held::Collection(_) => matches!(short(kind), "Collection" | "Enumerable"),
         }
+    }
+
+    /// Notes a date of the test that CarbonImmutable is the class of.
+    pub fn fixed(value: &Value, is: bool) {
+        if let (true, Object(id), Some(_)) = (is, value, date(value)) {
+            FIXED.with_borrow_mut(|fixed| fixed.push(*id));
+        }
+    }
+
+    /// Notes that a method of the step changed the date that the test holds: its text here is the one before.
+    pub fn changed(before: &Value) {
+        let of_test = HELD.with_borrow(|held| {
+            let given = GIVEN.with_borrow(|given| given.iter().any(|(open, _)| open == before));
+            let same = |one: &Held| matches!(one, Held::Date(date) if text(date) == *before);
+            held.iter().enumerate().filter(|(_, one)| given && same(one)).map(|(index, _)| HANDLES + index as u64).collect::<Vec<_>>()
+        });
+        FIXED.with_borrow(|fixed| CHANGED.with_borrow_mut(|changed| changed.extend(of_test.into_iter().filter(|id| !fixed.contains(id)))));
+    }
+
+    /// A date that a step before changed needs PHP.
+    pub fn unchanged(args: &[Value]) -> Result<()> {
+        fn is_changed(value: &Value, changed: &[u64]) -> bool {
+            match value {
+                Object(id) => changed.contains(id),
+                Array(items) => items.iter().any(|(_, item)| is_changed(item, changed)),
+                _ => false,
+            }
+        }
+        let found = CHANGED.with_borrow(|changed| !changed.is_empty() && args.iter().any(|arg| is_changed(arg, changed)));
+        if found { Err("needs PHP (a step before changed this date)".into()) } else { Ok(()) }
     }
 
     pub fn date(value: &Value) -> Option<String> {

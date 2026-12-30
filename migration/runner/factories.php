@@ -1311,6 +1311,8 @@ function testUses(string $root, array $testClasses, PhpParser\Parser $parser, Fa
     // What a date answers for the time between two changes with it.
     $carbon = class_exists(Composer\InstalledVersions::class) && Composer\InstalledVersions::isInstalled('nesbot/carbon') ? (int) ltrim((string) Composer\InstalledVersions::getVersion('nesbot/carbon'), 'v') : 0;
     $found = ['constants' => $carbon ? ['the version of Carbon' => (string) $carbon] : [], 'signatures' => [], 'exceptions' => [], 'classes' => []];
+    // Date::use(CarbonImmutable::class): a method like addDay() of now() makes another date, and doesn't change it.
+    if (class_exists(Illuminate\Support\DateFactory::class) && (new Illuminate\Support\DateFactory)->now() instanceof DateTimeImmutable) $found['constants']['now() is immutable'] = 'true';
     if (!is_dir($root.'/tests')) return $found;
     $finder = new PhpParser\NodeFinder;
     $json = static fn (mixed $value): string|false => plainValue($value) ? json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION) : false;

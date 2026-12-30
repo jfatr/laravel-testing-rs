@@ -1654,6 +1654,8 @@ pub mod rust_backend {
 
     pub fn step(step: usize, args: Vec<Value>) -> Result<Value> {
         #[cfg(rust_data)]
+        data::objects::unchanged(&args)?;
+        #[cfg(rust_data)]
         if step == 21 {
             if let Some(holds) = data::objects::expectation(&args)? {
                 return Ok(Bool(holds));
@@ -4545,7 +4547,7 @@ pub mod rust_backend {
         data::objects::begin();
         let (expression, value) = expression(code, args)?;
         #[cfg(rust_data)]
-        let value = data::objects::sealed(&expression, value).map_err(|error| format!("{error}: {}", code.split('\0').next().unwrap_or_default()))?;
+        let value = data::objects::sealed(&expression, value).inspect(|value| data::objects::fixed(value, !Scope { locals: Vec::new() }.changes(&expression))).map_err(|error| format!("{error}: {}", code.split('\0').next().unwrap_or_default()))?;
         #[cfg(not(rust_data))]
         let _ = expression;
         Ok(value)
@@ -6004,6 +6006,11 @@ pub mod rust_backend {
     }
 
     const NEXT_KEY: &str = " next key";
+    /// Kept in the same way, of a variable with a date: a method changed the date, it is the date of another variable,
+    /// and no method changes it.
+    const CHANGED: &str = " changed";
+    const SAME_DATE: &str = " same date";
+    const FIXED: &str = " fixed";
 
     impl Scope {
         /// `$users->map->only('id')`: Laravel calls the collection's method with a function that reads this of each item.
@@ -6327,9 +6334,72 @@ pub mod rust_backend {
             Ok(())
         }
 
+        /// Whether a method like addDay() changes the date that an expression gives, or makes another one.
+        fn changes(&self, date: &Expr) -> bool {
+            let of_laravel = || !language::constant("now() is immutable").is_some_and(|fixed| fixed.truthy());
+            match date {
+                Expr::Static(class, ..) => match short(class) {
+                    "CarbonImmutable" => false,
+                    "Date" => of_laravel(),
+                    _ => true,
+                },
+                Expr::Call(name, _) if matches!(name.trim_start_matches('\\'), "now" | "today") => of_laravel(),
+                Expr::Method(_, name, ..) if name == "toImmutable" => false,
+                Expr::Method(_, name, ..) if name == "toMutable" => true,
+                Expr::Method(date, ..) => self.changes(date),
+                Expr::Variable(name) => !self.is_noted(name, FIXED),
+                Expr::Assign(_, date) => self.changes(date),
+                _ => true,
+            }
+        }
+
+        fn is_noted(&self, name: &str, note: &str) -> bool {
+            self.locals.iter().any(|(local, _)| local.strip_suffix(note) == Some(name))
+        }
+
+        /// What an assignment tells of the date that a variable gets.
+        fn note_date(&mut self, name: &str, given: &Expr) {
+            if !self.changes(given) {
+                self.locals.push((format!("{name}{FIXED}"), Null));
+            } else if let Expr::Variable(other) = given {
+                self.locals.push((format!("{name}{SAME_DATE}"), text(other)));
+                self.locals.push((format!("{other}{SAME_DATE}"), text(name)));
+            }
+        }
+
+        /// `$date->addDay()` changes the date that `$date` has, and here a date is a text: who reads it later needs PHP.
+        fn note_change(&mut self, object: &Expr, method: &str, before: &Value, after: &Value) {
+            let (Text(old), Text(_)) = (before, after) else { return };
+            let changes = ["add", "sub", "set", "startOf", "endOf", "firstOf", "lastOf", "nthOf", "next", "previous", "ceil", "floor", "round", "modify", "shiftTimezone"];
+            if before == after || !old.first().is_some_and(u8::is_ascii_digit) || !changes.iter().any(|start| method.starts_with(start)) || !self.changes(object) {
+                return;
+            }
+            let object = if let Expr::Assign(target, _) = object { target } else { object };
+            let Expr::Variable(name) = object else { return };
+            let mut names = vec![name.clone()];
+            let mut at = 0;
+            while let Some(name) = names.get(at).cloned() {
+                for (local, other) in &self.locals {
+                    if let (Some(local), Ok(other)) = (local.strip_suffix(SAME_DATE), string(other)) {
+                        if local == name && !names.contains(&other) {
+                            names.push(other);
+                        }
+                    }
+                }
+                at += 1;
+            }
+            self.locals.extend(names.iter().map(|name| (format!("{name}{CHANGED}"), Null)));
+            #[cfg(rust_data)]
+            data::objects::changed(before);
+        }
+
         fn assign(&mut self, target: &Expr, value: Value) -> Result<()> {
             match target {
                 Expr::Variable(name) if name != "this" => {
+                    self.locals.retain(|(local, other)| match local.strip_suffix(SAME_DATE) {
+                        Some(local) => local != name && *other != text(name),
+                        None => ![CHANGED, FIXED].iter().any(|note| local.strip_suffix(note) == Some(name)),
+                    });
                     self.locals.retain(|(local, _)| !(local.ends_with(NEXT_KEY) && local.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('['))));
                     match self.locals.iter_mut().find(|(local, _)| local == name) {
                         Some(entry) => entry.1 = value,
@@ -6462,6 +6532,9 @@ pub mod rust_backend {
                 // The object that `->call($object)` binds, or the test.
                 Expr::Variable(name) if name == "this" => self.locals.iter().find(|(local, _)| local == "this").map_or(Object(u64::MAX), |(_, value)| value.clone()),
                 Expr::Variable(name) => {
+                    if self.is_noted(name, CHANGED) {
+                        return Err(format!("needs PHP (a method changed the date of ${name})").into());
+                    }
                     self.locals.iter().find(|(local, _)| local == name).map(|(_, value)| value.clone()).ok_or_else(|| format!("${name} is not given to the step"))?
                 }
                 Expr::Array(items) => {
@@ -6481,8 +6554,14 @@ pub mod rust_backend {
                     array
                 }
                 Expr::Assign(target, value) => {
-                    let value = self.eval(value)?;
+                    let given = value;
+                    let value = self.eval(given)?;
                     self.assign(target, value.clone())?;
+                    if let (Expr::Variable(name), Text(date)) = (&**target, &value) {
+                        if date.first().is_some_and(u8::is_ascii_digit) {
+                            self.note_date(name, given);
+                        }
+                    }
                     value
                 }
                 Expr::Increment(target, delta) => {
@@ -6743,7 +6822,9 @@ pub mod rust_backend {
                         Some(function) => self.eval_for(args, Some(&function), &callee)?,
                         None => self.eval_named(args, &callee)?,
                     };
-                    method(&target, object, name, args)?
+                    let value = method(&target, object, name, args)?;
+                    self.note_change(object, name, &target, &value);
+                    value
                 }
                 Expr::Constant(class, name) => constant(class, name)?,
                 Expr::Static(class, name, args) if facade(class) == "Http" && ["assertSent", "assertNotSent", "recorded"].contains(&name.as_str()) && lambda(args) => {
@@ -7276,7 +7357,9 @@ pub mod rust_backend {
             };
             locals.push((param.name.clone(), value));
         }
-        locals.extend(closure.captured.iter().cloned());
+        // What is known of a variable outside says nothing of a parameter with its name.
+        let of_parameter = |local: &str| closure.params.iter().any(|param| [CHANGED, SAME_DATE, FIXED].iter().any(|note| local.strip_suffix(note) == Some(&param.name)));
+        locals.extend(closure.captured.iter().filter(|(local, _)| !of_parameter(local)).cloned());
         let mut scope = Scope { locals };
         let value = scope.eval(&closure.body);
         if let Expr::Keeping(kept, _) = &closure.body {

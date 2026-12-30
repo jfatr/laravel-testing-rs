@@ -1354,6 +1354,15 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("collect([['a' => 1], ['a' => 1], ['a' => 2]])->unique()", Some(r#"{"0":{"a":1},"2":{"a":2}}"#)),
     ("collect([3, null, 'x', 3])->unique()", Some(r#"[3,null,"x"]"#)),
     ("collect(['a', '0', false, '9', null])->unique()", None),
+    // A date of Carbon changes with its methods, and one of CarbonImmutable gives another.
+    ("(function () { $a = \\Carbon\\CarbonImmutable::parse('2026-01-31'); $b = $a->addDay(); return $a->toDateString() . $b->toDateString(); })()", Some(r#""2026-01-312026-02-01""#)),
+    ("(function () { $a = \\Carbon\\Carbon::parse('2026-01-31')->toImmutable(); $b = $a; $b->addDay(); return $a->toDateString(); })()", Some(r#""2026-01-31""#)),
+    ("(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a->copy()->addDay(); return $a->toDateString() . $b->toDateString(); })()", Some(r#""2026-01-312026-02-01""#)),
+    ("(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $a = $a->addDay(); return $a->toDateString(); })()", Some(r#""2026-02-01""#)),
+    ("(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $a->startOfDay(); return $a->toDateString(); })()", Some(r#""2026-01-31""#)),
+    ("(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a->addDay(); return $a->toDateString(); })()", None),
+    ("(function () { $a = \\Illuminate\\Support\\Facades\\Date::parse('2026-01-31'); $a->subDays(2); return $a->toDateString(); })()", None),
+    ("(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a; $b->addDay(); return $a->toDateString(); })()", None),
 ];
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.
