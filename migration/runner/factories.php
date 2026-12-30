@@ -52,6 +52,12 @@ function rustString(string $value): string
     return '"'.addcslashes($value, "\"\\\n\r\t").'"';
 }
 
+/** A tuple of texts: a row of a table of factories.rs, or a part of one. */
+function rustTuple(string ...$values): string
+{
+    return '('.implode(', ', array_map(rustString(...), $values)).')';
+}
+
 // PHP's value of a constant expression as the runtime's Value.
 function rustValue(mixed $value): ?string
 {
@@ -746,15 +752,15 @@ foreach ($classes as $class) {
         }
         // belongsTo, for ->relation()->associate(): name, related model, foreign key, owner key.
         if ($relation instanceof Illuminate\Database\Eloquent\Relations\BelongsTo && !$relation instanceof Illuminate\Database\Eloquent\Relations\MorphTo) {
-            $parents[] = '('.implode(', ', array_map(rustString(...), [
+            $parents[] = rustTuple(
                 $method->getName(), $relation->getRelated()::class, $relation->getForeignKeyName(), $relation->getOwnerKeyName(),
-            ])).')';
+            );
             continue;
         }
         if ($relation instanceof Illuminate\Database\Eloquent\Relations\HasOneOrMany && !$relation instanceof Illuminate\Database\Eloquent\Relations\MorphOneOrMany) {
-            $children[] = '('.implode(', ', array_map(rustString(...), [
+            $children[] = rustTuple(
                 $method->getName(), $relation->getRelated()::class, $relation->getForeignKeyName(), $relation->getLocalKeyName(),
-            ])).')';
+            );
             continue;
         }
         if (!$relation instanceof Illuminate\Database\Eloquent\Relations\BelongsToMany || $relation instanceof Illuminate\Database\Eloquent\Relations\MorphToMany) continue;
@@ -831,18 +837,18 @@ foreach ($models as $class => $info) {
         foreach ((new ReflectionClass($factoryClass))->getDefaultProperties() as $name => $value) {
             $property = new ReflectionProperty($factoryClass, $name);
             if ($property->isStatic() && $property->isDefault() && plainValue($value) && !str_starts_with($property->getDeclaringClass()->getName(), 'Illuminate\\'))
-                $factoryStatics .= '    ('.rustString(class_basename($factoryClass)."::\$$name").', '.rustString(json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR))."),\n";
+                $factoryStatics .= '    '.rustTuple(class_basename($factoryClass)."::\$$name", json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR)).",\n";
         }
         foreach (factoryMethods($factoryClass, $node, $root, $parser) as $name => $method) {
             if ($name === 'definition' || $name === 'create') continue;
             if (!$method->isPublic() || $method->isStatic() || callsItself($method) || !($array = stateArray($method))) {
                 if ($source = $translator->portable('factory', $method->params, $method->stmts ?? [], keeps: $factoryClass)) {
-                    $factoryMethods .= '    ('.rustString($class).', '.rustString($name).', '.rustString($source)."),\n";
+                    $factoryMethods .= '    '.rustTuple($class, $name, $source).",\n";
                 }
                 continue;
             }
             if ($method->params && ($source = $translator->stateFunction($method, $array)) !== null) {
-                $stateFunctions .= '    ('.rustString($class).', '.rustString($name).', '.rustString($source)."),\n";
+                $stateFunctions .= '    '.rustTuple($class, $name, $source).",\n";
             }
             $stateColumns = rustColumns($translator, $array, '        ');
             $function = $ident.'_'.rustIdent($name);
@@ -861,7 +867,7 @@ foreach ($models as $class => $info) {
     $optional = fn (?string $value) => $value === null ? 'None' : 'Some('.rustString($value).')';
     $entries .= "    ModelInfo {\n        class: ".rustString($class).",\n        table: ".rustString($info['table']).",\n        key: ".rustString($info['key']).
         ",\n        route_key: ".$optional($info['route_key']).",\n        key_type: ".rustString($info['key_type']).",\n        created_at: ".$optional($info['created_at']).",\n        updated_at: ".$optional($info['updated_at']).
-        ",\n        defaults: &[".implode(', ', $info['defaults'])."],\n        relations: &[".implode(', ', $info['relations'] ?? [])."],\n        children: &[".implode(', ', $info['children'] ?? [])."],\n        parents: &[".implode(', ', $info['parents'] ?? [])."],\n        events: &[".implode(', ', array_map(fn ($listener) => '('.rustString($listener[0]).', '.rustString($listener[1]).')', $info['events'] ?? []))."],\n        scopes: &[".implode(', ', array_map(rustString(...), $info['scopes'] ?? []))."],\n        php_casts: &[".implode(', ', array_map(fn ($column, $cast) => '('.rustString($column).', '.rustString($cast).')', array_keys($info['php_casts'] ?? []), $info['php_casts'] ?? []))."],\n        factory: $factory,\n        states: &[".implode(', ', $states)."],\n    },\n";
+        ",\n        defaults: &[".implode(', ', $info['defaults'])."],\n        relations: &[".implode(', ', $info['relations'] ?? [])."],\n        children: &[".implode(', ', $info['children'] ?? [])."],\n        parents: &[".implode(', ', $info['parents'] ?? [])."],\n        events: &[".implode(', ', array_map(fn ($listener) => rustTuple($listener[0], $listener[1]), $info['events'] ?? []))."],\n        scopes: &[".implode(', ', array_map(rustString(...), $info['scopes'] ?? []))."],\n        php_casts: &[".implode(', ', array_map(fn ($column, $cast) => rustTuple($column, $cast), array_keys($info['php_casts'] ?? []), $info['php_casts'] ?? []))."],\n        factory: $factory,\n        states: &[".implode(', ', $states)."],\n    },\n";
 }
 $rust .= "pub static MODELS: &[ModelInfo] = &[\n$entries];\n\n";
 preg_match_all('/^use ([\\\\\w]+);/m', $testSources, $imported);
@@ -875,66 +881,66 @@ $tokens = class_exists(Laravel\Sanctum\Sanctum::class) ? ltrim(Laravel\Sanctum\S
 $rust .= "/// The model of Sanctum's personal access tokens, for actingAs.\npub static TOKEN_MODEL: &str = ".rustString($tokens).";\n\n";
 $rust .= "/// The model of the users that sign in with a session.\npub static AUTH_MODEL: &str = ".rustString(ltrim((string) config('auth.providers.'.config('auth.guards.web.provider').'.model'), '\\')).";\n\n";
 $rust .= "/// The application's backed enums and public class constants: class, name and value as JSON.\npub static ENUMS: &[(&str, &str, &str)] = &[\n";
-foreach ($enums as [$class, $case, $value]) $rust .= '    ('.rustString($class).', '.rustString($case).', '.rustString($value)."),\n";
+foreach ($enums as [$class, $case, $value]) $rust .= '    '.rustTuple($class, $case, $value).",\n";
 $rust .= "];\n\n/// The application's mailables, notifications and jobs: each class, with its parents and interfaces.\npub static ANCESTORS: &[(&str, &[&str])] = &[\n";
 foreach ($ancestors as $class => $of) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(rustString(...), $of))."]),\n";
 $rust .= "];\n\n/// What the methods of the enums that the tests call answer: class, method, and each case with its answer, as JSON.\npub static ENUM_METHODS: &[(&str, &str, &[(&str, &str)])] = &[\n";
-foreach ($enumMethods as [$class, $method, $answers]) $rust .= '    ('.rustString($class).', '.rustString($method).', &['.implode(', ', array_map(static fn ($answer) => '('.rustString($answer[0]).', '.rustString($answer[1]).')', $answers))."]),\n";
+foreach ($enumMethods as [$class, $method, $answers]) $rust .= '    ('.rustString($class).', '.rustString($method).', &['.implode(', ', array_map(static fn ($answer) => rustTuple($answer[0], $answer[1]), $answers))."]),\n";
 $rust .= "];\n\n/// The states that take arguments: class, state and the function of their columns, in PHP.\npub static STATE_FUNCTIONS: &[(&str, &str, &str)] = &[\n$stateFunctions";
 $rust .= "];\n\n/// The other methods of the factories: model, method and what it does, in PHP, with the factory as its first argument.\npub static FACTORY_METHODS: &[(&str, &str, &str)] = &[\n$factoryMethods";
 $rust .= "];\n\n/// The static properties of the factories, `CountryFactory::\$ids`, with their first values as JSON.\npub static FACTORY_STATICS: &[(&str, &str)] = &[\n$factoryStatics";
 $rust .= "];\n\n/// The factories, by class, and the model of each one.\npub static FACTORY_CLASSES: &[(&str, &str)] = &[\n";
-foreach ($factories as $class => [$factoryClass]) if (isset($models[$class])) $rust .= '    ('.rustString($factoryClass).', '.rustString($class)."),\n";
+foreach ($factories as $class => [$factoryClass]) if (isset($models[$class])) $rust .= '    '.rustTuple($factoryClass, $class).",\n";
 $rust .= "];\n\n/// The other methods of the models (`::` before the static ones), in PHP, with the model as their first argument.\npub static MODEL_METHODS: &[(&str, &str, &str)] = &[\n";
-foreach (array_keys($models) as $class) foreach (modelMethods($class, $parser, $translator) as $name => $source) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($source)."),\n";
+foreach (array_keys($models) as $class) foreach (modelMethods($class, $parser, $translator) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
 foreach ($classes as $class) if (enum_exists($class) && is_subclass_of($class, BackedEnum::class)) {
-    foreach (modelMethods($class, $parser, $translator) as $name => $source) if (str_starts_with((string) $name, '::')) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($source)."),\n";
+    foreach (modelMethods($class, $parser, $translator) as $name => $source) if (str_starts_with((string) $name, '::')) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
 }
 $rust .= "];\n\n/// What the methods of the models and the enums say that they give, a case of an enum or an array: class, method (`::` before a static one) and the enum or `array`.\npub static RETURNS: &[(&str, &str, &str)] = &[\n";
-foreach (array_unique([...array_keys($models), ...array_filter($classes, enum_exists(...))]) as $class) foreach (returned($class) as $name => $type) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($type)."),\n";
+foreach (array_unique([...array_keys($models), ...array_filter($classes, enum_exists(...))]) as $class) foreach (returned($class) as $name => $type) $rust .= '    '.rustTuple($class, (string) $name, $type).",\n";
 $rust .= "];\n\n/// The same of the other classes of the application that the tests name, with `date` and `collection` too.\npub static SERVICE_RETURNS: &[(&str, &str, &str)] = &[\n";
-foreach ($classes as $class) if (!isset($models[$class]) && preg_match('/\b'.preg_quote(substr((string) strrchr('\\'.$class, '\\'), 1), '/').'\b/', $testSources) && class_exists($class) && !enum_exists($class)) foreach (serviceReturns($class) as $name => $type) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($type)."),\n";
+foreach ($classes as $class) if (!isset($models[$class]) && preg_match('/\b'.preg_quote(substr((string) strrchr('\\'.$class, '\\'), 1), '/').'\b/', $testSources) && class_exists($class) && !enum_exists($class)) foreach (serviceReturns($class) as $name => $type) $rust .= '    '.rustTuple($class, (string) $name, $type).",\n";
 $rust .= "];\n\n/// The methods of the classes and the traits of the tests (`::` before the static ones), in PHP, with the test case as their first argument.\npub static TEST_METHODS: &[(&str, &str, &str)] = &[\n";
 ksort($testClasses);
-foreach ($testClasses as $class => $file) foreach (testMethods($class, $file, $parser, $translator) as $name => $source) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($source)."),\n";
+foreach ($testClasses as $class => $file) foreach (testMethods($class, $file, $parser, $translator) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
 $rust .= "];\n\n/// The test cases of the project and their traits: each class, itself with its traits and its parents of the tests in the order that PHP looks for a method, and the values of its properties.\npub static TEST_CASES: &[(&str, &[&str], &[(&str, &str)])] = &[\n";
-foreach (array_keys($testClasses) as $class) if ($found = testCase($class, $testClasses)) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(rustString(...), $found[0])).'], &['.implode(', ', array_map(static fn ($name, $value) => '('.rustString((string) $name).', '.rustString($value).')', array_keys($found[1]), $found[1]))."]),\n";
+foreach (array_keys($testClasses) as $class) if ($found = testCase($class, $testClasses)) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(rustString(...), $found[0])).'], &['.implode(', ', array_map(static fn ($name, $value) => rustTuple((string) $name, $value), array_keys($found[1]), $found[1]))."]),\n";
 [$servers, $primitives] = mcpServers($root);
 $rust .= "];\n\n/// The MCP servers of the application and the address of each one.\npub static MCP_SERVERS: &[(&str, &str)] = &[\n";
-foreach ($servers as $class => $uri) $rust .= '    ('.rustString($class).', '.rustString($uri)."),\n";
+foreach ($servers as $class => $uri) $rust .= '    '.rustTuple($class, $uri).",\n";
 $rust .= "];\n\n/// Their tools, prompts and resources: class, kind, and the name or the address.\npub static MCP: &[(&str, &str, &str)] = &[\n";
-foreach ($primitives as $class => [$kind, $name]) $rust .= '    ('.rustString($class).', '.rustString($kind).', '.rustString($name)."),\n";
+foreach ($primitives as $class => [$kind, $name]) $rust .= '    '.rustTuple($class, $kind, $name).",\n";
 $rust .= "];\n\n/// The scopes of the models, in PHP: model, name (`scope:` and the method for one that the test calls) and what it does to a query.\npub static SCOPES: &[(&str, &str, &str)] = &[\n";
-foreach (array_keys($models) as $class) foreach (scopes($class, $parser, $translator) as $name => $source) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($source)."),\n";
+foreach (array_keys($models) as $class) foreach (scopes($class, $parser, $translator) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
 $rust .= "];\n\n/// What a method of an enum, of a model or of the tests declares to return: a list or a collection.\npub static LIST_TYPES: &[(&str, &str)] = &[\n";
-foreach (listTypes([...array_filter($classes, static fn ($class) => isset($models[$class]) || enum_exists($class)), ...array_keys($testClasses)]) as $method => $type) $rust .= '    ('.rustString((string) $method).', '.rustString($type)."),\n";
+foreach (listTypes([...array_filter($classes, static fn ($class) => isset($models[$class]) || enum_exists($class)), ...array_keys($testClasses)]) as $method => $type) $rust .= '    '.rustTuple((string) $method, $type).",\n";
 $rust .= "];\n\n/// The same of the other classes of the application, and the enum that a method of theirs gives.\npub static CLASS_TYPES: &[(&str, &str)] = &[\n";
-foreach (classTypes(array_filter($classes, static fn ($class) => !isset($models[$class]) && !enum_exists($class))) as $method => $type) $rust .= '    ('.rustString((string) $method).', '.rustString($type)."),\n";
+foreach (classTypes(array_filter($classes, static fn ($class) => !isset($models[$class]) && !enum_exists($class))) as $method => $type) $rust .= '    '.rustTuple((string) $method, $type).",\n";
 $used = testUses($root, $testClasses, $parser, $translator, array_keys($models));
 $rust .= "];\n\n/// The constants that the tests use, of PHP, of their own files and of classes that ENUMS doesn't have: name and value as JSON.\npub static PHP_CONSTANTS: &[(&str, &str)] = &[\n";
-foreach ($used['constants'] as $name => $value) $rust .= '    ('.rustString((string) $name).', '.rustString($value)."),\n";
+foreach ($used['constants'] as $name => $value) $rust .= '    '.rustTuple((string) $name, $value).",\n";
 $rust .= "];\n\n/// The parameters, with their defaults in PHP, of what the tests call with a named argument.\npub static PHP_SIGNATURES: &[(&str, &[(&str, &str)])] = &[\n";
-foreach ($used['signatures'] as $name => $params) $rust .= '    ('.rustString((string) $name).', &['.implode(', ', array_map(static fn (array $param) => '('.rustString($param[0]).', '.rustString($param[1]).')', $params))."]),\n";
+foreach ($used['signatures'] as $name => $params) $rust .= '    ('.rustString((string) $name).', &['.implode(', ', array_map(static fn (array $param) => rustTuple($param[0], $param[1]), $params))."]),\n";
 $rust .= "];\n\n/// The exceptions that the tests name: class, its parents and interfaces, and whether its constructor is PHP's own.\npub static EXCEPTIONS: &[(&str, &[&str], bool)] = &[\n";
 foreach ($used['exceptions'] as $class => [$parents, $plain]) $rust .= '    ('.rustString((string) $class).', &['.implode(', ', array_map(rustString(...), $parents)).'], '.($plain ? 'true' : 'false')."),\n";
 $rust .= "];\n\n/// The classes of the tests that are no test case, in PHP: what follows the name.\npub static TEST_CLASSES: &[(&str, &str)] = &[\n";
-foreach ($used['classes'] as $class => $source) $rust .= '    ('.rustString((string) $class).', '.rustString($source)."),\n";
+foreach ($used['classes'] as $class => $source) $rust .= '    '.rustTuple((string) $class, $source).",\n";
 $rust .= "];\n\n/// The seeders that the tests run and those that they call, and the operations on the data: class and the file with their PHP, what follows the name.\npub static SEEDERS: &[(&str, &str)] = &[\n";
 $folder = dirname($output).'/seeders';
 if (!is_dir($folder)) mkdir($folder, 0o777, true);
 foreach (glob("$folder/*.php") as $old) unlink($old);
 foreach (seeders($root, $testSources, $parser, $translator) as $class => $source) {
     file_put_contents($file = $folder.'/'.str_replace('\\', '.', $class).'.php', $source);
-    $rust .= '    ('.rustString($class).', '.rustString((string) realpath($file))."),\n";
+    $rust .= '    '.rustTuple($class, (string) realpath($file)).",\n";
 }
 // After the models, whose observers listen once they boot.
 $rust .= "];\n\n/// The classes of ENUMS that are no enum: what they have is constants.\npub static CONSTANTS: &[&str] = &[\n";
 foreach (array_unique(array_column($enums, 0)) as $class) if (!enum_exists($class)) $rust .= '    '.rustString($class).",\n";
 $rust .= "];\n\n/// The jobs of the application, and the parameters of their constructors: name, default and type.\npub static JOBS: &[(&str, &[(&str, &str, &str)])] = &[\n";
-foreach (array_keys($ancestors) as $class) if (($params = jobParameters($class)) !== null) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(static fn (array $param): string => '('.implode(', ', array_map(rustString(...), $param)).')', $params))."]),\n";
+foreach (array_keys($ancestors) as $class) if (($params = jobParameters($class)) !== null) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(static fn (array $param): string => rustTuple(...$param), $params))."]),\n";
 $rust .= "];\n\n/// Their own static methods, for the arguments by name.\npub static JOB_METHODS: &[(&str, &[(&str, &str, &str)])] = &[\n";
 foreach (array_keys($ancestors) as $class) if (jobParameters($class) !== null) foreach ((new ReflectionClass($class))->getMethods(ReflectionMethod::IS_STATIC) as $method) {
-    if ($method->isPublic() && $method->getDeclaringClass()->getName() === $class && $method->getFileName() === (new ReflectionClass($class))->getFileName()) $rust .= '    ('.rustString($class.'::'.$method->getName()).', &['.implode(', ', array_map(static fn (array $param): string => '('.implode(', ', array_map(rustString(...), $param)).')', methodParameters($method)))."]),\n";
+    if ($method->isPublic() && $method->getDeclaringClass()->getName() === $class && $method->getFileName() === (new ReflectionClass($class))->getFileName()) $rust .= '    ('.rustString($class.'::'.$method->getName()).', &['.implode(', ', array_map(static fn (array $param): string => rustTuple(...$param), methodParameters($method)))."]),\n";
 }
 $rust .= "];\n\n/// The exceptions of the application that are made as PHP's own, with a message first.\npub static THROWABLES: &[&str] = &[\n";
 foreach ($classes as $class) if (is_subclass_of($class, Throwable::class) && !interface_exists($class) && ($made = (new ReflectionClass($class))->getConstructor()) && $made->isInternal()) $rust .= '    '.rustString($class).",\n";
@@ -942,14 +948,14 @@ $rust .= "];\n\n/// The listeners that the application queues, which Queue::fake
 foreach (queuedListeners() as $class) $rust .= '    '.rustString($class).",\n";
 $observers = [];
 $rust .= "];\n\n/// The closures that a model gives to its events: model, where, and what it does, in PHP.\npub static LISTENERS: &[(&str, &str, &str)] = &[\n";
-foreach (array_keys($models) as $class) foreach (listenerSources($class, $root, $parser, $translator, $observers) as $where => $source) $rust .= '    ('.rustString($class).', '.rustString((string) $where).', '.rustString($source)."),\n";
+foreach (array_keys($models) as $class) foreach (listenerSources($class, $root, $parser, $translator, $observers) as $where => $source) $rust .= '    '.rustTuple($class, (string) $where, $source).",\n";
 $rust .= "];\n\n/// The observers of the models: class, the properties that its constructor takes with their types, and when it hears: `` at once, `commit` after the transaction, `queue` in a job.\npub static OBSERVERS: &[(&str, &[(&str, &str)], &str)] = &[\n";
 ksort($observers);
-foreach (array_keys($observers) as $class) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(static fn ($name, $type) => '('.rustString($name).', '.rustString($type).')', array_keys($given = observerProperties($class)), $given)).'], '.rustString(observerHears($class))."),\n";
+foreach (array_keys($observers) as $class) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(static fn ($name, $type) => rustTuple($name, $type), array_keys($given = observerProperties($class)), $given)).'], '.rustString(observerHears($class))."),\n";
 $rust .= "];\n\n/// The methods of the observers (`::` before the static ones), in PHP, with the observer as their first argument.\npub static OBSERVER_METHODS: &[(&str, &str, &str)] = &[\n";
-foreach (array_keys($observers) as $class) foreach (observerMethods($class, $parser, $translator) as $name => $source) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($source)."),\n";
+foreach (array_keys($observers) as $class) foreach (observerMethods($class, $parser, $translator) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
 $rust .= "];\n\n/// The properties that the models declare besides their columns, with their first value as JSON.\npub static MODEL_PROPERTIES: &[(&str, &str, &str)] = &[\n";
-foreach (array_keys($models) as $class) foreach (modelProperties($class) as $name => $value) $rust .= '    ('.rustString($class).', '.rustString($name).', '.rustString($value)."),\n";
+foreach (array_keys($models) as $class) foreach (modelProperties($class) as $name => $value) $rust .= '    '.rustTuple($class, $name, $value).",\n";
 $rust .= "];\n\n$functions}\n";
 file_put_contents($output, $rust);
 fwrite(STDOUT, sprintf("Wrote %d models, %d factories and %d enum cases and constants to %s\n", count($models), count(array_intersect_key($factories, $models)), count($enums), $output));
