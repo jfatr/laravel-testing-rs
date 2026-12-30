@@ -1078,12 +1078,17 @@ test application (`laravel::Application::scope`): a request step goes through
   Laravel's `ModelNotFoundException`. `$this->call($method, $uri, $parameters, $cookies, $files,
   $server, $content)` sends the server's `HTTP_*` and `CONTENT_TYPE` as headers and the content as
   the raw body; `$closure->call($this, ...)` calls an arrow function or closure the evaluator reads.
-- **The test case's setUp.** Before each case the helper `TestCase::setUp`, when the helpers file
-  has it, does what the PHP test case's `setUp()` does (`$this->user = ...`).
+- **The test case.** A case has the class that `uses(...)->in(...)` of `Pest.php` gives it, with its
+  parents and traits: the values of its properties (`protected $tenant = 'acme'`), its methods, and
+  with `rust_data` its `setUp()` and the `setUpName()` of its traits, whose PHP the evaluator runs.
+  When it can't run one of those, the case goes on, and a failure names what `setUp()` left undone.
+  A helper `<TestCase>::setUp` takes its place, by the class or one of its parents. The helper
+  `<TestCase>::beginDatabaseTransaction` runs before anything else, as a multi-tenant project
+  chooses its tenant there: `schemas(&["tenant_acme", "public"])`.
 - **Encrypted casts.** `encrypted` and `encrypted:array` (and the like) columns are written and
   read as Laravel does, with laravel-rust's encrypter and the `APP_KEY`/`APP_CIPHER` of the PHP
-  tests: `suite rust` reads them from phpunit.xml's `<env>`/`<server>`, then `.env.testing` (never
-  `.env`), into `signatures.rs`, so what Rust writes PHP decrypts and the other way round. A cast
+  tests: `suite rust` reads them from `[env]`, then phpunit.xml's `<env>`/`<server>`, then
+  `.env.testing` (never `.env`), into `signatures.rs`, so what Rust writes PHP decrypts and the other way round. A cast
   class of the application is the helpers `Class::set` and `Class::get` (given the value and the
   column); without them, writing or reading that column needs PHP.
 - **Model events.** `factories.php` lists, for each model, the listeners of its events that are
@@ -1276,6 +1281,8 @@ laravel-rust creates its own, always with that name, before it loads the schema.
 stays when `config/database.php` gives it another name, since nothing collides. A `migrations` table
 with columns other than `id`, `migration` and `batch` is the application's own and stays too: the
 cases then fail with `relation "migrations" already exists`, because laravel-rust needs the name.
+When a test case in `tests/*.php` uses `DatabaseTransactions`, its cases begin in a database that
+has its rows already, so the default schema has the rows of `database` too, and all its schemas.
 A `schema` file is loaded as it is, so it must not create `migrations`. The raw output of `pg_dump`
 does not load: it has commands for `psql` and empties the `search_path`.
 
@@ -1283,7 +1290,9 @@ A failure ends with the case's last request, `[last request: GET /api/users]`, w
 route when the application in Rust does not serve it.
 
 `[rust.env]` sets the test application's environment. Without `DATABASE_URL`, it uses a database
-of its own on the PHP suite's server, `<database>_rust`. Tests run with the crate's own
+of its own on the PHP suite's server, `<database>_rust`. The `array` drivers of the PHP tests
+(cache, session, mail) are laravel-rust's `memory` and the like, unless `[rust.env]` names others,
+and `APP_KEY` is that of the PHP tests. Tests run with the crate's own
 `Cargo.lock`, in a target folder of their own, `.laravel-test/rust/target` (ignored by git), whose
 dependencies, the application included, build optimized (`opt-level = 3`): only the tests build
 unoptimized, and a case runs several times faster than in a debug build. The cases share one
