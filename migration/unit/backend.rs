@@ -27,6 +27,18 @@ pub mod rust_backend {
         include!("language.rs");
     }
 
+    /// The data objects of spatie/laravel-data.
+    pub mod laravel_data {
+        use super::*;
+        include!("laravel_data.rs");
+    }
+
+    /// The doubles of Mockery.
+    pub mod doubles {
+        use super::*;
+        include!("doubles.rs");
+    }
+
     /// The console, the files, the queries and the MCP server of the application, as the steps ask for them.
     #[cfg(rust_data)]
     pub mod steps {
@@ -487,6 +499,8 @@ pub mod rust_backend {
     ) -> Outcome {
         CONFIG_ERROR.with_borrow_mut(Option::take);
         let applied = overrides.to_vec();
+        // What `configure` passes over is of this attempt, whose state begins after it.
+        STATE.with_borrow_mut(|state| state.skipped.clear());
         runtime.block_on(async {
             let app = application(overrides);
             if let Some(error) = CONFIG_ERROR.with_borrow_mut(Option::take) {
@@ -504,7 +518,7 @@ pub mod rust_backend {
                     RESPONSES.with_borrow_mut(HashMap::clear);
                     #[cfg(rust_data)]
                     let embeds = !applied.is_empty() && facades::embeds();
-                    STATE.with_borrow_mut(|state| *state = State { uses, config: applied, ..State::default() });
+                    STATE.with_borrow_mut(|state| *state = State { uses, config: applied, skipped: std::mem::take(&mut state.skipped), ..State::default() });
                     // The helper `TestCase::setUp` does what the PHP test case's setUp does
                     // (`$this->user`...), before each case.
                     let set_up = || -> Result<()> {
@@ -1301,6 +1315,10 @@ pub mod rust_backend {
         pub root: Option<String>,
         /// Whether Http::fake() answers some addresses already.
         pub http_patterns: bool,
+        /// `$this->withoutExceptionHandling()`.
+        unhandled: bool,
+        /// The classes that the test bound to something of its own.
+        doubles: Vec<String>,
         /// What the models keep of their events, and the listeners of the test.
         pub events: events::Memory,
         /// The rows of a pivot that came with a model: the model, the name of the pivot and what it has.
@@ -1416,6 +1434,16 @@ pub mod rust_backend {
             if let Some(index) = id.checked_sub(MODELS) {
                 STATE.with_borrow_mut(|state| state.models[index as usize] = model);
             }
+        }
+    }
+
+    /// Whether it only reads variables, so that reading it twice changes nothing.
+    fn reads(expression: &Expr) -> bool {
+        match expression {
+            Expr::Variable(_) | Expr::Literal(_) => true,
+            Expr::Property(object, ..) => reads(object),
+            Expr::Index(object, index) => reads(object) && reads(index),
+            _ => false,
         }
     }
 
@@ -1817,6 +1845,10 @@ pub mod rust_backend {
         if let Some(language) = language.map(|language| string(&language)).transpose()? {
             STATE.with_borrow_mut(|state| state.locale = Some(language));
         }
+        // PHP throws what the handler would have written as this response.
+        if status >= 400 && STATE.with_borrow(|state| state.unhandled) {
+            return Err(format!("needs PHP ($this->withoutExceptionHandling(): what the application throws, whose response is a {status})").into());
+        }
         let parts = list![Int(status), Array(headers), Text(body)];
         Response::remember(id, parts)?;
         Ok(Object(id))
@@ -2021,6 +2053,17 @@ pub mod rust_backend {
         insert_row(info(class)?, row, &stored, true, None)
     }
 
+    /// What a factory writes for a value of its attributes: a model or another factory gives its key.
+    fn expanded(value: Value) -> Result<Value> {
+        if model(&value).is_some() {
+            return key(&value);
+        }
+        if value.plain_entry(&text("__factory")).is_none() {
+            return Ok(value);
+        }
+        key(&method(&value, &Expr::Literal(Null), "create", Vec::new())?)
+    }
+
     /// The columns of that row, and those of them that are as the database has them already.
     #[allow(clippy::type_complexity)]
     fn new_row(class: &str, layers: Option<Vec<Layer>>, attributes: Vec<(Value, Value)>) -> Result<(Vec<(String, Value)>, Vec<(String, Value)>)> {
@@ -2068,11 +2111,24 @@ pub mod rust_backend {
                     made(&mut faker)?.into_iter().map(|(column, attr)| (column.to_owned(), attr)).collect()
                 }
                 Layer::Function(function) => {
-                    let known = definition.iter().filter_map(|(column, attr)| match attr {
-                        Attr::Value(value) => Some((text(column), value.clone())),
-                        _ => None,
-                    });
-                    let columns = invoke(&function, vec![Array(known.collect())])?;
+                    // It may read any column before it: PHP has their values by now, and a parent is still its factory.
+                    let whole = !definition.iter().any(|(column, _)| column.starts_with('$'));
+                    let mut known = Vec::new();
+                    for (column, attr) in &mut definition {
+                        let value = match attr {
+                            Attr::Value(value) => value.clone(),
+                            Attr::Parent(parent) => array!["__factory" => list![*parent, list![], list![], Null]],
+                            Attr::Php(php) if whole => {
+                                let value = super::rust_backend::php(php, Vec::new())
+                                    .map_err(|error| if error.to_string().contains("needs PHP") { error } else { format!("needs PHP (the factory of {class}, whose state reads {column}: {error})").into() })?;
+                                *attr = Attr::Value(value.clone());
+                                value
+                            }
+                            Attr::Php(_) => continue,
+                        };
+                        known.push((text(column), value));
+                    }
+                    let columns = invoke(&function, vec![Array(known)])?;
                     array_items(columns).into_iter().map(|(column, value)| Ok((string(&column)?, Attr::Value(value)))).collect::<Result<_>>()?
                 }
                 Layer::Columns(columns) => {
@@ -2118,7 +2174,7 @@ pub mod rust_backend {
                     functions.push((column, function));
                     continue;
                 }
-                Attr::Value(value) => value,
+                Attr::Value(value) => expanded(value)?,
                 Attr::Parent(parent) => key(&create(parent, &[], Vec::new())?)?,
                 Attr::Php(php) if php.trim_start().starts_with("fn") || php.trim_start().starts_with("function") => {
                     closures.push((column, php));
@@ -2126,29 +2182,28 @@ pub mod rust_backend {
                 }
                 // Other PHP of the definition: `now()->addHour()`, evaluated as a step's.
                 Attr::Php(php) => read(php, &locals)
+                    .and_then(expanded)
                     .map_err(|error| format!("the factory of {class} sets {column} with PHP that has no Rust form: {} ({error})", shorter(php)))?,
             };
             set(&mut row, &column, value);
             replaced.push(column);
         }
         for (column, value) in given {
-            let value = if model(&value).is_some() { key(&value)? } else { value };
-            set(&mut row, &column, value);
+            set(&mut row, &column, expanded(value)?);
             replaced.push(column);
         }
         for (column, php) in closures {
             let attributes = Array(row.iter().map(|(name, value)| (text(name), value.clone())).collect());
             let value = read(php, &locals)
                 .and_then(|function| invoke(&function, vec![attributes]))
+                .and_then(expanded)
                 .map_err(|error| format!("the factory of {class} sets {column} with PHP that has no Rust form: {} ({error})", shorter(php)))?;
             set(&mut row, &column, value);
             replaced.push(column);
         }
         for (column, function) in functions {
             let attributes = Array(row.iter().map(|(name, value)| (text(name), value.clone())).collect());
-            let value = invoke(&function, vec![attributes])?;
-            let value = if model(&value).is_some() { key(&value)? } else { value };
-            set(&mut row, &column, value);
+            set(&mut row, &column, expanded(invoke(&function, vec![attributes])?)?);
             replaced.push(column);
         }
         // A default no definition, attribute or closure replaced is stored already (getAttributes());
@@ -2287,7 +2342,7 @@ pub mod rust_backend {
             }
             class => match helper(&format!("{}::set", short(class))) {
                 Some(set) => set(vec![value, text(column)]),
-                None => Err(format!("needs PHP ({}->{column} has the cast {}, which has no Rust helper `{}::set`)", short(info.class), short(class), short(class)).into()),
+                None => laravel_data::stored(cast, &value)?.ok_or_else(|| format!("needs PHP ({}->{column} has the cast {}, which has no Rust helper `{}::set`)", short(info.class), short(class), short(class)).into()),
             },
         }
     }
@@ -2303,13 +2358,15 @@ pub mod rust_backend {
         if cast.starts_with("inbound:") {
             return Ok(value);
         }
+        if value == Null {
+            return Ok(laravel_data::read(cast, &value)?.unwrap_or(Null));
+        }
         match cast.split_once(':').map_or(cast, |(kind, _)| kind) {
-            _ if value == Null => Ok(Null),
             "encrypted" if cast == "encrypted" => Ok(text(&decrypt_string(&string(&value)?)?)),
             "encrypted" => parse_json(decrypt_string(&string(&value)?)?.as_bytes()).ok_or_else(|| format!("{column} holds no JSON").into()),
             class => match helper(&format!("{}::get", short(class))) {
                 Some(get) => get(vec![value, text(column)]),
-                None => Err(format!("needs PHP ({}->{column} has the cast {}, which has no Rust helper `{}::get`)", short(info.class), short(class), short(class)).into()),
+                None => laravel_data::read(cast, &value)?.ok_or_else(|| format!("needs PHP ({}->{column} has the cast {}, which has no Rust helper `{}::get`)", short(info.class), short(class), short(class)).into()),
             },
         }
     }
@@ -3953,6 +4010,112 @@ pub mod rust_backend {
             sentence + "."
         }
 
+        /// A text of the characters, classes, groups and repetitions that Faker's regexify() knows.
+        fn regexify(&self, pattern: &str) -> Result<String> {
+            let pattern = pattern.strip_prefix('/').and_then(|rest| rest.strip_suffix('/')).unwrap_or(pattern);
+            let pattern = pattern.strip_prefix('^').unwrap_or(pattern);
+            let letters: Vec<char> = pattern.strip_suffix('$').unwrap_or(pattern).chars().collect();
+            let mut at = 0;
+            let made = self.alternatives(&letters, &mut at)?;
+            if at < letters.len() { Err(format!("needs PHP (fake()->regexify('{pattern}'))").into()) } else { Ok(made) }
+        }
+
+        fn alternatives(&self, letters: &[char], at: &mut usize) -> Result<String> {
+            let mut options = vec![self.sequence(letters, at)?];
+            while letters.get(*at) == Some(&'|') {
+                *at += 1;
+                options.push(self.sequence(letters, at)?);
+            }
+            Ok(options.swap_remove((next_random() % options.len() as u64) as usize))
+        }
+
+        fn sequence(&self, letters: &[char], at: &mut usize) -> Result<String> {
+            let mut made = String::new();
+            while let Some(letter) = letters.get(*at).copied().filter(|letter| !matches!(letter, '|' | ')')) {
+                let start = *at;
+                let one = |at: &mut usize| -> Result<String> {
+                    *at = start + 1;
+                    let escaped = |letter: char| -> Option<Vec<char>> {
+                        match letter {
+                            'd' => Some(('0'..='9').collect()),
+                            'w' => Some(('a'..='z').collect()),
+                            letter if letter.is_ascii_alphanumeric() => None,
+                            letter => Some(vec![letter]),
+                        }
+                    };
+                    let strange = || format!("needs PHP (fake()->regexify('{}'))", letters.iter().collect::<String>());
+                    let choices: Vec<char> = match letter {
+                        '(' => {
+                            if letters.get(*at) == Some(&'?') {
+                                return Err(strange().into());
+                            }
+                            let inner = self.alternatives(letters, at)?;
+                            if letters.get(*at) != Some(&')') {
+                                return Err(strange().into());
+                            }
+                            *at += 1;
+                            return Ok(inner);
+                        }
+                        '[' => {
+                            let mut choices = Vec::new();
+                            if letters.get(*at) == Some(&'^') {
+                                return Err(strange().into());
+                            }
+                            loop {
+                                let letter = *letters.get(*at).ok_or_else(strange)?;
+                                *at += 1;
+                                match letter {
+                                    ']' => break,
+                                    '\\' => {
+                                        choices.extend(letters.get(*at).copied().and_then(escaped).ok_or_else(strange)?);
+                                        *at += 1;
+                                    }
+                                    first if letters.get(*at) == Some(&'-') && letters.get(*at + 1).is_some_and(|last| *last != ']') => {
+                                        choices.extend(first..=letters[*at + 1]);
+                                        *at += 2;
+                                    }
+                                    letter => choices.push(letter),
+                                }
+                            }
+                            choices
+                        }
+                        '\\' => {
+                            let choices = letters.get(*at).copied().and_then(escaped).ok_or_else(strange)?;
+                            *at += 1;
+                            choices
+                        }
+                        '.' => ('a'..='z').collect(),
+                        '*' | '+' | '?' | '{' => return Err(strange().into()),
+                        letter => vec![letter],
+                    };
+                    if choices.is_empty() {
+                        return Err(strange().into());
+                    }
+                    Ok(choices[(next_random() % choices.len() as u64) as usize].to_string())
+                };
+                let first = one(at)?;
+                let after = *at;
+                let (least, most, end) = match letters.get(after) {
+                    Some('?') => (0, 1, after + 1),
+                    Some('*') => (0, 3, after + 1),
+                    Some('+') => (1, 3, after + 1),
+                    Some('{') => {
+                        let close = letters[after..].iter().position(|letter| *letter == '}').ok_or("a repetition without its end")? + after;
+                        let written: String = letters[after + 1..close].iter().collect();
+                        let (least, most) = written.split_once(',').unwrap_or((&written, &written));
+                        let least: i64 = least.trim().parse().unwrap_or(0);
+                        (least, most.trim().parse().unwrap_or(least + 3), close + 1)
+                    }
+                    _ => (1, 1, after),
+                };
+                for turn in 0..self.number(least, most) {
+                    made.push_str(&if turn == 0 { first.clone() } else { one(at)? });
+                }
+                *at = end;
+            }
+            Ok(made)
+        }
+
         /// `fake()->$formatter(...$args)`, or `fake()->unique()->$formatter(...)` when `unique`.
         pub fn value(&mut self, formatter: &str, args: &[Value], unique: bool) -> Result<Value> {
             for attempt in 0..1000 {
@@ -3989,10 +4152,62 @@ pub mod rust_backend {
                 "company" => format!("{} {}", self.pick(LAST), self.pick(&["S.L.", "S.A.", "y Asociados", "Group"])),
                 "catchPhrase" | "bs" | "jobTitle" => self.words(3),
                 "word" => self.pick(WORDS),
-                "words" => self.words(int(0, 3) as usize),
-                "sentence" | "realText" => self.sentence(),
-                "paragraph" | "text" | "sentences" | "paragraphs" => (0..3).map(|_| self.sentence()).collect::<Vec<_>>().join(" "),
-                "slug" => self.words(3).replace(' ', "-"),
+                // Lists, unless the second argument asks for one text.
+                "words" | "sentences" | "paragraphs" => {
+                    let count = int(0, 3).max(0) as usize;
+                    let items: Vec<String> = (0..count).map(|_| if formatter == "words" { self.pick(WORDS) } else { self.sentence() }).collect();
+                    if !args.get(1).is_some_and(Value::truthy) {
+                        return Ok(Array(items.iter().enumerate().map(|(index, item)| (Int(index as i64), text(item))).collect()));
+                    }
+                    items.join(if formatter == "paragraphs" { "\n\n" } else { " " })
+                }
+                "sentence" if !args.is_empty() => {
+                    let words = self.words(int(0, 6).max(1) as usize);
+                    format!("{}{}.", words[..1].to_uppercase(), &words[1..])
+                }
+                "sentence" => self.sentence(),
+                "paragraph" => (0..3).map(|_| self.sentence()).collect::<Vec<_>>().join(" "),
+                // As many whole words as the length has room for.
+                "text" | "realText" => {
+                    let most = int(0, 200).max(5) as usize;
+                    let mut written = self.pick(WORDS);
+                    loop {
+                        let word = self.pick(WORDS);
+                        if written.len() + word.len() + 2 > most {
+                            break;
+                        }
+                        written = format!("{written} {word}");
+                    }
+                    written.truncate(most - 1);
+                    format!("{}{}.", written[..1].to_uppercase(), &written[1..])
+                }
+                "slug" => self.words(int(0, 3).max(1) as usize).replace(' ', "-"),
+                "regexify" => self.regexify(&args.first().map_or_else(|| Ok(String::new()), string)?)?,
+                "latitude" | "longitude" => return Ok(Float(self.number(-80_000_000, 80_000_000) as f64 / 1e6)),
+                "buildingNumber" => self.number(1, 200).to_string(),
+                "companySuffix" => self.pick(&["S.L.", "S.A.", "Group"]),
+                "domainWord" => self.pick(WORDS),
+                "month" => format!("{:02}", self.number(1, 12)),
+                "unixTime" => return Ok(Int(self.number(0, laravel::now().timestamp().as_second()))),
+                "iso8601" => clock(laravel::now().timestamp()).strftime("%Y-%m-%dT%H:%M:%S+0000").to_string(),
+                "randomElements" => {
+                    let Some(Array(items)) = args.first() else { return Err("randomElements needs an array".into()) };
+                    let (mut left, count, repeats) = (items.clone(), int(1, 1).max(0) as usize, args.get(2).is_some_and(Value::truthy));
+                    if !repeats && count > left.len() {
+                        return Err(Box::new(Failed(format!("Cannot get {count} elements, only {} in array", left.len()))));
+                    }
+                    let mut chosen = Vec::new();
+                    while chosen.len() < count && !left.is_empty() {
+                        let at = (next_random() % left.len() as u64) as usize;
+                        let value = if repeats { left[at].1.clone() } else { left.swap_remove(at).1 };
+                        chosen.push((Int(chosen.len() as i64), value));
+                    }
+                    return Ok(Array(chosen));
+                }
+                "randomKey" => match args.first() {
+                    Some(Array(items)) if !items.is_empty() => return Ok(items[(next_random() % items.len() as u64) as usize].0.clone()),
+                    _ => return Ok(Null),
+                },
                 "secondaryAddress" => format!("Piso {}", self.number(1, 9)),
                 "streetName" => format!("Calle {}", self.pick(LAST)),
                 "monthName" => self.pick(&["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]),
@@ -4022,7 +4237,12 @@ pub mod rust_backend {
                 "locale" | "languageCode" => self.pick(&["es", "en"]),
                 "timezone" => "Europe/Madrid".to_owned(),
                 "currencyCode" => "EUR".to_owned(),
-                "iban" => format!("ES{:022}", next_random() % 10_000_000_000_000_000_000),
+                "iban" if args.first().is_none_or(|code| *code == Null || *code == text("ES")) => {
+                    let account = format!("{:010}{:010}", next_random() % 10_000_000_000, next_random() % 10_000_000_000);
+                    // Its two digits make the whole number, with ES as 1428, leave 1 when divided by 97.
+                    let rest = format!("{account}142800").bytes().fold(0u32, |rest, digit| (rest * 10 + u32::from(digit - b'0')) % 97);
+                    format!("ES{:02}{account}", 98 - rest)
+                }
                 "random" => random_text(int(0, 16) as usize),
                 "password" => random_text(self.number(int(0, 6), int(1, 20).max(int(0, 6))) as usize),
                 "dateTimeBetween" if !args.is_empty() => {
@@ -4042,11 +4262,30 @@ pub mod rust_backend {
                 "time" => format_time(laravel::now().timestamp())[11..].to_owned(),
                 "randomNumber" | "randomDigit" | "randomDigitNotNull" | "numberBetween" | "randomFloat" | "boolean" | "randomElement" => {
                     return Ok(match formatter {
-                        "randomNumber" => Int(self.number(0, 10i64.pow(int(0, 5).clamp(1, 9) as u32) - 1)),
+                        "randomNumber" => {
+                            let most = 10i64.pow(int(0, 5).clamp(1, 9) as u32);
+                            Int(self.number(if args.get(1).is_some_and(Value::truthy) { most / 10 } else { 0 }, most - 1))
+                        }
                         "randomDigit" => Int(self.number(0, 9)),
                         "randomDigitNotNull" => Int(self.number(1, 9)),
-                        "numberBetween" => Int(self.number(int(0, 0), int(1, 2_147_483_647))),
-                        "randomFloat" => Float(self.number(int(1, 0), int(2, 1000)) as f64 + 0.5),
+                        "numberBetween" => {
+                            let (one, other) = (int(0, 0), int(1, 2_147_483_647));
+                            Int(self.number(one.min(other), one.max(other)))
+                        }
+                        // Between its limits, with no more decimals than asked for.
+                        "randomFloat" => {
+                            let limit = |at: usize, default: f64| match args.get(at) {
+                                Some(Int(number)) => *number as f64,
+                                Some(Float(number)) => *number,
+                                _ => default,
+                            };
+                            let least = limit(1, 0.0);
+                            let most = limit(2, least.max(0.0) + 1000.0);
+                            let (least, most) = (least.min(most), least.max(most));
+                            let scale = 10f64.powi(int(0, 2).clamp(0, 9) as i32);
+                            let number = least + (most - least) * (next_random() % 1_000_000_001) as f64 / 1e9;
+                            Float(((number * scale).round() / scale).clamp(least, most))
+                        }
                         "boolean" => Bool(self.number(1, 100) <= int(0, 50)),
                         _ => match args.first() {
                             Some(Array(items)) if !items.is_empty() => items[(next_random() % items.len() as u64) as usize].1.clone(),
@@ -5506,6 +5745,15 @@ pub mod rust_backend {
         class.rsplit('\\').next().unwrap_or(class)
     }
 
+    /// The name of a facade or a class of the framework, without its namespace, as the steps answer it. A class of the
+    /// application or of its models keeps its whole name: `App\\Models\\Notification` is not the facade Notification.
+    pub fn facade(class: &str) -> &str {
+        let class = class.trim_start_matches('\\');
+        let Some((root, _)) = class.split_once('\\') else { return class };
+        let of_application = root == "App" || crate::factories::MODELS.iter().any(|info| info.class == class || info.class.split('\\').next() == Some(root) && !matches!(root, "Illuminate" | "Laravel"));
+        if of_application { class } else { short(class) }
+    }
+
     impl Scope {
         /// `$users->map->only('id')`: Laravel calls the collection's method with a function that reads this of each item.
         fn each_of(&mut self, object: &Expr, member: impl FnOnce(Box<Expr>) -> Expr) -> Result<Option<Value>> {
@@ -5807,7 +6055,12 @@ pub mod rust_backend {
                     Ok(())
                 }
                 Expr::Property(object, name, _) => {
+                    let read = matches!(&**object, Expr::Property(..));
                     let object = self.eval(object)?;
+                    // PHP keeps the object that a cast gave, and saves the model with what changes in it.
+                    if read && plain_object(&object).is_some_and(|(class, _)| laravel_data::class_of(&class).is_some()) {
+                        return Err(format!("needs PHP (->{name} = of the data of a model)").into());
+                    }
                     if set_property(&object, name, value.clone()) {
                         return Ok(());
                     }
@@ -5858,6 +6111,38 @@ pub mod rust_backend {
             let Expr::Index(request, _) = expression else { return false };
             let Expr::Variable(request) = &**request else { return false };
             self.locals.iter().any(|(local, value)| local == request && is_untyped_request(value))
+        }
+
+        /// What is before `??`: null also for a variable that no statement has set yet, and for a property or an item of null.
+        fn set_or_null(&mut self, expression: &Expr) -> Result<Value> {
+            let (Expr::Property(object, ..) | Expr::Index(object, _)) = expression else {
+                return match expression {
+                    Expr::Variable(name) if name != "this" && !self.locals.iter().any(|(local, _)| local == name) => Ok(Null),
+                    other => self.eval(other),
+                };
+            };
+            let whole = self.set_or_null(object)?;
+            if whole == Null {
+                return Ok(Null);
+            }
+            if reads(object) {
+                return match (self.eval(expression), expression) {
+                    // A property that the test hasn't set yet.
+                    (Err(error), Expr::Property(object, name, _)) if matches!(&**object, Expr::Variable(this) if this == "this") && error.to_string() == format!("$this->{name} is not set") => Ok(Null),
+                    (value, _) => value,
+                };
+            }
+            // A call before it runs once.
+            const HELD: &str = "\0before ??";
+            self.locals.push((HELD.to_owned(), whole));
+            let held = Box::new(Expr::Variable(HELD.to_owned()));
+            let value = self.eval(&match expression {
+                Expr::Property(_, name, nullsafe) => Expr::Property(held, name.clone(), *nullsafe),
+                Expr::Index(_, index) => Expr::Index(held, index.clone()),
+                other => other.clone(),
+            });
+            self.locals.retain(|(name, _)| name != HELD);
+            value
         }
 
         fn eval(&mut self, expression: &Expr) -> Result<Value> {
@@ -5989,6 +6274,8 @@ pub mod rust_backend {
                         }
                         return match STATE.with_borrow(|state| state.this.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone())) {
                             Some(value) => Ok(value),
+                            // WithFaker of the test case, or the generator of a factory whose columns this reads.
+                            None if name == "faker" => Ok(array!["__faker" => Null]),
                             None => language::static_property(name)?.ok_or_else(|| format!("$this->{name} is not set").into()),
                         };
                     }
@@ -5998,6 +6285,13 @@ pub mod rust_backend {
                     }
                     if object == Null && *nullsafe {
                         return Ok(Null);
+                    }
+                    // `$faker->word` is `$faker->word()`, and a factory has its generator.
+                    if object.plain_entry(&text("__faker")).is_some() {
+                        return method(&object, expression, name, Vec::new());
+                    }
+                    if let (Some(Array(parts)), "faker" | "count") = (object.plain_entry(&text("__factory")), name.as_str()) {
+                        return Ok(if name == "faker" { array!["__faker" => Null] } else { parts.get(3).map_or(Null, |(_, count)| count.clone()) });
                     }
                     if let Some((class, properties)) = plain_object(&object) {
                         #[cfg(rust_data)]
@@ -6133,7 +6427,7 @@ pub mod rust_backend {
                     method(&target, object, name, args)?
                 }
                 Expr::Constant(class, name) => constant(class, name)?,
-                Expr::Static(class, name, args) if short(class) == "Http" && ["assertSent", "assertNotSent", "recorded"].contains(&name.as_str()) && lambda(args) => {
+                Expr::Static(class, name, args) if facade(class) == "Http" && ["assertSent", "assertNotSent", "recorded"].contains(&name.as_str()) && lambda(args) => {
                     let function = self.eval(&args[0])?;
                     http_matching(name, &function)?
                 }
@@ -6206,7 +6500,11 @@ pub mod rust_backend {
                     if let Some(is) = data::objects::instance(&args[0], &value, &class)? {
                         return Ok(Bool(is));
                     }
-                    let named = |actual: &str| actual.trim_start_matches('\\') == class || short(actual) == short(&class);
+                    // Two classes of the same name in other namespaces are not the same one.
+                    let named = |actual: &str| {
+                        let (actual, class) = (actual.trim_start_matches('\\'), class.trim_start_matches('\\'));
+                        actual == class || !(actual.contains('\\') && class.contains('\\')) && short(actual) == short(class)
+                    };
                     Bool(match &value {
                         Callback(_) => short(&class) == "Closure",
                         _ => match model(&value) {
@@ -6329,6 +6627,9 @@ pub mod rust_backend {
                     if let Some(exception) = language::exception(class, &args) {
                         return Ok(exception);
                     }
+                    if let Some(reflection) = language::reflection(class, &args) {
+                        return Ok(reflection);
+                    }
                     if let Some(value) = language::new_of_test(class, &args)? {
                         return Ok(value);
                     }
@@ -6344,11 +6645,7 @@ pub mod rust_backend {
                 }
                 Expr::Binary(op, left, right) => {
                     let (left_of, right_of) = (&**left, &**right);
-                    let left = match left_of {
-                        // A variable that no statement has set yet.
-                        Expr::Variable(name) if *op == "??" && name != "this" && !self.locals.iter().any(|(local, _)| local == name) => Null,
-                        left => self.eval(left)?,
-                    };
+                    let left = if *op == "??" { self.set_or_null(left_of)? } else { self.eval(left_of)? };
                     if *op == "??" {
                         return if left == Null { self.eval(right) } else { Ok(left) };
                     }
@@ -6455,12 +6752,12 @@ pub mod rust_backend {
         fn count(expression: &Expr) -> Option<(&str, &str, &[Expr])> {
             let Expr::Method(read, method, none, false) = expression else { return None };
             let Expr::Static(class, name, args) = &**read else { return None };
-            (method == "count" && none.is_empty()).then_some((short(class), name.as_str(), args.as_slice()))
+            (method == "count" && none.is_empty()).then_some((facade(class), name.as_str(), args.as_slice()))
         }
         match expression {
             Expr::Method(fake, name, args, false) => {
                 if let Expr::Call(wrapper, root) = &**fake {
-                    let of_notification = matches!(root.as_slice(), [Expr::Static(class, method, _)] if short(class) == "Notification" && method == "getFacadeRoot");
+                    let of_notification = matches!(root.as_slice(), [Expr::Static(class, method, _)] if facade(class) == "Notification" && method == "getFacadeRoot");
                     return (short(wrapper) == "notificationFake" && of_notification).then(|| ("Notification", name.clone(), args.as_slice()));
                 }
                 match count(expression)? {
@@ -6754,7 +7051,7 @@ pub mod rust_backend {
         let class = class.trim_start_matches('\\');
         let named = |exact: bool| crate::factories::ENUMS.iter().find(move |(owner, case, _)| *case == name && if exact { *owner == class } else { short(owner) == short(class) });
         named(true)
-            .or_else(|| named(false))
+            .or_else(|| if class.contains('\\') { None } else { named(false) })
             .map(|(_, _, value)| parse_json(value.as_bytes()).unwrap_or(Null))
             .or_else(|| language::constant(&format!("{class}::{name}")))
             .ok_or_else(|| format!("{class}::{name}").into())
@@ -6765,7 +7062,8 @@ pub mod rust_backend {
         crate::helpers::helpers().into_iter().find(|(helper, _)| *helper == base).map(|(_, function)| function)
     }
 
-    fn skip(reason: String) {
+    /// Notes what a step passed over: if its case then fails, it is one that needs PHP.
+    pub fn skip(reason: String) {
         STATE.with_borrow_mut(|state| {
             if !state.skipped.contains(&reason) {
                 state.skipped.push(reason);
@@ -6835,6 +7133,7 @@ pub mod rust_backend {
         }
         Ok(match (name, args.as_slice()) {
             ("now", []) => text(&now()),
+            ("now", [name @ Text(_)]) if zone().iana_name() == Some(string(name)?.as_str()) => text(&now()),
             ("time", []) => Int(laravel::now().timestamp().as_second()),
             // No PHP runs, so no double of Mockery or PHPUnit expects a call.
             ("mockExpectations", []) => Int(0),
@@ -6843,11 +7142,16 @@ pub mod rust_backend {
             (double, []) if double.starts_with("pestRustDouble_") => Null,
             #[cfg(rust_data)]
             ("resolve" | "app", [Text(class)]) if seeders::is_seeder(&String::from_utf8_lossy(class)) => seeders::make(&String::from_utf8_lossy(class))?,
+            ("mockTarget", [double]) => doubles::target(double),
+            ("expectsTarget", [target]) => target.clone(),
+            ("jsonApiType", [builder, kind]) => json_api_method(builder, "expects", std::slice::from_ref(kind))?,
             ("resolve" | "app", [Text(class)]) => {
-                if let Some(object) = language::of_application(&String::from_utf8_lossy(class), &[])? {
+                doubles::unbound()?;
+                let class = String::from_utf8_lossy(class);
+                if let Some(object) = language::of_application(&class, &[])? {
                     return Ok(object);
                 }
-                return Err(format!("needs PHP (resolve({}): a PHP service of the application, which the application in Rust doesn't have)", short(&String::from_utf8_lossy(class))).into());
+                return Err(format!("needs PHP (resolve({}): a PHP service of the application, which the application in Rust doesn't have)", short(&class)).into());
             }
             // The adapter's wrappers of a closure: the closure itself here.
             ("asClosure" | "bindContext", [function @ Callback(_)]) => function.clone(),
@@ -7093,7 +7397,7 @@ pub mod rust_backend {
             },
             ("crc32", [value]) => Int(i64::from(crc32(&value.clone().concat_bytes()?))),
             // fake(): the Faker generator, whose methods the steps call.
-            ("fake", []) => array!["__faker" => Null],
+            ("fake", [] | [Null | Text(_)]) => array!["__faker" => Null],
             ("regexMatches", [subject, pattern]) => Bool(preg_match(&string(pattern)?, &bytes_of(subject)?)?.is_some()),
             ("preg_match", [pattern, subject]) => Int(preg_match(&string(pattern)?, &bytes_of(subject)?)?.is_some() as i64),
             ("preg_replace", [pattern, replacement, subject]) if ![pattern, replacement, subject].iter().any(|value| matches!(value, Array(_))) => Text(preg_replace(&string(pattern)?, &bytes_of(replacement)?, &bytes_of(subject)?)?),
@@ -7400,6 +7704,12 @@ pub mod rust_backend {
         if let Some(value) = packages::static_call_of(class, name, &args)? {
             return Ok(value);
         }
+        if let Some(value) = doubles::static_call(class, name, &args)? {
+            return Ok(value);
+        }
+        if let Some(value) = laravel_data::static_call(class, name, &args)? {
+            return Ok(value);
+        }
         // What the project wrote for its model comes before what every model has.
         #[cfg(rust_data)]
         if let Some(helper) = info(class).ok().and_then(|info| helper(&format!("{}::{name}", short(info.class)))) {
@@ -7409,7 +7719,8 @@ pub mod rust_backend {
         if let Some(value) = data::static_call(class, name, &args)? {
             return Ok(value);
         }
-        Ok(match (short(class), name, args.as_slice()) {
+        Ok(match (facade(class), name, args.as_slice()) {
+            ("Factory", "create", [] | [Text(_)]) if class.trim_start_matches('\\') == "Faker\\Factory" => array!["__faker" => Null],
             // getenv() of the test, with false for a variable that isn't there.
             ("FixtureEnvironment", "read", [name]) => std::env::var(string(name)?).map_or(Bool(false), |value| text(&value)),
             // Memoized values live in PHP; the Rust application keeps none between steps.
@@ -7543,7 +7854,7 @@ pub mod rust_backend {
             // fakes, whose assertions take the Rust type: a PHP class names it by its last segment.
             #[cfg(all(rust_data, not(php_application)))]
             ("Mail", "raw" | "mailer", _) if FAKES.with_borrow(|fakes| fakes.mail.is_none()) && helper("Mail::deliver").is_some() => forms::mail(name, &args)?,
-            ("Mail" | "Notification" | "Queue" | "Bus", _, _) => fake_call(short(class), name, &args)?,
+            ("Mail" | "Notification" | "Queue" | "Bus", _, _) => fake_call(facade(class), name, &args)?,
             ("Sanctum", "actingAs", [user, rest @ ..]) => {
                 acting_as(user.clone(), rest.first().cloned().unwrap_or(list![]), rest.get(1).unwrap_or(&text("sanctum")))?;
                 user.clone()
@@ -7615,6 +7926,14 @@ pub mod rust_backend {
             // In the timezone of the steps' dates; the text of another one has no place for it.
             ("Date" | "Carbon" | "CarbonImmutable", "now", [name @ Text(_)]) if zone().iana_name() == Some(string(name)?.as_str()) => text(&now()),
             ("Date" | "Carbon" | "CarbonImmutable", "today", []) => text(&format!("{} 00:00:00", &now()[..10])),
+            ("Date" | "Carbon" | "CarbonImmutable", "yesterday", []) => time_method(&format!("{} 00:00:00", &now()[..10]), "subDay", &[])?,
+            ("Date" | "Carbon" | "CarbonImmutable", "tomorrow", []) => time_method(&format!("{} 00:00:00", &now()[..10]), "addDay", &[])?,
+            // A day that exists, at the time that it is now; Carbon rolls the others over.
+            ("Date" | "Carbon" | "CarbonImmutable", "createFromDate", [Int(year @ 1000..=9999), Int(month), Int(day)])
+                if i8::try_from(*month).ok().zip(i8::try_from(*day).ok()).is_some_and(|(month, day)| laravel::time::civil::Date::new(*year as i16, month, day).is_ok()) =>
+            {
+                text(&format!("{year}-{month:02}-{day:02} {}", &now()[11..19]))
+            }
             ("Date" | "Carbon" | "CarbonImmutable", "createFromTimestamp", [seconds, rest @ ..])
                 if rest.first().is_none_or(|zone| string(zone).is_ok_and(|zone| zone == "UTC")) =>
             {
@@ -7637,6 +7956,9 @@ pub mod rust_backend {
                 if let Some(helper) = helper(&format!("{}::{name}", short(class))) {
                     return helper(args);
                 }
+                if let ("Event", "fake" | "fakeExcept") = (facade(class), name) {
+                    return events::fake(name, &args);
+                }
                 #[cfg(rust_data)]
                 if let Some(value) = data::own_static(class, name, &args)? {
                     return Ok(value);
@@ -7644,7 +7966,7 @@ pub mod rust_backend {
                 if let Some(value) = language::static_method(class, name, &args)? {
                     return Ok(value);
                 }
-                if let Some(value) = language::static_call(short(class), name, &args)? {
+                if let Some(value) = language::static_call(facade(class), name, &args)? {
                     return Ok(value);
                 }
                 return Err(format!("{class}::{name}()").into());
@@ -9090,6 +9412,8 @@ pub mod rust_backend {
 
     // A date as the steps keep it: text in UTC, "Y-m-d H:i:s".
     fn time_method(time: &str, name: &str, args: &[Value]) -> Result<Value> {
+        // PHP reads the name of a method in any case, and this one is written in both ways.
+        let name = if name.eq_ignore_ascii_case("toISOString") { "toISOString" } else { name };
         let parsed = parse_time(time)?;
         if let Some(value) = language::of_time(parsed, name, args)? {
             return Ok(value);
@@ -9120,7 +9444,7 @@ pub mod rust_backend {
             ("startOfMinute", []) => return Ok(text(&format!("{}:00", &format_time(parsed)[..16]))),
             ("startOfHour", []) => return Ok(text(&format!("{}:00:00", &format_time(parsed)[..13]))),
             ("endOfDay", []) => return Ok(text(&format!("{} 23:59:59", &format_time(parsed)[..10]))),
-            ("setTime", [hour, minute, rest @ ..]) if rest.len() <= 1 => {
+            ("setTime", [hour, minute, rest @ ..]) if matches!(rest, [] | [_] | [_, Int(0)]) => {
                 let second = rest.first().map_or(Ok(0), int_of)?;
                 return Ok(text(&format!("{} {:02}:{:02}:{second:02}", &format_time(parsed)[..10], int_of(hour)?, int_of(minute)?)));
             }
@@ -9322,6 +9646,21 @@ pub mod rust_backend {
         if let Some(value) = language::method(target, name, &args)? {
             return Ok(value);
         }
+        if let Some(value) = language::reflected(target, name, &args)? {
+            return Ok(value);
+        }
+        if let Some(value) = doubles::method(target, name, &args)? {
+            return Ok(value);
+        }
+        // What the project has for one of its services comes first.
+        if helper(&format!("TestCase::{name}")).is_none() {
+            if let Some(value) = doubles::bound(target, name, &args)? {
+                return Ok(value);
+            }
+        }
+        if let Some(value) = laravel_data::method(target, name, &args)? {
+            return Ok(value);
+        }
         #[cfg(rust_data)]
         if *target == Object(u64::MAX) && name == "seed" && !data::case_has(name) {
             return seeders::seed(&args);
@@ -9455,6 +9794,10 @@ pub mod rust_backend {
                     app()?.travel_back();
                     Null
                 }
+                ("withoutExceptionHandling", []) | ("withExceptionHandling", []) => {
+                    STATE.with_borrow_mut(|state| state.unhandled = name == "withoutExceptionHandling");
+                    target.clone()
+                }
                 // $this->jsonApi('posts'): a JSON:API request, built until its method names the URI.
                 ("jsonApi", rest) if rest.len() <= 1 => array!["__jsonapi" => list![list![], list![], Null, Null, rest.first().cloned().unwrap_or(Null)]],
                 // $this->call($method, $uri, $parameters, $cookies, $files, $server, $content):
@@ -9538,7 +9881,7 @@ pub mod rust_backend {
                 return match (name, args.as_slice()) {
                     ("uuid", []) => Ok(text(&uuid4())),
                     ("word", []) => Ok(text(&random_text(8).to_lowercase())),
-                    ("sentence", _) => Ok(text(&format!("{} {}.", random_text(8), random_text(6).to_lowercase()))),
+                    ("sentence", []) => Ok(text(&format!("{} {}.", random_text(8), random_text(6).to_lowercase()))),
                     ("email" | "safeEmail", []) => Ok(text(&format!("{}@example.com", random_text(10).to_lowercase()))),
                     ("unique", []) => Ok(array!["__faker" => "unique"]),
                     ("optional", _) => Ok(target.clone()),
@@ -9754,6 +10097,13 @@ pub mod rust_backend {
         }
         if args.is_empty() && has_relation(target, name)? {
             return Ok(array!["__relation" => list![target.clone(), name]]);
+        }
+        if let ("setAttribute", Some(_), [column, value]) = (name, model(target), args.as_slice()) {
+            return method(target, source, "forceFill", vec![Array(vec![(column.clone(), value.clone())])]);
+        }
+        #[cfg(rust_data)]
+        if let ("newQuery", Some(found), []) = (name, model(target), args.as_slice()) {
+            return data::static_call(&found.class, "query", &[])?.ok_or_else(|| "a query of the model".into());
         }
         if model(target).is_some_and(|found| !found.exists) {
             let found = model(target).ok_or("expected a model")?;

@@ -22,6 +22,9 @@ mod helpers {
                 Ok(list![kept[0].1.clone(), args[1].clone()])
             }),
             ("Scales->weigh", |args| Ok(args[1].clone())),
+            ("Rates->twice", |args| {
+                super::rust_backend::int_of(&args[1]).map(|rate| super::Value::Int(rate * 2))
+            }),
         ]
     }
 }
@@ -71,6 +74,36 @@ mod factories {
             ],
             ..MODEL
         },
+    ];
+    pub static DATA_CLASSES: &[super::rust_backend::laravel_data::DataClass] = &[
+        (
+            "App\\Data\\Limits",
+            "",
+            "",
+            "",
+            &[
+                ("rate", &["float"], true, false, None),
+                ("name", &["string"], true, true, None),
+                (
+                    "status",
+                    &["App\\Enums\\Status"],
+                    false,
+                    false,
+                    Some("\"open\""),
+                ),
+                ("most", &["int"], false, true, None),
+                ("tags", &["array"], true, false, Some("optional")),
+                ("inner", &["App\\Data\\Inner"], true, true, Some("null")),
+            ],
+        ),
+        (
+            "App\\Data\\Inner",
+            "",
+            "its own toArray()",
+            "function ($__case) { if (is_string($__case->city)) { $__case->city = strtoupper($__case->city); } }",
+            &[("city", &["string"], false, false, None)],
+        ),
+        ("App\\Data\\Strange", "a pipeline() of its own", "", "", &[]),
     ];
     pub static TOKEN_MODEL: &str = "";
     pub static ENUMS: &[(&str, &str, &str)] = &[
@@ -2069,4 +2102,240 @@ fn a_method_of_each_item_of_a_collection() {
         php("collect([collect([1, 2]), collect([])])->filter->isNotEmpty()->count()"),
         Int(1)
     );
+}
+
+fn evaluated_json(code: &str) -> std::result::Result<String, String> {
+    rust_backend::evaluated(&format!("json_encode({code})"), Vec::new())
+        .and_then(|json| rust_backend::string(&json))
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn a_data_class_takes_and_gives_what_the_package_does() {
+    let of =
+        |given: &str| evaluated_json(&format!("\\App\\Data\\Limits::from({given})->toArray()"));
+    // What nobody gives is null, its default, or nothing at all when it is Optional; an unknown key goes away.
+    assert_eq!(
+        of("['other' => 1]").unwrap(),
+        r#"{"status":"open","most":null,"inner":null}"#
+    );
+    assert_eq!(
+        of("['rate' => 2, 'name' => 7, 'most' => '5', 'status' => 'done', 'tags' => ['a']]")
+            .unwrap(),
+        r#"{"rate":2,"name":"7","status":"done","most":5,"tags":["a"],"inner":null}"#
+    );
+    assert_eq!(
+        of("['inner' => ['city' => 'Lugo']]").unwrap(),
+        r#"{"status":"open","most":null,"inner":{"city":"LUGO"}}"#
+    );
+    for refused in [
+        "['rate' => null]",
+        "['status' => 'gone']",
+        "['most' => 'many']",
+        "['inner' => []]",
+    ] {
+        let why = of(refused).unwrap_err();
+        assert!(!why.contains("needs PHP"), "{refused}: {why}");
+    }
+    assert!(
+        evaluated_json("\\App\\Data\\Strange::from([])")
+            .unwrap_err()
+            .contains("needs PHP")
+    );
+    assert!(
+        evaluated_json("\\App\\Data\\Inner::from(['city' => 'a'])->toArray()")
+            .unwrap_err()
+            .contains("needs PHP")
+    );
+    assert_eq!(
+        evaluated_json(
+            "\\App\\Data\\Limits::from([])->rate instanceof \\Spatie\\LaravelData\\Optional"
+        )
+        .unwrap(),
+        "true"
+    );
+}
+
+#[test]
+fn faker_gives_what_its_arguments_ask_for() {
+    for _ in 0..200 {
+        for (code, expected) in [
+            ("count(fake()->words(4))", "4"),
+            ("is_string(fake()->words(2, true))", "true"),
+            ("strlen(fake()->text(20)) <= 20", "true"),
+            (
+                "preg_match('/^[XYZ][0-9]{7}[A-J]$/', $this->faker->regexify('[XYZ][0-9]{7}[A-J]'))",
+                "1",
+            ),
+            (
+                "preg_match('/^(ab|c){2,3}\\d?$/', fake()->regexify('(ab|c){2,3}\\d?'))",
+                "1",
+            ),
+            (
+                "\\Faker\\Factory::create('es_ES')->randomFloat(2, 1, 3) <= 3",
+                "true",
+            ),
+            ("strlen((string) fake()->randomNumber(9, true))", "9"),
+            (
+                "in_array(fake()->randomElement(['a', 'b']), ['a', 'b'], true)",
+                "true",
+            ),
+            (
+                "count(array_unique(fake()->randomElements(['a', 'b', 'c'], 3)))",
+                "3",
+            ),
+            ("strlen(fake()->iban('ES'))", "24"),
+        ] {
+            assert_eq!(evaluated_json(code), Ok(expected.to_owned()), "{code}");
+        }
+    }
+}
+
+#[test]
+fn a_class_of_the_application_is_not_the_facade_of_its_name() {
+    use rust_backend::facade;
+    assert_eq!(
+        facade("Illuminate\\Support\\Facades\\Notification"),
+        "Notification"
+    );
+    assert_eq!(facade("\\Notification"), "Notification");
+    assert_eq!(
+        facade("\\App\\Models\\Misc\\Notification"),
+        "App\\Models\\Misc\\Notification"
+    );
+}
+
+#[test]
+fn a_double_is_an_object_until_somebody_has_to_call_it() {
+    let run =
+        |code: &str| rust_backend::evaluated(code, Vec::new()).map_err(|error| error.to_string());
+    for made in [
+        "\\Mockery::mock('App\\Services\\Mailer')->shouldReceive('send')->with(\\Mockery::any())->andReturn(true)",
+        "\\Mockery::spy('App\\Services\\Mailer', fn ($mock) => $mock->shouldReceive('send')->andReturnNull())->shouldNotHaveReceived('send')",
+        "\\Mockery::mock('App\\Services\\Mailer')->shouldReceive('send')->never()",
+        "\\Mockery::close()",
+        "mockTarget(\\Mockery::mock('App\\Services\\Mailer')->shouldReceive('send'))->shouldReceive('queue')",
+    ] {
+        run(made).unwrap();
+    }
+    for asks in [
+        "->shouldReceive('send')->once()",
+        "->shouldHaveReceived('send')",
+        "->send()",
+        "->expects('send')",
+    ] {
+        let why = run(&format!("\\Mockery::spy('App\\Services\\Mailer'){asks}")).unwrap_err();
+        assert!(why.contains("needs PHP"), "{asks}: {why}");
+    }
+    // The application doesn't have it, so nothing may enter it from then on.
+    rust_backend::doubles::unbound().unwrap();
+    run("$this->mock('App\\Services\\Mailer')").unwrap();
+    assert!(
+        rust_backend::events::unheard()
+            .unwrap_err()
+            .to_string()
+            .contains("the double of Mailer")
+    );
+}
+
+#[test]
+fn the_container_gives_the_services_that_have_a_helper() {
+    let run =
+        |code: &str| rust_backend::evaluated(code, Vec::new()).map_err(|error| error.to_string());
+    assert!(matches!(
+        run("resolve(\\App\\Services\\Rates::class)->twice(21)"),
+        Ok(Value::Int(42))
+    ));
+    for lacks in [
+        "resolve(\\App\\Services\\Rates::class)->half(21)",
+        "resolve(\\App\\Services\\Rate::class)",
+    ] {
+        assert!(run(lacks).is_err(), "{lacks}");
+    }
+}
+
+#[test]
+fn carbon_makes_the_days_that_exist() {
+    // The time that it is now is the application's.
+    let app = laravel::Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .create();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(app.scope(async || {
+    let run =
+        |code: &str| rust_backend::evaluated(code, Vec::new()).map_err(|error| error.to_string());
+    for (code, expected) in [
+        (
+            "\\Carbon\\Carbon::createFromDate(2024, 2, 29)->startOfDay()->toDateTimeString()",
+            "2024-02-29 00:00:00",
+        ),
+        (
+            "\\Carbon\\Carbon::createFromDate(2024, 3, 1)->subDay()->endOfDay()->toDateTimeString()",
+            "2024-02-29 23:59:59",
+        ),
+        (
+            "\\Carbon\\Carbon::createFromDate(2024, 2, 29)->setTime(9, 30, 0, 0)->toIsoString()",
+            "2024-02-29T09:30:00.000000Z",
+        ),
+    ] {
+        assert_eq!(run(code).unwrap(), text(expected), "{code}");
+    }
+    assert!(matches!(
+        run("\\Carbon\\Carbon::yesterday()->diffInDays(\\Carbon\\Carbon::tomorrow()) == 2"),
+        Ok(Value::Bool(true))
+    ));
+    assert!(run("\\Carbon\\Carbon::createFromDate(2023, 2, 29)").is_err());
+    }));
+}
+
+#[test]
+fn reflection_reads_a_property_of_an_object_and_no_declaration() {
+    let job = rust_backend::object("App\\Jobs\\Send", vec![("event".into(), text("sent"))]);
+    let run = |code: &str| {
+        rust_backend::evaluated(code, vec![job.clone()]).map_err(|error| error.to_string())
+    };
+    for reads in [
+        "(new \\ReflectionProperty($job, 'event'))->getValue($job)",
+        "(new \\ReflectionClass($job))->getProperty('event')->getValue($job)",
+    ] {
+        assert_eq!(run(reads).unwrap(), text("sent"), "{reads}");
+    }
+    for asks in [
+        "(new \\ReflectionProperty($job, 'absent'))->getValue($job)",
+        "new \\ReflectionProperty('App\\Jobs\\Send', 'event')",
+        "(new \\ReflectionClass($job))->getMethods()",
+    ] {
+        assert!(run(asks).is_err(), "{asks}");
+    }
+}
+
+#[test]
+fn what_is_missing_before_a_double_question_mark_is_null() {
+    let run = |code: &str, args: Vec<Value>| {
+        rust_backend::evaluated(code, args).map_err(|error| error.to_string())
+    };
+    for code in [
+        "$claim->id ?? 'none'",
+        "$claim->owner->id ?? 'none'",
+        "$claim['id']['name'] ?? 'none'",
+        "$claim->rows['id'] ?? 'none'",
+        "$this->unknown ?? $claim ?? 'none'",
+    ] {
+        assert_eq!(
+            run(code, vec![Value::Null]).unwrap(),
+            text("none"),
+            "{code}"
+        );
+    }
+    let job = rust_backend::object("App\\Jobs\\Send", vec![("event".into(), text("sent"))]);
+    assert_eq!(
+        run("$job->event ?? 'none'", vec![job.clone()]).unwrap(),
+        text("sent")
+    );
+    assert_eq!(
+        run("(fn () => $job)()->event ?? 'none'", vec![job]).unwrap(),
+        text("sent")
+    );
+    // Without `??`, a property of null is an error.
+    assert!(run("$claim->id", vec![Value::Null]).is_err());
 }

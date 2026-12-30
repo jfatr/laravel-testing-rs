@@ -478,6 +478,11 @@ function stateArray(T\ClassMethod $method): ?E\Array_
         !$call->var instanceof E\Variable || $call->var->name !== 'this' || count($call->args) !== 1 || !$call->args[0] instanceof Node\Arg) return null;
     $value = $call->args[0]->value;
     if ($value instanceof E\Array_) return $value;
+    // One that reads the columns before it stays a function.
+    if (($value instanceof E\ArrowFunction || $value instanceof E\Closure) && ($first = $value->params[0] ?? null)) {
+        $reads = static fn (Node $node) => $node instanceof E\Variable && $node->name === $first->var->name;
+        if ((new PhpParser\NodeFinder)->findFirst($value instanceof E\ArrowFunction ? [$value->expr] : $value->stmts, $reads)) return null;
+    }
     if ($value instanceof E\ArrowFunction && $value->expr instanceof E\Array_) return $value->expr;
     if ($value instanceof E\Closure && count($value->stmts) === 1 && $value->stmts[0] instanceof T\Return_ && $value->stmts[0]->expr instanceof E\Array_) {
         return $value->stmts[0]->expr;
@@ -516,6 +521,26 @@ function rustColumns(FactoryTranslator $translator, E\Array_ $array, string $ind
         $lines[] = "$indent(".rustString($column).', '.$translator->column($item->value).'),';
     }
     return implode("\n", $lines);
+}
+
+/** The create() that a factory, or a trait of it, has in place of Laravel's: '' without a portable form, null when it has none. */
+function ownCreate(string $factory, PhpParser\Parser $parser, FactoryTranslator $translator): ?string
+{
+    $method = new ReflectionMethod($factory, 'create');
+    if ($method->getDeclaringClass()->getName() === Illuminate\Database\Eloquent\Factories\Factory::class) return null;
+    $node = (new PhpParser\NodeFinder)->findFirst(parsed($method->getFileName(), $parser), static fn (Node $node) =>
+        $node instanceof T\ClassMethod && $node->name->toString() === 'create' && $node->getStartLine() <= $method->getStartLine() && $node->getEndLine() >= $method->getEndLine());
+    if (!$node instanceof T\ClassMethod) return '';
+    // Laravel's own create() has another name for the evaluator, or this one would call itself.
+    $laravel = new class extends PhpParser\NodeVisitorAbstract {
+        public function leaveNode(Node $node)
+        {
+            return $node instanceof E\StaticCall && $node->class instanceof Node\Name && strtolower($node->class->toString()) === 'parent' &&
+                $node->name instanceof Node\Identifier && $node->name->toString() === 'create' ? new E\MethodCall(new E\Variable('this'), 'createRows', $node->args) : null;
+        }
+    };
+    $stmts = (new NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor, $laravel))->traverse($node->stmts ?? []);
+    return $translator->portable('factory', $node->params, $stmts) ?? '';
 }
 
 // The table of a model that names its connection has the schema of that one: the others are of the tenant.
@@ -773,7 +798,7 @@ foreach ($models as $class => $info) {
         }
         foreach ($node->getMethods() as $method) {
             $name = $method->name->toString();
-            if ($name === 'definition' || $method->isStatic()) continue;
+            if ($name === 'definition' || $name === 'create' || $method->isStatic()) continue;
             if (!$method->isPublic() || !($array = stateArray($method))) {
                 if ($source = $translator->portable('factory', $method->params, $method->stmts ?? [])) {
                     $factoryMethods .= '    ('.rustString($class).', '.rustString($name).', '.rustString($source)."),\n";
@@ -793,6 +818,9 @@ foreach ($models as $class => $info) {
             $functions .= "// $factoryClass::$name()\nfn $function(faker: &mut Faker) -> Result<Vec<(&'static str, Attr)>> {\n    Ok(vec![\n$stateColumns\n    ])\n}\n\n";
             $states[] = '('.rustString($name).", $function)";
         }
+        if (($create = ownCreate($factoryClass, $parser, $translator)) !== null) {
+            $factoryMethods .= '    ('.rustString($class).", \"create\", ".rustString($create)."),\n";
+        }
     }
     $optional = fn (?string $value) => $value === null ? 'None' : 'Some('.rustString($value).')';
     $entries .= "    ModelInfo {\n        class: ".rustString($class).",\n        table: ".rustString($info['table']).",\n        key: ".rustString($info['key']).
@@ -800,6 +828,13 @@ foreach ($models as $class => $info) {
         ",\n        defaults: &[".implode(', ', $info['defaults'])."],\n        relations: &[".implode(', ', $info['relations'] ?? [])."],\n        children: &[".implode(', ', $info['children'] ?? [])."],\n        parents: &[".implode(', ', $info['parents'] ?? [])."],\n        events: &[".implode(', ', array_map(fn ($listener) => '('.rustString($listener[0]).', '.rustString($listener[1]).')', $info['events'] ?? []))."],\n        scopes: &[".implode(', ', array_map(rustString(...), $info['scopes'] ?? []))."],\n        php_casts: &[".implode(', ', array_map(fn ($column, $cast) => '('.rustString($column).', '.rustString($cast).')', array_keys($info['php_casts'] ?? []), $info['php_casts'] ?? []))."],\n        factory: $factory,\n        states: &[".implode(', ', $states)."],\n    },\n";
 }
 $rust .= "pub static MODELS: &[ModelInfo] = &[\n$entries];\n\n";
+preg_match_all('/^use ([\\\\\w]+);/m', $testSources, $imported);
+$dataCasts = array_merge(...array_values(array_map(static fn (array $info) => array_map(static fn (string $cast) => explode(':', $cast)[0], array_values($info['php_casts'])), $models)));
+$rust .= "/// The data classes of spatie/laravel-data: see laravel_data.rs.\npub static DATA_CLASSES: &[laravel_data::DataClass] = &[\n";
+foreach (dataClasses(array_values(array_unique([...$dataCasts, ...$imported[1]])), $parser, $translator) as $class => [$gap, $array, $constructor, $properties]) {
+    $rust .= '    ('.rustString($class).', '.rustString($gap).', '.rustString($array).', '.rustString($constructor).", &[\n        ".implode(",\n        ", $properties)."\n    ]),\n";
+}
+$rust .= "];\n\n";
 $tokens = class_exists(Laravel\Sanctum\Sanctum::class) ? ltrim(Laravel\Sanctum\Sanctum::$personalAccessTokenModel, '\\') : 'Laravel\\Sanctum\\PersonalAccessToken';
 $rust .= "/// The model of Sanctum's personal access tokens, for actingAs.\npub static TOKEN_MODEL: &str = ".rustString($tokens).";\n\n";
 $rust .= "/// The model of the users that sign in with a session.\npub static AUTH_MODEL: &str = ".rustString(ltrim((string) config('auth.providers.'.config('auth.guards.web.provider').'.model'), '\\')).";\n\n";
@@ -975,6 +1010,100 @@ function seeders(string $root, string $tests, PhpParser\Parser $parser, FactoryT
         $node = withTraits($node, $root, $parser);
         $found[$class] = $translator->classBody($node, $class);
         foreach ((new PhpParser\NodeFinder)->findInstanceOf([$node], Node\Name\FullyQualified::class) as $name) $wanted[] = $name->toString();
+    }
+    ksort($found);
+    return $found;
+}
+
+/**
+ * The data classes of spatie/laravel-data that a model casts to or that the tests name, as the package itself reads them:
+ * what of each has no Rust form, the same of its toArray(), its constructor, and its properties.
+ *
+ * @param list<string> $names
+ * @return array<string, array{string, string, string, list<string>}>
+ */
+function dataClasses(array $names, PhpParser\Parser $parser, FactoryTranslator $translator): array
+{
+    $found = [];
+    if (!class_exists(Spatie\LaravelData\Support\DataConfig::class)) return [];
+    $config = app(Spatie\LaravelData\Support\DataConfig::class);
+    $package = dirname((string) (new ReflectionClass(Spatie\LaravelData\Data::class))->getFileName());
+    while ($name = array_shift($names)) {
+        $name = ltrim($name, '\\');
+        try {
+            if (isset($found[$name]) || !class_exists($name) || !is_subclass_of($name, Spatie\LaravelData\Contracts\BaseData::class)) continue;
+            $class = $config->getDataClass($name);
+            $type = new ReflectionClass($name);
+        } catch (Throwable) {
+            continue;
+        }
+        $gaps = $properties = [];
+        if ($type->isAbstract()) $gaps[] = 'no objects of its own';
+        foreach (['pipeline', 'prepareForPipeline', 'normalizers', 'transform', 'toJson', 'jsonSerialize', 'with', 'from', 'getDataContext', 'defaultWrap', 'rules', 'includeProperties', 'excludeProperties', 'onlyProperties', 'exceptProperties'] as $method) {
+            if ($method !== 'rules' && $type->hasMethod($method) && !str_starts_with((string) $type->getMethod($method)->getFileName(), $package.'/')) $gaps[] = "a $method() of its own";
+        }
+        foreach ($class->methods as $method) if (str_starts_with($method->name, 'from')) $gaps[] = "a $method->name() of its own";
+        foreach ($class->properties as $property) {
+            $cast = $property->cast;
+            $types = [];
+            $own = (new ReflectionProperty($name, $property->name))->getType();
+            foreach ($own instanceof ReflectionUnionType ? $own->getTypes() : [$own] as $one) {
+                if ($one !== null && !$one instanceof ReflectionNamedType) $gaps[] = "a type of its own in $property->name";
+                $types[] = $one instanceof ReflectionNamedType ? ltrim($one->getName(), '?') : 'mixed';
+            }
+            $types = array_values(array_diff($types, ['null', Spatie\LaravelData\Optional::class]));
+            foreach ($types as $one) {
+                if (is_subclass_of($one, Spatie\LaravelData\Contracts\BaseData::class)) $names[] = $one;
+                elseif (!is_subclass_of($one, BackedEnum::class) && !in_array($one, ['int', 'float', 'string', 'bool', 'array', 'mixed'], true)) $gaps[] = "a $one in $property->name";
+            }
+            if ($cast && get_class($cast) !== Spatie\LaravelData\Casts\EnumCast::class || $property->transformer) $gaps[] = "a cast in $property->name";
+            if ($property->inputMappedName !== null || $property->outputMappedName !== null || $property->computed || $property->hidden || $property->autoLazy !== null || $property->type->kind->isDataCollectable()) $gaps[] = "a rule for $property->name";
+            if (config('data.features.cast_and_transform_iterables') && ($property->type->iterableItemType ?? null)) $gaps[] = "items with a type in $property->name";
+            $default = 'None';
+            if ($property->hasDefaultValue) {
+                $value = $property->defaultValue instanceof BackedEnum ? $property->defaultValue->value : $property->defaultValue;
+                if ($value instanceof Spatie\LaravelData\Optional) $default = 'Some("optional")';
+                elseif (plainValue($value)) $default = 'Some('.rustString(json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR)).')';
+                else $gaps[] = "the default of $property->name";
+            }
+            $properties[] = '('.rustString($property->name).', &['.implode(', ', array_map(rustString(...), $types)).'], '.($property->type->isOptional ? 'true' : 'false').', '.($property->type->isNullable ? 'true' : 'false').", $default)";
+        }
+        // What the constructor does besides taking its properties.
+        $constructor = '';
+        $method = $type->getConstructor();
+        if ($method && $method->getFileName() !== false) {
+            $node = (new PhpParser\NodeFinder)->findFirst(parsed((string) $method->getFileName(), $parser), static fn (Node $node) => $node instanceof T\ClassMethod && $node->name->toString() === '__construct' && $node->getEndLine() === $method->getEndLine());
+            foreach ($node?->params ?? [] as $param) if (!$param->isPromoted()) $gaps[] = 'a parameter that is no property';
+            if ($node?->stmts) {
+                $constructor = $translator->portable('case', [], $node->stmts, $name) ?? '';
+                if ($constructor === '') $gaps[] = 'a constructor that does more';
+            }
+        }
+        // A toArray() of the class that keeps the answer or writes it another way: PHP says whether it is the package's.
+        $array = '';
+        if (!str_starts_with((string) $type->getMethod('toArray')->getFileName(), $package.'/')) {
+            $sample = [];
+            foreach ($class->properties as $property) {
+                $own = (new ReflectionProperty($name, $property->name))->getType();
+                $kind = array_values(array_filter($own instanceof ReflectionUnionType ? $own->getTypes() : [$own], static fn ($one) => !in_array($one?->getName(), ['null', Spatie\LaravelData\Optional::class], true)))[0] ?? null;
+                $kind = $kind?->getName();
+                $value = match (true) {
+                    $kind === 'int' => 7, $kind === 'float' => 1.5, $kind === 'bool' => true, $kind === 'string' => 'x', $kind === 'array' => ['a' => ['b' => 1]],
+                    $kind !== null && is_subclass_of($kind, BackedEnum::class) => $kind::cases()[0]->value,
+                    default => null,
+                };
+                if ($value !== null) $sample[$property->name] = $value;
+            }
+            try {
+                foreach ([[], $sample] as $given) {
+                    $made = $name::from($given);
+                    if ($made->toArray() !== $made->transform() || $made->toArray() !== $made->transform()) $array = 'its own toArray()';
+                }
+            } catch (Throwable) {
+                $array = 'its own toArray()';
+            }
+        }
+        $found[$name] = [implode(', ', array_unique($gaps)), $array, $constructor, $properties];
     }
     ksort($found);
     return $found;
