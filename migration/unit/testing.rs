@@ -742,8 +742,15 @@ fn evaluate(php: Php) -> Result<Value> {
             return Ok(value);
         }
     }
+    #[cfg(rust_data)]
+    let kind = typed_parameter(&code).map(|(kind, _)| kind.to_owned());
     #[cfg(rust_backend)]
-    return app.step(EVALUATE, "the expression", vec![Text(code.into_bytes()), Array(args.into_iter().enumerate().map(|(i, arg)| (Int(i as i64), arg)).collect())]);
+    let value = app.step(EVALUATE, "the expression", vec![Text(code.into_bytes()), Array(args.into_iter().enumerate().map(|(i, arg)| (Int(i as i64), arg)).collect())]);
+    // A case written in the call itself, `accepts(Role::ADMIN)`, comes back as its value alone.
+    #[cfg(rust_data)]
+    let value = value.map(|value| kind.and_then(|kind| rust_backend::data::objects::case_of_parameter(&value, &kind)).unwrap_or(value));
+    #[cfg(rust_backend)]
+    return value;
     #[cfg(not(rust_backend))]
     {
         if code.len() == 1 && code.starts_with(THIS) {

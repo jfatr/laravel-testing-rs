@@ -1703,6 +1703,7 @@ pub mod rust_backend {
             (i64::from(response.status().as_u16()), headers, response.bytes().to_vec())
         };
         let id = STATE.with_borrow_mut(|state| {
+            state.last_request = format!("{} -> {status}", state.last_request);
             state.responses += 1;
             state.responses
         });
@@ -8942,7 +8943,7 @@ pub mod rust_backend {
 
     /// The last request and its status, for a helper that tells what it did: `GET /api/invoices/7/pdf -> 200`.
     #[cfg(rust_data)]
-    pub fn last_request() -> String {
+    pub fn request_made() -> String {
         STATE.with_borrow(|state| state.last_request.clone())
     }
 

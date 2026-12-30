@@ -208,7 +208,8 @@ fn validator(data: &Value, rules: &Value) -> Result<Value> {
         }
         let rules: Vec<Value> = match rules {
             Text(_) => string(&rules)?.split('|').map(text).collect(),
-            rules => array_items(rules).into_iter().map(|(_, rule)| rule).collect(),
+            Array(_) => array_items(rules).into_iter().map(|(_, rule)| rule).collect(),
+            rule => vec![rule],
         };
         let value = data.plain_entry(&field);
         let is_present = value.is_some_and(|value| match value {
@@ -485,7 +486,13 @@ pub fn fake_notices() -> Result<()> {
         }
         // The one that is there takes every job, or all but some.
         faked if faked.iter().flatten().all(|(only, _)| !only) => {}
-        _ => return Err("needs PHP (Notification::fake() after Queue::fake() of some jobs)".into()),
+        // The one that takes some takes those of the notifications too: what Queue::assertPushed() asks for is told
+        // apart from them.
+        _ => {
+            let fake = FAKES.with_borrow_mut(|fakes| fakes.queue.take()).ok_or("no fake of the queue")?;
+            let fake = jobs.into_iter().fold(fake, |fake, job| (job.only)(fake));
+            FAKES.with_borrow_mut(|fakes| fakes.queue = Some(fake));
+        }
     }
     FAKES.with_borrow_mut(|fakes| {
         fakes.notices = Some(Notices { before: Vec::new(), mail: mail.clone() });
