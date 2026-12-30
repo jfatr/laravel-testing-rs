@@ -64,7 +64,9 @@ grep -q 'test result: ok. 17 passed; 0 failed; 0 ignored' rust.log
 cp data/RowsTest.php app/tests/Feature/
 cp app/database/factories/UserFactory.php factory.php
 cp data/UserFactory.php app/database/factories/
-cp data/2026_01_01_000000_add_seen_at_to_users.php app/database/migrations/
+cp data/TeamFactory.php app/database/factories/
+cp data/Team.php app/app/Models/
+cp data/2026*.php app/database/migrations/
 cp app/config/app.php app.php
 cp app/config/database.php database.php
 sed "s|'timezone' => 'UTC'|'timezone' => 'Europe/Madrid'|" app.php > app/config/app.php
@@ -74,12 +76,12 @@ grep -q Madrid app/config/app.php && grep -q Madrid app/config/database.php
 suite translate
 suite contexts
 env -u CARGO_BUILD_BUILD_DIR LARAVEL_TESTING_RS_DATA_CHECK=1 "$bin" laravel-test suite test --config data.toml --output data-out | tee data.log
-grep -q '25 passed, 0 skipped, 0 failed of 25 cases' data.log
-grep -qE '^Factories: [1-9][0-9]* in Rust, 1 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 1 in PHP' data.log
+grep -q '33 passed, 0 skipped, 0 failed of 33 cases' data.log
+grep -qE '^Factories: [1-9][0-9]* in Rust, 3 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 1 in PHP' data.log
 if grep -q 'Differs' data.log; then exit 1; fi
 rm app/tests/Feature/RowsTest.php
 mv factory.php app/database/factories/UserFactory.php
-rm app/database/migrations/2026_01_01_000000_add_seen_at_to_users.php
+rm app/database/migrations/2026* app/database/factories/TeamFactory.php app/app/Models/Team.php
 mv app.php database.php app/config/
 
 # Cases that expect of a fake what the application didn't do fail on both. Those that ask what
@@ -105,4 +107,4 @@ found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
 found 2 "^it .*: needs PHP \(.* doesn't tell the PHP class of"
 found 2 '^it .*: needs PHP \(.*Bus::fake\(\).* after the application dispatched'
 found 4 "^it .*: needs PHP \(.*(which have one short name|their names don't tell)"
-echo 'Verified 17 cases on PHP and on laravel-rust with PostgreSQL, 25 on PHP with their rows in Rust, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP'
+echo 'Verified 17 cases on PHP and on laravel-rust with PostgreSQL, 33 on PHP with their rows in Rust, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP'

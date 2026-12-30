@@ -8,6 +8,9 @@ use Illuminate\Database\Eloquent\Model;
 // The rows of `Issue::factory()->...->create()`, made by the process of `[data]` (unit/data.rs) on this
 // process's own connection to PostgreSQL. What Rust can't make, or a case where it would not be the same,
 // stays with PHP: create() answers null.
+// A step that stays with PHP, for this reason. Never what the application throws.
+final class NeedsPhp extends \RuntimeException {}
+
 final class RustData
 {
     /** @var resource|\Socket|null */
@@ -16,6 +19,13 @@ final class RustData
     private static bool $off = false;
     /** Steps that Rust refused: their code => the reason. */
     private static array $php = [];
+    /** The models that nothing heard when Rust read the application, and how many listeners the queries had. */
+    private static array $silent = [];
+    /** Whether PHP ran an event in this exchange: doing the step again would run it twice. */
+    private static bool $heard = false;
+    /** The model that the step makes, and what it gives to each of its columns. */
+    private static ?string $class = null;
+    private static array $sent = [];
     /** Whether the case changed what the models do when they are saved. */
     private static ?object $changed = null;
 
@@ -45,12 +55,15 @@ final class RustData
         $connection = self::connection($match[1],$why);
         if (!$connection) return self::refuse($step,$why,false);
         if ($why = self::scoped($code,$match[1])) return self::refuse($step,$why,false);
+        if (self::$lent!==$connection->getPdo() && !self::lend($connection,$path)) return null;
+        if ($why = self::listened()) return self::refuse($step,$why,false);
         [$code,$args] = self::called($code,array_values($args),$strict);
         try {
             [$code,$args] = self::states($code,$args,$strict);
             if ($valued = isset(self::$valued[$step])) [$code,$args] = self::values($code,$args,$strict);
             do {
                 [$told,$given] = self::told($code,$args);
+                self::$class = $match[1];
                 $answer = self::exchange($connection,$path,20,[$told,$given]);
                 if ($answer===null) return null;
                 // Rust said a state that it does not have: PHP says what the state gives, and Rust makes the row.
@@ -69,12 +82,18 @@ final class RustData
                     $again = $code!==$before;
                 }
             } while ($again);
-        } catch (\UnexpectedValueException $value) {
+        } catch (NeedsPhp $value) {
             return self::refuse($step,$value->getMessage(),false);
         }
-        if (isset($answer['php'])) return self::refuse($step,$answer['php'],str_contains($answer['php'],'needs PHP'));
+        if (isset($answer['php'])) {
+            // PHP would run the events of the row again, only to hear the same of PostgreSQL.
+            if (self::$heard && in_array($answer['state'] ?? '',['23503','23505','23514','23P01'],true)) throw self::denied($connection,$step,$answer);
+            return self::refuse($step,$answer['php'],str_contains($answer['php'],'needs PHP'));
+        }
         self::note('rust',$step,'');
-        return [self::in($answer['value'])];
+        $made = [self::in($answer['value'])];
+        self::$sent = [];
+        return $made;
     }
 
     /**
@@ -115,8 +134,8 @@ final class RustData
         [$code,$values,$depth,$method] = ['',[],0,''];
         for ($i = $from; $token = $tokens[$i] ?? null; $i++) {
             $text = $token->text;
-            if ($token->is([T_FN,T_FUNCTION,T_MATCH,T_NEW,T_STATIC,T_YIELD,T_INC,T_DEC,T_COMMENT,T_DOC_COMMENT,T_START_HEREDOC,T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG,T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG,'"','`','='])
-                || $token->is(T_STRING) && in_array($text,['self','parent','compact'],true) || $text==='$this' || strlen($text)>1 && str_ends_with($text,'=') && !in_array($text,['==','===','!=','!==','<=','>='],true)) return null;
+            if ($token->is([T_FN,T_FUNCTION,T_MATCH,T_NEW,T_STATIC,T_YIELD,T_INC,T_DEC,T_COMMENT,T_DOC_COMMENT,T_START_HEREDOC,T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG,T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG,T_COALESCE,T_ISSET,T_EMPTY,'"','`','='])
+                || $token->is(T_STRING) && in_array(strtolower($text),['self','parent','compact','func_get_args','func_get_arg','func_num_args','get_defined_vars'],true) || $text==='$this' || strlen($text)>1 && str_ends_with($text,'=') && !in_array($text,['==','===','!=','!==','<=','>='],true)) return null;
             if ($depth===0 && $token->is(T_STRING)) $method = $text;
             if ($token->is(T_VARIABLE)) {
                 if ($text==='$args' && $tokens[$i+1]->text==='[') {
@@ -147,29 +166,43 @@ final class RustData
     /** Asks Rust for a step, and runs in PHP the events that it says meanwhile. */
     private static function exchange(\Illuminate\Database\PostgresConnection $connection, string $path, int $step, array $args): ?array
     {
-        self::$held = [];
+        [self::$held,self::$sent,self::$heard] = [[],[],false];
         self::$reading = $step!==20 || self::asks($args[0]);
+        // The code of a step says the column of each of its values.
         $values = array_map(self::out(...),array_values($args));
+        if ($step===20 && !self::$reading) {
+            [$places,$literals] = self::places($args[0],array_values($args[1]));
+            self::$sent = [];
+            $values[1] = ['array'=>array_map(static fn($at,$one)=>[$at,self::out($one,...($places[$at] ?? [null,false]))],array_keys($args[1]),$args[1])];
+            foreach ($literals as [$column,$number]) self::$sent[$column][] = [$number,$number];
+        }
         if (self::$lent!==$connection->getPdo() && !self::lend($connection,$path)) return null;
         $now = \Carbon\Carbon::hasTestNow() ? now()->utc()->format('Y-m-d\TH:i:s.u\Z') : null;
         [self::$pending,self::$made,self::$thrown] = [[],[],null];
         for ($answer = self::ask(['step'=>$step,'args'=>$values,'now'=>$now]); isset($answer['event']); $answer = self::ask($told)) {
+            // Rust tries a step that it does not know yet, to see whether it can make all of it: no event happens.
+            $isReal = !isset($answer['rehearse']);
+            if ($isReal && in_array($answer['event'],['making','before','after'],true)) self::$heard = true;
             try {
+                self::executed($connection,$answer['inserted'] ?? []);
                 $columns = self::columns($answer['columns']);
                 $told = match ($answer['event']) {
-                    'making'=>self::making($answer['class'],$columns),
-                    'before'=>self::before($answer['class'],$columns),
-                    'after'=>self::after($answer['class'],$columns),
+                    'making'=>$isReal ? self::making($answer['class'],$columns) : ['columns'=>['array'=>[]]],
+                    'before'=>self::before($answer['class'],$columns,$isReal),
+                    'after'=>$isReal ? self::after($answer['class'],$columns) : ['columns'=>['array'=>[]]],
                     'set'=>self::set($answer['class'],$columns),
                     'password'=>self::password($answer['class'],$columns['password']),
                 };
             } catch (\Throwable $e) {
-                self::$thrown = $e;
-                $told = ['error'=>$e->getMessage()];
+                if (!$e instanceof NeedsPhp) self::$thrown = $e;
+                $told = ['error'=>$e instanceof NeedsPhp ? 'needs PHP ('.$e->getMessage().')' : mb_scrub($e->getMessage())];
             }
+            // Rust waits for an answer, whatever the event gave.
+            if (json_encode($told)===false) $told = ['error'=>'needs PHP (an event gives a value that is not text)'];
         }
         // What an event throws is what create() throws.
         if (self::$thrown) throw self::$thrown;
+        self::executed($connection,$answer['inserted'] ?? []);
         return $answer;
     }
 
@@ -206,13 +239,48 @@ final class RustData
             } else foreach ($args as &$one) if (is_array($one)) foreach ($one as $column=>$value) $one[$column] = self::column($value);
             unset($one);
             $answer = self::exchange($connection,$path,$step,$args);
-        } catch (\UnexpectedValueException $value) {
+        } catch (NeedsPhp $value) {
             return self::refuse($name,$value->getMessage(),false,'reads');
         }
         if ($answer===null) return null;
         if (isset($answer['php'])) return self::refuse($name,$answer['php'],$step===20 && str_contains($answer['php'],'needs PHP'),'reads');
         self::note('rust',$name,'','reads');
         return [self::in($answer['value'])];
+    }
+
+    /**
+     * The column of each value of a step, and whether it is inside of the array that the column stores. And the
+     * numbers that the step itself gives to a column.
+     *
+     * @return array{list<array{?string, bool}>, list<array{string, int|float}>}
+     */
+    private static function places(string $code, array $values): array
+    {
+        [$places,$literals,$open,$key] = [[],[],[],null];
+        $tokens = array_values(array_filter(\PhpToken::tokenize('<?php '.str_replace(["\1","\2"],['$_1','$_2'],$code)),static fn(\PhpToken $token): bool => !$token->is([T_WHITESPACE,T_OPEN_TAG])));
+        foreach ($tokens as $at=>$token) {
+            $own = count($open)>0 ? end($open) : null;
+            if ($token->text==='[' || $token->text==='(') {
+                // The one of `'meta' => [` is the column of all that is inside.
+                $open[] = $token->text==='[' ? [$key ?? $own[0] ?? null] : [null];
+                $key = null;
+            } elseif ($token->text===']' || $token->text===')') {
+                array_pop($open);
+                $key = null;
+            } elseif ($token->is(T_CONSTANT_ENCAPSED_STRING) && ($tokens[$at+1] ?? null)?->is(T_DOUBLE_ARROW)) $key = substr($token->text,1,-1);
+            elseif ($token->text===',') $key = null;
+            elseif ($token->text==='$_1' && ($tokens[$at+1] ?? null)?->is(T_DOUBLE_ARROW)) {
+                $name = $values[count($places)] ?? null;
+                $places[] = [null,false];
+                $key = is_string($name) ? $name : null;
+            } elseif ($token->text==='$_1') {
+                $outer = $own[0] ?? null;
+                $places[] = $outer!==null ? [$outer,true] : [in_array(($tokens[$at+1] ?? null)?->text,[',',']'],true) && ($tokens[$at-1] ?? null)?->is(T_DOUBLE_ARROW) ? $key : null,false];
+            } elseif ($token->is([T_LNUMBER,T_DNUMBER]) && $key!==null && ($own[0] ?? null)===null && $tokens[$at-1]->is(T_DOUBLE_ARROW) && in_array(($tokens[$at+1] ?? null)?->text,[',',']'],true)) {
+                $literals[] = [$key,$token->is(T_LNUMBER) ? intval(str_replace('_','',$token->text),0) : (float)$token->text];
+            }
+        }
+        return [$places,$literals];
     }
 
     /** Whether a step is a question about the rows of a model, with an answer that is no object. */
@@ -361,7 +429,7 @@ final class RustData
             foreach ($calls as [$name,$own]) {
                 $values = count(array_filter($own,static fn(\PhpToken $token): bool => $token->text==='$_1'));
                 $text = $source($own);
-                if (!isset($known[$name]) || str_contains($text,'::factory(')) {
+                if (!isset($known[$name]) || str_contains($text,'::factory(') || !self::plain($class,$name)) {
                     // The factories inside of it have their states too.
                     [$inner,$given] = str_contains($text,'::factory(') ? self::states($text,array_slice($args,$at,$values),$strict) : [$text,null];
                     if ($given!==null && $inner!==$text) {
@@ -432,6 +500,7 @@ final class RustData
                     $own = [...array_slice($own,0,3),new \PhpToken(T_STRING,implode(',',array_fill(0,$count,'$_1'))),end($own)];
                 } else {
                     // Named arguments: PHP goes on with what it has already.
+                    array_walk_recursive($given,static function (mixed $one): void { if ($one instanceof \DateTimeInterface) throw new NeedsPhp('a named argument with a date'); });
                     array_splice($args,$at,$count,[$given]);
                     $count = 1;
                     $own = [...array_slice($own,0,3),new \PhpToken(T_STRING,'...$_1'),end($own)];
@@ -456,7 +525,7 @@ final class RustData
             elseif ($one!==$two) return null;
         }
         if (count($new)<=count($had) || array_slice($new,0,count($had))!==$had) return null;
-        $gives = [];
+        $states = [];
         foreach (array_slice($new,count($had)) as $state) {
             if (!$state instanceof \Closure) return null;
             $function = new \ReflectionFunction($state);
@@ -465,13 +534,111 @@ final class RustData
                 $lines = implode('',array_slice(file($function->getFileName()),$function->getStartLine()-1,$function->getEndLine()-$function->getStartLine()+1));
                 foreach ($function->getParameters() as $parameter) if (preg_match_all('/\$'.$parameter->getName().'\b/',$lines)!==1) return null;
             }
-            $gives = [...$gives,...(@$state->bindTo($made) ?: $state)([],null)];
+            $states[] = @$state->bindTo($made) ?: $state;
         }
-        foreach ($gives as $name=>&$value) {
-            if (!is_string($name) || str_contains($name,'->') || $value instanceof \Closure || $value instanceof \Illuminate\Database\Eloquent\Factories\Factory) return null;
-            if ($value instanceof Model) $value = $value->getKey();
-        }
+        // From here on the state has run: what it gave is the state, also when Rust refuses one of its values.
+        $gives = [];
+        foreach ($states as $state) $gives = [...$gives,...$state([],null)];
+        foreach ($gives as &$value) if ($value instanceof Model) $value = $value->getKey();
         return $gives;
+    }
+
+    // Whether a method of a factory only says a state: PHP asks for it here, and again if the step stays in PHP.
+    private static function plain(string $class, string $name): bool
+    {
+        static $known = [];
+        return $known[$class][$name] ??= (static function () use ($class,$name): bool {
+            $factory = $class::factory();
+            if (!method_exists($factory,$name)) return false;
+            $method = new \ReflectionMethod($factory,$name);
+            if (!$method->getFileName()) return false;
+            if (str_starts_with($method->getFileName(),self::framework())) return true;
+            $body = implode('',array_slice(file($method->getFileName()),$method->getStartLine()-1,$method->getEndLine()-$method->getStartLine()+1));
+            // An assignment, or a row of its own, before the state.
+            if (!preg_match('/\)\s*(?::\s*[\w\\\\|?]+\s*)?\{\s*return\b/',$body)) return false;
+            return !preg_match('/(?:->|::)(?:create|save|insert|update|delete|dispatch|forceCreate|firstOrCreate)\w*\(/',$body)
+                || !preg_match('/->(?:after|has|for|count|times|sequence|recycle|connection|crossJoinSequence)\w*\(/',$body);
+        })();
+    }
+
+    // The error that PHP alone would have of PostgreSQL, for a row whose events ran already.
+    private static function denied(\Illuminate\Database\PostgresConnection $connection, string $step, array $answer): \Throwable
+    {
+        $text = 'SQLSTATE['.$answer['state'].']: '.substr($answer['php'],strlen('PostgreSQL: '));
+        $error = new \PDOException($text);
+        $error->errorInfo = [$answer['state'],7,'ERROR:  '.substr($answer['php'],strlen('PostgreSQL: '))];
+        (new \ReflectionProperty(\PDOException::class,'code'))->setValue($error,$answer['state']);
+        $class = $answer['state']==='23505' ? \Illuminate\Database\UniqueConstraintViolationException::class : \Illuminate\Database\QueryException::class;
+        return new $class((string)$connection->getName(),str_replace("\1",'$value',$step),[],$error);
+    }
+
+    // Why the rows are PHP's: something listens now to a model that did not when Rust read the
+    // application. Rust asks PHP for the events of the others only.
+    private static function listened(): ?string
+    {
+        $events = app('events');
+        foreach (array_keys(array_filter($events->getRawListeners())) as $event) {
+            if (preg_match('/^eloquent\.(?:saving|creating|created|saved): (.+)$/',(string)$event,$found) && isset(self::$silent[ltrim($found[1],'\\')])) return 'the case listens to '.class_basename($found[1]);
+        }
+        return null;
+    }
+
+    /**
+     * What listens to the queries and may miss something of those of Rust. The application hears of its inserts,
+     * see executed(), without their values. A listener of a test may count all of them.
+     */
+    private static function counted(): ?string
+    {
+        static $known = [];
+        static $own = null;
+        $own ??= array_map(static fn(string $folder): string => realpath($folder).'/',[app_path(),base_path('vendor')]);
+        foreach (app('events')->getRawListeners()[\Illuminate\Database\Events\QueryExecuted::class] ?? [] as $listener) {
+            try {
+                if (is_string($listener)) $listener = explode('@',$listener)+[1=>'handle'];
+                $code = is_array($listener) ? new \ReflectionMethod(...array_slice($listener,0,2)) : ($listener instanceof \Closure ? new \ReflectionFunction($listener) : new \ReflectionMethod($listener,'__invoke'));
+            } catch (\Throwable) {
+                return 'what the case listens with';
+            }
+            [$file,$line] = [(string)$code->getFileName(),(int)$code->getStartLine()];
+            if ($known["$file:$line"] ??= (static function () use ($own,$file,$line,$code): bool {
+                if (preg_match('~/Testing/|/vendor/(?:pestphp|phpunit)/~',$file)) return true;
+                if (str_starts_with($file,$own[1]) || str_starts_with($file,self::framework())) return false;
+                return !str_starts_with($file,$own[0]) || preg_match('/\bbindings\b|RawSql|->time\b/',implode('',array_slice(file($file),$line-1,$code->getEndLine()-$line+1)))===1;
+            })()) return basename($file).":$line";
+        }
+        return null;
+    }
+
+    // Tells the application of the rows that Rust wrote, such as a cache that forgets a table when it changes.
+    private static function executed(\Illuminate\Database\PostgresConnection $connection, array $inserted): void
+    {
+        if (!$inserted || !app('events')->hasListeners(\Illuminate\Database\Events\QueryExecuted::class)) return;
+        foreach ($inserted as [$table,$columns]) {
+            $sql = 'insert into "'.str_replace('.','"."',$table).'" ("'.implode('", "',$columns).'") values ('.implode(', ',array_fill(0,count($columns),'?')).')';
+            app('events')->dispatch(new \Illuminate\Database\Events\QueryExecuted($sql,array_fill(0,count($columns),null),0.0,$connection));
+        }
+    }
+
+    // The object that the test gave to a column, of the text that Rust has.
+    private static function original(string $column, mixed $value): mixed
+    {
+        foreach (self::$sent[$column] ?? [] as [$out,$given]) if ($out===$value) return $given;
+        return $value;
+    }
+
+    // Eloquent leaves in the model what the test gave, and the database says it in its own way: 10 is 10.00 there.
+    private static function asGiven(Model $model): void
+    {
+        if ($model::class!==self::$class) return;
+        $attributes = $model->getAttributes();
+        foreach (self::$sent as $column=>$values) {
+            if (count($values)!==1 || !isset($attributes[$column]) || $model->hasCast($column) || in_array($column,$model->getDates(),true) || $model->hasSetMutator($column) || $model->hasAttributeSetMutator($column)) continue;
+            [[$out,$given]] = $values;
+            $kept = $attributes[$column];
+            if ($kept===$given || !is_scalar($kept) || !is_scalar($out)) continue;
+            if (is_numeric($kept) && is_numeric($out) ? (float)$kept===(float)$out : rtrim((string)$kept)===rtrim((string)$out)) $attributes[$column] = $given instanceof \BackedEnum ? $given->value : $given;
+        }
+        $model->setRawAttributes($attributes);
     }
 
     /** The models whose events began, the last one last, and those with their row, by class and key. */
@@ -491,7 +658,7 @@ final class RustData
         // It is not a failure of the case: the whole step goes to PHP.
         foreach ($columns as $name=>$value) if (self::depends($model,(string)$name)) return ['error'=>"needs PHP (what $class stores in $name depends on its other columns)"];
         $had = $model->getAttributes();
-        foreach ($columns as $name=>$value) $model->setAttribute($name,$value);
+        foreach ($columns as $name=>$value) $model->setAttribute($name,self::original((string)$name,$value));
         $changed = [];
         foreach ($model->getAttributes() as $name=>$value) {
             if (isset($columns[$name]) || !array_key_exists($name,$had) || $value!==$had[$name]) $changed[] = [$name,self::column($value)];
@@ -540,7 +707,7 @@ final class RustData
     // What PDO sends for an attribute of a model: the text of an object that has one.
     private static function column(mixed $value): mixed
     {
-        if ($value instanceof \Illuminate\Contracts\Database\Query\Expression) throw new \UnexpectedValueException('an event gives an expression of SQL to a column');
+        if ($value instanceof \Illuminate\Contracts\Database\Query\Expression) throw new NeedsPhp('an event gives an expression of SQL to a column');
         return self::out($value instanceof \Stringable && !$value instanceof Model && !$value instanceof \DateTimeInterface ? (string)$value : $value);
     }
 
@@ -552,12 +719,16 @@ final class RustData
     }
 
     // What Model::save() does before its insert, with the row that the factory in Rust gives.
-    private static function before(string $class, array $columns): array
+    private static function before(string $class, array $columns, bool $isReal): array
     {
         $model = new $class;
         $model->setRawAttributes($columns);
         // As Factory::store() names it, for Model::is().
         $model->setConnection($model->getConnection()->getName());
+        if (!$isReal) {
+            if ($model->usesUniqueIds()) $model->setUniqueIds();
+            return self::changed($model,$columns);
+        }
         $fire = (static fn(string $event) => $model->fireModelEvent($event))->bindTo(null,$class);
         if ($fire('saving')===false) throw new \LogicException("An event of $class stopped the insert, which rust_data does not follow");
         if ($model->usesUniqueIds()) $model->setUniqueIds();
@@ -591,6 +762,7 @@ final class RustData
         $model = array_pop(self::$pending);
         if (!$model || $model::class!==$class) throw new \LogicException("The row of $class is not the one that its events began with");
         $model->setRawAttributes($columns);
+        self::asGiven($model);
         $model->exists = $model->wasRecentlyCreated = true;
         (static function () use ($model): void {
             $model->fireModelEvent('created',false);
@@ -629,6 +801,7 @@ final class RustData
         // Without a transaction of the case, PHP may ask for a new connection at any time.
         if ($connection->transactionLevel()<1) { $why = 'the case has no transaction'; return null; }
         if ($connection->logging()) { $why = 'the case reads the query log'; return null; }
+        if ($listener = self::counted()) { $why = "$listener listens to the queries"; return null; }
         return $connection;
     }
 
@@ -636,26 +809,49 @@ final class RustData
     private static function lend(\Illuminate\Database\PostgresConnection $connection, string $path): bool
     {
         self::close();
-        $port = $connection->selectOne('select inet_client_port() as port, current_setting(\'ssl\') as ssl')->port ?? null;
+        // With encryption the bytes of the socket are PHP's alone.
+        $own = $connection->selectOne('select inet_client_port() as port, coalesce((select ssl from pg_stat_ssl where pid = pg_backend_pid()), false) as ssl, coalesce((select encrypted from pg_stat_gssapi where pid = pg_backend_pid()), false) as gss');
         $sockets = [];
         foreach (scandir('/dev/fd') ?: [] as $number) {
             if ((int)$number<3 || !($file = @fopen("php://fd/$number",'r+'))) continue;
             if (((fstat($file)['mode'] ?? 0)&0170000)===0140000) $sockets[] = $file;
         }
-        $socket = socket_create(AF_UNIX,SOCK_STREAM,0);
-        if (!$port || !$sockets || count($sockets)>250 || !@socket_connect($socket,$path)) {
-            self::$off = true;
-            return false;
+        $why = match (true) {
+            !$own->port=>'the connection to PostgreSQL is no TCP connection',
+            $own->ssl || $own->gss=>'the connection to PostgreSQL is encrypted: sslmode=disable and gssencmode=disable in the tests',
+            !$sockets || count($sockets)>250=>'PHP does not find the socket of its connection',
+            default=>null,
+        };
+        try {
+            $socket = $why===null ? socket_create(AF_UNIX,SOCK_STREAM,0) : null;
+            if ($socket && !@socket_connect($socket,$path)) $why = 'the process of the data in Rust does not answer';
+            if ($why===null) {
+                self::$socket = $socket;
+                self::send(['port'=>(int)$own->port,'to'=>(int)$connection->getConfig('port'),'key'=>(string)config('app.key')]);
+                socket_sendmsg($socket,['iov'=>['s'],'control'=>[['level'=>SOL_SOCKET,'type'=>SCM_RIGHTS,'data'=>$sockets]]]);
+                $ready = self::receive();
+                $why = $ready['php'] ?? null;
+                self::$silent = array_fill_keys($ready['silent'] ?? [],true);
+            }
+        } catch (\RuntimeException $e) {
+            $why = $e->getMessage();
         }
-        self::$socket = $socket;
-        self::send(['port'=>(int)$port,'key'=>(string)config('app.key')]);
-        socket_sendmsg($socket,['iov'=>['s'],'control'=>[['level'=>SOL_SOCKET,'type'=>SCM_RIGHTS,'data'=>$sockets]]]);
-        if ((self::receive()['ready'] ?? null)!==true) {
+        if ($why!==null) {
+            self::close();
             self::$off = true;
+            self::note('php','every step of a PHP process',$why);
             return false;
         }
         self::$lent = $connection->getPdo();
         return true;
+    }
+
+    // The case cannot go on: the rows that Rust had begun are in its transaction. The next ones are PHP's.
+    private static function ended(): never
+    {
+        self::close();
+        self::$off = true;
+        throw new \RuntimeException('The process of the data in Rust ended');
     }
 
     private static function close(): void
@@ -673,11 +869,11 @@ final class RustData
     private static function send(array $message): void
     {
         $json = json_encode($message,JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE|JSON_PRESERVE_ZERO_FRACTION);
-        if ($json===false) throw new \UnexpectedValueException('a value that is not text');
+        if ($json===false) throw new NeedsPhp('a value that is not text');
         $bytes = pack('N',strlen($json)).$json;
         for ($sent = 0; $sent<strlen($bytes); $sent += $count) {
-            $count = socket_write(self::$socket,substr($bytes,$sent));
-            if ($count===false) throw new \RuntimeException('The process of the data in Rust ended');
+            $count = @socket_write(self::$socket,substr($bytes,$sent));
+            if ($count===false) self::ended();
         }
     }
 
@@ -685,26 +881,46 @@ final class RustData
     {
         $read = static function (int $length): string {
             for ($bytes = ''; strlen($bytes)<$length; $bytes .= $part) {
-                $part = socket_read(self::$socket,$length-strlen($bytes));
+                $part = @socket_read(self::$socket,$length-strlen($bytes));
                 // The rows that it had begun are in the transaction of the case: the case fails.
-                if ($part===false || $part==='') throw new \RuntimeException('The process of the data in Rust ended');
+                if ($part===false || $part==='') self::ended();
             }
             return $bytes;
         };
         return json_decode($read(unpack('N',$read(4))[1]),true,512,JSON_THROW_ON_ERROR);
     }
 
-    private static function out(mixed $value): mixed
+    // $column: the one that the value is for. $isNested: it is inside of the array that a column stores.
+    private static function out(mixed $value, ?string $column = null, bool $isNested = false): mixed
+    {
+        $out = self::sent($value,$column,$isNested);
+        if ($column!==null && !$isNested && !$value instanceof Model && !$value instanceof \Closure) {
+            if (is_array($value)) {
+                $hasObjects = $hasModels = false;
+                array_walk_recursive($value,static function (mixed $one) use (&$hasObjects, &$hasModels): void {
+                    $hasObjects = $hasObjects || is_object($one);
+                    $hasModels = $hasModels || $one instanceof Model;
+                });
+                if ($hasObjects && !$hasModels) self::$sent[$column][] = [self::in($out),$value];
+            } elseif (is_scalar($out)) self::$sent[$column][] = [$out,$value];
+        }
+        return $out;
+    }
+
+    private static function sent(mixed $value, ?string $column, bool $isNested): mixed
     {
         if ($value instanceof \BackedEnum) return $value->value;
         if ($value instanceof Model) {
-            if (!$value->exists) throw new \UnexpectedValueException('a model without its row');
-            return ['model'=>[$value::class,self::out($value->getAttributes())]];
+            if (!$value->exists) throw new NeedsPhp('a model without its row');
+            $row = $value->getAttributes();
+            return ['model'=>[$value::class,['array'=>array_map(static fn($name,$one)=>[$name,self::sent($one,null,false)],array_keys($row),$row)]]];
         }
+        // The JSON of a column has a date as Carbon says it.
+        if ($isNested && $value instanceof \DateTimeInterface && $value instanceof \JsonSerializable) return $value->jsonSerialize();
         if ($value instanceof \DateTimeInterface) return $value->format('Y-m-d H:i:s');
         if (is_array($value)) {
             $items = [];
-            foreach ($value as $key=>$item) $items[] = [$key,self::out($item)];
+            foreach ($value as $key=>$item) $items[] = [$key,self::out($item,$column ?? (is_string($key) ? $key : null),$column!==null)];
             return ['array'=>$items];
         }
         if (is_scalar($value) || $value===null) return $value;
@@ -724,7 +940,9 @@ final class RustData
             // The one that its events had.
             if ($heard = self::$made[$class][(string)array_column($columns,1,0)[$model->getKeyName()]] ?? null) return $heard;
             // As Eloquent leaves the model that it has just inserted.
-            $model->setRawAttributes(array_column($columns,1,0),true);
+            $model->setRawAttributes(array_column($columns,1,0));
+            self::asGiven($model);
+            $model->syncOriginal();
             $model->setConnection($model->getConnection()->getName());
             $model->exists = $model->wasRecentlyCreated = true;
             return $model;

@@ -660,7 +660,11 @@ fn bindings(
         );
     }
     for function in functions {
-        writeln!(out, "{}", factory_steps(function, mode == 1))?;
+        if RUST_DATA.load(std::sync::atomic::Ordering::Relaxed) {
+            writeln!(out, "{}", factory_steps(function, mode == 1))?;
+        } else {
+            writeln!(out, "{function}")?;
+        }
     }
     out.push_str("}\n");
     for (index, scope) in scopes.iter().enumerate() {
@@ -890,6 +894,10 @@ pub(crate) fn php_literal(rest: &str) -> Option<usize> {
     rest.starts_with("<<<'").then(|| document(rest, 4))
 }
 
+/// Whether the suite has `rust_data`: only then a helper gives its rows to a step.
+pub(crate) static RUST_DATA: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Hands the rows that a helper function of the tests makes to the step that makes those of the cases, which
 /// `rust_data` answers in Rust: `User::factory()->create(['email' => $email])` gives its code and its variables.
 fn factory_steps(function: &str, strict: bool) -> String {
@@ -1014,6 +1022,12 @@ fn step_of(code: &str) -> Option<(String, Vec<String>)> {
                 | "parent"
                 | "yield"
                 | "compact"
+                | "isset"
+                | "empty"
+                | "func_get_args"
+                | "func_get_arg"
+                | "func_num_args"
+                | "get_defined_vars"
         ) {
             return None;
         }
@@ -1022,7 +1036,8 @@ fn step_of(code: &str) -> Option<(String, Vec<String>)> {
             at += word.len();
             continue;
         }
-        if rest.starts_with("++") || rest.starts_with("--") {
+        // A variable without a value is one too for `??`, and not for an argument.
+        if ["++", "--", "??"].iter().any(|sign| rest.starts_with(sign)) {
             return None;
         }
         // What has a `=` or a `&` and is no assignment and no reference.
@@ -1701,6 +1716,8 @@ mod tests {
             "return \\App\\C::factory()->create(['d' => $a = 1]);",
             "return $class::factory()->create();",
             "return '\\App\\C::factory()->create()';",
+            "return \\App\\C::factory()->create(['d' => $a ?? 'one']);",
+            "return \\App\\C::factory()->create(func_get_args()[0]);",
         ] {
             assert_eq!(factory_steps(alone, true), alone);
         }

@@ -61,13 +61,44 @@ struct Session {
     server: Option<TcpStream>,
     /// How many transactions of Rust are open: each one is a savepoint in that of PHP.
     depth: usize,
-    /// The columns of each INSERT of this request, by table.
-    inserted: Vec<(String, Vec<String>)>,
-    /// The first thing that PostgreSQL refused in this request.
-    refused: Option<String>,
+    /// Each INSERT of this request.
+    inserted: Vec<Inserted>,
+    /// How many of them PHP knows of.
+    told: usize,
+    /// The first thing that PostgreSQL refused in this request: its state and what it says.
+    refused: Option<(String, String)>,
+}
+
+/// A row that Rust wrote: its table, the columns that the INSERT had, and what PostgreSQL gave back of it.
+#[derive(Clone)]
+struct Inserted {
+    table: String,
+    columns: Vec<String>,
+    row: Vec<(String, Vec<u8>)>,
+}
+
+impl Inserted {
+    /// Whether it is the row of this key, in the text or the binary format of PostgreSQL.
+    fn is(&self, name: &str, key: &Value) -> bool {
+        let Some((_, bytes)) = self.row.iter().find(|(column, _)| column == name) else { return false };
+        match key {
+            Int(key) => {
+                *bytes == key.to_be_bytes() || *bytes == key.to_string().into_bytes() || i32::try_from(*key).is_ok_and(|key| *bytes == key.to_be_bytes()) || i16::try_from(*key).is_ok_and(|key| *bytes == key.to_be_bytes())
+            }
+            Text(key) => bytes == key || bytes.len() == 16 && key.iter().filter(|byte| **byte != b'-').copied().eq(bytes.iter().flat_map(|byte| format!("{byte:02x}").into_bytes())),
+            _ => false,
+        }
+    }
 }
 
 impl Session {
+    /// The table and the columns of each INSERT that PHP has not heard of.
+    fn news(&mut self) -> serde_json::Value {
+        let news = self.inserted.iter().skip(self.told).map(|one| serde_json::json!([one.table, one.columns])).collect();
+        self.told = self.inserted.len();
+        news
+    }
+
     fn server(&mut self) -> Io<&mut TcpStream> {
         self.server.as_mut().ok_or_else(|| broken("PHP left"))
     }
@@ -133,6 +164,7 @@ async fn relay(mut client: TcpStream, session: Shared) -> Io<()> {
                 last = written(b'Q', format!("{own}\0").as_bytes());
             }
         }
+        let before = session.inserted.len();
         for message in &mut turn {
             if message[0] == b'P' {
                 wall_clock(message);
@@ -143,10 +175,21 @@ async fn relay(mut client: TcpStream, session: Shared) -> Io<()> {
             session.server()?.write_all(message).await?;
         }
         session.server()?.write_all(&last).await?;
+        let mut names = Vec::new();
         loop {
             let answer = message(session.server()?).await?;
             if answer[0] == b'E' && session.refused.is_none() {
-                session.refused = answer[5..].split(|byte| *byte == 0).find_map(|field| field.strip_prefix(b"M")).map(|text| String::from_utf8_lossy(text).into_owned());
+                let field = |kind: &[u8]| answer[5..].split(|byte| *byte == 0).find_map(|field| field.strip_prefix(kind)).map(|text| String::from_utf8_lossy(text).into_owned());
+                session.refused = Some((field(b"C").unwrap_or_default(), field(b"M").unwrap_or_default()));
+            }
+            if answer[0] == b'T' {
+                names = row_names(&answer[5..]).unwrap_or_default();
+            }
+            if answer[0] == b'D' && session.inserted.len() > before {
+                let row = names.iter().cloned().zip(row_values(&answer[5..]).unwrap_or_default()).filter_map(|(name, value)| Some((name, value?))).collect();
+                if let Some(one) = session.inserted.last_mut() {
+                    one.row = row;
+                }
             }
             client.write_all(&answer).await?;
             if answer[0] == b'Z' {
@@ -171,13 +214,46 @@ fn wall_clock(parse: &mut [u8]) {
     }
 }
 
-/// The table and the columns of `INSERT INTO "table" ("a", "b")` in a Parse message: the name of the
+/// The table and the columns of `insert into "table" ("a", "b")` in a Parse message: the name of the
 /// statement, and its SQL.
-fn inserted(parse: &[u8]) -> Option<(String, Vec<String>)> {
+fn inserted(parse: &[u8]) -> Option<Inserted> {
     let sql = std::str::from_utf8(parse.split(|byte| *byte == 0).nth(1)?).ok()?;
-    let (table, rest) = sql.strip_prefix("INSERT INTO ")?.split_once(" (")?;
+    let into = "insert into ";
+    let (table, rest) = sql.get(into.len()..).filter(|_| sql[..into.len()].eq_ignore_ascii_case(into))?.split_once(" (")?;
     let (columns, _) = rest.split_once(')')?;
-    Some((table.replace('"', ""), columns.split(',').map(|column| column.trim().trim_matches('"').to_owned()).collect()))
+    Some(Inserted { table: table.replace('"', ""), columns: columns.split(',').map(|column| column.trim().trim_matches('"').to_owned()).collect(), row: Vec::new() })
+}
+
+/// The names of a RowDescription: each one ends in zero, and 18 bytes about its type go after it.
+fn row_names(mut body: &[u8]) -> Option<Vec<String>> {
+    let count = u16::from_be_bytes([*body.first()?, *body.get(1)?]);
+    body = &body[2..];
+    (0..count)
+        .map(|_| {
+            let end = body.iter().position(|byte| *byte == 0)?;
+            let name = String::from_utf8_lossy(&body[..end]).into_owned();
+            body = body.get(end + 19..)?;
+            Some(name)
+        })
+        .collect()
+}
+
+/// The values of a DataRow, each one with its length before it. None is NULL.
+fn row_values(mut body: &[u8]) -> Option<Vec<Option<Vec<u8>>>> {
+    let count = u16::from_be_bytes([*body.first()?, *body.get(1)?]);
+    body = &body[2..];
+    (0..count)
+        .map(|_| {
+            let (length, rest) = body.split_first_chunk::<4>()?;
+            let Ok(length) = usize::try_from(i32::from_be_bytes(*length)) else {
+                body = rest;
+                return Some(None);
+            };
+            let value = rest.get(..length)?.to_vec();
+            body = &rest[length..];
+            Some(Some(value))
+        })
+        .collect()
 }
 
 /// Runs statements of this process itself, in Rust's turn.
@@ -205,15 +281,32 @@ struct Asking {
 
 thread_local! {
     static ASKING: std::cell::RefCell<Option<Asking>> = const { std::cell::RefCell::new(None) };
+    /// Whether this is the trial of a step, and whether it asked for an event already.
+    static TRIAL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The steps that Rust made whole once, by their code.
+static KNOWN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+fn known() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Runs the events of a row in PHP, in its turn on the session: the columns that they changed.
 fn events(event: &str, class: &str, columns: &[(String, Value)]) -> Result<Vec<(String, Value)>> {
     let columns = columns.iter().map(|(name, value)| Ok(serde_json::json!([name, json_of(value, &[])?]))).collect::<Result<Vec<_>>>()?;
+    let mut message = serde_json::json!({"event": event, "class": class, "columns": columns});
+    if TRIAL.get().is_some() && ["making", "before", "after"].contains(&event) {
+        TRIAL.set(Some(true));
+        message["rehearse"] = true.into();
+    }
     let answer = ASKING.with_borrow_mut(|asking| -> Result<serde_json::Value> {
         let asking = asking.as_mut().ok_or("no PHP asks for this row")?;
-        let turn = rust_backend::wait(asking.session.lock());
-        answer(&mut asking.php, &serde_json::json!({"event": event, "class": class, "columns": columns}))?;
+        let mut turn = rust_backend::wait(asking.session.lock());
+        if TRIAL.get().is_none() {
+            message["inserted"] = turn.news();
+        }
+        answer(&mut asking.php, &message)?;
         let answer = read(&mut asking.php)?.ok_or("PHP left")?;
         drop(turn);
         Ok(answer)
@@ -279,27 +372,37 @@ fn backend() -> app::backend::Backend {
 }
 
 /// PHP's model has the key and the columns that it wrote, and not what the database gave to the others.
-fn written_columns(info: &rust_backend::ModelInfo, row: &[(String, Value)], inserted: &[(String, Vec<String>)]) -> Vec<(String, Value)> {
-    let wrote = inserted.iter().rev().find(|(name, _)| name == info.table).map(|(_, columns)| columns);
+fn written_columns(info: &rust_backend::ModelInfo, row: &[(String, Value)], inserted: &[Inserted]) -> Vec<(String, Value)> {
+    let own = || inserted.iter().rev().filter(|one| one.table == info.table);
+    let key = row.iter().find(|(name, _)| name == info.key).map(|(_, key)| key);
+    let wrote = own().find(|one| key.is_some_and(|key| one.is(info.key, key))).or_else(|| own().next()).map(|one| &one.columns);
     row.iter().filter(|(name, _)| name == info.key || wrote.is_none_or(|wrote| wrote.contains(name))).cloned().collect()
 }
 
 // --- The requests ----------------------------------------------------------------
 
 /// The sockets that PHP sends with its first byte: all those of its process. The one of its connection has
-/// the local port that PostgreSQL sees.
-fn received(php: &UnixStream, port: u16) -> Io<std::net::TcpStream> {
+/// the local port that PostgreSQL sees. With a proxy or a container between them it sees another one: then it is the
+/// only one to the port of the configuration.
+fn received(php: &UnixStream, port: u16, to: u16) -> Io<std::net::TcpStream> {
     use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
     let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(250))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut space);
     let mut byte = [0; 1];
     recvmsg(php, &mut [std::io::IoSliceMut::new(&mut byte)], &mut ancillary, RecvFlags::empty())?;
     let sockets: Vec<OwnedFd> = ancillary.drain().filter_map(|one| if let RecvAncillaryMessage::ScmRights(sockets) = one { Some(sockets) } else { None }).flatten().collect();
-    sockets
-        .into_iter()
-        .map(std::net::TcpStream::from)
-        .find(|socket| socket.peer_addr().is_ok() && socket.local_addr().is_ok_and(|address| address.port() == port))
-        .ok_or_else(|| broken("PHP sent no socket of its connection"))
+    // PHP gives each socket more than once when several of its streams share it.
+    let mut open: Vec<_> = sockets.into_iter().map(std::net::TcpStream::from).filter_map(|socket| Some(((socket.peer_addr().ok()?, socket.local_addr().ok()?), socket))).collect();
+    open.sort_by_key(|(ends, _)| *ends);
+    open.dedup_by_key(|(ends, _)| *ends);
+    if let Some(at) = open.iter().position(|((_, own), _)| own.port() == port) {
+        return Ok(open.swap_remove(at).1);
+    }
+    open.retain(|((peer, _), _)| peer.port() == to);
+    match open.pop() {
+        Some((_, socket)) if open.is_empty() => Ok(socket),
+        _ => Err(broken("PHP has no socket, or more than one, that can be the one of its connection to PostgreSQL")),
+    }
 }
 
 fn read(php: &mut UnixStream) -> Io<Option<serde_json::Value>> {
@@ -348,7 +451,7 @@ fn value_of(json: &serde_json::Value) -> Result<Value> {
     })
 }
 
-fn json_of(value: &Value, inserted: &[(String, Vec<String>)]) -> Result<serde_json::Value> {
+fn json_of(value: &Value, inserted: &[Inserted]) -> Result<serde_json::Value> {
     if let Some(made) = rust_backend::model(value) {
         let info = rust_backend::info(&made.class)?;
         let columns = written_columns(info, &made.attributes, inserted).iter().map(|(name, value)| Ok(serde_json::json!([name, json_of(value, inserted)?]))).collect::<Result<Vec<_>>>()?;
@@ -390,12 +493,15 @@ impl Drop for Leaving {
 fn serve(mut php: UnixStream) -> Result<()> {
     let hello = read(&mut php)?.ok_or("PHP left")?;
     let port = u16::try_from(hello["port"].as_u64().ok_or("PHP said no port")?)?;
-    let server = received(&php, port)?;
+    let server = match received(&php, port, hello["to"].as_u64().and_then(|port| u16::try_from(port).ok()).unwrap_or_default()) {
+        Ok(server) => server,
+        Err(why) => return Ok(answer(&mut php, &serde_json::json!({"php": why.to_string()}))?),
+    };
     let key = hello["key"].as_str().unwrap_or_default().to_owned();
     // Those of the driver of PHP are the same: both processes have one open socket.
     server.set_nonblocking(true)?;
     let (session, url, relays) = rust_backend::block_on(async {
-        let session: Shared = Arc::new(tokio::sync::Mutex::new(Session { server: Some(TcpStream::from_std(server)?), depth: 0, inserted: Vec::new(), refused: None }));
+        let session: Shared = Arc::new(tokio::sync::Mutex::new(Session { server: Some(TcpStream::from_std(server)?), depth: 0, inserted: Vec::new(), told: 0, refused: None }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         // A case ends with DISCARD ALL, which takes the prepared statements that the driver would remember.
         let url = format!("postgres://php@{}/php?sslmode=disable&statement_cache_capacity=0", listener.local_addr()?);
@@ -419,34 +525,62 @@ fn serve(mut php: UnixStream) -> Result<()> {
             .with_envs([("DATABASE_URL", url.as_str()), ("APP_KEY", key.as_str()), ("DB_MAX_CONNECTIONS", "2")])
             .create()
     });
-    answer(&mut php, &serde_json::json!({"ready": true}))?;
+    answer(&mut php, &serde_json::json!({"ready": true, "silent": crate::app_facts::SILENT}))?;
     loop {
         // PHP's turn: a message that laravel-rust sends late, such as the end of a statement, waits.
         let turn = rust_backend::block_on(session.clone().lock_owned());
         let request = read(&mut php)?;
         drop(turn);
         let Some(request) = request else { return Ok(()) };
-        let reply = made(&app, &session, &request).unwrap_or_else(|why| serde_json::json!({"php": why.to_string()}));
+        let reply = made(&app, &session, &request)?;
         // What is still on its way goes before PHP uses the session.
         drop(rust_backend::block_on(session.lock()));
         answer(&mut php, &reply)?;
     }
 }
 
+/// The answer to a request: its value, or why PHP has to make the step.
 fn made(app: &laravel::Application, session: &Shared, request: &serde_json::Value) -> Result<serde_json::Value> {
-    rust_backend::block_on(async {
+    let code = if request["step"] == 20 { request["args"][0].as_str() } else { None };
+    if let Some(code) = code.filter(|code| !known().contains(*code)) {
+        // PHP would run again the events of a step that Rust leaves in the middle. The first time, a step that has
+        // events goes twice: to see that Rust knows all of it, without them, and then for good.
+        TRIAL.set(Some(false));
+        let reply = attempt(app, session, request);
+        let asked = TRIAL.take() == Some(true);
+        let reply = reply?;
+        // A row can lack here what only its events give.
+        let leaves = reply["php"].as_str().is_some_and(|why| why.contains("needs PHP") && !(asked && why.contains("can't create a")));
+        if reply.get("php").is_none() || asked && !leaves {
+            known().insert(code.to_owned());
+        }
+        if !asked || leaves {
+            return Ok(reply);
+        }
+    }
+    attempt(app, session, request)
+}
+
+/// Runs a step, and leaves its rows unless it fails or was a trial of one with events.
+fn attempt(app: &laravel::Application, session: &Shared, request: &serde_json::Value) -> Result<serde_json::Value> {
+    let begun = rust_backend::block_on(async {
         let mut one = session.lock().await;
         one.inserted.clear();
+        one.told = 0;
         one.refused = None;
         drop(one);
         run(session, "SAVEPOINT laravel_test_data").await
-    })?;
-    match request["now"].as_str() {
-        Some(now) => app.travel_to(now.parse::<laravel::time::Timestamp>()?),
-        None => app.travel_back(),
-    };
+    });
+    // As in a transaction that a query of the case broke already.
+    if let Err(why) = begun {
+        return Ok(serde_json::json!({"php": why.to_string()}));
+    }
     let reply = std::sync::Mutex::new(None);
     let outcome = rust_backend::served("data", &|_| app.clone(), &[], &|| {
+        match request["now"].as_str() {
+            Some(now) => app.travel_to(now.parse::<laravel::time::Timestamp>()?),
+            None => app.travel_back(),
+        };
         let step = request["step"].as_u64().ok_or("no step")? as usize;
         let args = request["args"].as_array().ok_or("no arguments")?.iter().map(value_of).collect::<Result<Vec<_>>>()?;
         let value = rust_backend::step(step, args)?;
@@ -454,21 +588,23 @@ fn made(app: &laravel::Application, session: &Shared, request: &serde_json::Valu
         *reply.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(json_of(&value, &inserted)?);
         Ok(())
     });
-    let refused = rust_backend::block_on(session.lock()).refused.clone();
-    let why = match outcome {
-        Ok(Ok(())) => None,
-        Ok(Err(error)) => Some(refused.map_or_else(|| error.to_string(), |refused| format!("PostgreSQL: {refused}"))),
-        Err(_) => Some("the models in Rust panicked".to_owned()),
+    let refused = rust_backend::block_on(session.lock()).refused.take();
+    let reply = match (outcome, reply.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)) {
+        (Ok(Ok(())), Some(value)) => serde_json::json!({"value": value, "inserted": rust_backend::block_on(session.lock()).news()}),
+        (Ok(Ok(())), None) => serde_json::json!({"php": "no value"}),
+        (Ok(Err(error)), _) => match refused {
+            Some((state, why)) => serde_json::json!({"php": format!("PostgreSQL: {why}"), "state": state}),
+            None => serde_json::json!({"php": error.to_string()}),
+        },
+        (Err(_), _) => serde_json::json!({"php": "the models in Rust panicked"}),
     };
-    let end = if why.is_some() { "ROLLBACK TO SAVEPOINT laravel_test_data; RELEASE SAVEPOINT laravel_test_data" } else { "RELEASE SAVEPOINT laravel_test_data" };
+    let undo = reply.get("php").is_some() || TRIAL.get() == Some(true);
+    let end = if undo { "ROLLBACK TO SAVEPOINT laravel_test_data; RELEASE SAVEPOINT laravel_test_data" } else { "RELEASE SAVEPOINT laravel_test_data" };
     rust_backend::block_on(async {
         session.lock().await.depth = 0;
         run(session, end).await
     })?;
-    match (why, reply.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)) {
-        (None, Some(value)) => Ok(serde_json::json!({"value": value})),
-        (why, _) => Err(why.unwrap_or_else(|| "no value".to_owned()).into()),
-    }
+    Ok(reply)
 }
 
 pub fn main() -> Result<()> {

@@ -559,6 +559,7 @@ impl Suite {
             "The runner empties the database of the suite, so its name must end with testing or test, or be :memory: with SQLite: {:?} does not",
             config.database
         );
+        source::RUST_DATA.store(config.rust_data, Ordering::Relaxed);
         config.project_trait = config.project_trait.filter(|name| !name.is_empty());
         if config.databases.is_empty() {
             config.databases.push(config.database.clone());

@@ -1001,9 +1001,21 @@ A step that Rust cannot make runs in PHP, as without `rust_data`. This is the ca
   not translate and does more than give values, such as one with `afterCreating()`;
 - a model with a `$dateFormat` of its own, on another connection than the default one, or with a global scope
   that limits its queries at that moment;
-- a case that counts or logs its queries, listens to the events of models, replaces the database with a mock, or
-  has no transaction;
+- a case that counts, logs or listens to its queries, listens to the events of models, replaces the database with
+  a mock, or has no transaction;
+- a connection with TLS or GSSAPI, whose socket only PHP can use;
 - the rows that the application itself makes, and those of the classes and traits under `tests/`.
+
+The first time that Rust sees a step whose model has events, it makes it twice: once without the events, which it
+takes back, to know that it can make all of it. The events of a row run once.
+
+What the application registers with `DB::listen()`, such as a cache that forgets a table when it changes, hears of
+each row that Rust writes: an `insert` with its table and columns, and nulls in the place of the values. A
+listener that reads the values, and any of a test, leaves the rows to PHP.
+
+One thing differs in the model that `create()` returns. A column without a cast has there what the test gave, as
+with PHP; but what the factory's `definition()` gave is as the database says it: `'10.00'` where PHP has `10`,
+until `refresh()`.
 
 The run ends with the numbers of both, and the most common reasons for PHP:
 

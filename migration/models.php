@@ -1026,7 +1026,7 @@ final class ModelWriter
         // What a test gives to such a column goes through the model of PHP, as with a mutator.
         if ($remote) foreach (array_keys($m['fields']) as $column) if ($this->rewrites($m, (string)$column)) $this->skip($class, 'stored', (string)$column, "the model's own setAttribute() changes it");
         if ($remote && $m['model']->getDateFormat()!=='Y-m-d H:i:s') $this->skip($class, 'events', 'created', 'its model stores dates in a format of its own');
-        if ($remote && ($m['model']->usesUniqueIds() || array_any(['saving','creating','created','saved'], static fn($event)=>app('events')->hasListeners("eloquent.$event: $class")))) {
+        if ($remote && ($m['model']->usesUniqueIds() || array_intersect(array_keys((fn()=>$this->dispatchesEvents)->call($m['model'])),['saving','creating','created','saved']) || array_any(['saving','creating','created','saved'], static fn($event)=>app('events')->hasListeners("eloquent.$event: $class")))) {
             $key = $m['fields'][$m['key']] ?? null;
             if ($m['whole']!==null || !$key) $this->skip($class, 'events', 'created', 'PHP has to find the row that it hears of, and the table has no key of one column');
             else {

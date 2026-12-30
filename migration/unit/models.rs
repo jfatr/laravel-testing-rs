@@ -20,6 +20,8 @@ pub struct TypedModel {
     pub create: fn(Vec<Layer>, bool, &Array_) -> Result<Value>,
     pub update: fn(&Value, &Array_) -> Result<()>,
     pub delete: fn(&Value) -> Result<()>,
+    /// The states that its factory has in Rust.
+    pub states: &'static [&'static str],
     pub sign_in: Option<fn(&Value) -> Result<()>>,
     /// Hears the application sign its users in and out by itself, which ends `actingAs()`.
     #[cfg(not(php_application))]
@@ -220,6 +222,7 @@ macro_rules! typed_model {
                 create,
                 update: change,
                 delete,
+                states: &[$($state),*],
                 sign_in: SIGN_IN,
                 #[cfg(not(php_application))]
                 signed: SIGNED,
@@ -1428,6 +1431,10 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
         }
         ("trashed", []) => states.push_item(list!["columns", array!["deleted_at" => text(&now())]])?,
         (state, given) if own.states.iter().any(|(name, _)| *name == state) || crate::app_facts::STATES.contains(&(own.class, state)) => {
+            // Before any row is made, and any event runs.
+            if MODELS.iter().any(|model| model.class == own.class && !model.states.contains(&state)) {
+                return Err(format!("the factory of {} in Rust has no state {state}", short(own.class)).into());
+            }
             states.push_item(list!["state", state, Array(given.iter().cloned().enumerate().map(|(index, value)| (Int(index as i64), value)).collect())])?;
         }
         ("create" | "createOne" | "createQuietly" | "createMany", given) if given.len() <= 1 => {
