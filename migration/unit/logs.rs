@@ -97,7 +97,7 @@ fn listen(listener: &Value) -> Result<Value> {
     Ok(Null)
 }
 
-pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
+pub fn method(class: &str, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
     match class {
         LOG_SPY if matches!(name, "shouldHaveReceived" | "shouldNotHaveReceived") => received(name, args).map(Some),
         VERIFICATION => verification(properties, name, args).map(Some),

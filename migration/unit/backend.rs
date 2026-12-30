@@ -8488,7 +8488,7 @@ pub mod rust_backend {
                             let attributes = attributes.iter().map(|(column, value)| Ok((string(column)?, value.clone()))).collect::<Result<_>>()?;
                             unsaved(info, attributes)?
                         }
-                        (_, args) => language::of_application(class, args)?.ok_or_else(|| format!("new {}: a PHP class", short(class)))?,
+                        _ => return Err(format!("new {}: a PHP class", short(class)).into()),
                     }
                 }
                 Expr::Binary(op, left, right) => {
@@ -12329,9 +12329,6 @@ pub mod rust_backend {
         if let Some(value) = facades::method(target, name, &args)?.map_or_else(|| forms::method(target, name, &args), |value| Ok(Some(value)))? {
             return Ok(value);
         }
-        if let Some((_, properties)) = plain_object(target).filter(|(class, _)| class == URI) {
-            return uri_method(&properties, name, &args);
-        }
         #[cfg(rust_data)]
         if let Some((class, properties)) = plain_object(target) {
             // One that the test made with Request::create() has no path of its own: steps::method_of has it.
@@ -12341,7 +12338,7 @@ pub mod rust_backend {
                 }
                 return handled_method(&properties, name, &args);
             }
-            if let Some(value) = logs::method(target, &class, &properties, name, &args)? {
+            if let Some(value) = logs::method(&class, &properties, name, &args)? {
                 return Ok(value);
             }
             if class == QUEUE_FAKE || class == BUS_FAKE {
@@ -12349,12 +12346,6 @@ pub mod rust_backend {
             }
             if class == facades::EVENT_FAKE {
                 return static_call("Event", name, args);
-            }
-            if let Some(value) = logs::method(target, &class, &properties, name, &args)? {
-                return Ok(value);
-            }
-            if class == URI {
-                return uri_method(&properties, name, &args);
             }
             // A helper may give the routes of the application, which are of the same class.
             if class == routes::ROUTE && properties.first().is_some_and(|(name, _)| name == "index") {
