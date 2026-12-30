@@ -124,6 +124,18 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         return Ok(Some(value));
     }
     Ok(Some(match (name, args) {
+        ("keyEquals", [subject, key, wanted]) => {
+            let Array(items) = subject else { return Err(format!("needs PHP (a key of {})", shown(subject)).into()) };
+            // A key that is written with dots comes before the path that it could be.
+            let found = match items.iter().find(|(own, _)| own == key) {
+                Some((_, value)) => Some(value.clone()),
+                None => string(key)?.split('.').try_fold(subject.clone(), |current, part| {
+                    let Array(items) = current else { return None };
+                    items.into_iter().find(|(own, _)| string(own).is_ok_and(|own| own == part)).map(|(_, value)| value)
+                }),
+            };
+            Bool(found.map(|value| equal(&value, wanted)).transpose()?.unwrap_or(false))
+        }
         ("app", []) => application(),
         ("auth", rest) if rest.len() <= 1 => object(AUTH, Vec::new()),
         ("pathinfo", [path]) => {
@@ -441,10 +453,13 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (short(class), args) {
         ("UploadedFile", [path, name, rest @ ..]) => file(name, std::fs::read(string(path)?).map_err(|error| format!("the file {}: {error}", shown(path)))?, rest.first().cloned().unwrap_or(Null)),
         ("PendingCommand", [_, _, command, arguments]) => pending(command, arguments),
+        ("Collection", rest @ ([] | [Array(_)])) if class.trim_start_matches('\\').starts_with("Illuminate\\") => rest.first().cloned().unwrap_or_else(|| list![]),
         ("IsEqual", [wanted]) => object(EQUAL, vec![("wanted".into(), wanted.clone()), ("delta".into(), Float(0.0))]),
         ("IsEqualWithDelta", [wanted, delta]) => object(EQUAL, vec![("wanted".into(), wanted.clone()), ("delta".into(), Float(delta.number()?))]),
         ("IsEqualCanonicalizing", [wanted]) => object(CANONICALIZING, vec![("wanted".into(), wanted.clone())]),
         ("stdClass", []) => object("stdClass", Vec::new()),
+        ("ReflectionClass", [name @ Text(_)]) => object(REFLECTED, vec![("name".into(), name.clone())]),
+        ("ReflectionMethod", [class @ Text(_), name @ Text(_)]) => object(REFLECTED_METHOD, vec![("class".into(), class.clone()), ("name".into(), name.clone())]),
         // What an agent of laravel/ai asks a tool for: the tool is the application's.
         ("Request", asked) if class.trim_start_matches('\\') == "Laravel\\Ai\\Tools\\Request" && asked.len() <= 1 => {
             object("Laravel\\Ai\\Tools\\Request", vec![("arguments".into(), asked.first().cloned().unwrap_or_else(|| list![]))])
@@ -660,8 +675,11 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
         ("Collection", "times", [count, function @ Callback(_)]) => {
             Array((1..=int_of(count)?).map(|index| Ok((Int(index - 1), invoke(function, vec![Int(index)])?))).collect::<Result<_>>()?)
         }
-        ("Schema", "hasTable", [table]) => Bool(!super::data::table_columns(&string(table)?)?.is_empty()),
-        ("Schema", "hasColumn", [table, column]) => Bool(super::data::table_columns(&string(table)?)?.contains(&string(column)?)),
+        ("Schema", "hasTable", [table]) => Bool(super::data::has_table(&string(table)?)?),
+        ("Schema", "hasColumn", [table, column]) => {
+            let table = string(table)?;
+            Bool(super::data::has_table(&table)? && super::data::table_columns(&table)?.contains(&string(column)?))
+        }
         ("Schema", "hasColumns", [table, Array(columns)]) => {
             let known = super::data::table_columns(&string(table)?)?;
             Bool(columns.iter().all(|(_, column)| string(column).is_ok_and(|column| known.contains(&column))))
@@ -803,6 +821,8 @@ fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> 
 }
 
 const CANONICALIZING: &str = "PHPUnit\\Framework\\Constraint\\IsEqualCanonicalizing";
+const REFLECTED: &str = "ReflectionClass";
+const REFLECTED_METHOD: &str = "ReflectionMethod";
 const EQUAL: &str = "PHPUnit\\Framework\\Constraint\\IsEqualWithDelta";
 
 /// `==` with the numbers no further apart than the delta, at every depth. PHPUnit compares two texts as texts.
@@ -848,6 +868,22 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
                     return failed(format!("{} is not equal to {}", shown(value), shown(wanted)));
                 }
                 Bool(holds)
+            }
+            _ => return Ok(None),
+        },
+        REFLECTED => match (name, args) {
+            ("newInstanceWithoutConstructor", []) => language::of_application(&string(property(properties, "name"))?, &[])?.ok_or_else(|| format!("needs PHP (an object of {})", shown(property(properties, "name"))))?,
+            _ => return Ok(None),
+        },
+        // A method that is private in PHP: the project says which function of the application it is.
+        REFLECTED_METHOD => match (name, args) {
+            ("invoke", [on, given @ ..]) => {
+                let class = string(property(properties, "class"))?;
+                let method = string(property(properties, "name"))?;
+                let shared = *on == Null;
+                let named = format!("{}{}{method}", short(&class), if shared { "::" } else { "->" });
+                let helper = helper(&named).ok_or_else(|| format!("needs PHP ({named}(), by reflection)"))?;
+                helper(if shared { given.to_vec() } else { args.to_vec() })?
             }
             _ => return Ok(None),
         },

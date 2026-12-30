@@ -339,6 +339,10 @@ fn bound(mut function: Closure, this: &Value, args: Vec<Value>) -> Result<Value>
 }
 
 pub(super) fn new_of_test(class: &str, args: &[Value]) -> Result<Option<Value>> {
+    // A class of the tests over one of the application: the project says what the object is.
+    if let Some(helper) = helper(&format!("{}::__construct", short(class))).filter(|_| crate::factories::TEST_CLASSES.iter().any(|(own, _)| *own == class.trim_start_matches('\\'))) {
+        return helper(args.to_vec()).map(Some);
+    }
     let Some(class) = class_of(class)? else { return Ok(None) };
     instance(&class, args.to_vec(), &[]).map(Some)
 }
@@ -356,6 +360,12 @@ pub(super) fn of_application(class: &str, args: &[Value]) -> Result<Option<Value
     let method = format!("{}->", short(class));
     let known = crate::helpers::helpers().iter().any(|(name, _)| name.starts_with(&method));
     Ok(known.then(|| object(class.trim_start_matches('\\'), vec![("arguments".into(), listed(args.iter().cloned()))])))
+}
+
+/// The class of an exception that the test made or caught.
+fn thrown_class(value: &Value) -> Option<Value> {
+    let (class, properties) = plain_object(value)?;
+    (class == "Throwable").then(|| properties.into_iter().find(|(name, _)| name == "class").map(|(_, class)| class))?
 }
 
 pub(super) fn is_kind(actual: &str, class: &str) -> bool {
@@ -1941,6 +1951,8 @@ fn of_values(name: &str, args: &[Value]) -> Result<Option<Value>> {
             _ => "array",
         }),
         ("str", [value]) => stringable_of(text(&string(value)?)),
+        // An exception that PHP threw here keeps the class that it is of.
+        ("get_class" | "get_debug_type", [value @ Object(_)]) if thrown_class(value).is_some() => thrown_class(value).unwrap_or(Null),
         ("get_class" | "get_debug_type", [value @ Object(_)]) => match model(value).map(|found| found.class).or_else(|| plain_object(value).map(|(class, _)| class)) {
             Some(class) if !class.contains('#') => text(class.trim_start_matches('\\')),
             _ => return Ok(None),

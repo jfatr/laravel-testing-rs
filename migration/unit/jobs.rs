@@ -203,6 +203,11 @@ pub fn injected(target: &Value, name: &str, args: &[Expr]) -> bool {
     name == "handle" && plain_object(target).is_some_and(|(class, _)| php_job(&class).is_some()) && args.iter().all(service)
 }
 
+/// An object that `resolve(Service::class)` gave, as nothing was told to it.
+fn is_service(value: &Value) -> bool {
+    plain_object(value).is_some_and(|(class, properties)| class.starts_with("App\\") && matches!(properties.as_slice(), [(name, Array(given))] if name == "arguments" && given.is_empty()))
+}
+
 /// What the test throws at `$job->failed(...)`. The application may tell one of its own from others by its type.
 fn error_of(value: &Value) -> Result<laravel::Error> {
     match plain_object(value) {
@@ -379,7 +384,8 @@ pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name:
     };
     let check = |holds: bool, why: &str| if holds { Ok(Some(target.clone())) } else { failed(format!("the job {} {why}", short(class))) };
     match (name, args) {
-        ("handle", []) => run(target, class, properties, None).map(|()| Some(Null)),
+        // `$job->handle($this->slack)`: a service of the application, which the job in Rust has already.
+        ("handle", services) if services.iter().all(is_service) => run(target, class, properties, None).map(|()| Some(Null)),
         ("failed", [error]) => run(target, class, properties, Some(error_of(error)?)).map(|()| Some(Null)),
         ("assertFailedWith", [error]) => {
             let said = left("failure")?;

@@ -1356,6 +1356,10 @@ pub mod rust_backend {
         if model(value).is_some() && !segment.starts_with('{') {
             return model_path(&model_property(value, segment)?, rest);
         }
+        // A property of a job or of another object that the test pushed.
+        if let Some((_, properties)) = plain_object(value) {
+            return properties.iter().find(|(name, _)| name == segment).map_or(Ok(Null), |(_, value)| model_path(value, rest));
+        }
         let found = match (*segment, value) {
             ("{first}", Array(items)) => items.first().map(|(_, item)| item),
             ("{last}", Array(items)) => items.last().map(|(_, item)| item),
@@ -4822,6 +4826,12 @@ pub mod rust_backend {
                     }
                     continue;
                 }
+                // $tool::class, the class of an object.
+                if matches!(self.peek(), Some(Token::Symbol("::"))) && matches!(self.tokens.get(self.at + 1), Some(Token::Name(word)) if word == "class") {
+                    self.at += 2;
+                    expression = Expr::Call("get_class".into(), vec![expression]);
+                    continue;
+                }
                 if self.eat("[") {
                     if self.eat("]") {
                         expression = Expr::Append(Box::new(expression));
@@ -5854,6 +5864,13 @@ pub mod rust_backend {
                     if name == "value" && matches!(object, Text(_) | Int(_)) {
                         return Ok(object);
                     }
+                    // A row of the query builder is an array here. An array of PHP has no properties to read.
+                    if let (None, Array(row)) = (model(&object), &object) {
+                        let is_row = row.iter().all(|(column, _)| matches!(column, Text(column) if !column.starts_with(b"__")));
+                        if let Some((_, value)) = row.iter().find(|(column, _)| is_row && *column == text(name)) {
+                            return Ok(value.clone());
+                        }
+                    }
                     if let Text(time) = &object {
                         return time_property(&String::from_utf8_lossy(time), name);
                     }
@@ -6370,6 +6387,10 @@ pub mod rust_backend {
                 Array(args.by_ref().enumerate().map(|(index, value)| (Int(index as i64), value)).collect())
             } else {
                 match (args.next(), &param.default) {
+                    // `fn (stdClass $row) => $row->total`: a row of the query builder, which is an array here.
+                    (Some(Array(row)), _) if param.kind.trim_start_matches(['?', '\\']) == "stdClass" && row.iter().all(|(name, _)| matches!(name, Text(_))) => {
+                        object("stdClass", row.into_iter().map(|(name, value)| Ok((string(&name)?, value))).collect::<Result<_>>()?)
+                    }
                     (Some(value), _) => value,
                     (None, Some(default)) => Scope { locals: closure.captured.clone() }.eval(default)?,
                     (None, None) => return Err(format!("${} is not given to the arrow function", param.name).into()),
@@ -9022,7 +9043,8 @@ pub mod rust_backend {
             if class == URI {
                 return uri_method(&properties, name, &args);
             }
-            if class == routes::ROUTE {
+            // A helper may give the routes of the application, which are of the same class.
+            if class == routes::ROUTE && properties.first().is_some_and(|(name, _)| name == "index") {
                 return routes::method(target, &properties, name, &args);
             }
             if class == routes::FACTORY {
@@ -9073,6 +9095,10 @@ pub mod rust_backend {
                     for (header, value) in values {
                         default_header(header.clone(), value.clone());
                     }
+                    Object(u64::MAX)
+                }
+                ("flushHeaders", []) => {
+                    STATE.with_borrow_mut(|state| state.headers.clear());
                     Object(u64::MAX)
                 }
                 ("withHeader", [header, value]) => {
@@ -9669,6 +9695,12 @@ pub mod rust_backend {
             }
             ("first", [Callback(_)]) | ("firstWhere", [_, ..]) => first(wanted(args)?),
             ("last", [Callback(_)]) => wanted(args)?.pop().map_or(Null, |(_, item)| item),
+            ("firstOrFail", []) if !items.is_empty() => items[0].1.clone(),
+            ("firstOrFail", [Callback(_)] | [_, _, ..]) => match first(wanted(args)?) {
+                Null => return Err(Box::new(Failed("->firstOrFail() of a collection found none".into()))),
+                found => found,
+            },
+            ("firstOrFail", []) => return Err(Box::new(Failed("->firstOrFail() of an empty collection".into()))),
             ("sole", []) if items.len() == 1 => items[0].1.clone(),
             ("sole", []) => return Err(Box::new(Failed(format!("->sole() of a collection found {}", items.len())))),
             ("sole", [_, ..]) => match wanted(args)?.as_slice() {

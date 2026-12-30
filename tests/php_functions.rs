@@ -974,10 +974,26 @@ fn a_class_of_the_tests_runs() {
     assert_eq!(run("TEST_SIZE").unwrap(), list![1, 2]);
     // A class of the application that the project has helpers for, and one of its traits.
     let scored = list![list!["fast"], 3];
-    assert_eq!(run(r"(new \App\Services\Scoring('fast'))->score(3)").unwrap(), scored);
-    assert_eq!(run(r"resolve(\App\Services\Scoring::class)->score(3)").unwrap(), list![list![], 3]);
-    assert!(run(r"resolve(\App\Services\Scoring::class)->rank(3)").unwrap_err().to_string().contains("needs PHP"));
-    assert!(run(r"resolve(\App\Services\Ranking::class)").unwrap_err().to_string().contains("needs PHP"));
+    assert_eq!(
+        run(r"(new \App\Services\Scoring('fast'))->score(3)").unwrap(),
+        scored
+    );
+    assert_eq!(
+        run(r"resolve(\App\Services\Scoring::class)->score(3)").unwrap(),
+        list![list![], 3]
+    );
+    assert!(
+        run(r"resolve(\App\Services\Scoring::class)->rank(3)")
+            .unwrap_err()
+            .to_string()
+            .contains("needs PHP")
+    );
+    assert!(
+        run(r"resolve(\App\Services\Ranking::class)")
+            .unwrap_err()
+            .to_string()
+            .contains("needs PHP")
+    );
     let weighed = r"(new class { use \App\Concerns\Scales; public function twice($a) { return $this->weigh($a) * 2; } })->twice(4)";
     assert_eq!(run(weighed).unwrap(), Int(8));
     // What the class of the application or of a package does is PHP's.
@@ -1915,5 +1931,37 @@ fn a_number_of_an_address_has_no_type() {
     assert!(!address("$request['page'] === 3"));
     assert!(!address("$request['q'] === 2"));
     let json = r#"{"page":"2"}"#;
-    assert!(!is("$request['page'] === 2", "POST", "https://a.test", json, "application/json"));
+    assert!(!is(
+        "$request['page'] === 2",
+        "POST",
+        "https://a.test",
+        json,
+        "application/json"
+    ));
+}
+
+#[test]
+fn the_first_of_a_collection_or_a_failure() {
+    let first = |items: Value| rust_backend::php("collect($items)->firstOrFail()", vec![items]);
+    assert_eq!(first(list!["a", "b"]).unwrap(), text("a"));
+    assert!(first(list![]).is_err());
+}
+
+#[test]
+fn a_row_given_to_a_function_of_a_std_class_has_properties() {
+    let rows = list![array!["total" => 2, "shown" => true]];
+    let php = |code: &str| rust_backend::php(code, vec![rows.clone()]).unwrap();
+    assert_eq!(
+        php("collect($rows)->map(fn (stdClass $row) => $row->total)->all()"),
+        list![2]
+    );
+    assert_eq!(
+        php("collect($rows)->map(fn (stdClass $row) => $row::class)->all()"),
+        list!["stdClass"]
+    );
+    assert_eq!(php("$rows[0]->total"), Int(2));
+    assert_eq!(
+        php("collect($rows)->map(fn (array $row) => $row['total'])->all()"),
+        list![2]
+    );
 }
