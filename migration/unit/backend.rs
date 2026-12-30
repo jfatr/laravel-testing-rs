@@ -11346,7 +11346,7 @@ pub mod rust_backend {
                     }
                 }
                 let untold = format!("needs PHP ({facade}::{name}(): laravel-rust doesn't tell the PHP class of {}, which the application dispatched)", unnamed.join(", "));
-                let matching = |class: &Value, _filter: Option<&Value>| -> Result<usize> {
+                let matching = |class: &Value| -> Result<usize> {
                     let class = string(class)?;
                     if !unnamed.is_empty() && !is_job(&class) {
                         return Err(untold.clone().into());
@@ -11360,17 +11360,17 @@ pub mod rust_backend {
                     ("assertDispatchedSync" | "assertNotDispatchedSync", _) => {
                         return Err(format!("needs PHP ({facade}::{name}(): laravel-rust's fake doesn't record whether a job ran synchronously)").into());
                     }
-                    ("assertPushed" | "assertDispatched", [class]) | ("assertPushed" | "assertDispatched", [class, Callback(_)]) => {
-                        if matching(class, args.get(1))? == 0 {
+                    ("assertPushed" | "assertDispatched", [class]) => {
+                        if matching(class)? == 0 {
                             return failed(format!("no {} was recorded", string(class)?));
                         }
                     }
                     ("assertPushed" | "assertDispatched", [class, times @ Int(_)]) | ("assertPushedTimes" | "assertDispatchedTimes", [class, times]) => {
-                        return count_of(matching(class, None)?, times);
+                        return count_of(matching(class)?, times);
                     }
-                    ("assertPushedTimes" | "assertDispatchedTimes", [class]) => return count_of(matching(class, None)?, &Int(1)),
-                    ("assertNotPushed" | "assertNotDispatched", [class]) | ("assertNotPushed" | "assertNotDispatched", [class, Callback(_)]) => {
-                        let count = matching(class, args.get(1))?;
+                    ("assertPushedTimes" | "assertDispatchedTimes", [class]) => return count_of(matching(class)?, &Int(1)),
+                    ("assertNotPushed" | "assertNotDispatched", [class]) => {
+                        let count = matching(class)?;
                         if count > 0 {
                             return failed(format!("{count} {} were recorded", string(class)?));
                         }
@@ -11381,12 +11381,12 @@ pub mod rust_backend {
                         }
                     }
                     ("assertCount", [count]) => return count_of(jobs.len(), count),
-                    ("pushed()->count" | "dispatched()->count", [class]) => return Ok(Int(matching(class, None)? as i64)),
-                    ("dispatched()->any", [class]) => return Ok(Bool(matching(class, None)? > 0)),
+                    ("pushed()->count" | "dispatched()->count", [class]) => return Ok(Int(matching(class)? as i64)),
+                    ("dispatched()->any", [class]) => return Ok(Bool(matching(class)? > 0)),
                     ("pushedJobs", []) if facade == "Queue" => return Ok(listed(jobs)),
                     // Each one has its class only.
                     ("pushed" | "dispatched", [class]) => {
-                        let count = matching(class, None)? as i64;
+                        let count = matching(class)? as i64;
                         let class = string(class)?;
                         return Ok(Array((0..count).map(|index| (Int(index), object(&class, Vec::new()))).collect()));
                     }
