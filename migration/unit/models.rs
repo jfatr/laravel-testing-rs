@@ -1040,7 +1040,7 @@ pub fn insert_model(class: &str, factory: bool, states: Vec<Layer>, attributes: 
                         return Ok(stopped);
                     }
                 }
-                return match (model.create)(Vec::new(), false, &row) {
+                return match create_with_defaults(info, model, Vec::new(), false, &row) {
                     Err(error) if here && error.is::<Lacks>() => events::told(&told(info, true), || insert_row(info, row.clone(), &row, true, None)),
                     made => {
                         let made = fresh_model(info, &made?)?;
@@ -1059,7 +1059,7 @@ pub fn insert_model(class: &str, factory: bool, states: Vec<Layer>, attributes: 
             return Ok(stopped);
         }
     }
-    let mut made = (model.create)(states.clone(), factory, &row);
+    let mut made = create_with_defaults(info, model, states.clone(), factory, &row);
     // A column of PHP's `$attributes` that the application in Rust asks for: Eloquent gives its value.
     if !factory && made.as_ref().is_err_and(|error| error.to_string().contains("can't create a")) {
         let lacked: Vec<_> = info.defaults.iter().filter(|(column, _)| !row.iter().any(|(name, _)| name == column)).collect();
@@ -1067,7 +1067,7 @@ pub fn insert_model(class: &str, factory: bool, states: Vec<Layer>, attributes: 
             for (column, json) in lacked {
                 row.push(((*column).to_owned(), parse_json(json.as_bytes()).ok_or("the default of a column")?));
             }
-            made = (model.create)(states.clone(), factory, &row);
+            made = create_with_defaults(info, model, states.clone(), factory, &row);
         }
     }
     let key = match made {
@@ -1083,6 +1083,37 @@ pub fn insert_model(class: &str, factory: bool, states: Vec<Layer>, attributes: 
     }
     told_after(info, &made, None, &["created", "saved"])?;
     Ok(made)
+}
+
+/// The model of the application asks for each column that can't be null. Eloquent leaves out those that nobody gave, and the
+/// database puts their default.
+fn create_with_defaults(info: &ModelInfo, model: &TypedModel, states: Vec<Layer>, factory: bool, row: &[(String, Value)]) -> Result<Value> {
+    let made = (model.create)(states.clone(), factory, row);
+    let Err(error) = &made else { return made };
+    let message = error.to_string();
+    let Some((_, lacked)) = message.split_once("can't create a").and_then(|(_, rest)| rest.split_once(" without ")) else { return made };
+    let mut row = row.to_vec();
+    let before = row.len();
+    for column in lacked.split('`').skip(1).step_by(2) {
+        if row.iter().any(|(name, _)| name == column) {
+            continue;
+        }
+        if let Some(value) = database_default(info.table, column)? {
+            row.push((column.to_owned(), value));
+        }
+    }
+    if row.len() == before { made } else { (model.create)(states, factory, &row) }
+}
+
+fn database_default(table: &str, column: &str) -> Result<Option<Value>> {
+    if !matches!(driver()?, Driver::Postgres) {
+        return Ok(None);
+    }
+    let sql = "SELECT to_json(pg_get_expr(d.adbin, d.adrelid))::text FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum \
+        WHERE d.adrelid = to_regclass($1) AND a.attname = $2";
+    let Some(default) = query_json(sql, vec![table.to_owned(), column.to_owned()])?.into_iter().next() else { return Ok(None) };
+    // What the schema of the application says, not a text of the test.
+    Ok(query_json(&format!("SELECT to_json({})::text", string(&default)?), Vec::new())?.into_iter().next())
 }
 
 /// The listeners of the test before a write of the application's own model: the unsaved model when one stops it.
@@ -2574,6 +2605,35 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
             let made = invoke(chosen, vec![factory.clone(), condition.clone()])?;
             return Ok(if made == Null { factory.clone() } else { made });
         }
+        // The factory has a create() in place of Laravel's, which it calls by the other name.
+        ("create", given) if given.len() <= 1 && has_method(own, "create") => {
+            let (_, _, source) = crate::factories::FACTORY_METHODS.iter().find(|(owner, method, _)| *owner == own.class && *method == "create").ok_or("a method")?;
+            if source.is_empty() {
+                return Err(format!("needs PHP (the factory of {} has a create() of its own)", short(own.class)).into());
+            }
+            let given = vec![factory.clone(), given.first().cloned().unwrap_or(list![]), Null];
+            return php(source, Vec::new()).and_then(|function| invoke(&function, given)).map_err(|error| {
+                if error.to_string().contains("needs PHP") || error.is::<Failed>() { error } else { format!("needs PHP (the factory of {}, ->create(): {error})", short(own.class)).into() }
+            });
+        }
+        ("createOne", _) if has_method(own, "create") => {
+            return factory_method(&array!["__factory" => list![class.as_str(), states, relations, Null]], "create", args);
+        }
+        ("createRows", [given, _]) => return create_all(own, &states, &relations, &count, array_items(given.clone())),
+        ("newModel", []) => return unsaved(own, Vec::new()),
+        ("getRawAttributes", [_]) => return all_of(own, &states, &relations, &Null, Vec::new(), Made::Columns),
+        ("callAfterCreating", [models, parent]) => {
+            for (_, model) in array_items(models.clone()) {
+                for (_, state) in array_items(states.clone()) {
+                    if let [(_, kind), (_, function)] = array_items(state).as_slice() {
+                        if *kind == text("after") {
+                            invoke(function, vec![model.clone(), parent.clone()])?;
+                        }
+                    }
+                }
+            }
+            return Ok(Null);
+        }
         ("make" | "makeOne", given) if given.len() <= 1 => {
             if name == "makeOne" {
                 count = Null;
@@ -2611,7 +2671,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
             relations.push_item(list!["has", relation.as_str(), children.clone(), rest.first().cloned().unwrap_or(list![])])?;
         }
         ("trashed", []) => states.push_item(list!["columns", array!["deleted_at" => text(&now())]])?,
-        (state, given) if !(made_here()? && has_method(own, state)) && (own.states.iter().any(|(name, _)| *name == state) || crate::app_facts::STATES.contains(&(own.class, state))) => {
+        (state, given) if !(has_method(own, state) && (cfg!(not(php_application)) || made_here()?)) && (own.states.iter().any(|(name, _)| *name == state) || crate::app_facts::STATES.contains(&(own.class, state))) => {
             // Before any row is made, and any event runs.
             if !made_here()? && !typed(own.class)?.states.contains(&state) {
                 return Err(format!("the factory of {} in Rust has no state {state}", short(own.class)).into());
@@ -2690,16 +2750,24 @@ fn has_method(info: &ModelInfo, name: &str) -> bool {
     crate::factories::FACTORY_METHODS.iter().any(|(class, method, _)| *class == info.class && *method == name)
 }
 
+/// What a factory gives: rows, models without theirs, or only the columns.
+#[derive(Clone, Copy)]
+enum Made {
+    Rows,
+    Models,
+    Columns,
+}
+
 fn create_all(info: &'static ModelInfo, states: &Value, relations: &Value, count: &Value, given: Vec<(Value, Value)>) -> Result<Value> {
-    all_of(info, states, relations, count, given, true)
+    all_of(info, states, relations, count, given, Made::Rows)
 }
 
 /// `->make()`: the models without their rows. Their parents have theirs, and what `has()` gives waits for a row.
 fn make_all(info: &'static ModelInfo, states: &Value, relations: &Value, count: &Value, given: Vec<(Value, Value)>) -> Result<Value> {
-    all_of(info, states, relations, count, given, false)
+    all_of(info, states, relations, count, given, Made::Models)
 }
 
-fn all_of(info: &'static ModelInfo, states: &Value, relations: &Value, count: &Value, given: Vec<(Value, Value)>, saved: bool) -> Result<Value> {
+fn all_of(info: &'static ModelInfo, states: &Value, relations: &Value, count: &Value, given: Vec<(Value, Value)>, made_as: Made) -> Result<Value> {
     let total = if let Int(count) = count { *count } else { 1 };
     let part = |value: &Value| -> Vec<Value> { array_items(value.clone()).into_iter().map(|(_, part)| part).collect() };
     let is_factory = |value: &Value| value.plain_entry(&text("__factory")).is_some();
@@ -2754,8 +2822,13 @@ fn all_of(info: &'static ModelInfo, states: &Value, relations: &Value, count: &V
                 Layer::State(..) | Layer::Function(_) => later.clear(),
             }
         }
-        if !saved {
+        if let Made::Models | Made::Columns = made_as {
             let (mut row, mut before) = new_row(info.class, Some(layers), given.clone())?;
+            if let Made::Columns = made_as {
+                // Without the model's own defaults, which its new() gives.
+                row.retain(|(column, value)| !info.defaults.iter().any(|(name, _)| name == column) || !before.iter().any(|(name, default)| name == column && default == value));
+                return Ok(Array(row.into_iter().map(|(column, value)| (text(&column), value)).collect()));
+            }
             events::cast(info, &mut row, &mut before)?;
             return Ok(remember(Model { class: info.class.to_owned(), attributes: row, exists: false, original: Vec::new() }));
         }

@@ -1997,11 +1997,24 @@ pub mod rust_backend {
                     made(&mut faker)?.into_iter().map(|(column, attr)| (column.to_owned(), attr)).collect()
                 }
                 Layer::Function(function) => {
-                    let known = definition.iter().filter_map(|(column, attr)| match attr {
-                        Attr::Value(value) => Some((text(column), value.clone())),
-                        _ => None,
-                    });
-                    let columns = invoke(&function, vec![Array(known.collect())])?;
+                    // It may read any column before it: PHP has their values by now, and a parent is still its factory.
+                    let whole = !definition.iter().any(|(column, _)| column.starts_with('$'));
+                    let mut known = Vec::new();
+                    for (column, attr) in &mut definition {
+                        let value = match attr {
+                            Attr::Value(value) => value.clone(),
+                            Attr::Parent(parent) => array!["__factory" => list![*parent, list![], list![], Null]],
+                            Attr::Php(php) if whole => {
+                                let value = super::rust_backend::php(php, Vec::new())
+                                    .map_err(|error| if error.to_string().contains("needs PHP") { error } else { format!("needs PHP (the factory of {class}, whose state reads {column}: {error})").into() })?;
+                                *attr = Attr::Value(value.clone());
+                                value
+                            }
+                            Attr::Php(_) => continue,
+                        };
+                        known.push((text(column), value));
+                    }
+                    let columns = invoke(&function, vec![Array(known)])?;
                     array_items(columns).into_iter().map(|(column, value)| Ok((string(&column)?, Attr::Value(value)))).collect::<Result<_>>()?
                 }
                 Layer::Columns(columns) => {
@@ -6073,8 +6086,8 @@ pub mod rust_backend {
                     if object.plain_entry(&text("__faker")).is_some() {
                         return method(&object, expression, name, Vec::new());
                     }
-                    if name == "faker" && object.plain_entry(&text("__factory")).is_some() {
-                        return Ok(array!["__faker" => Null]);
+                    if let (Some(Array(parts)), "faker" | "count") = (object.plain_entry(&text("__factory")), name.as_str()) {
+                        return Ok(if name == "faker" { array!["__faker" => Null] } else { parts.get(3).map_or(Null, |(_, count)| count.clone()) });
                     }
                     if let Some((class, properties)) = plain_object(&object) {
                         return properties.into_iter().find(|(key, _)| key == name).map(|(_, value)| value).ok_or_else(|| format!("->{name} of {} is not set", short(&class)).into());
@@ -6856,12 +6869,16 @@ pub mod rust_backend {
         }
         Ok(match (name, args.as_slice()) {
             ("now", []) => text(&now()),
+            ("now", [name @ Text(_)]) if zone().iana_name() == Some(string(name)?.as_str()) => text(&now()),
             ("time", []) => Int(laravel::now().timestamp().as_second()),
             // No PHP runs, so no double of Mockery or PHPUnit expects a call.
             ("mockExpectations", []) => Int(0),
             // A double of the test declares PHP classes; declaring them changes nothing in the
             // application in Rust. A step that uses one needs PHP there.
             (double, []) if double.starts_with("pestRustDouble_") => Null,
+            ("mockTarget", [double]) => doubles::target(double),
+            ("expectsTarget", [target]) => target.clone(),
+            ("jsonApiType", [builder, kind]) => json_api_method(builder, "expects", std::slice::from_ref(kind))?,
             ("resolve" | "app", [Text(class)]) => {
                 doubles::unbound()?;
                 let class = String::from_utf8_lossy(class);
@@ -9686,6 +9703,13 @@ pub mod rust_backend {
         }
         if args.is_empty() && has_relation(target, name)? {
             return Ok(array!["__relation" => list![target.clone(), name]]);
+        }
+        if let ("setAttribute", Some(_), [column, value]) = (name, model(target), args.as_slice()) {
+            return method(target, source, "forceFill", vec![Array(vec![(column.clone(), value.clone())])]);
+        }
+        #[cfg(rust_data)]
+        if let ("newQuery", Some(found), []) = (name, model(target), args.as_slice()) {
+            return data::static_call(&found.class, "query", &[])?.ok_or_else(|| "a query of the model".into());
         }
         if model(target).is_some_and(|found| !found.exists) {
             let found = model(target).ok_or("expected a model")?;

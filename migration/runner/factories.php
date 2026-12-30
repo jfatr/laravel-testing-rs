@@ -466,6 +466,11 @@ function stateArray(T\ClassMethod $method): ?E\Array_
         !$call->var instanceof E\Variable || $call->var->name !== 'this' || count($call->args) !== 1 || !$call->args[0] instanceof Node\Arg) return null;
     $value = $call->args[0]->value;
     if ($value instanceof E\Array_) return $value;
+    // One that reads the columns before it stays a function.
+    if (($value instanceof E\ArrowFunction || $value instanceof E\Closure) && ($first = $value->params[0] ?? null)) {
+        $reads = static fn (Node $node) => $node instanceof E\Variable && $node->name === $first->var->name;
+        if ((new PhpParser\NodeFinder)->findFirst($value instanceof E\ArrowFunction ? [$value->expr] : $value->stmts, $reads)) return null;
+    }
     if ($value instanceof E\ArrowFunction && $value->expr instanceof E\Array_) return $value->expr;
     if ($value instanceof E\Closure && count($value->stmts) === 1 && $value->stmts[0] instanceof T\Return_ && $value->stmts[0]->expr instanceof E\Array_) {
         return $value->stmts[0]->expr;
@@ -504,6 +509,26 @@ function rustColumns(FactoryTranslator $translator, E\Array_ $array, string $ind
         $lines[] = "$indent(".rustString($column).', '.$translator->column($item->value).'),';
     }
     return implode("\n", $lines);
+}
+
+/** The create() that a factory, or a trait of it, has in place of Laravel's: '' without a portable form, null when it has none. */
+function ownCreate(string $factory, PhpParser\Parser $parser, FactoryTranslator $translator): ?string
+{
+    $method = new ReflectionMethod($factory, 'create');
+    if ($method->getDeclaringClass()->getName() === Illuminate\Database\Eloquent\Factories\Factory::class) return null;
+    $node = (new PhpParser\NodeFinder)->findFirst(parsed($method->getFileName(), $parser), static fn (Node $node) =>
+        $node instanceof T\ClassMethod && $node->name->toString() === 'create' && $node->getStartLine() <= $method->getStartLine() && $node->getEndLine() >= $method->getEndLine());
+    if (!$node instanceof T\ClassMethod) return '';
+    // Laravel's own create() has another name for the evaluator, or this one would call itself.
+    $laravel = new class extends PhpParser\NodeVisitorAbstract {
+        public function leaveNode(Node $node)
+        {
+            return $node instanceof E\StaticCall && $node->class instanceof Node\Name && strtolower($node->class->toString()) === 'parent' &&
+                $node->name instanceof Node\Identifier && $node->name->toString() === 'create' ? new E\MethodCall(new E\Variable('this'), 'createRows', $node->args) : null;
+        }
+    };
+    $stmts = (new NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor, $laravel))->traverse($node->stmts ?? []);
+    return $translator->portable('factory', $node->params, $stmts) ?? '';
 }
 
 // The table of a model that names its connection has the schema of that one: the others are of the tenant.
@@ -760,7 +785,7 @@ foreach ($models as $class => $info) {
         }
         foreach ($node->getMethods() as $method) {
             $name = $method->name->toString();
-            if ($name === 'definition' || $method->isStatic()) continue;
+            if ($name === 'definition' || $name === 'create' || $method->isStatic()) continue;
             if (!$method->isPublic() || !($array = stateArray($method))) {
                 if ($source = $translator->portable('factory', $method->params, $method->stmts ?? [])) {
                     $factoryMethods .= '    ('.rustString($class).', '.rustString($name).', '.rustString($source)."),\n";
@@ -779,6 +804,9 @@ foreach ($models as $class => $info) {
             }
             $functions .= "// $factoryClass::$name()\nfn $function(faker: &mut Faker) -> Result<Vec<(&'static str, Attr)>> {\n    Ok(vec![\n$stateColumns\n    ])\n}\n\n";
             $states[] = '('.rustString($name).", $function)";
+        }
+        if (($create = ownCreate($factoryClass, $parser, $translator)) !== null) {
+            $factoryMethods .= '    ('.rustString($class).", \"create\", ".rustString($create)."),\n";
         }
     }
     $optional = fn (?string $value) => $value === null ? 'None' : 'Some('.rustString($value).')';

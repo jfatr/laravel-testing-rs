@@ -2081,6 +2081,7 @@ fn a_double_is_an_object_until_somebody_has_to_call_it() {
         "\\Mockery::spy('App\\Services\\Mailer', fn ($mock) => $mock->shouldReceive('send')->andReturnNull())->shouldNotHaveReceived('send')",
         "\\Mockery::mock('App\\Services\\Mailer')->shouldReceive('send')->never()",
         "\\Mockery::close()",
+        "mockTarget(\\Mockery::mock('App\\Services\\Mailer')->shouldReceive('send'))->shouldReceive('queue')",
     ] {
         run(made).unwrap();
     }

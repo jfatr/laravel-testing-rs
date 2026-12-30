@@ -514,6 +514,13 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             forget(target, &string(relation)?);
             target.clone()
         }
+        ("unsetRelations", []) => {
+            memory(|memory| {
+                memory.relations.remove(&id);
+                memory.loaded.retain(|(of, _)| *of != id);
+            });
+            target.clone()
+        }
         ("relationLoaded", [relation]) => {
             let relation = string(relation)?;
             Bool(memory(|memory| memory.loaded.contains(&(id, relation))))

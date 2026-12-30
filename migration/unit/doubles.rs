@@ -62,6 +62,14 @@ pub fn bound(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>
     }))
 }
 
+/// What the translation puts around the double of a step: an expectation goes on with the double that it is of.
+pub fn target(value: &Value) -> Value {
+    match plain_object(value) {
+        Some((class, properties)) if class == EXPECTATION => object(DOUBLE, properties),
+        _ => value.clone(),
+    }
+}
+
 pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let Some((class, properties)) = plain_object(target) else { return Ok(None) };
     if class != DOUBLE && class != EXPECTATION {

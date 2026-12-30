@@ -143,6 +143,8 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("ob_get_level", []) => Int(STATE.with_borrow(|state| state.buffers.len()) as i64),
         ("is_callable", [Callback(_)]) => Bool(true),
+        // What every model of Eloquent has; about any other method PHP answers.
+        ("method_exists", [object, method]) if model(object).is_some() && ["getKey", "getKeyName", "getAttribute", "getTable", "save"].contains(&string(method)?.as_str()) => Bool(true),
         ("dirname", [path]) => text(&path_parts(&string(path)?)[0].clone().unwrap_or_default()),
         ("sys_get_temp_dir", []) => static_call("TemporaryFiles", "directory", Vec::new())?,
         ("tempnam", [_, _]) => {
@@ -197,7 +199,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("offsetValue", [target @ Object(_), Text(key)]) if *key == b"auth" && plain_object(target).is_some_and(|(class, _)| class == APPLICATION) => object(AUTH, Vec::new()),
         ("stringOffset", [key @ Text(_)]) => key.clone(),
         ("is_callable", [Text(name)]) if name.iter().any(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'\\' | b':')) => Bool(false),
-        ("is_callable", [Array(items)]) if items.len() != 2 => Bool(false),
+        ("is_callable", [Array(items)]) if items.len() != 2 || items.iter().any(|(key, _)| !matches!(key, Int(0 | 1))) => Bool(false),
         ("mb_strlen", [value]) => Int(string(value)?.chars().count() as i64),
         ("value", [value]) if !matches!(value, Callback(_)) => value.clone(),
         ("withEntry", [items, Array(keys), value]) => with_entry(items, &keys.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>(), Some(value))?,
