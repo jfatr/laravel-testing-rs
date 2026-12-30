@@ -3066,7 +3066,12 @@ pub mod objects {
     }
 
     pub fn given(args: &[Value]) {
-        GIVEN.set(args.iter().filter_map(|arg| Some((opened(arg), held(arg)?))).collect());
+        // An expression comes with its values in a list.
+        let values = args.iter().flat_map(|arg| match arg {
+            Array(items) => items.iter().map(|(_, item)| item).collect(),
+            arg => vec![arg],
+        });
+        GIVEN.set(values.filter_map(|value| Some((opened(value), held(value)?))).collect());
     }
 
     /// `$value instanceof Class` of what the evaluator has as a text, a number or a list. None: it isn't one of these.
