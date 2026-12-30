@@ -555,6 +555,13 @@ fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value, Va
     if let Err(restart) = configured() {
         raise(restart);
     }
+    // A command of a package that the application in Rust has otherwise, `artisan model:prune`: the helper gets its
+    // arguments and gives the exit code.
+    if let Some(helper) = helper(&format!("artisan {command}")) {
+        let code = int_of(&helper(vec![arguments.clone()])?)?;
+        STATE.with_borrow_mut(|state| (state.output, state.requested) = (String::new(), true));
+        return Ok((code, String::new()));
+    }
     let mut line: Vec<String> = Vec::new();
     for part in command.split_whitespace() {
         line.push(part.trim_matches(['"', '\'']).to_owned());
