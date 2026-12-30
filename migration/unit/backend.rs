@@ -55,6 +55,27 @@ pub mod rust_backend {
         include!("facades.rs");
     }
 
+    /// The tenants of the application.
+    #[cfg(rust_data)]
+    pub mod tenancy {
+        use super::*;
+        include!("tenancy.rs");
+    }
+
+    /// The packages that tests ask for data: roles, features, errors.
+    #[cfg(rust_data)]
+    pub mod packages {
+        use super::*;
+        include!("packages.rs");
+    }
+
+    /// The seeders of the application.
+    #[cfg(rust_data)]
+    pub mod seeders {
+        use super::*;
+        include!("seeders.rs");
+    }
+
     /// The events of the models, and what listens to them.
     pub mod events {
         use super::*;
@@ -141,6 +162,10 @@ pub mod rust_backend {
         envs.iter()
             .map(|(name, value)| {
                 let value = match *name {
+                    // PHP reads the tables of a tenant on the connection of the test, whose transaction has the rows of the
+                    // case; laravel-tenancy-rs has a connection for each tenant, which sees them on the same session.
+                    #[cfg(rust_data)]
+                    "DATABASE_URL" if std::env::var_os("LARAVEL_TEST_NO_RELAY").is_none() && crate::app_facts::TENANCY.iter().any(|tenancy| tenancy.schemas) => relay::shared_url(value),
                     "DATABASE_URL" if std::env::var_os("LARAVEL_TEST_NO_RELAY").is_none() => relay::url(value),
                     _ => (*value).to_owned(),
                 };
@@ -208,6 +233,16 @@ pub mod rust_backend {
         /// The URL with its host and port replaced by the relay's; the URL as it was when it isn't
         /// `postgres://` or the relay can't start.
         pub fn url(url: &str) -> String {
+            fronted(url, start)
+        }
+
+        /// The same, for the connections of one application, which share a session.
+        #[cfg(rust_data)]
+        pub fn shared_url(url: &str) -> String {
+            fronted(url, shared::start)
+        }
+
+        fn fronted(url: &str, start: impl Fn(&str) -> std::io::Result<u16>) -> String {
             let Some((scheme, rest)) = url.split_once("://").filter(|(scheme, _)| matches!(*scheme, "postgres" | "postgresql")) else { return url.to_owned() };
             let (authority, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
             let (login, host) = match authority.rsplit_once('@') {
@@ -281,12 +316,13 @@ pub mod rust_backend {
             message
         }
 
-        async fn serve(mut client: TcpStream, target: String) -> std::io::Result<()> {
-            // The startup message, after any request for TLS or GSS, which the relay declines.
-            let startup = loop {
+        /// The startup message, after any request for TLS or GSS, which the relay declines: None for a
+        /// client that had something else to say.
+        async fn started(client: &mut TcpStream, target: &str) -> std::io::Result<Option<Vec<u8>>> {
+            loop {
                 let length = client.read_u32().await? as usize;
                 if !(8..=10_000).contains(&length) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let mut body = vec![0; length - 4];
                 client.read_exact(&mut body).await?;
@@ -294,18 +330,23 @@ pub mod rust_backend {
                 match code {
                     SSL_REQUEST | GSS_REQUEST => client.write_all(b"N").await?,
                     CANCEL_REQUEST => {
-                        let mut server = TcpStream::connect(&target).await?;
+                        let mut server = TcpStream::connect(target).await?;
                         server.write_all(&(length as u32).to_be_bytes()).await?;
-                        return server.write_all(&body).await;
+                        server.write_all(&body).await?;
+                        return Ok(None);
                     }
                     PROTOCOL_3 => {
                         let mut startup = (length as u32).to_be_bytes().to_vec();
                         startup.extend_from_slice(&body);
-                        break startup;
+                        return Ok(Some(startup));
                     }
-                    _ => return Ok(()),
+                    _ => return Ok(None),
                 }
-            };
+            }
+        }
+
+        async fn serve(mut client: TcpStream, target: String) -> std::io::Result<()> {
+            let Some(startup) = started(&mut client, &target).await? else { return Ok(()) };
             let kept = IDLE.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).get_mut(&startup).and_then(Vec::pop);
             let mut client = Framed { stream: client, buffer: Vec::new() };
             let (mut server, greeting) = match kept {
@@ -404,6 +445,13 @@ pub mod rust_backend {
                 Ok(result) => result,
                 Err(_) => Ok(false),
             }
+        }
+
+        /// The connections of one application over one session of the server, as one connection of PHP has.
+        #[cfg(rust_data)]
+        pub mod shared {
+            use super::*;
+            include!("shared.rs");
         }
     }
 
@@ -1194,6 +1242,8 @@ pub mod rust_backend {
         pub requested: bool,
         /// The last request and its status, said with a failure: `GET /api/users -> 404`.
         pub last_request: String,
+        /// $this->withoutExceptionHandling()
+        pub unhandled: bool,
         /// The arrow functions the case made values, by the id of their `Callback`.
         pub closures: Vec<Closure>,
         /// The plain objects of the tests' classes, by their id: class and properties.
@@ -1225,6 +1275,11 @@ pub mod rust_backend {
         pub queries: Option<steps::Heard>,
         #[cfg(rust_data)]
         pub held: facades::Held,
+        #[cfg(rust_data)]
+        pub tenancy: tenancy::Current,
+        /// What `URL::forceRootUrl()` gave.
+        #[cfg(rust_data)]
+        pub root: Option<String>,
         /// Whether Http::fake() answers some addresses already.
         pub http_patterns: bool,
         /// What the models keep of their events, and the listeners of the test.
@@ -1551,6 +1606,18 @@ pub mod rust_backend {
         })
     }
 
+    /// Where the URLs start once the test says it.
+    #[cfg(rust_data)]
+    pub fn forced_root() -> Option<String> {
+        STATE.with_borrow(|state| state.root.clone())
+    }
+
+    /// For the helpers of a project too: `URL::forceRootUrl()`.
+    #[cfg(rust_data)]
+    pub fn force_root(root: Option<&str>) {
+        STATE.with_borrow_mut(|state| state.root = root.map(|root| root.trim_end_matches('/').to_owned()));
+    }
+
     fn request(args: Vec<Value>) -> Result<Value> {
         #[cfg(not(all(rust_data, php_application)))]
         use laravel::testing::MakesHttpRequests;
@@ -1592,6 +1659,11 @@ pub mod rust_backend {
         #[cfg(all(rust_data, not(php_application)))]
         if uri != "" && !uri.contains("://") && STATE.with_borrow(|state| state.config_set.iter().chain(&state.config).any(|(key, _)| key == "app.url")) {
             uri = format!("{}/{}", crate::app_facts::URL.trim_end_matches('/'), uri.trim_start_matches('/'));
+        }
+        // The address that URL::forceRootUrl() gave: a tenant is known by its host.
+        #[cfg(all(rust_data, not(php_application)))]
+        if let (false, Some(root)) = (uri.contains("://"), forced_root()) {
+            uri = format!("{root}/{}", uri.trim_start_matches('/')).trim_end_matches('/').to_owned();
         }
         let mut request = app.request(method.clone(), uri.clone());
         // Those that Symfony gives to each request of a test.
@@ -1707,6 +1779,10 @@ pub mod rust_backend {
             facades::answered(&headers, response.session("_auth.web"), response.session("_token").is_some(), own_token)?;
             (i64::from(response.status().as_u16()), headers, response.bytes().to_vec())
         };
+        // Without exception handling, PHP throws what the application here answers with: a test that expects an exception
+        // can't tell which one it was. Any other test reads the answer, and an error isn't the one it asks for.
+        let hidden = STATE.with_borrow(|state| state.unhandled) && status >= 400;
+        UNSHOWN.set(hidden.then(|| format!("needs PHP (which exception is behind the answer {status}, without exception handling)")));
         let id = STATE.with_borrow_mut(|state| {
             state.responses += 1;
             state.responses
@@ -2406,7 +2482,15 @@ pub mod rust_backend {
     fn has_relation(target: &Value, name: &str) -> Result<bool> {
         let Some(found) = model(target) else { return Ok(false) };
         let info = info(&found.class)?;
-        Ok(info.children.iter().any(|entry| entry.0 == name) || info.parents.iter().any(|entry| entry.0 == name) || info.relations.iter().any(|entry| entry.0 == name))
+        Ok(info.children.iter().any(|entry| entry.0 == name) || info.parents.iter().any(|entry| entry.0 == name) || is_many_to_many(info, name))
+    }
+
+    /// Whether a model has its rows of a relation in a pivot.
+    fn is_many_to_many(info: &ModelInfo, relation: &str) -> bool {
+        #[cfg(rust_data)]
+        return data::joined(info, relation).is_some();
+        #[cfg(not(rust_data))]
+        info.relations.iter().any(|entry| entry.0 == relation)
     }
 
     /// Whether `relation_method` has what `$model->relation()->name()` writes.
@@ -2417,7 +2501,7 @@ pub mod rust_backend {
         Ok(match name {
             "create" | "make" => info.children.iter().any(|entry| entry.0 == relation),
             "associate" => info.parents.iter().any(|entry| entry.0 == relation),
-            "attach" | "detach" | "sync" | "syncWithoutDetaching" | "updateExistingPivot" => info.relations.iter().any(|entry| entry.0 == relation),
+            "attach" | "detach" | "sync" | "syncWithoutDetaching" | "updateExistingPivot" => is_many_to_many(info, relation),
             _ => false,
         })
     }
@@ -2469,7 +2553,7 @@ pub mod rust_backend {
             method(&parent, source, "forceFill", vec![array![foreign => owner_key]])?;
             return Ok(parent);
         }
-        if matches!(name, "attach" | "detach" | "sync" | "syncWithoutDetaching" | "updateExistingPivot") && info.relations.iter().any(|entry| entry.0 == relation) {
+        if matches!(name, "attach" | "detach" | "sync" | "syncWithoutDetaching" | "updateExistingPivot") && is_many_to_many(info, &relation) {
             return pivot(&parent, &relation, name, &args);
         }
         method(&related(target.clone())?, source, name, args)
@@ -5840,6 +5924,10 @@ pub mod rust_backend {
                         return Ok(Null);
                     }
                     if let Some((class, properties)) = plain_object(&object) {
+                        #[cfg(rust_data)]
+                        if let Some(value) = tenancy::property(&class, name) {
+                            return Ok(value);
+                        }
                         return properties.into_iter().find(|(key, _)| key == name).map(|(_, value)| value).ok_or_else(|| format!("->{name} of {} is not set", short(&class)).into());
                     }
                     if response_of(&object).is_some() {
@@ -5854,6 +5942,9 @@ pub mod rust_backend {
                     }
                     if let Text(time) = &object {
                         return time_property(&String::from_utf8_lossy(time), name);
+                    }
+                    if let ("count", Some(Array(parts))) = (name.as_str(), object.plain_entry(&text("__factory"))) {
+                        return Ok(parts.get(3).map_or(Null, |(_, count)| count.clone()));
                     }
                     model_property(&object, name)?
                 }
@@ -5884,7 +5975,7 @@ pub mod rust_backend {
                     #[cfg(rust_data)]
                     if lambda(args) {
                         let target = self.eval(object)?;
-                        let own = |value: &Value| *value == Object(u64::MAX) || plain_object(value).is_some() || ["__query", "__factory", "__disk"].iter().any(|kind| value.plain_entry(&text(kind)).is_some());
+                        let own = |value: &Value| *value == Object(u64::MAX) || plain_object(value).is_some() || tenancy::takes_function(value, name) || ["__query", "__factory", "__disk"].iter().any(|kind| value.plain_entry(&text(kind)).is_some());
                         if own(&target) {
                             let args: Vec<Value> = self.eval_args(args)?;
                             return method(&target, object, name, args);
@@ -5933,6 +6024,8 @@ pub mod rust_backend {
                         return method(&target, object, name, Vec::new());
                     }
                     let own = plain_object(&target).and_then(|(class, _)| language::parameters(&class, name));
+                    #[cfg(rust_data)]
+                    let own = if target == Object(u64::MAX) && args.iter().any(|arg| matches!(arg, Expr::Named(..))) { data::case_parameters(name) } else { own };
                     let args: Vec<Value> = match own {
                         Some(function) => self.eval_for(args, Some(&function), &callee)?,
                         None => self.eval_named(args, &callee)?,
@@ -5946,6 +6039,12 @@ pub mod rust_backend {
                 }
                 Expr::Static(class, name, args) => {
                     let args: Vec<Value> = self.eval_named(args, &format!("{}::{name}", short(class)))?;
+                    // parent::method(), written with the name of the class.
+                    if let Some((_, this)) = self.locals.iter().find(|(local, _)| local == "this") {
+                        if let Some(value) = language::method_of_parent(this, class.trim_start_matches('\\'), name, &args)? {
+                            return Ok(value);
+                        }
+                    }
                     static_call(class, name, args)?
                 }
                 // isset(...): each value set and not null; reading what is missing is not set.
@@ -6610,6 +6709,10 @@ pub mod rust_backend {
         if let Some(value) = facades::function(name, &args)? {
             return Ok(value);
         }
+        #[cfg(rust_data)]
+        if let Some(value) = tenancy::function(name, &args)? {
+            return Ok(value);
+        }
         Ok(match (name, args.as_slice()) {
             ("now", []) => text(&now()),
             ("time", []) => Int(laravel::now().timestamp().as_second()),
@@ -6618,11 +6721,23 @@ pub mod rust_backend {
             // A double of the test declares PHP classes; declaring them changes nothing in the
             // application in Rust. A step that uses one needs PHP there.
             (double, []) if double.starts_with("pestRustDouble_") => Null,
+            #[cfg(rust_data)]
+            ("resolve" | "app", [Text(class)]) if seeders::is_seeder(&String::from_utf8_lossy(class)) => seeders::make(&String::from_utf8_lossy(class))?,
             ("resolve" | "app", [Text(class)]) => {
                 return Err(format!("needs PHP (resolve({}): a PHP service of the application, which the application in Rust doesn't have)", short(&String::from_utf8_lossy(class))).into());
             }
             // The adapter's wrappers of a closure: the closure itself here.
             ("asClosure" | "bindContext", [function @ Callback(_)]) => function.clone(),
+            // Any object with __invoke, and `[$object, 'method']`.
+            #[cfg(rust_data)]
+            ("asClosure", [callable @ (Object(_) | Array(_))]) => callable.clone(),
+            // A function of the application, by its name.
+            #[cfg(rust_data)]
+            ("applicationFunction", [function @ Text(_), ..]) => function.clone(),
+            #[cfg(rust_data)]
+            ("jsonApiType", [builder, resource]) => json_api_method(builder, "expects", std::slice::from_ref(resource))?,
+            #[cfg(rust_data)]
+            ("loadOperation", [file, _]) => seeders::operation(&string(file)?)?,
             // Its checks of a by-reference parameter, about classes that need PHP anyway.
             ("byValue", [value, _, _]) | ("byValueCall", [value, _]) => value.clone(),
             #[cfg(rust_data)]
@@ -6979,6 +7094,10 @@ pub mod rust_backend {
         if let Some(value) = set {
             return Ok(value);
         }
+        #[cfg(rust_data)]
+        if let Some(value) = tenancy::configured(key) {
+            return Ok(value);
+        }
         Ok(match key {
             // The steps keep their dates in UTC.
             "app.timezone" => text("UTC"),
@@ -7130,7 +7249,7 @@ pub mod rust_backend {
         }))
     }
 
-    fn static_call(class: &str, name: &str, args: Vec<Value>) -> Result<Value> {
+    pub fn static_call(class: &str, name: &str, args: Vec<Value>) -> Result<Value> {
         if let Some(value) = events::static_call(class, name, &args)? {
             return Ok(value);
         }
@@ -7144,6 +7263,14 @@ pub mod rust_backend {
         }
         #[cfg(rust_data)]
         if let Some(value) = facades::static_call(class, name, &args)? {
+            return Ok(value);
+        }
+        #[cfg(rust_data)]
+        if let Some(value) = tenancy::static_call_of(class, name, &args)? {
+            return Ok(value);
+        }
+        #[cfg(rust_data)]
+        if let Some(value) = packages::static_call_of(class, name, &args)? {
             return Ok(value);
         }
         // What the project wrote for its model comes before what every model has.
@@ -7377,6 +7504,14 @@ pub mod rust_backend {
                 return Err(format!("{class}::{name}()").into());
             }
         })
+    }
+
+    /// `Lang::hasForLocale()`, and `Lang::has()` in the language of the application or in the one it falls back to.
+    #[cfg(rust_data)]
+    pub fn has_line(key: &str, locale: Option<&str>, falls_back: bool) -> bool {
+        let current = locale.map_or_else(current_locale, str::to_owned);
+        let within = |locale: &str| LINES["groups"][locale].as_object().is_some_and(|lines| lines.keys().any(|line| line.strip_prefix(key).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))));
+        !LINES["json"][current.as_str()][key].is_null() || within(&current) || falls_back && within(LINES["fallback"].as_str().unwrap_or("en"))
     }
 
     /// `__('Saved')`: the line of the project's lang folder, in the language of the last request as the application
@@ -8997,6 +9132,10 @@ pub mod rust_backend {
             return Ok(value);
         }
         #[cfg(rust_data)]
+        if *target == Object(u64::MAX) && name == "seed" && !data::case_has(name) {
+            return seeders::seed(&args);
+        }
+        #[cfg(rust_data)]
         if let Some(value) = facades::method(target, name, &args)? {
             return Ok(value);
         }
@@ -9041,6 +9180,14 @@ pub mod rust_backend {
             }
         }
         #[cfg(rust_data)]
+        if let Some(value) = tenancy::method(target, name, &args)? {
+            return Ok(value);
+        }
+        #[cfg(rust_data)]
+        if let Some(value) = packages::method(target, name, &args)? {
+            return Ok(value);
+        }
+        #[cfg(rust_data)]
         if let Some(value) = data::method(target, name, &args)? {
             return Ok(value);
         }
@@ -9059,6 +9206,10 @@ pub mod rust_backend {
                     for (header, value) in values {
                         default_header(header.clone(), value.clone());
                     }
+                    Object(u64::MAX)
+                }
+                ("withoutExceptionHandling", []) | ("withExceptionHandling", []) => {
+                    STATE.with_borrow_mut(|state| state.unhandled = name == "withoutExceptionHandling");
                     Object(u64::MAX)
                 }
                 ("withHeader", [header, value]) => {

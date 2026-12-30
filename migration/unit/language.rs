@@ -285,18 +285,51 @@ fn class_of(name: &str) -> Result<Option<Class>> {
     if let Some(found) = CLASSES.with_borrow(|classes| classes.iter().find(|class| class.name == name).cloned()) {
         return Ok(Some(found));
     }
-    let Some((_, source)) = crate::factories::TEST_CLASSES.iter().find(|(class, _)| *class == name) else { return Ok(None) };
-    let mut parser = Parser { tokens: tokens(source)?, at: 0 };
+    let source = crate::factories::TEST_CLASSES.iter().find(|(class, _)| *class == name).map(|(_, source)| (*source).to_owned());
+    #[cfg(rust_data)]
+    let source = match source {
+        None => super::seeders::source(name)?,
+        source => source,
+    };
+    let Some(source) = source else { return Ok(None) };
+    let mut parser = Parser { tokens: tokens(&source)?, at: 0 };
     let class = parser.class_body(name).map_err(|error| format!("needs PHP (the class {}: {error})", short(name)))?;
     CLASSES.with_borrow_mut(|classes| classes.push(class.clone()));
     Ok(Some(class))
 }
 
 pub(super) fn constructor(class: &Class) -> Option<Closure> {
-    class.methods.iter().find(|(name, ..)| name.eq_ignore_ascii_case("__construct")).map(|(.., method)| method.clone())
+    lineage(class).iter().find_map(|class| class.methods.iter().find(|(name, ..)| name.eq_ignore_ascii_case("__construct")).map(|(.., method)| method.clone()))
 }
 
+/// The class and those of the tests that it extends.
+fn lineage(class: &Class) -> Vec<Class> {
+    let mut found = vec![class.clone()];
+    while let Some(parent) = found.last().and_then(|class| class.parents.iter().find_map(|parent| class_of(parent).ok().flatten())) {
+        found.push(parent);
+    }
+    found
+}
+
+/// What the properties of an object start with, those of its parents under its own.
 fn property_values(class: &Class) -> Result<Vec<(String, Value)>> {
+    let mut found: Vec<(String, Value)> = Vec::new();
+    for class in lineage(class).iter().rev() {
+        #[cfg(rust_data)]
+        if class.parents.iter().any(|parent| parent.trim_start_matches('\\') == super::seeders::SEEDER) {
+            found.extend([("container".to_owned(), Null), ("command".to_owned(), Null)]);
+        }
+        for (name, value) in own_values(class)? {
+            match found.iter_mut().find(|(known, _)| *known == name) {
+                Some(entry) => entry.1 = value,
+                None => found.push((name, value)),
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn own_values(class: &Class) -> Result<Vec<(String, Value)>> {
     class.properties.iter().filter(|(_, shared, _)| !shared).filter_map(|(name, _, default)| default.as_ref().map(|default| Ok((name.clone(), Scope { locals: Vec::new() }.eval(default)?)))).collect()
 }
 
@@ -307,6 +340,10 @@ pub(super) fn instance(class: &Class, args: Vec<Value>, _outside: &[(String, Val
         if parent.trim_start_matches('\\') == REQUEST_FACTORY {
             let given = |at: usize| args.get(at).cloned().unwrap_or_else(|| list![]);
             return Ok(object(&class.name, ["attributes", "without", "hooks"].into_iter().enumerate().map(|(at, name)| (name.to_owned(), given(at))).chain(property_values(class)?).collect()));
+        }
+        #[cfg(rust_data)]
+        if super::seeders::is_framework(parent) {
+            continue;
         }
         if !matches!(parent.trim_start_matches('\\'), "Stringable" | "JsonSerializable" | "Countable") && class_of(parent)?.is_none() {
             return Err(format!("a class of the test that is a {}: a PHP class", short(parent)).into());
@@ -370,13 +407,29 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
         }
         next = None;
         for parent in &class.parents {
-            next = class_of(parent)?;
+            if let Some(parent) = class_of(parent)? {
+                next = Some(parent);
+            }
         }
+    }
+    #[cfg(rust_data)]
+    if let Some(value) = super::seeders::method(target, &class, name, args)? {
+        return Ok(Some(value));
     }
     if requests {
         return request_factory(target, &properties, name, args).map(Some);
     }
     Ok(None)
+}
+
+/// `parent::method()`, which classes of the tests have as `Parent::method()`: that of the class, on the same object.
+pub(super) fn method_of_parent(this: &Value, class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if !plain_object(this).is_some_and(|(actual, _)| actual != class && is_kind(&actual, class)) {
+        return Ok(None);
+    }
+    let Some(found) = class_of(class)? else { return Ok(None) };
+    let method = lineage(&found).iter().find_map(|class| class.methods.iter().find(|(method, shared, _)| !shared && method.eq_ignore_ascii_case(name)).map(|(.., function)| function.clone()));
+    method.map(|function| bound(function, this, args.to_vec())).transpose()
 }
 
 /// A static method that a class of the tests has from its parent.

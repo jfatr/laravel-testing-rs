@@ -153,6 +153,13 @@ final class FactoryTranslator
 
             public function __construct(private string $self, private FactoryTranslator $constants, private ?string $class) {}
 
+            public function enterNode(Node $node)
+            {
+                // parent::create() of a factory is Laravel's, which the evaluator has by a name of its own.
+                return $this->self === 'factory' && $node instanceof E\StaticCall && $node->class instanceof Node\Name && strtolower($node->class->toString()) === 'parent' && $node->name instanceof Node\Identifier && $node->name->toString() === 'create'
+                    ? new E\MethodCall(new E\Variable($this->self), new Node\Identifier('parent_create'), $node->args) : null;
+            }
+
             public function leaveNode(Node $node)
             {
                 // The evaluator reads the code, not what is said of it.
@@ -191,8 +198,8 @@ final class FactoryTranslator
     /** What follows the name of a class of the tests, with its own name in place of `self` and `static`. */
     public function classBody(T\Class_ $node, string $class): string
     {
-        $visitor = new class ($this, $class) extends PhpParser\NodeVisitorAbstract {
-            public function __construct(private FactoryTranslator $constants, private string $class) {}
+        $visitor = new class ($this, $class, $node->extends?->toString()) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private FactoryTranslator $constants, private string $class, private ?string $parent) {}
 
             public function leaveNode(Node $node)
             {
@@ -204,10 +211,15 @@ final class FactoryTranslator
                 }
                 if (($node instanceof E\New_ || $node instanceof E\StaticCall || $node instanceof E\ClassConstFetch || $node instanceof E\StaticPropertyFetch) &&
                     $node->class instanceof Node\Name && in_array(strtolower($node->class->toString()), ['self', 'static'], true)) $node->class = new Node\Name\FullyQualified($this->class);
+                // parent::method() is that of the class it extends, on the same object.
+                if ($node instanceof E\StaticCall && $this->parent && $node->class instanceof Node\Name && strtolower($node->class->toString()) === 'parent') $node->class = new Node\Name\FullyQualified($this->parent);
                 return $node instanceof E\ClassConstFetch ? $this->constants->written($node) : null;
             }
         };
         $node = (new NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor, $visitor))->traverse([$node])[0];
+        // An abstract method has no code, and the class of a file that returns one has no name.
+        $node->stmts = array_values(array_filter($node->stmts, static fn (Node $member) => !$member instanceof T\ClassMethod || $member->stmts !== null));
+        $node->name ??= new Node\Identifier('Returned');
         $source = (new Standard)->prettyPrint([$node]);
         return ltrim((string) preg_replace('/^.*?\bclass\s+\w+/s', '', $source, 1));
     }
@@ -743,6 +755,7 @@ foreach ($models as $class => $info) {
     $states = [];
     if (isset($factories[$class])) {
         [$factoryClass, $path, $node] = $factories[$class];
+        $node = withTraits($node, $root, $parser);
         $ident = rustIdent($class);
         $definition = definitionArray($node->getMethod('definition'));
         $locals = locals($node->getMethod('definition'));
@@ -830,6 +843,14 @@ $rust .= "];\n\n/// The exceptions that the tests name: class, its parents and i
 foreach ($used['exceptions'] as $class => [$parents, $plain]) $rust .= '    ('.rustString((string) $class).', &['.implode(', ', array_map(rustString(...), $parents)).'], '.($plain ? 'true' : 'false')."),\n";
 $rust .= "];\n\n/// The classes of the tests that are no test case, in PHP: what follows the name.\npub static TEST_CLASSES: &[(&str, &str)] = &[\n";
 foreach ($used['classes'] as $class => $source) $rust .= '    ('.rustString((string) $class).', '.rustString($source)."),\n";
+$rust .= "];\n\n/// The seeders that the tests run and those that they call, and the operations on the data: class and the file with their PHP, what follows the name.\npub static SEEDERS: &[(&str, &str)] = &[\n";
+$folder = dirname($output).'/seeders';
+if (!is_dir($folder)) mkdir($folder, 0o777, true);
+foreach (glob("$folder/*.php") as $old) unlink($old);
+foreach (seeders($root, $testSources, $parser, $translator) as $class => $source) {
+    file_put_contents($file = $folder.'/'.str_replace('\\', '.', $class).'.php', $source);
+    $rust .= '    ('.rustString($class).', '.rustString((string) realpath($file))."),\n";
+}
 // After the models, whose observers listen once they boot.
 $rust .= "];\n\n/// The classes of ENUMS that are no enum: what they have is constants.\npub static CONSTANTS: &[&str] = &[\n";
 foreach (array_unique(array_column($enums, 0)) as $class) if (!enum_exists($class)) $rust .= '    '.rustString($class).",\n";
@@ -856,6 +877,106 @@ foreach (array_keys($models) as $class) foreach (modelProperties($class) as $nam
 $rust .= "];\n\n$functions}\n";
 file_put_contents($output, $rust);
 fwrite(STDOUT, sprintf("Wrote %d models, %d factories and %d enum cases and constants to %s\n", count($models), count(array_intersect_key($factories, $models)), count($enums), $output));
+
+/**
+ * A class with what the traits of the project give it, as its own. A trait of a package, or one with other names for
+ * its methods, stays: the evaluator says that it has none.
+ */
+function withTraits(T\Class_ $node, string $root, PhpParser\Parser $parser): T\Class_
+{
+    $node = clone $node;
+    $has = static fn (string $kind, string $name): bool => (bool) array_filter($node->stmts, static fn (Node $member): bool => match ($kind) {
+        'method' => $member instanceof T\ClassMethod && strtolower($member->name->toString()) === strtolower($name),
+        'property' => $member instanceof T\Property && array_filter($member->props, static fn ($property) => $property->name->toString() === $name),
+        default => $member instanceof T\ClassConst && array_filter($member->consts, static fn ($constant) => $constant->name->toString() === $name),
+    });
+    for ($at = 0; $at < count($node->stmts); $at++) {
+        $use = $node->stmts[$at];
+        if (!$use instanceof T\TraitUse || $use->adaptations) continue;
+        $left = [];
+        foreach ($use->traits as $trait) {
+            $name = $trait->toString();
+            // run() without events is of the class: an interface says it.
+            if ($name === 'Illuminate\Database\Console\Seeds\WithoutModelEvents') {
+                $node->implements[] = new Node\Name\FullyQualified($name);
+                continue;
+            }
+            // Its factory() is what the evaluator's own models have.
+            $file = trait_exists($name) ? (string) (new ReflectionClass($name))->getFileName() : '';
+            if (!str_starts_with($file, $root.'/') || str_starts_with($file, $root.'/vendor/')) {
+                $left[] = $trait;
+                continue;
+            }
+            $found = (new PhpParser\NodeFinder)->findFirst(parsed($file, $parser), static fn (Node $node) => $node instanceof T\Trait_ && $node->namespacedName->toString() === $name);
+            foreach ($found?->stmts ?? [] as $member) {
+                $own = match (true) {
+                    $member instanceof T\ClassMethod => $has('method', $member->name->toString()),
+                    $member instanceof T\Property => $has('property', $member->props[0]->name->toString()),
+                    $member instanceof T\ClassConst => $has('constant', $member->consts[0]->name->toString()),
+                    default => false,
+                };
+                if (!$own) $node->stmts[] = $member;
+            }
+        }
+        if ($left) {
+            $node->stmts[$at] = new T\TraitUse($left);
+        } else {
+            array_splice($node->stmts, $at--, 1);
+        }
+    }
+    return $node;
+}
+
+/**
+ * The seeders that the tests name, and those that these call or extend; the classes that the files of
+ * database/operations return, for the tests that run one, by the name of the file.
+ *
+ * @return array<string, string>
+ */
+function seeders(string $root, string $tests, PhpParser\Parser $parser, FactoryTranslator $translator): array
+{
+    $base = 'Illuminate\Database\Seeder';
+    preg_match_all('/\\\\?((?:\w+\\\\)+\w+)/', $tests, $named);
+    $wanted = [...array_unique($named[1]), 'Database\Seeders\DatabaseSeeder'];
+    $found = [];
+    preg_match_all('~operations/([\w-]+)\.php~', $tests, $files);
+    foreach (array_unique($files[1]) as $name) {
+        if (!is_file($file = "$root/database/operations/$name.php")) continue;
+        try {
+            $tree = (new NodeTraverser(new NameResolver))->traverse($parser->parse((string) file_get_contents($file)) ?? []);
+        } catch (PhpParser\Error) {
+            continue;
+        }
+        $node = (new PhpParser\NodeFinder)->findFirst($tree, static fn (Node $node) => $node instanceof T\Return_ && $node->expr instanceof E\New_ && $node->expr->class instanceof T\Class_)?->expr->class;
+        if (!$node) continue;
+        $node = withTraits($node, $root, $parser);
+        $found[$class = 'Operations\\'.preg_replace('/\W/', '_', "_$name")] = $translator->classBody($node, $class);
+        foreach ((new PhpParser\NodeFinder)->findInstanceOf([$node], Node\Name\FullyQualified::class) as $one) $wanted[] = $one->toString();
+        // What the package's class gives them.
+        $parent = $node->extends?->toString();
+        if (!$parent || isset($found[$parent]) || !class_exists($parent)) continue;
+        $type = (new PhpParser\NodeFinder)->findFirst(parsed((string) (new ReflectionClass($parent))->getFileName(), $parser), static fn (Node $node) => $node instanceof T\Class_ && $node->name && $node->namespacedName->toString() === $parent);
+        if ($type) $found[$parent] = $translator->classBody($type, $parent);
+    }
+    while (($class = array_shift($wanted)) !== null) {
+        try {
+            if (isset($found[$class]) || !class_exists($class) || !is_subclass_of($class, $base)) continue;
+            $file = (string) (new ReflectionClass($class))->getFileName();
+            if (!str_starts_with($file, $root.'/') || str_starts_with($file, $root.'/vendor/')) continue;
+            // Some are of thousands of lines: their trees are not kept.
+            $tree = (new NodeTraverser(new NameResolver))->traverse($parser->parse((string) file_get_contents($file)) ?? []);
+        } catch (Throwable) {
+            continue;
+        }
+        $node = (new PhpParser\NodeFinder)->findFirst($tree, static fn (Node $node) => $node instanceof T\Class_ && $node->name && $node->namespacedName->toString() === $class);
+        if (!$node) continue;
+        $node = withTraits($node, $root, $parser);
+        $found[$class] = $translator->classBody($node, $class);
+        foreach ((new PhpParser\NodeFinder)->findInstanceOf([$node], Node\Name\FullyQualified::class) as $name) $wanted[] = $name->toString();
+    }
+    ksort($found);
+    return $found;
+}
 
 /** The parsed classes and closures of a file of the application. */
 function parsed(string $file, PhpParser\Parser $parser): array
@@ -1065,7 +1186,7 @@ function testUses(string $root, array $testClasses, PhpParser\Parser $parser, Fa
         } catch (Throwable) {
             continue;
         }
-        $found['classes'][$class] = $translator->classBody($node, $class);
+        $found['classes'][$class] = $translator->classBody(withTraits($node, $root, $parser), $class);
     }
     ksort($found['constants']);
     ksort($found['signatures']);

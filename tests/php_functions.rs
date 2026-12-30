@@ -79,13 +79,20 @@ mod factories {
         &[("value", ""), ("flags", "0"), ("depth", "512")],
     )];
     pub static EXCEPTIONS: &[(&str, &[&str], bool)] = &[];
-    pub static TEST_CLASSES: &[(&str, &str)] = &[(
-        "Tests\\Support\\Basket",
-        "{ public const LIMIT = 2 + 1; public static int $made = 4; private array $items = []; \
+    pub static TEST_CLASSES: &[(&str, &str)] = &[
+        (
+            "Tests\\Support\\WideBasket",
+            "extends \\Tests\\Support\\Basket { public string $end = '!'; \
+         public function shown(): string { return \\Tests\\Support\\Basket::shown() . $this->end; } }",
+        ),
+        (
+            "Tests\\Support\\Basket",
+            "{ public const LIMIT = 2 + 1; public static int $made = 4; private array $items = []; \
          public function __construct(private readonly string $name = 'basket') {} \
          public function add(string $item, int $times = 1): static { for ($i = 0; $i < $times; $i++) { $this->items[] = $item; } return $this; } \
          public function shown(): string { return $this->name . ':' . implode(',', $this->items); } }",
-    )];
+        ),
+    ];
     pub static QUEUED_LISTENERS: &[&str] = &[];
     pub static RETURNS: &[(&str, &str, &str)] = &[];
     pub static LISTENERS: &[(&str, &str, &str)] = &[
@@ -962,6 +969,9 @@ fn a_class_of_the_tests_runs() {
         run(r"(new \Tests\Support\Basket) instanceof \Tests\Support\Basket").unwrap(),
         Bool(true)
     );
+    // One that extends it has its constructor, its properties and its methods; parent:: comes as the parent's name.
+    let wide = run(r"(new \Tests\Support\WideBasket('wide'))->add('a')->shown()");
+    assert_eq!(wide.unwrap(), text("wide:a!"));
     assert_eq!(run("TEST_SIZE").unwrap(), list![1, 2]);
     // What the class of the application or of a package does is PHP's.
     let other = run(r"new class extends \App\Mail\Welcome {}").unwrap_err();
