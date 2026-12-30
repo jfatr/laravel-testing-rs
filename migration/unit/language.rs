@@ -5,6 +5,11 @@ fn listed(values: impl IntoIterator<Item = Value>) -> Value {
     make_list(values.into_iter().collect())
 }
 
+/// The items of a list, or a value alone, as the functions that take one or many read it.
+fn each_of(given: &Value) -> Vec<Value> {
+    if let Array(items) = given { items.iter().map(|(_, item)| item.clone()).collect() } else { vec![given.clone()] }
+}
+
 fn utf8(value: &Value) -> Result<String> {
     String::from_utf8(bytes_of(value)?).map_err(|_| "a text that isn't UTF-8".into())
 }
@@ -1377,8 +1382,6 @@ pub(super) fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
 }
 
 fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
-    // The entry of a key: a text as "7" and the number 7 are one.
-    let key_of = |value: &Value| array_key(value);
     Ok(Some(match (name, args) {
         ("array_replace" | "array_replace_recursive", [Array(_), others @ ..]) => {
             fn replaced(target: &Value, with: &Value, deep: bool) -> Result<Value> {
@@ -1434,7 +1437,7 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 if !matches!(item, Int(_) | Text(_)) {
                     return Err("array_flip() of a value that can't be a key, which warns".into());
                 }
-                out.put(key_of(item)?, key.clone())?;
+                out.put(array_key(item)?, key.clone())?;
             }
             out
         }
@@ -1474,7 +1477,7 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 if !matches!(item, Int(_) | Text(_)) {
                     return Err("array_count_values() of a value that can't be a key, which warns".into());
                 }
-                let key = key_of(item)?;
+                let key = array_key(item)?;
                 let count = out.plain_entry(&key).map_or(Ok(0), int_of)?;
                 out.put(key, Int(count + 1))?;
             }
@@ -1555,7 +1558,7 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 let value = if *column == Null { Some(row.clone()) } else { entry(row, column)?.cloned() };
                 let Some(value) = value else { continue };
                 match rest.first().filter(|by| **by != Null).map(|by| entry(row, by)).transpose()?.flatten() {
-                    Some(key) => out.put(key_of(key)?, value)?,
+                    Some(key) => out.put(array_key(key)?, value)?,
                     None => append(&mut out, value)?,
                 }
             }
@@ -2118,19 +2121,18 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         }
         Ok(true)
     };
-    let listed_keys = |keys: &Value| if let Array(keys) = keys { keys.iter().map(|(_, key)| key.clone()).collect() } else { vec![keys.clone()] };
     Ok(Some(match (class, name, args) {
         ("Arr", "has", [target @ Array(items), keys]) => {
-            let keys = listed_keys(keys);
+            let keys = each_of(keys);
             if items.is_empty() || keys.is_empty() {
                 return Ok(Some(Bool(false)));
             }
             Bool(keys.iter().try_fold(true, |all, key| -> Result<bool> { Ok(all && has(target, key)?) })?)
         }
-        ("Arr", "hasAny", [target @ Array(_), keys]) => Bool(listed_keys(keys).iter().try_fold(false, |any, key| -> Result<bool> { Ok(any || has(target, key)?) })?),
-        ("Arr", "except", [target @ Array(_), keys]) => listed_keys(keys).iter().try_fold(target.clone(), |target, key| forgotten(&target, &string(key)?))?,
+        ("Arr", "hasAny", [target @ Array(_), keys]) => Bool(each_of(keys).iter().try_fold(false, |any, key| -> Result<bool> { Ok(any || has(target, key)?) })?),
+        ("Arr", "except", [target @ Array(_), keys]) => each_of(keys).iter().try_fold(target.clone(), |target, key| forgotten(&target, &string(key)?))?,
         ("Arr", "only", [Array(items), keys]) => {
-            let keys = listed_keys(keys).iter().map(array_key).collect::<Result<Vec<_>>>()?;
+            let keys = each_of(keys).iter().map(array_key).collect::<Result<Vec<_>>>()?;
             Array(items.iter().filter(|(key, _)| keys.contains(key)).cloned().collect())
         }
         ("Arr", "get", [target, path, rest @ ..]) if rest.len() <= 1 => {
@@ -2214,7 +2216,7 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
             let read = |value: &Value| -> Result<String> { Ok(if fold { utf8(value)?.to_lowercase() } else { utf8(value)? }) };
             let value = read(value)?;
             let mut found = false;
-            for needle in listed_keys(needles) {
+            for needle in each_of(needles) {
                 let needle = read(&needle)?;
                 found |= !needle.is_empty() && value.contains(&needle);
             }
@@ -2223,7 +2225,7 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         ("Str", "startsWith" | "endsWith", [value, needles]) => {
             let value = bytes_of(value)?;
             let mut found = false;
-            for needle in listed_keys(needles) {
+            for needle in each_of(needles) {
                 let needle = bytes_of(&needle)?;
                 found |= !needle.is_empty() && if name == "startsWith" { value.starts_with(&needle) } else { value.ends_with(&needle) };
             }
@@ -2589,8 +2591,7 @@ pub(super) fn of_time(time: Time, name: &str, args: &[Value]) -> Result<Option<V
     if let Some(unit) = name.strip_prefix("diffIn") {
         // Carbon 3 gives the part of a unit too, and a date before this one as negative; Carbon 2, neither.
         let (from, absolute) = match args {
-            [] => (now(), false),
-            [Null] => (now(), false),
+            [] | [Null] => (now(), false),
             [from] => (string(from)?, false),
             [from, Bool(absolute)] => (if *from == Null { now() } else { string(from)? }, *absolute),
             _ => return Ok(None),
@@ -2814,12 +2815,11 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
             None => default.clone(),
         },
         ("hasAny", [keys]) => {
-            let keys = if let Array(keys) = keys { keys.iter().map(|(_, key)| key.clone()).collect() } else { vec![keys.clone()] };
+            let keys = each_of(keys);
             Bool(items.iter().any(|(key, _)| keys.contains(key)))
         }
         ("has", keys) if !keys.is_empty() => {
-            let keys = keys.iter().flat_map(|key| if let Array(keys) = key { keys.iter().map(|(_, key)| key.clone()).collect() } else { vec![key.clone()] });
-            Bool(keys.into_iter().all(|key| items.iter().any(|(known, _)| *known == key)))
+            Bool(keys.iter().flat_map(each_of).all(|key| items.iter().any(|(known, _)| *known == key)))
         }
         ("mapToGroups", [function @ Callback(_)]) => {
             let mut found: Vec<(Value, Vec<Value>)> = Vec::new();
