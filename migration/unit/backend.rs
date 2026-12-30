@@ -8379,11 +8379,7 @@ pub mod rust_backend {
                     }
                     match written {
                         Some(closure) => {
-                            let id = STATE.with_borrow_mut(|state| {
-                                state.closures.push(closure);
-                                CLOSURES + state.closures.len() - 1
-                            });
-                            invoke(&Callback(id), args).map_err(|error| -> Box<dyn std::error::Error> {
+                            invoke(&keep_closure(closure), args).map_err(|error| -> Box<dyn std::error::Error> {
                                 if error.is::<ServiceException>() || error.is::<Failed>() || error.is::<Restart>() || error.to_string().contains("needs PHP") {
                                     error
                                 } else {
@@ -8585,11 +8581,8 @@ pub mod rust_backend {
                     let shared = self.locals.iter().filter(|(name, value)| cell_of(value).is_some() && !kept.contains(name)).map(|(name, _)| (name, self.numbered(name, false)));
                     let dates: Vec<(String, Value)> = shared.filter(|(_, dates)| !dates.is_empty()).map(|(name, dates)| (format!("{name}{DATED}"), Self::note(&dates))).collect();
                     let captured = self.locals.iter().map(|(name, value)| (name.clone(), if kept.contains(name) { value.clone() } else { in_cell(value) }));
-                    let closure = Closure { params: params.clone(), body: (**body).clone(), captured: captured.chain(dates).collect() };
-                    STATE.with_borrow_mut(|state| {
-                        state.closures.push(closure);
-                        Callback(CLOSURES + state.closures.len() - 1)
-                    })
+                    let captured = captured.chain(dates).collect();
+                    keep_closure(Closure { params: params.clone(), body: (**body).clone(), captured })
                 }
                 Expr::Invoke(function, args) => {
                     let function = self.eval(function)?;
@@ -8765,14 +8758,19 @@ pub mod rust_backend {
         matches!(args, [Expr::Call(all, given)] if all == "..." && given.is_empty())
     }
 
+    /// The value of a function that a step makes, for as long as its case runs.
+    fn keep_closure(closure: Closure) -> Value {
+        STATE.with_borrow_mut(|state| {
+            state.closures.push(closure);
+            Callback(CLOSURES + state.closures.len() - 1)
+        })
+    }
+
     /// The function that `strlen(...)`, `$user->notify(...)` or `Str::upper(...)` gives.
     fn callable(call: impl FnOnce(Vec<Expr>) -> Expr) -> Value {
         let given = Param { name: "given".into(), kind: String::new(), written: String::new(), default: None, variadic: true, by_reference: false };
         let body = call(vec![Expr::Call("...".into(), vec![Expr::Variable("given".into())])]);
-        STATE.with_borrow_mut(|state| {
-            state.closures.push(Closure { params: vec![given], body, captured: Vec::new() });
-            Callback(CLOSURES + state.closures.len() - 1)
-        })
+        keep_closure(Closure { params: vec![given], body, captured: Vec::new() })
     }
 
     /// A list that a function of the test gives: the items of a collection that it made in Rust.
@@ -12902,13 +12900,10 @@ pub mod rust_backend {
         // Closure::call($newThis, ...$args): the case's `$this` is the test's already.
         if let (Callback(id), "call", [object, rest @ ..]) = (target, name, args.as_slice()) {
             if plain_object(object).is_some() || model(object).is_some() {
-                let bound = STATE.with_borrow_mut(|state| {
-                    let mut closure = state.closures.get(id.checked_sub(CLOSURES)?)?.clone();
-                    closure.captured.push(("this".to_owned(), object.clone()));
-                    state.closures.push(closure);
-                    Some(CLOSURES + state.closures.len() - 1)
-                });
-                return invoke(&Callback(bound.ok_or("a closure of the test")?), rest.to_vec());
+                let closure = id.checked_sub(CLOSURES).and_then(|index| STATE.with_borrow(|state| state.closures.get(index).cloned()));
+                let mut closure = closure.ok_or("a closure of the test")?;
+                closure.captured.push(("this".to_owned(), object.clone()));
+                return invoke(&keep_closure(closure), rest.to_vec());
             }
             return invoke(target, rest.to_vec());
         }
