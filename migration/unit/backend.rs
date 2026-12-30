@@ -1834,12 +1834,17 @@ pub mod rust_backend {
     // Plain PHP objects of the tests' own classes (a fixture's properties): their own range of ids.
     const OBJECTS: u64 = 1 << 41;
 
+    #[cfg(rust_data)]
+    fn search_path(schemas: &[&str]) -> laravel::db::AssertSqlSafe<String> {
+        let path: Vec<String> = schemas.iter().map(|schema| format!("\"{}\"", schema.replace('"', "\"\""))).collect();
+        laravel::db::AssertSqlSafe(format!("set search_path to {}", path.join(", ")))
+    }
+
     /// A connection to `url` whose tables are in these schemas of PostgreSQL.
     #[cfg(all(rust_data, php_application))]
     pub fn connect(name: &str, url: &str, schemas: &[&str]) {
         let config = laravel::config::database::ConnectionConfig::new(url).time_precision(0);
-        let path: Vec<String> = schemas.iter().map(|schema| format!("\"{}\"", schema.replace('"', "\"\""))).collect();
-        laravel::db::manager().add_connection(name, if path.is_empty() { config } else { config.initialize(laravel::db::AssertSqlSafe(format!("set search_path to {}", path.join(", ")))) });
+        laravel::db::manager().add_connection(name, if schemas.is_empty() { config } else { config.initialize(search_path(schemas)) });
     }
 
     /// For the helpers of a project whose tenants have a schema each: from now on, the models that name no connection
@@ -1851,10 +1856,9 @@ pub mod rust_backend {
         // The application in Rust and its test have one connection.
         #[cfg(not(php_application))]
         {
-            let path: Vec<String> = names.iter().map(|schema| format!("\"{}\"", schema.replace('"', "\"\""))).collect();
             let failed = |error: laravel::Error| format!("the schemas {names:?}: {error:#}");
             let connection = laravel::db::default_connection().map_err(failed)?;
-            wait(connection.query(laravel::db::AssertSqlSafe(format!("set search_path to {}", path.join(", ")))).unprepared()).map_err(failed)?;
+            wait(connection.query(search_path(names)).unprepared()).map_err(failed)?;
         }
         Ok(())
     }
