@@ -21,18 +21,8 @@ trait BrowserPageReads
             }
             return [$param->var->name=>new E\Array_($items)];
         }
-        $args=[];
         $names=array_map(static fn($p)=>$p->var->name,$method->params);
-        $named=false;
-        foreach ($call->args as $i=>$arg) {
-            must($arg instanceof PhpParser\Node\Arg && !$arg->byRef && !$arg->unpack,$call,'unsupported page argument');
-            if ($arg->name) {
-                $named=true;
-                $i=array_search((string)$arg->name,$names,true);
-            } else must(!$named,$call,'positional after named argument');
-            must($i!==false && isset($names[$i]) && !isset($args[$i]),$call,'unknown or duplicate page parameter');
-            $args[$i]=$arg->value;
-        }
+        $args=placedArguments($call,$names,'unsupported page argument','unknown or duplicate page parameter');
         // Fixture constants live in the application, not the Page Object
         // directory. Resolve a missing typed default once at its action.
         if ($call->getAttribute('pageAction')) {
