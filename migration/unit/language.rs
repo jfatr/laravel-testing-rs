@@ -916,7 +916,93 @@ pub(super) fn spaceship(a: &Value, b: &Value) -> Result<i64> {
     Ok(ordering as i64)
 }
 
-/// Whether PHP's order of these values doesn't contradict itself, as `'10' < '9a' < '9' < '10'` does.
+/// PHPUnit's IsEqualCanonicalizing, with `equal` for what isn't an array. Before version 13 it sorts the
+/// items of every array; since then only those of a list, and first by their type. The answer has to be
+/// the same with both.
+pub fn equal_in_any_order(a: &Value, b: &Value, equal: &dyn Fn(&Value, &Value) -> Result<bool>) -> Result<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    let answer = matched(a, b, true, equal)?;
+    if answer != matched(a, b, false, equal)? {
+        return Err("needs PHP (toEqualCanonicalizing(), which depends on the version of PHPUnit here)".into());
+    }
+    Ok(answer)
+}
+
+fn matched(a: &Value, b: &Value, by_type: bool, equal: &dyn Fn(&Value, &Value) -> Result<bool>) -> Result<bool> {
+    let (Array(items), Array(others)) = (a, b) else { return equal(a, b) };
+    if items.len() != others.len() {
+        return Ok(false);
+    }
+    if by_type && !(a.is_list() && b.is_list()) {
+        for (key, item) in items {
+            match b.plain_entry(key) {
+                Some(other) if matched(item, other, by_type, equal)? => {}
+                _ => return Ok(false),
+            }
+        }
+        return Ok(true);
+    }
+    for (item, other) in arranged(items, by_type)?.iter().zip(&arranged(others, by_type)?) {
+        if !matched(item, other, by_type, equal)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The items in the order that PHPUnit gives them.
+fn arranged(items: &[(Value, Value)], by_type: bool) -> Result<Vec<Value>> {
+    let forms: Vec<(Value, Value)> = items.iter().map(|(_, item)| Ok((if by_type { canonical_form(item)? } else { item.clone() }, item.clone()))).collect::<Result<_>>()?;
+    let order = |a: &Value, b: &Value| if by_type { typed_order(a, b) } else { Ok(spaceship(a, b)?.cmp(&0)) };
+    let sorted = sorted_with(forms, &|(a, _), (b, _)| order(a, b))?;
+    // PHP's order can contradict itself, and then the result depends on how it sorts.
+    if sorted.len() > 2000 {
+        return Err("needs PHP (toEqualCanonicalizing() of so many items)".into());
+    }
+    for (at, (a, _)) in sorted.iter().enumerate() {
+        for (b, _) in &sorted[at + 1..] {
+            if order(a, b)?.is_gt() {
+                return Err("needs PHP (toEqualCanonicalizing() of items without one order)".into());
+            }
+        }
+    }
+    Ok(sorted.into_iter().map(|(_, item)| item).collect())
+}
+
+fn canonical_form(value: &Value) -> Result<Value> {
+    let Array(items) = value else { return Ok(value.clone()) };
+    let items: Vec<(Value, Value)> = items.iter().map(|(key, item)| Ok((key.clone(), canonical_form(item)?))).collect::<Result<_>>()?;
+    Ok(Array(if value.is_list() {
+        arranged(&items, true)?.into_iter().enumerate().map(|(at, item)| (Int(at as i64), item)).collect()
+    } else {
+        sorted_with(items, &|(a, _), (b, _)| Ok(spaceship(a, b)?.cmp(&0)))?
+    }))
+}
+
+fn typed_order(a: &Value, b: &Value) -> Result<std::cmp::Ordering> {
+    let place = |value: &Value| match value {
+        Null => 0,
+        Bool(_) => 1,
+        Int(_) | Float(_) => 2,
+        Text(_) => 3,
+        Array(_) => 4,
+        _ => 5,
+    };
+    let (Array(items), Array(others)) = (a, b) else {
+        return Ok(if place(a) == place(b) { spaceship(a, b)?.cmp(&0) } else { place(a).cmp(&place(b)) });
+    };
+    for ((key, item), (name, other)) in items.iter().zip(others).filter(|_| items.len() == others.len()) {
+        let order = if key == name { typed_order(item, other)? } else { return typed_order(key, name) };
+        if order.is_ne() {
+            return Ok(order);
+        }
+    }
+    Ok(items.len().cmp(&others.len()))
+}
+
+/// Whether PHP's order of these values doesn't contradict itself, as `'9' < '10' < '1a' < '9'` does.
 pub(super) fn one_order(items: &[(Value, Value)]) -> bool {
     let mut values: Vec<&Value> = Vec::new();
     for (_, item) in items {

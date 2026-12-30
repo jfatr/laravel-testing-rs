@@ -8121,6 +8121,7 @@ pub mod rust_backend {
             ("crc32", [value]) => Int(i64::from(crc32(&value.clone().concat_bytes()?))),
             // fake(): the Faker generator, whose methods the steps call.
             ("fake", [] | [Null | Text(_)]) => array!["__faker" => Null],
+            ("regexMatches", [subject, _]) if !matches!(subject, Text(_) | Object(_)) => return Err(Box::new(Failed("toMatch() is only for a text".into()))),
             ("regexMatches", [subject, pattern]) => Bool(preg_match(&string(pattern)?, &bytes_of(subject)?)?.is_some()),
             ("preg_match", [pattern, subject]) => Int(preg_match(&string(pattern)?, &bytes_of(subject)?)?.is_some() as i64),
             ("preg_replace", [pattern, replacement, subject]) if ![pattern, replacement, subject].iter().any(|value| matches!(value, Array(_))) => Text(preg_replace(&string(pattern)?, &bytes_of(replacement)?, &bytes_of(subject)?)?),
@@ -11246,6 +11247,7 @@ pub mod rust_backend {
                 ("values", []) => Array(items.iter().enumerate().map(|(i, (_, item))| (Int(i as i64), item.clone())).collect()),
                 ("keys", []) => Array(items.iter().enumerate().map(|(i, (key, _))| (Int(i as i64), key.clone())).collect()),
                 ("count", []) => Int(items.len() as i64),
+                ("pluck", [Null]) => Array(items.iter().enumerate().map(|(i, (_, item))| (Int(i as i64), item.clone())).collect()),
                 ("pluck", [path]) => {
                     let path = string(path)?;
                     let segments: Vec<&str> = path.split('.').collect();

@@ -1433,7 +1433,39 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("(bool) collect([])", Some("true")),
     ("sprintf('%.2f', -0.0)", Some(r#""0.00""#)),
     ("\\Illuminate\\Support\\Arr::integer([1, 0], '1', 'a')", None),
+    // pluck() of nothing is the item.
+    ("collect(['b', [1]])->pluck(null)", Some(r#"["b",[1]]"#)),
+    ("collect(['a' => 2])->pluck(null)", Some("[2]")),
 ];
+
+/// What PHPUnit 13 says of `expect($a)->toEqualCanonicalizing($b)`; None where another version says something else.
+#[test]
+fn arrays_are_equal_in_any_order_as_phpunit_has_it() {
+    let equal = |a: &Value, b: &Value| Ok(!matches!((a, b), (Array(_), _) | (_, Array(_))) && loosely(a, b));
+    let value = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    for (a, b, expected) in [
+        ("[3, 1, 2]", "[1, 2, 3]", Some(true)),
+        ("[1, 1, 2]", "[2, 2, 1]", Some(false)),
+        ("[0, '10']", "[0, 10]", Some(true)),
+        ("['aB', '0']", "['aB', 0]", Some(true)),
+        ("['x' => 1, 'y' => 2]", "['y' => 2, 'x' => 1]", Some(true)),
+        ("[['id' => 2], ['id' => 1]]", "[['id' => 1], ['id' => 2]]", Some(true)),
+        ("[[2, 1], [3]]", "[[3], [1, 2]]", Some(true)),
+        ("[1 => 1]", "[1]", None),
+        ("['a' => 1, 'b' => 2]", "[1, 2]", None),
+        ("['10', '1a', '9']", "['9', '10', '1b']", None),
+    ] {
+        let given = rust_backend::language::equal_in_any_order(&value(b), &value(a), &equal);
+        assert_eq!(given.ok(), expected, "{a} and {b}");
+    }
+}
+
+#[test]
+fn a_pattern_is_only_for_a_text() {
+    let matches = |subject: Value| rust_backend::step(21, vec![subject, text("toMatch"), text("/5/")]);
+    assert_eq!(matches(text("15")).unwrap(), Bool(true));
+    assert!(matches(Int(15)).unwrap_err().to_string().contains("only for a text"));
+}
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.
 #[test]
