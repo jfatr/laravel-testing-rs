@@ -1810,9 +1810,37 @@ fn the_text_of_a_page_is_the_one_that_laravel_sees() {
 #[test]
 fn the_entities_of_a_page_decode_as_in_php() {
     let parts = [
-        "&amp;", "&lt;", "&gt;", "&quot;", "&apos;", "&#039;", "&#x41;", "&#X41;", "&#65;", "&#0;", "&#1;",
-        "&#128;", "&#x110000;", "&#13;", "&#9;", "&nbsp;", "&copy;", "&euro;", "&rarr;", "&Rarr;", "&thinsp;", "&bogus;", "&", ";", "#", "a", "é", " ",
-        "&#", "&#x", "amp;",
+        "&amp;",
+        "&lt;",
+        "&gt;",
+        "&quot;",
+        "&apos;",
+        "&#039;",
+        "&#x41;",
+        "&#X41;",
+        "&#65;",
+        "&#0;",
+        "&#1;",
+        "&#128;",
+        "&#x110000;",
+        "&#13;",
+        "&#9;",
+        "&nbsp;",
+        "&copy;",
+        "&euro;",
+        "&rarr;",
+        "&Rarr;",
+        "&thinsp;",
+        "&bogus;",
+        "&",
+        ";",
+        "#",
+        "a",
+        "é",
+        " ",
+        "&#",
+        "&#x",
+        "amp;",
     ];
     let mut random = Random(0x7e11_ab1e);
     let pages: Vec<String> = (0..4000)
@@ -1820,7 +1848,10 @@ fn the_entities_of_a_page_decode_as_in_php() {
         .collect();
     let expected = php_lines(
         "while (($line = fgets(STDIN)) !== false) echo bin2hex(html_entity_decode(hex2bin(trim($line)))), PHP_EOL;",
-        &pages.iter().map(|page| hex(page.as_bytes())).collect::<Vec<_>>(),
+        &pages
+            .iter()
+            .map(|page| hex(page.as_bytes()))
+            .collect::<Vec<_>>(),
     );
     let mut answered = 0;
     for (page, expected) in pages.iter().zip(expected) {

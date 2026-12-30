@@ -488,7 +488,9 @@ pub fn file_php_context(code: &str) -> Vec<String> {
     // `classes!` has the full name of each one.
     code.lines()
         .filter_map(|line| line.trim().split_once(" {").map(|(class, _)| class))
-        .filter(|class| class.contains("::") && named.contains(class.rsplit("::").next().unwrap_or_default()))
+        .filter(|class| {
+            class.contains("::") && named.contains(class.rsplit("::").next().unwrap_or_default())
+        })
         .map(|class| class.replace("::", "\\"))
         .collect::<BTreeSet<String>>()
         .into_iter()
