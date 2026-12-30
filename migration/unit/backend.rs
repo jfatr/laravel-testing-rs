@@ -7444,6 +7444,8 @@ pub mod rust_backend {
             ("filesystemAdapter", [disk]) => disk.clone(),
             // The adapter's function that only says of which class the disk is.
             ("filesystemAdapter", [disk]) => disk.clone(),
+            // The same of a file of a disk, before it writes on it.
+            ("testDiskPath", [path]) => path.clone(),
             // The adapter's wrappers of a closure: the closure itself here.
             ("asClosure" | "bindContext", [function @ Callback(_)]) => function.clone(),
             // Any object with __invoke, and `[$object, 'method']`.

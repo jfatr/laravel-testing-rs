@@ -2724,7 +2724,7 @@ fn written_method(factory: &Value, own: &ModelInfo, method: &str, given: &[Value
     let (_, _, source) = crate::factories::FACTORY_METHODS.iter().find(|(owner, name, _)| *owner == own.class && *name == method).ok_or("a method")?;
     let given = std::iter::once(factory.clone()).chain(given.iter().cloned()).collect();
     php(source, Vec::new()).and_then(|function| invoke(&function, given)).map_err(|error| {
-        if error.to_string().contains("needs PHP") || error.is::<Failed>() || error.is::<ServiceException>() { error } else { format!("needs PHP (the factory of {}, ->{method}(): {error})", short(own.class)).into() }
+        if error.to_string().contains("needs PHP") || error.is::<Failed>() || error.is::<ServiceException>() || error.is::<Restart>() { error } else { format!("needs PHP (the factory of {}, ->{method}(): {error})", short(own.class)).into() }
     })
 }
 
@@ -3139,6 +3139,11 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             text(&format!("{}{folder}{}{path}", crate::app_facts::ROOT, if path.is_empty() { "" } else { "/" }))
         }
         ("file_exists", [path]) => Bool(std::path::Path::new(&string(path)?).exists()),
+        ("touch", [path, time]) => {
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::try_from(int_of(time)?)?);
+            let file = std::fs::OpenOptions::new().create(true).append(true).open(string(path)?);
+            Bool(file.and_then(|file| file.set_modified(time)).is_ok())
+        }
         ("is_file", [path]) => Bool(std::path::Path::new(&string(path)?).is_file()),
         ("is_dir", [path]) => Bool(std::path::Path::new(&string(path)?).is_dir()),
         ("databaseSoftState", [subject, columns, Null, column, wanted @ ..]) => {
