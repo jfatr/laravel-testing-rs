@@ -115,24 +115,21 @@ pub(super) fn application() -> String {
     "app::testing::configure".into()
 }
 
-/// One `suite rust` of a project at a time: they share the crate, whose tests depend on the files
-/// chosen, and the binary that cargo builds from it. Take it before reading what to translate or
-/// run, and keep it until the tests end.
-pub(super) fn lock(suite: &Suite) -> Result<File> {
-    let home = suite.base.join(".laravel-test/rust");
+/// One run of `suite rust`, or of `suite browser`, of a project at a time: they share the crate,
+/// whose tests depend on the files chosen, and the binary that cargo builds from it. Take it before
+/// reading what to translate or run, and keep it until the tests end.
+pub(super) fn lock(suite: &Suite, phase: &str) -> Result<File> {
+    let home = suite.base.join(".laravel-test").join(phase);
     fs::create_dir_all(&home)?;
     // All of it is written again, and some has values of the application's configuration.
     write_if_changed(&home.join(".gitignore"), b"*\n")?;
     let lock = File::create(home.join("run.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            println!("Waiting for another `suite rust` of this project to finish.");
-            lock.lock().context("Cannot lock .laravel-test/rust")?;
+    if let Err(error) = lock.try_lock() {
+        if let TryLockError::WouldBlock = error {
+            println!("Waiting for another `suite {phase}` of this project to finish.");
         }
-        Err(TryLockError::Error(error)) => {
-            return Err(error).context("Cannot lock .laravel-test/rust");
-        }
+        lock.lock()
+            .with_context(|| format!("Cannot lock .laravel-test/{phase}"))?;
     }
     Ok(lock)
 }
@@ -143,11 +140,7 @@ pub(super) fn run(
     threads: Option<usize>,
     cargo_args: &[String],
 ) -> Result<bool> {
-    let backend = suite
-        .config
-        .rust
-        .as_ref()
-        .context("Add a [rust] section to run the tests against the application in Rust")?;
+    let backend = suite.backend()?;
     let targets = suite.select(&backend.tests)?;
     let manifest = source::read_manifest(&suite.tests)?;
     let files: Vec<(&String, &serde_json::Value)> = manifest
@@ -268,16 +261,18 @@ pub(super) fn run(
     rust.push_str(&super::browser::models_module(&krate, &models)?);
     // The helpers file may also have `configure`, which sets a key of config([...]).
     let mut configure = "None";
-    match &backend.helpers {
-        Some(path) => {
-            let path = suite.resolve(path).canonicalize().context("The [rust] helpers file does not exist")?;
-            if fs::read_to_string(&path)?.contains("pub fn configure(") {
-                configure = "Some(helpers::configure)";
-            }
-            writeln!(rust, "#[path = {:?}]\nmod helpers;", path.display().to_string())?;
-        }
-        None => rust.push_str("mod helpers {\n    pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {\n        Vec::new()\n    }\n}\n"),
+    let helpers = backend
+        .helpers
+        .as_ref()
+        .map(|path| suite.resolve(path).canonicalize())
+        .transpose()
+        .context("The [rust] helpers file does not exist")?;
+    if let Some(path) = &helpers
+        && fs::read_to_string(path)?.contains("pub fn configure(")
+    {
+        configure = "Some(helpers::configure)";
     }
+    rust.push_str(&helpers_module(helpers.as_deref()));
     let enums = suite.tests.join(source::ENUMS);
     let enums = if enums.is_file() {
         fs::read_to_string(enums)?
@@ -289,27 +284,10 @@ pub(super) fn run(
     let mut env = backend.env.clone();
     if !env.contains_key("DATABASE_URL") {
         // A database of its own beside the PHP one, on the same server.
-        let php = php_env(suite);
-        let get = |key: &str, default: &str| {
-            php.get(key)
-                .filter(|v| !v.is_empty())
-                .cloned()
-                .unwrap_or_else(|| default.to_string())
-        };
-        let password = php
-            .get("DB_PASSWORD")
-            .filter(|v| !v.is_empty())
-            .map(|p| format!(":{}", userinfo(p)))
-            .unwrap_or_default();
+        let database = format!("{}_rust", suite.config.database);
         env.insert(
             "DATABASE_URL".into(),
-            format!(
-                "postgres://{}{password}@{}:{}/{}_rust",
-                userinfo(&get("DB_USERNAME", "postgres")),
-                get("DB_HOST", "127.0.0.1"),
-                get("DB_PORT", "5432"),
-                suite.config.database
-            ),
+            database_url(&php_env(suite), "pgsql", &database),
         );
     }
     // The `array` drivers of PHP, by the name that laravel-rust has for them.
@@ -396,6 +374,34 @@ pub(super) fn run(
         command.env("RUST_MIN_STACK", (16 << 20).to_string());
     }
     Ok(command.status().context("Cannot start cargo")?.success())
+}
+
+/// The Rust helpers of the project, or none.
+pub(super) fn helpers_module(path: Option<&Path>) -> String {
+    match path {
+        Some(path) => format!("#[path = {:?}]\nmod helpers;\n", path.display().to_string()),
+        None => "mod helpers {\n    pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {\n        Vec::new()\n    }\n}\n".into(),
+    }
+}
+
+/// A database on the server that this environment of PHP names.
+pub(super) fn database_url(env: &BTreeMap<String, String>, driver: &str, database: &str) -> String {
+    let given = |key: &str| env.get(key).filter(|value| !value.is_empty());
+    let get = |key: &str, default: &str| given(key).cloned().unwrap_or_else(|| default.to_owned());
+    let password = given("DB_PASSWORD")
+        .map(|value| format!(":{}", userinfo(value)))
+        .unwrap_or_default();
+    let (scheme, user, port) = match driver {
+        "pgsql" => ("postgres", "postgres", "5432"),
+        "mariadb" => ("mariadb", "root", "3306"),
+        _ => ("mysql", "root", "3306"),
+    };
+    format!(
+        "{scheme}://{}{password}@{}:{}/{database}",
+        userinfo(&get("DB_USERNAME", user)),
+        get("DB_HOST", "127.0.0.1"),
+        get("DB_PORT", port)
+    )
 }
 
 /// Whether the application in Rust sends notifications through laravel-rust, whose fake is what the

@@ -174,13 +174,7 @@ pub(super) fn run(
         .as_ref()
         .context("Add a [browser] section to run the browser tests with their data in Rust")?;
     let home = suite.base.join(".laravel-test/browser");
-    fs::create_dir_all(&home)?;
-    write_if_changed(&home.join(".gitignore"), b"*\n")?;
-    let lock = fs::File::create(home.join("run.lock"))?;
-    if lock.try_lock().is_err() {
-        println!("Waiting for another `suite browser` of this project to finish.");
-        lock.lock().context("Cannot lock .laravel-test/browser")?;
-    }
+    let _lock = rust::lock(suite, "browser")?;
     let project = Project::new(suite, browser.clone(), home.clone(), "browser")?;
     project.models()?;
     let cases = project.translate(&suite.select(&browser.tests)?, &suite.select(only)?)?;
@@ -973,33 +967,10 @@ impl<'a> Project<'a> {
     }
 
     fn database_url(&self, database: &str) -> String {
-        let get = |key: &str, default: &str| {
-            self.env
-                .get(key)
-                .filter(|value| !value.is_empty())
-                .cloned()
-                .unwrap_or_else(|| default.to_owned())
-        };
         if self.driver == "sqlite" {
             return format!("sqlite://{database}?mode=rwc&busy_timeout=10000");
         }
-        let password = self
-            .env
-            .get("DB_PASSWORD")
-            .filter(|value| !value.is_empty())
-            .map(|value| format!(":{}", rust::userinfo(value)))
-            .unwrap_or_default();
-        let (scheme, user, port) = match self.driver.as_str() {
-            "pgsql" => ("postgres", "postgres", "5432"),
-            "mariadb" => ("mariadb", "root", "3306"),
-            _ => ("mysql", "root", "3306"),
-        };
-        format!(
-            "{scheme}://{}{password}@{}:{}/{database}",
-            rust::userinfo(&get("DB_USERNAME", user)),
-            get("DB_HOST", "127.0.0.1"),
-            get("DB_PORT", port)
-        )
+        rust::database_url(&self.env, &self.driver, database)
     }
 
     fn krate(&self) -> Result<PathBuf> {
@@ -1287,17 +1258,14 @@ impl<'a> Project<'a> {
             tests.join("enums.rs").display().to_string()
         )?;
         out.push_str("\n// What a function that several tests call takes of the test.\n#[cfg(direct_engine)]\ntype EnginePage = laravel_testing::direct::Page;\n#[cfg(direct_engine)]\ntype EngineApp = laravel_testing::direct::TestApp;\n\n// The steps of the data have no process: the evaluator answers them.\nfn services(_: &impl Sized) -> Result<Application> {\n    Application::for_case()\n}\n\n/// A text that the test computed, for a step that waits.\nfn late_text(value: Value) -> Result<&'static str> {\n    Ok(Box::leak(browser_string(value)?.into_boxed_str()))\n}\n\n/// A value inside a text, as PHP writes it there.\nfn late_part(value: Value) -> Result<String> {\n    rust_backend::string(&value)\n}\n\n/// A selector with a computed value, of the shapes that both engines read the same way.\n#[cfg(direct_engine)]\nuse laravel_testing::direct::checked;\n#[cfg(not(direct_engine))]\nfn checked<S: AsRef<str>>(selector: S, forms: &[&str]) -> S {\n    laravel_testing::direct::checked(selector, forms)\n}\n");
-        match self.helpers_file() {
-            Some(path) => {
-                let path = self.suite.resolve(path).canonicalize().context("The file of Rust helpers does not exist")?;
-                writeln!(out, "#[path = {:?}]\nmod helpers;", path.display().to_string())?;
-            }
-            None => out.push_str("mod helpers {\n    pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {\n        Vec::new()\n    }\n}\n"),
-        }
-        let configures = match self.helpers_file() {
-            Some(path) => {
-                fs::read_to_string(self.suite.resolve(path))?.contains("pub fn configure(")
-            }
+        let helpers = self
+            .helpers_file()
+            .map(|path| self.suite.resolve(path).canonicalize())
+            .transpose()
+            .context("The file of Rust helpers does not exist")?;
+        out.push_str(&rust::helpers_module(helpers.as_deref()));
+        let configures = match &helpers {
+            Some(path) => fs::read_to_string(path)?.contains("pub fn configure("),
             None => false,
         };
         if side == Side::Php {

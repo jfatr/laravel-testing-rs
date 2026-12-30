@@ -572,7 +572,13 @@ impl Suite {
         })
     }
 
-    // Group the Rust tests into batches, after checking that they match the application's tests.
+    fn backend(&self) -> Result<&rust::Backend> {
+        self.config
+            .rust
+            .as_ref()
+            .context("Add a [rust] section to run the tests against the application in Rust")
+    }
+
     // tests/Feature/UserTest.php, from any way to write it: without .php, absolute, or the Rust file.
     fn select(&self, paths: &[String]) -> Result<Vec<String>> {
         let mut found = Vec::new();
@@ -907,6 +913,7 @@ impl Suite {
         Ok(files == 0)
     }
 
+    // Group the Rust tests into batches, after checking that they match the application's tests.
     // `cases`: the only cases to run of the files it has.
     fn plan(&mut self, only: &[String], cases: &Cases) -> Result<()> {
         let known = source::read_manifest(&self.tests)?;
@@ -4556,16 +4563,7 @@ pub fn main(args: &[String]) -> Result<()> {
         let outside: Vec<PathBuf> = if o.phase == "rust" {
             // Out of the test files a change reaches, only those of [rust] tests run here.
             if o.only.is_empty() {
-                o.only = suite.select(
-                    &suite
-                        .config
-                        .rust
-                        .as_ref()
-                        .context(
-                            "Add a [rust] section to run the tests against the application in Rust",
-                        )?
-                        .tests,
-                )?;
+                o.only = suite.select(&suite.backend()?.tests)?;
             }
             let mut paths = rust::inputs(&suite);
             paths.push(o.config_path.clone());
@@ -4614,17 +4612,8 @@ pub fn main(args: &[String]) -> Result<()> {
         }
         "rust" => {
             // The tests of [rust] tests that changed are translated again, as `test` does.
-            let targets = suite.select(
-                &suite
-                    .config
-                    .rust
-                    .as_ref()
-                    .context(
-                        "Add a [rust] section to run the tests against the application in Rust",
-                    )?
-                    .tests,
-            )?;
-            let _lock = rust::lock(&suite)?;
+            let targets = suite.select(&suite.backend()?.tests)?;
+            let _lock = rust::lock(&suite, "rust")?;
             let mut files = suite.test_files(&o.only)?;
             files.retain(|path| source::selected(&targets, path));
             prepare(&suite, o.jobs.unwrap_or_else(workers), &files)?;
