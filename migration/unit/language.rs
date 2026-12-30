@@ -353,7 +353,9 @@ pub(super) fn instance(class: &Class, args: Vec<Value>, _outside: &[(String, Val
     }
     let this = object(&class.name, property_values(class)?);
     if let Some(function) = constructor(class) {
-        for (index, param) in function.params.iter().enumerate().filter(|(_, param)| class.promoted.contains(&param.name)) {
+        // The parent's, when the class has none of its own.
+        let promoted: Vec<String> = lineage(class).into_iter().find(|class| class.methods.iter().any(|(name, ..)| name.eq_ignore_ascii_case("__construct"))).map(|class| class.promoted).unwrap_or_default();
+        for (index, param) in function.params.iter().enumerate().filter(|(_, param)| promoted.contains(&param.name)) {
             let value = match (args.get(index), &param.default) {
                 (Some(value), _) => value.clone(),
                 (None, Some(default)) => Scope { locals: Vec::new() }.eval(default)?,

@@ -659,6 +659,9 @@ foreach ($classes as $class) {
             if (is_subclass_of($class, BackedEnum::class)) {
                 foreach ($class::cases() as $case) $enums[] = [$class, $case->name, json_encode($case->value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)];
                 $enumMethods += enumMethods($class, $testSources.$enumSources);
+            } elseif (str_contains($testSources, (new ReflectionClass($class))->getShortName().'::')) {
+                // A case without a value is known by its name.
+                foreach ($class::cases() as $case) $enums[] = [$class, $case->name, json_encode($case->name)];
             }
             continue;
         }
@@ -855,6 +858,8 @@ foreach ($classes as $class) if (enum_exists($class) && is_subclass_of($class, B
 }
 $rust .= "];\n\n/// What the methods of the models and the enums say that they give, a case of an enum or an array: class, method (`::` before a static one) and the enum or `array`.\npub static RETURNS: &[(&str, &str, &str)] = &[\n";
 foreach (array_unique([...array_keys($models), ...array_filter($classes, enum_exists(...))]) as $class) foreach (returned($class) as $name => $type) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($type)."),\n";
+$rust .= "];\n\n/// The same of the other classes of the application that the tests name, with `date` and `collection` too.\npub static SERVICE_RETURNS: &[(&str, &str, &str)] = &[\n";
+foreach ($classes as $class) if (!isset($models[$class]) && preg_match('/\b'.preg_quote(substr((string) strrchr('\\'.$class, '\\'), 1), '/').'\b/', $testSources) && class_exists($class) && !enum_exists($class)) foreach (serviceReturns($class) as $name => $type) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($type)."),\n";
 $rust .= "];\n\n/// The methods of the classes and the traits of the tests (`::` before the static ones), in PHP, with the test case as their first argument.\npub static TEST_METHODS: &[(&str, &str, &str)] = &[\n";
 ksort($testClasses);
 foreach ($testClasses as $class => $file) foreach (testMethods($class, $file, $parser, $translator) as $name => $source) $rust .= '    ('.rustString($class).', '.rustString((string) $name).', '.rustString($source)."),\n";
@@ -1147,6 +1152,28 @@ function returned(string $class): array
         if (!$type instanceof ReflectionNamedType || !str_starts_with((string) $method->getFileName(), app_path().'/') || !$method->isStatic() && method_exists(Illuminate\Support\Collection::class, $method->name)) continue;
         $name = in_array($type->getName(), ['self', 'static'], true) ? $class : $type->getName();
         if ($name === 'array' || is_subclass_of($name, BackedEnum::class)) $found[($method->isStatic() ? '::' : '').$method->name] = $name;
+    }
+    return $found;
+}
+
+/** @return array<string, string> the enum, `array`, `collection` or `date` that each method of a service says it gives. */
+function serviceReturns(string $class): array
+{
+    $found = [];
+    foreach ((new ReflectionClass($class))->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
+        $type = $method->getReturnType();
+        // A call is read without its class: a name that a collection or a query also has says nothing.
+        $shared = [Illuminate\Support\Collection::class, Illuminate\Database\Eloquent\Builder::class, Illuminate\Database\Query\Builder::class];
+        if (!$type instanceof ReflectionNamedType || !str_starts_with((string) $method->getFileName(), app_path().'/') ||
+            !$method->isStatic() && array_filter($shared, static fn (string $other) => method_exists($other, $method->name))) continue;
+        $name = $type->getName();
+        $kind = match (true) {
+            $name === 'array', enum_exists($name) => $name,
+            is_a($name, Illuminate\Support\Enumerable::class, true) => 'collection',
+            is_a($name, DateTimeInterface::class, true) => 'date',
+            default => null,
+        };
+        if ($kind !== null) $found[($method->isStatic() ? '::' : '').$method->name] = $kind;
     }
     return $found;
 }

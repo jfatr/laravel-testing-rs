@@ -634,6 +634,11 @@ impl Value {
     }
 
     pub fn has_key(&self, key: &[u8]) -> bool {
+        self.at_key(key).is_some()
+    }
+
+    /// What `Arr::get()` finds: the entry of that key, or the one that its parts lead to.
+    pub fn at_key(&self, key: &[u8]) -> Option<&Self> {
         fn lookup<'a>(value: &'a Value, segment: &[u8]) -> Option<&'a Value> {
             let Array(entries) = value else { return None };
             entries.iter().find_map(|(key, item)| match key {
@@ -643,11 +648,7 @@ impl Value {
             })
         }
         // Literal keys win over nested paths, including validation errors.
-        lookup(self, key).is_some()
-            || key
-                .split(|byte| *byte == b'.')
-                .try_fold(self, lookup)
-                .is_some()
+        lookup(self, key).or_else(|| key.split(|byte| *byte == b'.').try_fold(self, lookup))
     }
 
     pub fn number(&self) -> Result<f64> {

@@ -110,6 +110,8 @@ fn equal(a: &Value, b: &Value) -> Result<bool> {
             },
         },
         (Object(_) | Callback(_), _) | (_, Object(_) | Callback(_)) => a == b,
+        // PHPUnit takes two texts as texts: "10.0" is not "10".
+        (Text(a), Text(b)) => a == b,
         _ => loosely(a, b),
     })
 }
@@ -489,20 +491,19 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
         ("IsEqual", [wanted]) => object(EQUAL, vec![("wanted".into(), wanted.clone()), ("delta".into(), Float(0.0))]),
         ("IsEqualWithDelta", [wanted, delta]) => object(EQUAL, vec![("wanted".into(), wanted.clone()), ("delta".into(), Float(delta.number()?))]),
         ("IsEqualCanonicalizing", [wanted]) => object(CANONICALIZING, vec![("wanted".into(), wanted.clone())]),
-        ("IsEqualWithDelta", [wanted, delta]) => object(WITHIN, vec![("wanted".into(), wanted.clone()), ("delta".into(), delta.clone())]),
         // A route that the test makes, for a request that it makes too.
         ("Route", [_, uri, _]) if class.trim_start_matches('\\') == ROUTE => object(ROUTE, vec![("uri".into(), uri.clone()), ("parameters".into(), list![])]),
-        // A test calls a method that isn't public with it: the project's helper for the method has it too.
-        ("ReflectionMethod", [_, name]) => object(REFLECTED, vec![("name".into(), name.clone())]),
-        ("ReflectionClass", [_]) => object(REFLECTED_CLASS, Vec::new()),
         ("Factory", []) if class.trim_start_matches('\\') == CLIENT => object(CLIENT, Vec::new()),
         ("stdClass", []) => object("stdClass", Vec::new()),
         ("ReflectionClass", [name @ Text(_)]) => object(REFLECTED, vec![("name".into(), name.clone())]),
-        ("ReflectionMethod", [class @ Text(_), name @ Text(_)]) => object(REFLECTED_METHOD, vec![("class".into(), class.clone()), ("name".into(), name.clone())]),
+        // A test calls a method that isn't public with it.
+        ("ReflectionMethod", [class @ Text(_), name @ Text(_)]) => reflected_method(class.clone(), name),
+        ("ReflectionMethod", [on, name @ Text(_)]) if plain_object(on).is_some() => reflected_method(plain_object(on).map_or(Null, |(class, _)| text(class)), name),
         // What an agent of laravel/ai asks a tool for: the tool is the application's.
         ("Request", asked) if class.trim_start_matches('\\') == "Laravel\\Ai\\Tools\\Request" && asked.len() <= 1 => {
             object("Laravel\\Ai\\Tools\\Request", vec![("arguments".into(), asked.first().cloned().unwrap_or_else(|| list![]))])
         }
+        ("Factory", []) if class.trim_start_matches('\\') == super::facades::HTTP_FACTORY => object(super::facades::HTTP_FACTORY, Vec::new()),
         _ => match jobs::construct(class, args)?.or_else(|| jobs::thrown(class, args)) {
             Some(value) => value,
             None => return Ok(None),
@@ -756,6 +757,16 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             wait(laravel::cache::flush()).map_err(|error| format!("Cache::flush(): {error:#}"))?;
             Bool(true)
         }
+        // The locks of the store that the application in Rust locks in.
+        ("Cache", "lock", [name, seconds]) if cfg!(not(php_application)) => {
+            app()?;
+            let ttl = laravel::time::SignedDuration::from_secs(int_of(seconds)?);
+            let lock = laravel::cache::lock(&string(name)?, ttl).map_err(|error| format!("Cache::lock(): {error:#}"))?;
+            LOCKS.with_borrow_mut(|locks| {
+                locks.push(lock);
+                object(LOCK, vec![("index".into(), Int(locks.len() as i64 - 1))])
+            })
+        }
         ("DB", "listen", [listener @ Callback(_)]) => {
             queries()?;
             listen()?;
@@ -899,10 +910,16 @@ fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> 
     Ok(target.clone())
 }
 
-const CANONICALIZING: &str = "PHPUnit\\Framework\\Constraint\\IsEqualCanonicalizing";
 const REFLECTED: &str = "ReflectionClass";
 const REFLECTED_METHOD: &str = "ReflectionMethod";
-const EQUAL: &str = "PHPUnit\\Framework\\Constraint\\IsEqualWithDelta";
+const LOCK: &str = "Illuminate\\Cache\\Lock";
+
+thread_local! {
+    static LOCKS: std::cell::RefCell<Vec<laravel::cache::Lock>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+const EQUAL: &str = "PHPUnit\\Framework\\Constraint\\IsEqual";
+const CANONICALIZING: &str = "PHPUnit\\Framework\\Constraint\\IsEqualCanonicalizing";
 
 /// `==` with the numbers no further apart than the delta, at every depth. PHPUnit compares two texts as texts.
 fn near(a: &Value, b: &Value, delta: f64) -> Result<bool> {
@@ -924,26 +941,13 @@ fn near(a: &Value, b: &Value, delta: f64) -> Result<bool> {
     }
 }
 
-const WITHIN: &str = "PHPUnit\\Framework\\Constraint\\IsEqualWithDelta";
-const REFLECTED: &str = "ReflectionMethod";
-const REFLECTED_CLASS: &str = "ReflectionClass";
 pub const CLIENT: &str = "Illuminate\\Http\\Client\\Factory";
 const ROUTE: &str = "Illuminate\\Routing\\Route";
 const REQUEST: &str = "Illuminate\\Http\\Request";
 
-/// Whether the numbers of both, at every depth, are at most `delta` apart, and the rest is equal.
-fn within(a: &Value, b: &Value, delta: f64) -> Result<bool> {
-    Ok(match (a, b) {
-        (Int(_) | Float(_), Int(_) | Float(_)) => (a.number()? - b.number()?).abs() <= delta,
-        (Array(a), Array(b)) => {
-            let mut same = a.len() == b.len();
-            for (key, value) in a {
-                same = same && b.iter().find(|(other, _)| other == key).map(|(_, other)| within(value, other, delta)).transpose()?.unwrap_or(false);
-            }
-            same
-        }
-        _ => equal(a, b)?,
-    })
+/// `new ReflectionMethod($class, 'name')`.
+pub fn reflected_method(class: Value, name: &Value) -> Value {
+    object(REFLECTED_METHOD, vec![("class".into(), class), ("name".into(), name.clone())])
 }
 
 /// `Request::create()`: a request that the test makes, to give it to what reads one.
@@ -991,46 +995,46 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             }
             _ => return Ok(None),
         },
+        LOCK => {
+            let index = int_of(property(properties, "index"))? as usize;
+            let lock = LOCKS.with_borrow(|locks| locks.get(index).cloned()).ok_or("a lock")?;
+            let done = match (name, args) {
+                ("get" | "acquire", []) => wait(lock.acquire()),
+                ("release", []) => wait(lock.release()),
+                _ => return Err(format!("->{name}() of a lock").into()),
+            };
+            Bool(done.map_err(|error| format!("Cache::lock(): {error:#}"))?)
+        }
         REFLECTED => match (name, args) {
             ("newInstanceWithoutConstructor", []) => language::of_application(&string(property(properties, "name"))?, &[])?.ok_or_else(|| format!("needs PHP (an object of {})", shown(property(properties, "name"))))?,
+            ("getMethod", [method @ Text(_)]) => {
+                let of = plain_object(property(properties, "object")).map(|(class, _)| text(class));
+                reflected_method(of.unwrap_or_else(|| property(properties, "name").clone()), method)
+            }
             _ => return Ok(None),
         },
         // A method that is private in PHP: the project says which function of the application it is.
         REFLECTED_METHOD => match (name, args) {
+            ("setAccessible", [_]) => Null,
             ("invoke", [on, given @ ..]) => {
                 let class = string(property(properties, "class"))?;
                 let method = string(property(properties, "name"))?;
                 let shared = *on == Null;
                 let named = format!("{}{}{method}", short(&class), if shared { "::" } else { "->" });
-                let helper = helper(&named).ok_or_else(|| format!("needs PHP ({named}(), by reflection)"))?;
-                helper(if shared { given.to_vec() } else { args.to_vec() })?
+                match helper(&named) {
+                    Some(helper) => helper(if shared { given.to_vec() } else { args.to_vec() })?,
+                    None if shared => return Err(format!("needs PHP ({named}(), by reflection)").into()),
+                    None => super::rust_backend::call_method(on, &method, given.to_vec())?,
+                }
             }
-            _ => return Ok(None),
-        },
-        REFLECTED_CLASS => match (name, args) {
-            ("getMethod", [name]) => object(REFLECTED, vec![("name".into(), name.clone())]),
-            _ => return Ok(None),
-        },
-        REFLECTED => match (name, args) {
-            ("setAccessible", [_]) => Null,
-            ("invoke", [on, args @ ..]) => super::rust_backend::call_method(on, &string(property(properties, "name"))?, args.to_vec())?,
             _ => return Ok(None),
         },
         CANONICALIZING => match (name, args) {
             ("evaluate", [value, rest @ ..]) => {
-                let holds = equal(&canonical(property(properties, "wanted")), &canonical(value))?;
+                let wanted = property(properties, "wanted");
+                let (holds, how) = if class == EQUAL { (equal(wanted, value)?, "") } else { (equal(&canonical(wanted), &canonical(value))?, ", in any order,") };
                 if !holds && !rest.get(1).is_some_and(Value::truthy) {
-                    return failed(format!("{} is not equal, in any order, to {}", shown(value), shown(property(properties, "wanted"))));
-                }
-                Bool(holds)
-            }
-            _ => return Ok(None),
-        },
-        WITHIN => match (name, args) {
-            ("evaluate", [value, rest @ ..]) => {
-                let holds = within(property(properties, "wanted"), value, property(properties, "delta").number()?)?;
-                if !holds && !rest.get(1).is_some_and(Value::truthy) {
-                    return failed(format!("{} is not {} within {}", shown(value), shown(property(properties, "wanted")), shown(property(properties, "delta"))));
+                    return failed(format!("{} is not equal{how} to {}", shown(value), shown(wanted)));
                 }
                 Bool(holds)
             }

@@ -12,18 +12,28 @@ include!("../migration/unit/backend.rs");
 
 // What `suite rust` writes for an application (src/suite/rust.rs, migration/runner/factories.php).
 mod helpers {
-    use super::Value;
+    use super::{rust_backend::Helper, *};
 
-    pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {
+    pub fn helpers() -> Vec<(&'static str, Helper)> {
         vec![
             // Each one gives back what it got, the object among it.
             ("Scoring->score", |args| {
-                let (_, kept) = super::rust_backend::plain_object(&args[0]).ok_or("no object")?;
+                let (_, kept) = rust_backend::plain_object(&args[0]).ok_or("no object")?;
                 Ok(list![kept[0].1.clone(), args[1].clone()])
             }),
             ("Scales->weigh", |args| Ok(args[1].clone())),
             ("Rates->twice", |args| {
-                super::rust_backend::int_of(&args[1]).map(|rate| super::Value::Int(rate * 2))
+                rust_backend::int_of(&args[1]).map(|rate| Value::Int(rate * 2))
+            }),
+            // A class that the application has in Rust: made by its constructor, or with methods only.
+            ("Parcel::__construct", |args| {
+                Ok(rust_backend::object(
+                    "App\\Services\\Parcel",
+                    vec![("weight".into(), args[0].clone())],
+                ))
+            }),
+            ("Scale->reads", |args| {
+                rust_backend::php("$parcel->weight * 2\0parcel", vec![args[1].clone()])
             }),
         ]
     }
@@ -137,6 +147,12 @@ mod factories {
     ];
     pub static QUEUED_LISTENERS: &[&str] = &[];
     pub static RETURNS: &[(&str, &str, &str)] = &[];
+    pub static SERVICE_RETURNS: &[(&str, &str, &str)] = &[
+        ("App\\Services\\Desk", "::stage", "App\\Enums\\Status"),
+        ("App\\Services\\Desk", "::counts", "array"),
+        ("App\\Services\\Desk", "::waiting", "collection"),
+        ("App\\Services\\Desk", "opensAt", "date"),
+    ];
     pub static LISTENERS: &[(&str, &str, &str)] = &[
         (
             "App\\Models\\Ticket",
@@ -1044,6 +1060,22 @@ fn a_class_of_the_tests_runs() {
     assert!(other.to_string().contains("needs PHP"), "{other}");
     // A step that the evaluator can't answer is no exception of PHP: catch doesn't take it.
     assert!(run("(function () { try { unknown_function(); } catch (Throwable $e) { return 1; } return 2; })()").is_err());
+}
+
+/// `new` and app() of a class that no PHP runs, when the project's helpers answer for it.
+#[test]
+fn a_class_of_the_helpers_is_made() {
+    let run = |code: &str| rust_backend::php(code, vec![]);
+    for scale in [
+        r"(new \App\Services\Scale)",
+        r"app(\App\Services\Scale::class)",
+        r"resolve(\App\Services\Scale::class)",
+    ] {
+        let read = run(&format!(r"{scale}->reads(new \App\Services\Parcel(21))"));
+        assert_eq!(read.unwrap(), Int(42), "{scale}");
+    }
+    // Nothing answers for this one.
+    assert!(run(r"(new \App\Services\Crane)->lift()").is_err());
 }
 
 /// What Laravel's helpers and Carbon answer, which `php -n` doesn't have.
@@ -2000,6 +2032,27 @@ fn a_date_keeps_the_fraction_that_the_test_writes() {
 }
 
 #[test]
+fn a_date_is_read_in_the_timezone_that_the_test_names() {
+    let php = |code: &str| rust_backend::php(code, vec![]);
+    let madrid = "\\Carbon\\CarbonImmutable::parse('2026-10-28 23:30', 'Europe/Madrid')";
+    assert_eq!(
+        php(&format!("{madrid}->utc()")).unwrap(),
+        text("2026-10-28 22:30:00")
+    );
+    assert_eq!(
+        php("Carbon::parse('2026-07-28 23:30', 'Europe/Madrid')->utc()->toDateTimeString()")
+            .unwrap(),
+        text("2026-07-28 21:30:00")
+    );
+    assert_eq!(
+        php("Carbon::parse('2026-10-28T23:30:00Z', 'Europe/Madrid')->toDateTimeString()").unwrap(),
+        text("2026-10-28 23:30:00")
+    );
+    // Its text has no place for the timezone in the rest of the methods.
+    assert!(php(&format!("{madrid}->toDateTimeString()")).is_err());
+}
+
+#[test]
 fn a_callback_reads_what_a_request_of_the_http_client_sent() {
     let read = |method: &str, url: &str, body: &str, kind: &str, key: &str| {
         let headers = array!["Content-Type" => kind];
@@ -2414,4 +2467,42 @@ fn the_application_tells_what_it_slept_after_sleep_fake() {
         assert!(php("Sleep::assertSlept(fn ($slept) => $slept->totalSeconds > 2)").is_err());
         Ok(())
     });
+}
+
+#[test]
+fn a_method_is_a_function_that_a_collection_takes() {
+    let php = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    assert_eq!(
+        php("array_map(collect([3, 4])->get(...), [1, 0])"),
+        list![4, 3]
+    );
+    assert_eq!(
+        php("array_map(Carbon::parse(...), ['2026-01-02'])[0]->toDateString()"),
+        text("2026-01-02")
+    );
+}
+
+#[test]
+fn a_collection_ensures_what_its_items_are() {
+    let ensured = |code: &str| rust_backend::php(code, vec![]);
+    assert_eq!(
+        ensured("collect(['a'])->ensure('string')->all()").unwrap(),
+        list!["a"]
+    );
+    assert_eq!(
+        ensured("collect(['a', 1])->ensure(['string', 'int'])->count()").unwrap(),
+        Int(2)
+    );
+    assert!(ensured("collect(['a', 1])->ensure('string')").is_err());
+}
+
+#[test]
+fn the_entry_that_a_key_or_its_parts_lead_to() {
+    let subject = array!["a.b" => 1, "a" => array!["b" => 2, "c" => 3], "none" => Null];
+    assert_eq!(subject.at_key(b"a.b"), Some(&Int(1)));
+    assert_eq!(subject.at_key(b"a.c"), Some(&Int(3)));
+    assert_eq!(subject.at_key(b"none"), Some(&Null));
+    assert_eq!(subject.at_key(b"a.missing"), None);
+    let missing = vec![subject, text("toHaveKeyWith"), list!["missing", Null]];
+    assert_eq!(rust_backend::step(21, missing).unwrap(), Bool(false));
 }
