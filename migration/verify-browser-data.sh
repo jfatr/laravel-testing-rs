@@ -27,8 +27,8 @@ if [[ ! -d $work/app/vendor ]]; then
         composer remove --dev phpunit/phpunit --no-interaction --quiet
         composer config allow-plugins.pestphp/pest-plugin true
         composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 pestphp/pest-plugin-browser:^5 -W --no-interaction --quiet
-        sed -i "s/'timezone' => .*/'timezone' => 'Europe\/Madrid',/" config/app.php
-        sed -i -E '/DB_CONNECTION|DB_DATABASE/d' phpunit.xml
+        perl -pi -e "s/'timezone' => .*/'timezone' => 'Europe\/Madrid',/" config/app.php
+        perl -ni -e 'print unless /DB_CONNECTION|DB_DATABASE/' phpunit.xml
         ln -sfn "$root/baseline/node_modules" node_modules
         rm -f database/migrations/*_create_personal_access_tokens_table.php
     )
@@ -36,7 +36,7 @@ fi
 cp -R "$fixtures/app" "$fixtures/api" "$fixtures/laravel-testing.toml" "$work/"
 cd "$work"
 mkdir -p translated
-sed -i "s/^default = .*/default = [\"$feature\"]/" api/Cargo.toml
+perl -pi -e "s/^default = .*/default = [\"$feature\"]/" api/Cargo.toml
 cat > app/.env.testing <<ENV
 APP_ENV=testing
 APP_KEY=base64:QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=
@@ -85,7 +85,8 @@ pest()->afterEach(function () {
 PHP
 (cd app && DB_DATABASE=$pest_database vendor/bin/pest --colors=never --no-coverage tests/Browser) > pest.log 2>&1 || true
 cp "$fixtures/app/tests/Pest.php" app/tests/Pest.php
-sed -nE 's/^ *✓ (.*[^ ]) +[0-9.]+s *$/passes: \1/p; s/^ *⨯ (.*[^ ]) +[0-9.]+s *$/fails: \1/p' pest.log | sort > pest.txt
+# Pest leaves out the time of a case that takes none.
+perl -ne 'print "passes: $1\n" if /^ *✓ (.*?\S)(?: +[\d.]+s)? *$/; print "fails: $1\n" if /^ *⨯ (.*?\S)(?: +[\d.]+s)? *$/' pest.log | sort > pest.txt
 [[ $(grep -c '^passes' pest.txt) -ge 24 && $(grep -c '^fails' pest.txt) -ge 14 ]] || { cat pest.log; exit 1; }
 
 echo '2. Both applications, on both engines, with one file'
@@ -151,16 +152,16 @@ it('takes the estimate of the factory', function () {
     visit("/projects/{$task->project_id}")->assertSeeIn("#task-{$task->id} .estimate", '9.75');
 });
 PHP
-sed -i 's/^crate = "api"/crate = "api"\ntests = ["tests\/Changed"]/' laravel-testing.toml
+perl -pi -e 's/^crate = "api"/crate = "api"\ntests = ["tests\/Changed"]/' laravel-testing.toml
 if browser php > changed.log 2>&1; then die 'The factory gave a value that it does not have'; fi
-sed -i "s/'1.50'/'9.75'/" app/database/factories/TaskFactory.php
+perl -pi -e "s/'1.50'/'9.75'/" app/database/factories/TaskFactory.php
 browser php > changed.log 2>&1 || { cat changed.log; exit 1; }
 grep -q '^Writing the models of the application in PHP again: .*TaskFactory.php' changed.log || die "$(cat changed.log)"
 cp "$fixtures/app/database/factories/TaskFactory.php" app/database/factories/
 
 echo '6. A server that does not start, and 8 cases at once'
 rm -rf app/tests/Changed && mkdir -p app/tests/Many bin
-sed -i 's/tests\/Changed/tests\/Many/' laravel-testing.toml
+perl -pi -e 's/tests\/Changed/tests\/Many/' laravel-testing.toml
 php -r '
 echo "<?php\nuse App\\Models\\{Project, Tag, Task, User, Workspace};\n";
 for ($i = 0; $i < 48; $i++) { $n = $i % 4 + 1; $more = $n + 1; echo <<<PHP

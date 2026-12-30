@@ -18,9 +18,11 @@ $facts=json_decode(file_get_contents($config['facts']),true,flags:JSON_THROW_ON_
 $helpers=[];
 foreach ($config['helpers'] as $pattern) array_push($helpers,...(glob("$root/$pattern") ?: throw new RuntimeException("No helper matches $pattern")));
 putenv('LARAVEL_TEST_BROWSER_HELPERS='.implode(PATH_SEPARATOR,$helpers));
-$sources=array_values(array_filter(['app',...$config['sources']],static fn($dir)=>is_dir("$root/$dir")));
+// A folder inside of another one is read with it: its enums would be there twice.
+$folders=array_unique(array_map(static fn($dir)=>rtrim($dir,'/'),array_filter(['app',...$config['sources']],static fn($dir)=>is_dir("$root/$dir"))));
+$sources=array_filter($folders,static fn($dir)=>!array_any($folders,static fn($other)=>str_starts_with($dir,"$other/")));
 [$pages,$hashes]=browserPageInputs();
-$shared=new PestCompiler([...$helpers,...array_map(static fn($dir)=>"--sources=$root/$dir",array_unique($sources)),'--preserve-inactive']);
+$shared=new PestCompiler([...$helpers,...array_map(static fn($dir)=>"--sources=$root/$dir",$sources),'--preserve-inactive']);
 $shared->testingApi=true;
 $shared->applicationRoot=$root;
 $manifest=$enums=[];

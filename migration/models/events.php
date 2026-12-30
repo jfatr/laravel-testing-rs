@@ -72,7 +72,7 @@ trait Events
                 $deleted = $m['fields'][$m['soft']];
                 $own = self::ident($deleted['field']); $key = self::ident($m['fields'][$m['key']]['field']);
                 $one = $m['whole'] ? 'self.this_row()' : self::here().".filter(Self::$key.eq(self.$key".($m['fields'][$m['key']]['type']==='String' ? '.clone()' : '').'))';
-                $now = $deleted['zone'] ? 'laravel::now().timestamp()' : 'crate::dates::now_as_stored()';
+                $now = self::nowFor($deleted);
                 $stamp = $m['model']->usesTimestamps() ? $m['fields'][$m['model']->getUpdatedAtColumn()] ?? null : null;
                 $set = $also = '';
                 if ($stamp && $stamp['type']==='Timestamp') { $at = self::ident($stamp['field']); $set = ".$at(now)"; $also = "            self.$at = ".($stamp['nullable'] ? 'Some(now)' : 'now').";\n"; }
@@ -427,7 +427,7 @@ trait Events
                 return $before.$rust.($quiet ? '.clone().delete_quietly()' : ($m['soft'] ? '.trash()' : '.clone().delete()')).'.await?; ';
             case 'forceDelete': $this->notes($class, 'forceDelete()'); $this->ends($rust, true); return "$before$rust.clone().delete().await?; ";
             case 'restore': $this->notes($class, 'restore()'); return self::trashable($m) ? "$before$rust.restore().await?; " : throw new NoRust('it calls restore()');
-            case 'touch': $this->notes($class, 'update()'); $at = $m['fields'][$m['model']->getUpdatedAtColumn()] ?? throw new NoRust('it calls touch()'); return "$before$rust.update().".self::ident($at['field']).'('.($at['zone'] ? 'laravel::now().timestamp()' : 'crate::dates::now_as_stored()').').await?; ';
+            case 'touch': $this->notes($class, 'update()'); $at = $m['fields'][$m['model']->getUpdatedAtColumn()] ?? throw new NoRust('it calls touch()'); return "$before$rust.update().".self::ident($at['field']).'('.self::nowFor($at).').await?; ';
             case 'refresh': return "$before$rust.refresh().await?; ";
         }
         throw new NoRust("it calls $name()");
@@ -436,7 +436,7 @@ trait Events
     // The soft delete of the rows of a query, which runs no events in PHP either.
     private function trashes(array $m, string $query): string
     {
-        $now = static fn(array $field)=>$field['zone'] ? 'laravel::now().timestamp()' : 'crate::dates::now_as_stored()';
+        $now = self::nowFor(...);
         $deleted = $m['fields'][$m['soft']]; $stamp = $m['model']->usesTimestamps() ? $m['fields'][$m['model']->getUpdatedAtColumn()] ?? null : null;
         return "$query.update().".self::ident($deleted['field']).'('.$now($deleted).')'.($stamp ? '.'.self::ident($stamp['field']).'('.$now($stamp).')' : '').'.await?';
     }

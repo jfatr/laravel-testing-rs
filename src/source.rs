@@ -660,7 +660,11 @@ fn bindings(
         );
     }
     for function in functions {
-        writeln!(out, "{function}")?;
+        if RUST_DATA.load(std::sync::atomic::Ordering::Relaxed) {
+            writeln!(out, "{}", factory_steps(function, mode == 1))?;
+        } else {
+            writeln!(out, "{function}")?;
+        }
     }
     out.push_str("}\n");
     for (index, scope) in scopes.iter().enumerate() {
@@ -888,6 +892,179 @@ pub(crate) fn php_literal(rest: &str) -> Option<usize> {
         return Some(rest.find('\n').unwrap_or(rest.len()));
     }
     rest.starts_with("<<<'").then(|| document(rest, 4))
+}
+
+/// Whether the suite has `rust_data`: only then a helper gives its rows to a step.
+pub(crate) static RUST_DATA: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Hands the rows that a helper function of the tests makes to the step that makes those of the cases, which
+/// `rust_data` answers in Rust: `User::factory()->create(['email' => $email])` gives its code and its variables.
+fn factory_steps(function: &str, strict: bool) -> String {
+    const START: &str = "::factory(";
+    let mut out = String::with_capacity(function.len() + 256);
+    let mut copied = 0;
+    let mut at = 0;
+    while at < function.len() {
+        let rest = &function[at..];
+        if let Some(length) = php_text(rest) {
+            at += length;
+            continue;
+        }
+        if !rest.starts_with(START) {
+            at += rest.chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let class = function[copied..at]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '\\'))
+            .map_or(copied, |before| copied + before + 1);
+        let made = function[class..]
+            .starts_with('\\')
+            .then(|| rows_end(&function[at..]))
+            .flatten()
+            .map(|length| (at + length, &function[class..at + length]))
+            .and_then(|(end, step)| Some((end, step, step_of(step)?)));
+        let Some((end, step, (code, variables))) = made else {
+            at += START.len();
+            continue;
+        };
+        out.push_str(&function[copied..class]);
+        let code = code.replace('\\', "\\\\").replace('\'', "\\'");
+        write!(
+            out,
+            "\\PestRustUnit\\rowsMade('{code}', [{}], {strict}, static fn () => {step})",
+            variables.join(", ")
+        )
+        .unwrap();
+        copied = end;
+        at = end;
+    }
+    out.push_str(&function[copied..]);
+    out
+}
+
+/// The length of a text or a comment of PHP that starts here.
+fn php_text(rest: &str) -> Option<usize> {
+    if rest.starts_with("<<<") {
+        return Some(document(
+            rest,
+            3 + usize::from(rest.starts_with("<<<\"") || rest.starts_with("<<<'")),
+        ));
+    }
+    let Some(body) = rest.strip_prefix('"') else {
+        return php_literal(rest);
+    };
+    let mut escaped = false;
+    let end = body.char_indices().find(|(_, c)| {
+        let end = *c == '"' && !escaped;
+        escaped = *c == '\\' && !escaped;
+        end
+    });
+    Some(end.map_or(rest.len(), |(i, _)| i + 2))
+}
+
+/// Where the chain that starts with `::factory(` makes its rows: after its first `->create(...)`.
+fn rows_end(chain: &str) -> Option<usize> {
+    let mut at = 2;
+    loop {
+        let method = identifier(&chain[at..]);
+        at += method.len();
+        if method.is_empty() || !chain[at..].starts_with('(') {
+            return None;
+        }
+        let mut depth = 0;
+        loop {
+            let rest = &chain[at..];
+            let next = rest.chars().next()?;
+            at += php_text(rest).unwrap_or(next.len_utf8());
+            match next {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        if matches!(method, "create" | "createOne" | "createMany") {
+            return Some(at);
+        }
+        at += chain[at..].len() - chain[at..].trim_start().len();
+        at += chain[at..].starts_with("->").then_some(2)?;
+    }
+}
+
+/// The code of a step with the mark of an argument for each variable, and the variables. None for what has
+/// variables of its own, or changes one.
+fn step_of(code: &str) -> Option<(String, Vec<String>)> {
+    let mut step = String::with_capacity(code.len());
+    let mut variables = Vec::new();
+    let mut at = 0;
+    while at < code.len() {
+        let rest = &code[at..];
+        if let Some(length) = php_text(rest) {
+            let text = &rest[..length];
+            if !text.starts_with('\'') && (!text.starts_with('"') || text.contains('$')) {
+                return None;
+            }
+            step.push_str(text);
+            at += length;
+            continue;
+        }
+        let word = identifier(rest);
+        if matches!(
+            word,
+            "fn" | "function"
+                | "match"
+                | "new"
+                | "static"
+                | "self"
+                | "parent"
+                | "yield"
+                | "compact"
+                | "isset"
+                | "empty"
+                | "func_get_args"
+                | "func_get_arg"
+                | "func_num_args"
+                | "get_defined_vars"
+        ) {
+            return None;
+        }
+        if !word.is_empty() {
+            step.push_str(word);
+            at += word.len();
+            continue;
+        }
+        // A variable without a value is one too for `??`, and not for an argument.
+        if ["++", "--", "??"].iter().any(|sign| rest.starts_with(sign)) {
+            return None;
+        }
+        // What has a `=` or a `&` and is no assignment and no reference.
+        let signs = ["===", "!==", "=>", "==", "!=", "<=", ">=", "&&"];
+        if let Some(sign) = signs.iter().find(|sign| rest.starts_with(**sign)) {
+            step.push_str(sign);
+            at += sign.len();
+            continue;
+        }
+        let next = rest.chars().next()?;
+        match next {
+            '$' => {
+                let name = identifier(&rest[1..]);
+                if name.is_empty() || name == "this" {
+                    return None;
+                }
+                variables.push(format!("${name}"));
+                step.push('\u{1}');
+                at += 1 + name.len();
+                continue;
+            }
+            '=' | '&' | '`' => return None,
+            _ => step.push(next),
+        }
+        at += next.len_utf8();
+    }
+    Some((step, variables))
 }
 
 /// The length of the heredoc or nowdoc that starts here, up to its closing label.
@@ -1521,6 +1698,33 @@ mod tests {
         assert_eq!(code.matches("::two),").count(), 2);
         assert_eq!(code.matches("::one),").count(), 0);
         assert_eq!(generated(&[], &[]).0.len(), 6);
+    }
+
+    #[test]
+    fn the_rows_of_a_helper_are_a_step() {
+        assert_eq!(
+            factory_steps(
+                "function a($b) {\n    $c = \\App\\C::factory()->for($b)->create(['d' => $b->id, 'e' => 'it\\'s'])->fresh();\n}",
+                true
+            ),
+            "function a($b) {\n    $c = \\PestRustUnit\\rowsMade('\\\\App\\\\C::factory()->for(\u{1})->create([\\'d\\' => \u{1}->id, \\'e\\' => \\'it\\\\\\'s\\'])', [$b, $b], true, static fn () => \\App\\C::factory()->for($b)->create(['d' => $b->id, 'e' => 'it\\'s']))->fresh();\n}"
+        );
+        for alone in [
+            "return \\App\\C::factory()->make();",
+            "return \\App\\C::factory()->create(\"$a\");",
+            "return \\App\\C::factory()->state(fn () => ['d' => $a])->create();",
+            "return \\App\\C::factory()->create(['d' => $a = 1]);",
+            "return $class::factory()->create();",
+            "return '\\App\\C::factory()->create()';",
+            "return \\App\\C::factory()->create(['d' => $a ?? 'one']);",
+            "return \\App\\C::factory()->create(func_get_args()[0]);",
+        ] {
+            assert_eq!(factory_steps(alone, true), alone);
+        }
+        assert!(
+            factory_steps("return \\App\\C::factory()->state(fn () => ['d' => \\App\\D::factory()->create()])->create();", true)
+                .contains("['d' => \\PestRustUnit\\rowsMade(")
+        );
     }
 
     #[test]

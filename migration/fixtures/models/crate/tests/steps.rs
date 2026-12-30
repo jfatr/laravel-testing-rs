@@ -227,6 +227,9 @@ async fn values() -> laravel::Result<()> {
     ProbeNumber::factory().create().await?;
     ProbeNumerify::factory().create().await?;
     ProbeNull::create().name("null").await?;
+    for name in [String::new(), "ñandú".into(), "a".repeat(55), "b".repeat(64), "c".repeat(200)] {
+        ProbeHash::create().name(name).await?;
+    }
     ProbeRound::create().rate(1.4999999999).await?;
     Rooted::create().name("rooted").await?;
     Ok(())

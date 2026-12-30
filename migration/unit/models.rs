@@ -20,6 +20,8 @@ pub struct TypedModel {
     pub create: fn(Vec<Layer>, bool, &Array_) -> Result<Value>,
     pub update: fn(&Value, &Array_) -> Result<()>,
     pub delete: fn(&Value) -> Result<()>,
+    /// The states that its factory has in Rust.
+    pub states: &'static [&'static str],
     pub sign_in: Option<fn(&Value) -> Result<()>>,
     /// Hears the application sign its users in and out by itself, which ends `actingAs()`.
     #[cfg(not(php_application))]
@@ -39,20 +41,30 @@ pub enum Layer {
 /// How a column of a model takes a value that the database decoded.
 pub struct Setter<M: Typed> {
     name: &'static str,
+    /// `Issue.user_id`, as the factory calls a column that it computes from others.
+    given: &'static str,
     create: Box<dyn Fn(CreateBuilder<M>, &Row) -> laravel::Result<CreateBuilder<M>> + Send + Sync>,
     update: Box<dyn for<'a> Fn(UpdateBuilder<'a, M>, &Row) -> laravel::Result<UpdateBuilder<'a, M>> + Send + Sync>,
 }
 
-pub fn setter<M: Typed, T: laravel::db::Decode + Send + 'static>(column: Column<M, T>) -> Setter<M>
+pub fn setter<M: Typed, T: laravel::db::Decode + Send + 'static>(model: &str, column: Column<M, T>) -> Setter<M>
 where
     Column<M, T>: laravel::model::ColumnsOf<M, Value = T>,
 {
     let name = column.name();
     Setter {
         name,
+        given: Box::leak(format!("{model}.{name}").into_boxed_str()),
         create: Box::new(move |create, row| Ok(create.set(column, row.try_get::<T>(name)?))),
         update: Box::new(move |update, row| Ok(update.set(column, row.try_get::<T>(name)?))),
     }
+}
+
+/// Tells the factory that a state gave that column, which it does not compute from others then. The models of
+/// the application itself compute none.
+fn given_to_row(column: &'static str) {
+    #[cfg(php_application)]
+    app::fake::give(column);
 }
 
 /// An argument of a factory's state, as the type that it declares.
@@ -61,6 +73,38 @@ pub fn argument<T: serde::de::DeserializeOwned>(arguments: &[Value], index: usiz
     let mut json = String::new();
     encode_json(value, &mut json)?;
     serde_json::from_str(&json).map_err(|error| format!("needs PHP (the argument {} of a state: {error})", shown(value)).into())
+}
+
+/// A model that a factory's state takes, by the key of the one that the test gives.
+pub fn parent<M: Typed>(arguments: &[Value], index: usize) -> Result<M> {
+    let value = arguments.get(index).ok_or_else(|| format!("the state needs its argument {}", index + 1))?;
+    find(&super::key(value)?)
+}
+
+/// The arguments of a state with the defaults, as JSON, of the last ones that the test leaves out.
+pub fn defaults(mut arguments: Vec<Value>, known: &[Option<&str>]) -> Result<Vec<Value>> {
+    for default in known.iter().skip(arguments.len()) {
+        let Some(value) = default.and_then(|json| parse_json(json.as_bytes())) else { break };
+        arguments.push(value);
+    }
+    Ok(arguments)
+}
+
+/// An argument that may not be there, or be null.
+pub fn optional<T>(arguments: &[Value], index: usize, read: fn(&[Value], usize) -> Result<T>) -> Result<Option<T>> {
+    match arguments.get(index) {
+        None | Some(Null) => Ok(None),
+        Some(_) => read(arguments, index).map(Some),
+    }
+}
+
+/// The models of a list, or of the arguments of a variadic parameter.
+pub fn parents<M: Typed>(arguments: &[Value], index: usize) -> Result<Vec<M>> {
+    let given: Vec<Value> = match arguments.get(index) {
+        Some(list @ Array(_)) => array_items(list.clone()).into_iter().map(|(_, item)| item).collect(),
+        _ => arguments.iter().skip(index).cloned().collect(),
+    };
+    given.iter().map(|model| find(&super::key(model)?)).collect()
 }
 
 /// The columns of `row` that the model has a setter for; one that it lacks fails the case.
@@ -129,6 +173,7 @@ macro_rules! typed_model {
         updates: $updates:expr;
         columns: [$($column:ident,)*];
         states: [$($state:literal => |$factory:ident, $arguments:ident| $call:block,)*];
+        withs: [$($with:literal => |$with_factory:ident, $row:ident| $with_call:block,)*];
         factory: $made:ident;
         signs_in: $signs_in:ident;) => {
         #[allow(unused_variables, unreachable_code, non_upper_case_globals)]
@@ -139,18 +184,22 @@ macro_rules! typed_model {
 
             fn setters() -> &'static [Setter<$name>] {
                 static SETTERS: std::sync::OnceLock<Vec<Setter<$name>>> = std::sync::OnceLock::new();
-                SETTERS.get_or_init(|| vec![$(setter($name::$column)),*])
+                SETTERS.get_or_init(|| vec![$(setter(stringify!($name), $name::$column)),*])
             }
 
             fn columns() -> Vec<&'static str> {
                 setters().iter().map(Setter::name).collect()
             }
 
-            typed_model!(@create $made $name $class [$($state => |$factory, $arguments| $call,)*]);
+            typed_model!(@create $made $name $class [$($state => |$factory, $arguments| $call,)*] [$($with => |$with_factory, $row| $with_call,)*]);
 
             fn create(layers: Vec<Layer>, factory: bool, given: &Array_) -> Result<Value> {
-                let create = if factory { wait(made(layers))? } else { CreateBuilder::<$name>::new() };
-                let create = state_of(setters(), $class, given)?(create);
+                let create = if factory {
+                    // create([...]) is one more state.
+                    wait(made([layers, vec![Layer::Columns(given.to_vec())]].concat()))?
+                } else {
+                    state_of(setters(), $class, given)?(CreateBuilder::<$name>::new())
+                };
                 let model: $name = wait(std::future::IntoFuture::into_future(create)).map_err(database_error)?;
                 key_value(&model)
             }
@@ -173,19 +222,38 @@ macro_rules! typed_model {
                 create,
                 update: change,
                 delete,
+                states: &[$($state),*],
                 sign_in: SIGN_IN,
                 #[cfg(not(php_application))]
                 signed: SIGNED,
             };
         }
     };
-    (@create yes $name:ident $class:literal [$($state:literal => |$factory:ident, $arguments:ident| $call:block,)*]) => {
+    (@create yes $name:ident $class:literal [$($state:literal => |$factory:ident, $arguments:ident| $call:block,)*] [$($with:literal => |$with_factory:ident, $row:ident| $with_call:block,)*]) => {
         async fn made(layers: Vec<Layer>) -> Result<CreateBuilder<$name>> {
             let mut factory = $name::factory();
             for layer in layers {
                 factory = match layer {
+                    Layer::Columns(row) if row.is_empty() => factory,
                     Layer::Columns(row) => {
+                        // The columns that the factory computes others from tell them their value, unless the
+                        // test gives those too.
+                        const WITHS: &[&str] = &[$($with),*];
+                        let named: Vec<&'static str> = columns_of(setters(), $class, &row)?.into_iter().map(|setter| setter.given).collect();
+                        let (read, row): (Vec<_>, Vec<_>) = row.into_iter().partition(|(column, _)| WITHS.contains(&column.as_str()));
                         let state = state_of(setters(), $class, &row)?;
+                        let mut factory = factory.state(move |create, _| {
+                            named.iter().copied().for_each(given_to_row);
+                            create
+                        });
+                        for (column, value) in read {
+                            let values = decoded(<$name as laravel::model::Model>::META.table, &[(column.clone(), value)])?;
+                            let said = |error: laravel::Error| written($class, &column, &error);
+                            factory = match column.as_str() {
+                                $($with => { let $with_factory = factory; let $row = |name: &str| -> Result<_> { values.try_get(name).map_err(|error| said(error.into())) }; $with_call })*
+                                _ => factory,
+                            };
+                        }
                         factory.state(move |create, _| state(create.into()).into())
                     }
                     Layer::State(name, given) => match name.as_str() {
@@ -197,7 +265,7 @@ macro_rules! typed_model {
             Ok(factory.create().into())
         }
     };
-    (@create no $name:ident $class:literal [$($rest:tt)*]) => {
+    (@create no $name:ident $class:literal [$($rest:tt)*] [$($more:tt)*]) => {
         async fn made(_: Vec<Layer>) -> Result<CreateBuilder<$name>> {
             Err(format!("{} has no factory in Rust", short($class)).into())
         }
@@ -358,7 +426,7 @@ fn columns(table: &str) -> Result<std::sync::Arc<Vec<ColumnType>>> {
     }
     let rows = match driver()? {
         Driver::Postgres => select(
-            "SELECT a.attname::text, format_type(a.atttypid, NULL)::text FROM pg_attribute a WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+            "SELECT a.attname::text, CASE a.atttypid WHEN 'bpchar'::regtype THEN 'bpchar' WHEN 'bit'::regtype THEN 'varbit' ELSE format_type(a.atttypid, NULL) END::text FROM pg_attribute a WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
             vec![text(&quoted(table)?)],
         )?,
         Driver::Sqlite => select("SELECT name, lower(type) FROM pragma_table_info(?)", vec![text(table)])?,
@@ -427,9 +495,13 @@ fn eloquent_dates() -> Result<()> {
 /// An expression with a row of `t` as JSON, each column as PDO gives it to PHP: numbers of a decimal
 /// column, dates and JSON are text.
 fn row_json(table: &str) -> Result<String> {
+    json_object(columns(table)?.iter())
+}
+
+fn json_object<'a>(columns: impl Iterator<Item = &'a ColumnType>) -> Result<String> {
     let driver = driver()?;
     let mut parts = Vec::new();
-    for column in columns(table)?.iter() {
+    for column in columns {
         let name = quoted(&column.name)?;
         let read = match (driver, column.kind) {
             (Driver::Postgres, Kind::Bool | Kind::Int | Kind::Float) => format!("t.{name}"),
@@ -555,6 +627,29 @@ pub fn decoded(table: &str, row: &Array_) -> Result<Row> {
     select(&format!("SELECT {}", parts.join(", ")), binds)?.into_iter().next().ok_or_else(|| "a row of values".into())
 }
 
+/// Typed values of columns, each bound by its function, as PHP's model holds them: what a cast of laravel-rust
+/// stores, the database reads.
+#[cfg(rust_events)]
+pub fn encoded(table: &str, given: Vec<(&'static str, Box<dyn FnOnce(laravel::db::Query<'static>) -> laravel::db::Query<'static> + Send>)>) -> Result<Vec<(String, Value)>> {
+    let mut parts = Vec::new();
+    let mut known = Vec::new();
+    for (index, (column, _)) in given.iter().enumerate() {
+        let column = column_type(table, column)?;
+        parts.push(format!("${}::{} AS {}", index + 1, column.declared, quoted(&column.name)?));
+        known.push(column);
+    }
+    if parts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!("SELECT {} FROM (SELECT {}) t", json_object(known.iter())?, parts.join(", "));
+    let query = given.into_iter().fold(query(&sql, Vec::new())?, |query, (_, bind)| bind(query));
+    let row = wait(query.select()).map_err(database_error)?.into_iter().next().ok_or("a row of values")?;
+    let json: String = row.try_get(0).map_err(|error| error.to_string())?;
+    let Some(Array(mut columns)) = parse_json(json.as_bytes()) else { return Err("a row that is not an object".into()) };
+    columns.sort_by_key(|(column, _)| known.iter().position(|known| text(&known.name) == *column));
+    columns.into_iter().map(|(column, value)| Ok((string(&column)?, value))).collect()
+}
+
 /// The rows of `table` as PHP's models hold them.
 fn read(table: &str, tail: &str, binds: Vec<Value>) -> Result<Vec<Vec<(String, Value)>>> {
     let sql = format!("SELECT {} FROM {} AS t{tail}", row_json(table)?, quoted(table)?);
@@ -571,7 +666,7 @@ fn read(table: &str, tail: &str, binds: Vec<Value>) -> Result<Vec<Vec<(String, V
         .collect()
 }
 
-fn read_key(info: &ModelInfo, key: &Value) -> Result<Option<Vec<(String, Value)>>> {
+pub fn read_key(info: &ModelInfo, key: &Value) -> Result<Option<Vec<(String, Value)>>> {
     let mut binds = Vec::new();
     let condition = condition(info.table, key_name(info)?, "=", key, &mut binds)?;
     Ok(read(info.table, &format!(" WHERE {condition}"), binds)?.into_iter().next())
@@ -653,6 +748,8 @@ pub fn cast_set(info: &ModelInfo, column: &str, value: Value) -> Result<Value> {
         }
         kind if DATES.contains(&kind) => match &value {
             Int(seconds) => text(&format_time(laravel::time::Timestamp::from_second(*seconds)?)),
+            // Eloquent leaves the text of a cast with a format of its own, such as `datetime:Y-m-d H:i:s.v`, as it is.
+            Text(_) if cast.contains(':') => value,
             // fromDateTime(): a day alone starts at midnight.
             Text(_) => text(&format_time(parse_time(&string(&value)?)?)),
             other => return Err(format!("{} in the date {column}", shown(other)).into()),
@@ -755,6 +852,16 @@ fn stored(info: &ModelInfo, attributes: Vec<(Value, Value)>) -> Result<Vec<(Stri
         }
         // A factory as a parent: its row goes in first.
         let value = if value.plain_entry(&text("__factory")).is_some() { key(&factory_method(&value, "create", &[])?)? } else { value };
+        #[cfg(rust_events)]
+        if crate::app_facts::SETTERS.contains(&(info.class, column.as_str())) || cast_of(info, &column).is_some_and(|cast| cast.contains('\\') && !cast.starts_with("enum:")) {
+            for (column, value) in crate::data::stored(info.class, &column, value)? {
+                match row.iter_mut().find(|(name, _)| *name == column) {
+                    Some(entry) => entry.1 = value,
+                    None => row.push((column, value)),
+                }
+            }
+            continue;
+        }
         let value = cast_set(info, &column, value)?;
         match row.iter_mut().find(|(name, _)| *name == column) {
             Some(entry) => entry.1 = value,
@@ -854,6 +961,9 @@ fn delete(value: &Value, force: bool) -> Result<Value> {
 }
 
 fn where_sql(table: &str, conditions: &[Value], binds: &mut Vec<Value>) -> Result<String> {
+    if let Some((scope, class)) = conditions.iter().find_map(scope_of) {
+        return Err(format!("needs PHP ({} has the global scope {scope})", short(&class)).into());
+    }
     let mut parts = Vec::new();
     for part in conditions {
         let part: Vec<Value> = array_items(part.clone()).into_iter().map(|(_, part)| part).collect();
@@ -949,13 +1059,24 @@ fn delete_rows(table: &str, conditions: &[Value]) -> Result<i64> {
 
 // --- Queries ----------------------------------------------------------------------
 
+/// The operator of a condition that stands for a global scope of PHP.
+const SCOPE: &str = "global scope";
+
 /// A query of a model's rows, those that its soft deletes leave out apart.
 fn query_of(info: &ModelInfo) -> Result<Value> {
-    if let Some(scope) = info.scopes.iter().find(|scope| !scope.ends_with("\\SoftDeletingScope")) {
-        return Err(format!("needs PHP ({} has the global scope {scope})", short(info.class)).into());
-    }
-    let query = query_with(text(info.class), info.table, Vec::new(), Vec::new(), Null);
+    // A scope of the application has no Rust form: the query fails unless something takes the scope away.
+    let scopes = info.scopes.iter().filter(|scope| !scope.ends_with("\\SoftDeletingScope")).map(|scope| list![text(scope), SCOPE, text(info.class)]).collect();
+    let query = query_with(text(info.class), info.table, scopes, Vec::new(), Null);
     if soft_deletes(info) { query_method(&query, "whereNull", &[text("deleted_at")]) } else { Ok(query) }
+}
+
+/// The scope and the model that a condition stands for.
+fn scope_of(condition: &Value) -> Option<(String, String)> {
+    let Array(parts) = condition else { return None };
+    match parts.as_slice() {
+        [(_, scope), (_, op), (_, class)] if *op == text(SCOPE) => Some((string(scope).ok()?, string(class).ok()?)),
+        _ => None,
+    }
 }
 
 pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> {
@@ -1020,6 +1141,18 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
                 "withoutTrashed" => conditions.push(trashed),
                 _ => {}
             }
+        }
+        ("withoutGlobalScopes", []) => {
+            let trashed = list!["deleted_at", "=", Null];
+            let soft = model_info.is_some_and(soft_deletes);
+            conditions.retain(|condition| scope_of(condition).is_none() && !(soft && *condition == trashed));
+        }
+        ("withoutGlobalScope", [scope]) => {
+            let scope = string(scope)?;
+            if scope.ends_with("\\SoftDeletingScope") {
+                return query_method(query, "withTrashed", &[]);
+            }
+            conditions.retain(|condition| scope_of(condition).is_none_or(|(known, _)| known != scope));
         }
         // The rows, not their models.
         ("count", []) => {
@@ -1298,6 +1431,10 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
         }
         ("trashed", []) => states.push_item(list!["columns", array!["deleted_at" => text(&now())]])?,
         (state, given) if own.states.iter().any(|(name, _)| *name == state) || crate::app_facts::STATES.contains(&(own.class, state)) => {
+            // Before any row is made, and any event runs.
+            if MODELS.iter().any(|model| model.class == own.class && !model.states.contains(&state)) {
+                return Err(format!("the factory of {} in Rust has no state {state}", short(own.class)).into());
+            }
             states.push_item(list!["state", state, Array(given.iter().cloned().enumerate().map(|(index, value)| (Int(index as i64), value)).collect())])?;
         }
         ("create" | "createOne" | "createQuietly" | "createMany", given) if given.len() <= 1 => {
@@ -1388,6 +1525,19 @@ fn create_all(info: &'static ModelInfo, states: &Value, relations: &Value, count
                 }
                 _ => Layer::Columns(stored(info, array_items(state[1].clone()))?),
             });
+        }
+        // PHP merges the states before any of their values reaches the database: one that the next takes the place
+        // of may not even be of the type of its column.
+        let mut later = given.iter().map(|(column, _)| string(column)).collect::<Result<Vec<String>>>()?;
+        for layer in layers.iter_mut().rev() {
+            match layer {
+                Layer::Columns(row) => {
+                    row.retain(|(column, _)| !later.contains(column));
+                    later.extend(row.iter().map(|(column, _)| column.clone()));
+                }
+                // What a state gives may come from the columns before it.
+                Layer::State(..) => later.clear(),
+            }
         }
         let made = insert_model(info.class, true, layers, given.clone())?;
         for relation in relations.iter().filter(|relation| relation[0] == text("has")) {

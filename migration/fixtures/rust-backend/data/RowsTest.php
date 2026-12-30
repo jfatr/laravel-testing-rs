@@ -1,0 +1,164 @@
+<?php
+
+use App\Models\Team;
+use App\Models\User;
+use Illuminate\Database\UniqueConstraintViolationException;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+
+uses(RefreshDatabase::class);
+
+function account(string $name): User
+{
+    return User::factory()->create(['name' => $name]);
+}
+
+function hear(int &$heard): void
+{
+    User::created(function () use (&$heard) {
+        $heard++;
+    });
+}
+
+function count_queries(int &$queries): void
+{
+    DB::listen(function () use (&$queries) {
+        $queries++;
+    });
+}
+
+function written(): int
+{
+    return Team::$written;
+}
+
+// How many teams began since the last time.
+function begun(): int
+{
+    $begun = Team::$begun;
+    Team::$begun = 0;
+
+    return $begun;
+}
+
+function team(): Team
+{
+    return Team::factory()->create(['name' => $name ?? 'Nobody']);
+}
+
+it('sees the rows of the factory', function () {
+    $user = User::factory()->create(['name' => 'Ada']);
+
+    $this->assertDatabaseHas('users', ['id' => $user->id, 'name' => 'Ada', 'email_verified_at' => null]);
+    $this->assertDatabaseCount('users', 1);
+    $this->assertModelExists($user);
+    expect($user->wasRecentlyCreated)->toBeTrue()
+        ->and($user->is(User::query()->sole()))->toBeTrue()
+        ->and($user->created_at->lessThanOrEqualTo(now()))->toBeTrue()
+        ->and(User::query()->where('name', 'Ada')->exists())->toBeTrue();
+});
+
+it('takes the rows away with the case', function () {
+    $users = User::factory()->count(2)->create();
+
+    expect($users)->toHaveCount(2)->and(User::count())->toBe(2);
+});
+
+it('makes the rows of a function of the file', function () {
+    expect(account('Grace')->name)->toBe('Grace')->and(User::count())->toBe(1);
+});
+
+it('makes the rows of a larger expression', function () {
+    $this->user = User::factory()->create(['name' => 'Joan']);
+
+    expect($this->user->is(User::sole()))->toBeTrue()->and($this->user->remember_token)->toBe('completed');
+});
+
+it('takes from PHP what a state gives', function () {
+    $user = User::factory()->verifiedOn(now()->setDate(2026, 3, 4))->create();
+
+    expect($user->refresh()->email_verified_at->toDateTimeString())->toBe('2026-03-04 00:00:00');
+});
+
+it('stores a text of a fixed width and an instant in the zone of the application', function () {
+    User::factory()->create(['code' => '0d754005', 'seen_at' => now()]);
+
+    expect(User::where('code', '0d754005')->whereBetween('seen_at', [now()->subMinute(), now()->addMinute()])->exists())->toBeTrue();
+});
+
+it('has one password in PHP and in Rust', function () {
+    $welcomed = User::factory()->welcomed()->create();
+
+    expect($welcomed->password)->toBe(User::factory()->create()->password)
+        ->and(cache("welcomed-{$welcomed->id}"))->toBeTrue()
+        ->and(password_verify('secret', $welcomed->password))->toBeTrue();
+});
+
+it('hears the events of its rows', function () {
+    $heard = 0;
+    User::created(function () use (&$heard) {
+        $heard++;
+    });
+    User::factory()->create();
+
+    expect($heard)->toBe(1);
+});
+
+it('hears its rows from a function', function () {
+    $heard = 0;
+    hear($heard);
+    User::factory()->create();
+
+    expect($heard)->toBe(1);
+});
+
+it('begins each row once when Rust leaves the step', function () {
+    begun();
+    $team = Team::factory()->has(User::factory()->welcomed())->create(['name' => 'Blue']);
+
+    expect(begun())->toBe(1)->and($team->slug)->toBe('blue')->and($team->users()->count())->toBe(1);
+});
+
+it('has the error of PHP for a row that is there already', function () {
+    Team::factory()->create(['name' => 'Red']);
+    begun();
+
+    expect(fn () => Team::factory()->create(['name' => 'Red']))->toThrow(UniqueConstraintViolationException::class);
+    expect(begun())->toBe(1);
+});
+
+it('tells the application of the rows that it writes', function () {
+    Team::watch();
+    Team::factory()->count(2)->create();
+
+    expect(written())->toBe(2);
+});
+
+it('counts the queries of its rows', function () {
+    $queries = 0;
+    count_queries($queries);
+    Team::factory()->create();
+
+    expect($queries)->toBe(1);
+});
+
+it('runs a state with rows of its own once', function () {
+    $team = Team::factory()->founded()->create();
+
+    expect(User::count())->toBe(1)->and(User::sole()->team_id)->toBe($team->id);
+});
+
+it('leaves in each model what the test gave to it', function () {
+    $users = User::factory()->createMany([['code' => '12345678'], ['name' => 'Edith']]);
+    $at = now();
+    $team = Team::factory()->create(['price' => 10, 'meta' => ['at' => $at]]);
+
+    expect($users[0]->code)->toBe('12345678')
+        ->and($team->price)->toBe(10)
+        ->and($team->fresh()->price)->toBe('10.00')
+        ->and($team->fresh()->meta)->toBe(['at' => $at->jsonSerialize()]);
+});
+
+it('asks for a variable that has no value yet', function () {
+    expect(team()->name)->toBe('Nobody');
+});

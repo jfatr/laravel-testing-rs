@@ -17,6 +17,7 @@ require_once __DIR__.'/permits.php';
 require_once __DIR__.'/clock.php';
 require_once __DIR__.'/order.php';
 require_once __DIR__.'/memory.php';
+if (getenv('LARAVEL_TESTING_RS_DATA')) require_once __DIR__.'/rust-data.php';
 $slot = getenv('UNIT_OCTANE_SLOT');
 if (!$slot || !ctype_digit($slot) || getenv('APP_ENV')!=='testing') throw new \RuntimeException('Expected a numbered worker slot');
 Suite::useWorkerDatabases($slot);
