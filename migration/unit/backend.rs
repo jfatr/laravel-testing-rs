@@ -2076,6 +2076,12 @@ pub mod rust_backend {
         if php.chars().count() > 140 { format!("{}...", php.chars().take(137).collect::<String>()) } else { php.to_owned() }
     }
 
+    /// What says that PHP of a factory could not be read. A case that has to start again with
+    /// another configuration says it as it is, or it would fail instead of starting.
+    fn unread(error: Box<dyn std::error::Error>, what: &str, php: &str) -> Box<dyn std::error::Error> {
+        if error.is::<Restart>() { error } else { format!("{what} with PHP that has no Rust form: {} ({error})", shorter(php)).into() }
+    }
+
     pub fn info(class: &str) -> Result<&'static ModelInfo> {
         let class = class.trim_start_matches('\\');
         let models = crate::factories::MODELS;
@@ -2236,7 +2242,7 @@ pub mod rust_backend {
                     Attr::Value(value) => value,
                     Attr::Parent(parent) => array!["__factory" => list![parent, list![], list![], Null]],
                     Attr::Php(php) => read(php, &locals)
-                        .map_err(|error| format!("the factory of {class} sets ${name} with PHP that has no Rust form: {} ({error})", shorter(php)))?,
+                        .map_err(|error| unread(error, &format!("the factory of {class} sets ${name}"), php))?,
                 };
                 locals.push((name.to_owned(), value));
                 continue;
@@ -2259,7 +2265,7 @@ pub mod rust_backend {
                 // Other PHP of the definition: `now()->addHour()`, evaluated as a step's.
                 Attr::Php(php) => read(php, &locals)
                     .and_then(expanded)
-                    .map_err(|error| format!("the factory of {class} sets {column} with PHP that has no Rust form: {} ({error})", shorter(php)))?,
+                    .map_err(|error| unread(error, &format!("the factory of {class} sets {column}"), php))?,
             };
             set(&mut row, &column, value);
             replaced.push(column);
@@ -2273,7 +2279,7 @@ pub mod rust_backend {
             let value = read(php, &locals)
                 .and_then(|function| invoke(&function, vec![attributes]))
                 .and_then(expanded)
-                .map_err(|error| format!("the factory of {class} sets {column} with PHP that has no Rust form: {} ({error})", shorter(php)))?;
+                .map_err(|error| unread(error, &format!("the factory of {class} sets {column}"), php))?;
             set(&mut row, &column, value);
             replaced.push(column);
         }
@@ -10280,11 +10286,11 @@ pub mod rust_backend {
                 // freezeTime() and freezeSecond() stop the application's clock, as Carbon's test now.
                 ("freezeTime", []) => {
                     app()?.freeze_time();
-                    Null
+                    php("now()", Vec::new())?
                 }
                 ("freezeSecond", []) => {
                     app()?.freeze_second();
-                    Null
+                    php("now()", Vec::new())?
                 }
                 // $this->travel(5)->minutes(): the amount waits for its unit.
                 ("travel", [amount]) => array!["__travel" => Int(int_of(amount)?)],
