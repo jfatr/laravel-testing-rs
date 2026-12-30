@@ -2547,14 +2547,14 @@ pub mod rust_backend {
         pub children: &'static [(&'static str, &'static str, &'static str, &'static str)],
         /// The belongsTo relations: name, related model, foreign key, owner key.
         pub parents: &'static [(&'static str, &'static str, &'static str, &'static str)],
-        /// The columns whose cast is PHP (`encrypted`, a cast class of the application), which the
-        /// evaluator doesn't apply.
         /// The model's events with a listener of the application (an observer, a closure of the
         /// model): event, where. The helper `Model::event` runs in its place.
         pub events: &'static [(&'static str, &'static str)],
         /// The global scopes of the application and SoftDeletes, which the evaluator's queries
         /// don't apply.
         pub scopes: &'static [&'static str],
+        /// The columns whose cast is PHP (`encrypted`, a cast class of the application), which the
+        /// evaluator doesn't apply.
         pub php_casts: &'static [(&'static str, &'static str)],
         pub factory: Option<fn(&mut Faker) -> Result<Vec<(&'static str, Attr)>>>,
         pub states: &'static [(&'static str, fn(&mut Faker) -> Result<Vec<(&'static str, Attr)>>)],
@@ -3269,7 +3269,6 @@ pub mod rust_backend {
         method(&related(target.clone())?, source, name, args)
     }
 
-    /// The rows of `table` with these column values, as `assertDatabaseHas` counts them.
     /// $model->relation()->attach/detach/sync/syncWithoutDetaching(...) on a belongsToMany pivot.
     pub fn pivot(parent: &Value, relation: &str, operation: &str, args: &[Value]) -> Result<Value> {
         #[cfg(rust_data)]
@@ -3375,6 +3374,7 @@ pub mod rust_backend {
         Ok(Null)
     }
 
+    /// The rows of `table` with these column values, as `assertDatabaseHas` counts them.
     pub fn count_rows(table: &str, columns: &[(Value, Value)]) -> Result<i64> {
         #[cfg(rust_data)]
         return data::count_rows(table, columns);
@@ -5033,10 +5033,6 @@ pub mod rust_backend {
     /// A helper of the project's tests, written in Rust.
     pub type Helper = fn(Vec<Value>) -> Result<Value>;
 
-    /// A step of PHP: what this evaluator reads runs here, the rest needs PHP.
-    ///
-    /// A helper has the values as the evaluator keeps them, wherever it runs: a case of an enum is its value,
-    /// and a date its text.
     #[cfg(rust_data)]
     const HANDLED: &str = "Illuminate\\Http\\Request";
 
@@ -5073,6 +5069,10 @@ pub mod rust_backend {
         language::thrown(&exception).unwrap_or_else(|error| error)
     }
 
+    /// A step of PHP: what this evaluator reads runs here, the rest needs PHP.
+    ///
+    /// A helper has the values as the evaluator keeps them, wherever it runs: a case of an enum is its value,
+    /// and a date its text.
     pub fn php(code: &str, args: Vec<Value>) -> Result<Value> {
         let moved = STATE.with_borrow_mut(|state| std::mem::take(&mut state.moved));
         #[cfg(rust_data)]
@@ -8328,14 +8328,14 @@ pub mod rust_backend {
                         },
                     })
                 }
-                // parse_str($query, $result) and preg_match($pattern, $subject, $matches): the
-                // variable they write.
                 Expr::Call(name, args) if name == "preg_match_all" && args.len() >= 3 => {
                     let values: Vec<Value> = args.iter().enumerate().filter(|(index, _)| *index != 2).map(|(_, arg)| self.eval(arg)).collect::<Result<_>>()?;
                     let (count, written) = language::match_all(&string(&values[0])?, &bytes_of(&values[1])?, values.get(2).map_or(Ok(1), int_of)?)?;
                     self.assign(&args[2], written)?;
                     count
                 }
+                // parse_str($query, $result) and preg_match($pattern, $subject, $matches): the
+                // variable they write.
                 Expr::Call(name, args) if (name == "parse_str" && args.len() == 2) || (name == "preg_match" && args.len() == 3) => {
                     let values: Vec<Value> = args[..args.len() - 1].iter().map(|arg| self.eval(arg)).collect::<Result<_>>()?;
                     let (result, written) = match name.as_str() {
@@ -11158,10 +11158,6 @@ pub mod rust_backend {
         }
     }
 
-    /// Mail::, Notification::, Queue:: and Bus::: the fake, then what it recorded. Bus and Queue
-    /// share the application's one queue fake, which `dispatch_sync` records too: `Caught` tells
-    /// which of PHP's two fakes has each job. The names that end
-    /// in `()->count` are the counts of `translated_fake`.
     /// What a fake answers about the jobs of a class with their fields: with a callback, a queue, or the jobs themselves.
     #[cfg(rust_data)]
     fn recorded_jobs(facade: &str, name: &str, args: &[Value], caught: &[Caught]) -> Result<Option<Value>> {
@@ -11235,6 +11231,10 @@ pub mod rust_backend {
     const QUEUE_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\QueueFake";
     const BUS_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\BusFake";
 
+    /// Mail::, Notification::, Queue:: and Bus::: the fake, then what it recorded. Bus and Queue
+    /// share the application's one queue fake, which `dispatch_sync` records too: `Caught` tells
+    /// which of PHP's two fakes has each job. The names that end
+    /// in `()->count` are the counts of `translated_fake`.
     fn fake_call(facade: &str, name: &str, args: &[Value]) -> Result<Value> {
         let args: Vec<Value> = args.iter().map(imported).collect();
         let args = args.as_slice();
