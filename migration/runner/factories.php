@@ -73,11 +73,14 @@ function stableHash(mixed $plain): string
 {
     if (!is_string($plain)) throw new InvalidArgumentException('a string to hash');
     if (config('hashing.driver', 'bcrypt') !== 'bcrypt') return Illuminate\Support\Facades\Hash::make($plain);
+    // Most factories hash the same password, and each hash takes as long as the application asks for.
+    static $known = [];
+    if (isset($known[$plain])) return $known[$plain];
     $rounds = (int) config('hashing.bcrypt.rounds', 12);
     $salt = substr(strtr(base64_encode(hash('sha256', $plain, true)), '+', '.'), 0, 22);
     $hash = crypt($plain, sprintf('$2y$%02d$', $rounds).$salt);
     if (strlen($hash) !== 60) return Illuminate\Support\Facades\Hash::make($plain);
-    return $hash;
+    return $known[$plain] = $hash;
 }
 
 /** Whether a value is null, a number, a text, or arrays of them: what the evaluator has without PHP's classes. */
