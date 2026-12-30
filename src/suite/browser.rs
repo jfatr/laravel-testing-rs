@@ -1864,10 +1864,9 @@ fn models_of(source: &str) -> Vec<(String, BTreeMap<String, String>)> {
             } else if let Some((field, _)) = line
                 .strip_prefix("pub ")
                 .and_then(|rest| rest.split_once(':'))
+                && let Some(column) = column.take()
             {
-                if let Some(column) = column.take() {
-                    fields.insert(column, field.to_owned());
-                }
+                fields.insert(column, field.to_owned());
             }
         }
         let name = name

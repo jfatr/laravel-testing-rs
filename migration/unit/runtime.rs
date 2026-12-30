@@ -1115,10 +1115,9 @@ impl std::fmt::Display for ServiceException {
             }
             write!(out, " ({})", String::from_utf8_lossy(bytes))?;
         }
-        if SAYS_MESSAGES.get() || cfg!(rust_data) {
-            if let Some(message) = first_line(&self.message) {
-                write!(out, ": {message}")?;
-            }
+        let says = SAYS_MESSAGES.get() || cfg!(rust_data);
+        if let Some(message) = first_line(&self.message).filter(|_| says) {
+            write!(out, ": {message}")?;
         }
         Ok(())
     }

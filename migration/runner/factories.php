@@ -397,17 +397,17 @@ final class FactoryTranslator
         if ($expr instanceof E\StaticCall && $expr->class instanceof Node\Name && $expr->name instanceof Node\Identifier) {
             $class = ltrim($expr->class->toString(), '\\');
             $method = $expr->name->toString();
-            if ($class === 'Illuminate\Support\Str' && $method === 'random' && count($expr->args) === 1) {
+            if ($class === 'Illuminate\Support\Str' && $method === 'random' && count($expr->args) === 1 && $expr->args[0] instanceof Node\Arg) {
                 $length = $this->value($expr->args[0]->value);
                 return $length === null ? null : "text(&random_text(int_of(&$length)? as usize))";
             }
             if ($class === 'Illuminate\Support\Str' && $method === 'uuid' && !$expr->args) return 'text(&uuid4())';
             if ($class === 'Illuminate\Support\Str' && in_array($method, ['orderedUuid', 'uuid7'], true) && !$expr->args) return 'text(&uuid7())';
-            if ($class === 'Illuminate\Support\Str' && in_array($method, ['lower', 'upper'], true) && count($expr->args) === 1) {
+            if ($class === 'Illuminate\Support\Str' && in_array($method, ['lower', 'upper'], true) && count($expr->args) === 1 && $expr->args[0] instanceof Node\Arg) {
                 $inner = $this->value($expr->args[0]->value);
                 return $inner === null ? null : "text(&string(&$inner)?.to_{$method}case())";
             }
-            if (in_array($class, ['Illuminate\Support\Facades\Hash'], true) && $method === 'make' && count($expr->args) === 1) {
+            if (in_array($class, ['Illuminate\Support\Facades\Hash'], true) && $method === 'make' && count($expr->args) === 1 && $expr->args[0] instanceof Node\Arg) {
                 try {
                     return rustValue(stableHash($this->constant($expr->args[0]->value)));
                 } catch (Throwable) {
@@ -420,7 +420,7 @@ final class FactoryTranslator
             $function = strtolower($expr->name->toString());
             $inner = count($expr->args) === 1 && $expr->args[0] instanceof Node\Arg ? $this->value($expr->args[0]->value) : null;
             if ($function === 'now' && !$expr->args) return 'text(&now())';
-            if ($function === 'bcrypt' && count($expr->args) === 1) {
+            if ($function === 'bcrypt' && count($expr->args) === 1 && $expr->args[0] instanceof Node\Arg) {
                 try {
                     return rustValue(stableHash($this->constant($expr->args[0]->value)));
                 } catch (Throwable) {
@@ -461,7 +461,7 @@ function stateArray(T\ClassMethod $method): ?E\Array_
     if (!$method->stmts || count($method->stmts) !== 1 || !$method->stmts[0] instanceof T\Return_) return null;
     $call = $method->stmts[0]->expr;
     if (!$call instanceof E\MethodCall || !$call->name instanceof Node\Identifier || $call->name->toString() !== 'state' ||
-        !$call->var instanceof E\Variable || $call->var->name !== 'this' || count($call->args) !== 1) return null;
+        !$call->var instanceof E\Variable || $call->var->name !== 'this' || count($call->args) !== 1 || !$call->args[0] instanceof Node\Arg) return null;
     $value = $call->args[0]->value;
     if ($value instanceof E\Array_) return $value;
     if ($value instanceof E\ArrowFunction && $value->expr instanceof E\Array_) return $value->expr;
@@ -1155,7 +1155,7 @@ function scope(E\Closure|E\ArrowFunction|T\ClassMethod $node, FactoryTranslator 
     $columns = new class extends PhpParser\NodeVisitorAbstract {
         public function leaveNode(Node $node)
         {
-            return $node instanceof E\MethodCall && $node->name instanceof Node\Identifier && $node->name->toString() === 'qualifyColumn' && count($node->args) === 1 ? $node->args[0]->value : null;
+            return $node instanceof E\MethodCall && $node->name instanceof Node\Identifier && $node->name->toString() === 'qualifyColumn' && count($node->args) === 1 && $node->args[0] instanceof Node\Arg ? $node->args[0]->value : null;
         }
     };
     $stmts = (new NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor))->traverse($stmts);
