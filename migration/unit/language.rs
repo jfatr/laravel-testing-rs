@@ -2889,6 +2889,8 @@ pub fn reflected(target: &Value, name: &str, args: &[Value]) -> Result<Option<Va
             let value = properties.into_iter().find(|(name, _)| *name == property).map(|(_, value)| value);
             Some(value.ok_or_else(|| format!("->{property} of {} is not set", short(&class)))?)
         }
+        // One about a class by its name, or a method of it: steps::method_of has them.
+        (REFLECTED_OBJECT, ..) if held("object") == Null || name == "getMethod" => None,
         (REFLECTED_OBJECT | REFLECTED_PROPERTY, ..) => return Err(format!("needs PHP ({class}->{name}())").into()),
         _ => None,
     })
