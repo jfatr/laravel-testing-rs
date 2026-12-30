@@ -4,7 +4,7 @@ use App\Domain\Shipping\Parcel;
 use App\Models\{Booking, Comment, Invoice, Listing, Membership, Order, OrderLine, Reaction, Seat, Ticket, Trail, User};
 use App\Models\Billing\Invoice as Bill;
 use App\Enums\Tier;
-use App\Models\Edge\{ABadge, ABag, ABlank, ABorn, AChild, ADue, AGuest, AHeed, AHost, AKin, AShout, ATagged, ALodger, ALooked, AEarly, ARenamed, AMarked, AOwner, APair, APaired, APriced, ASeam, ASum, ATag, ATied, ATwice, AUnit, Basket, Binned, BinnedAsker, Coded, Coin, Door, Egg, EmptyId, HalvedGiver, Knob, Leaf, LoadEnds, Mark, Near, NullCasted, NullGiver, Pa, Plant, Plot, ProbeCached, ProbeCastCreate, ProbeCastWrite, ProbeFlat, ProbeNewAttribute, ProbeNull, ProbeNumber, ProbeNumerify, ProbeOrder, ProbeRound, ProbeScopes, ProbeTrashed, ProbeUniqid, Returned, Rock, ShoutConstant, Site, Slugged, Stone, Tally, TwiceMutated, Undead, UniqueShape, UnsetEnds, ZPet};
+use App\Models\Edge\{ABadge, ABag, ABlank, ABorn, AChild, ADue, AGuest, AHeed, AHost, AKin, AShout, ATagged, ALodger, ALooked, AEarly, ARenamed, AMarked, AOwner, APair, APaired, APriced, ASeam, ASum, ATag, ATied, ATwice, AUnit, Basket, Binned, BinnedAsker, Coded, Coin, Door, Egg, EmptyId, HalvedGiver, Knob, Leaf, LoadEnds, Mark, Near, NullCasted, NullGiver, Pa, Plant, Plot, ProbeCached, ProbeCastCreate, ProbeCastWrite, ProbeFlat, ProbeHash, ProbeNewAttribute, ProbeNull, ProbeNumber, ProbeNumerify, ProbeOrder, ProbeRound, ProbeScopes, ProbeTrashed, ProbeUniqid, Returned, Rock, ShoutConstant, Site, Slugged, Stone, Tally, TwiceMutated, Undead, UniqueShape, UnsetEnds, ZPet};
 use App\Models\Tenant\{Project, User as Member};
 use Domain\Rooted;
 use Illuminate\Support\Facades\DB;
@@ -166,6 +166,7 @@ $steps = [
         ProbeNumber::factory()->create();
         ProbeNumerify::factory()->create();
         ProbeNull::query()->create(['name'=>'null']);
+        foreach (['','ñandú',str_repeat('a', 55),str_repeat('b', 64),str_repeat('c', 200)] as $name) ProbeHash::query()->create(['name'=>$name]);
         ProbeRound::query()->create(['rate'=>1.4999999999]);
         Rooted::query()->forceCreate(['name'=>'rooted']);
     },

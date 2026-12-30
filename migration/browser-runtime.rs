@@ -18,6 +18,7 @@ impl Application {
         let bindings = directory.0.join("bindings.php");
         let mut command = Command::new("php");
         command.env("LARAVEL_TEST_EFFECTS", fixture.join("effects.jsonl"));
+        let _alone = laravel_testing::starting();
         Self::spawn(Some(directory), bindings, command)
     }
 
@@ -26,6 +27,8 @@ impl Application {
         let bindings = directory.0.join("bindings.php");
         let mut command = Command::new("php");
         command.env("UNIT_TEST_FILE", file);
+        SAYS_MESSAGES.set(true);
+        let _alone = laravel_testing::starting();
         Self::spawn(Some(directory), bindings, command)
     }
 }

@@ -35,7 +35,7 @@ it('reads a dispatched job', function () {
 it('reads a sent email', function () {
     Mail::fake();
     $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
-    Mail::assertSent(Welcome::class, fn (Welcome $mail) => $mail->hasTo('ada@example.org'));
+    Mail::assertSent(Welcome::class, fn (Welcome $mail) => $mail->hasTo('ada@example.org') && $mail->build()->subject === 'Welcome');
 });
 
 it('reads a notification', function () {

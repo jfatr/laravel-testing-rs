@@ -5,7 +5,9 @@ use crate::{codegen, impact, migration, source, tia};
 
 mod bisect;
 mod browser;
+mod data;
 mod doctor;
+mod jobs;
 mod order;
 mod phpunit;
 mod rust;
@@ -25,7 +27,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-const USAGE: &str = "Usage: cargo laravel-test suite init|doctor|test|translate|contexts|impact|build|run|pipeline|bisect|rust|browser [TEST_FILE_OR_FOLDER]... \
+const USAGE: &str = "Usage: cargo laravel-test suite init|doctor|test|translate|contexts|impact|build|run|pipeline|bisect|rust|browser|data [TEST_FILE_OR_FOLDER]... \
 [--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--timeout SECONDS] [--failed] [--retries N] [--shuffle] [--seed N] [--order FILE] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
@@ -102,6 +104,9 @@ struct Config {
     tia_granularity: String,
     /// The application in Rust that the tests of `tests` also run against (`suite rust`).
     rust: Option<rust::Backend>,
+    /// `suite test` makes the rows of the factories in Rust, on the connection of each case (PostgreSQL).
+    #[serde(default)]
+    rust_data: bool,
     /// The browser tests whose data is written in Rust (`suite browser`).
     browser: Option<browser::Browser>,
 }
@@ -555,6 +560,7 @@ impl Suite {
             "The runner empties the database of the suite, so its name must end with testing or test, or be :memory: with SQLite: {:?} does not",
             config.database
         );
+        source::RUST_DATA.store(config.rust_data, Ordering::Relaxed);
         config.project_trait = config.project_trait.filter(|name| !name.is_empty());
         if config.databases.is_empty() {
             config.databases.push(config.database.clone());
@@ -3526,6 +3532,14 @@ fn execute(
         .arg(queue.path())
         .args(&binaries);
     command.envs(env.iter().copied());
+    let data = config
+        .rust_data
+        .then(|| data::Data::start(suite))
+        .transpose()?;
+    match &data {
+        Some(data) => command.envs(data.variables()),
+        None => command.env_remove("LARAVEL_TESTING_RS_DATA"),
+    };
     if pipeline {
         command.env("UNIT_BUILD_QUEUE", queue.path());
     }
@@ -3585,6 +3599,9 @@ fn execute(
         (status, followed, built)
     });
     let elapsed = started.elapsed().as_secs_f64();
+    if let Some(data) = data.filter(|_| !quiet) {
+        println!("{}", data.report());
+    }
     let outcome = read_results(queue.path(), suite.batches.len())?;
     // A bisect replay requests only part of each batch. Shuffle still owes every case.
     if let Some(sequence) = sequence {
@@ -4530,6 +4547,9 @@ fn lock_output(output: &Path, reads: bool) -> Result<fs::File> {
 const NOTHING_AFFECTED: &str = "TIA: the change affects no test; nothing to run";
 
 pub fn main(args: &[String]) -> Result<()> {
+    if args.first().is_some_and(|phase| phase == "data") {
+        return data::wrap(&args[1..]);
+    }
     let mut o = options(args)?;
     if o.phase == "init" {
         doctor::init(&o.config_path)?;

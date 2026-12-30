@@ -414,7 +414,8 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 | `isolated` | `fork` | A case that needs its own process starts PHP (`process`) or forks the booted slot (`fork`). |
 | `cached_boot` | `true` | Cases boot from configuration, routes, event listeners, commands and `blade-icons` sets read once. A folder of the application, but not `storage/`, that a package lists while it boots is listed once for each process. Laravel does not load the route files then: when they register anything else, such as a `Route::bind()` or a middleware, the run says so and each case loads them. |
 | `split_isolated` | `false` | In a `shared` folder, only the cases that need their own process run alone. The others of their files reuse one, as in the rest of the folder. Off, a case that needs its own process gives one to every case of its batch. |
-| `codegen` | `"forge"` | The code generator of the compiled tests. With `"forge"`, [Forge](https://github.com/0xtlt/forge) generates the code instead of LLVM where a release of it is known (Apple silicon and Linux with glibc on x86_64 or aarch64): a build takes about a third less CPU. The first build of a machine installs Rust 1.100.1 with rustup and downloads the release into `~/.cache/laravel-testing-rs/forge`, checked against its digest. When any of it is missing, or cannot compile a small program, the batches compile with the `rustc` on PATH, as with `"llvm"`. If Forge fails later, on a batch, the run stops: set `"llvm"`. On a CI that starts each job with an empty home, keep that folder and rustup's toolchains between jobs, or the archive (45–71 MB) and the toolchain are downloaded each time. `suite rust` builds its crate the same way, in `.laravel-test/rust/target/forge`: a cold build takes about half the time and a third of the CPU, and the tests run as fast. It uses Rust 1.100.1 also when there is a `rust-toolchain.toml`, and LLVM when a cargo configuration has `rustflags`. `LARAVEL_TESTING_CODEGEN` overrides it. |
+| `codegen` | `"forge"` | The code generator of the compiled tests. With `"forge"`, [Forge](https://github.com/0xtlt/forge) generates the code instead of LLVM where a release of it is known (Apple silicon and Linux with glibc on x86_64 or aarch64): a build takes about a third less CPU. The first build of a machine installs Rust 1.101.0 with rustup and downloads the release into `~/.cache/laravel-testing-rs/forge`, checked against its digest. When any of it is missing, or cannot compile a small program, the batches compile with the `rustc` on PATH, as with `"llvm"`. If Forge fails later, on a batch, the run stops: set `"llvm"`. On a CI that starts each job with an empty home, keep that folder and rustup's toolchains between jobs, or the archive (54–75 MB) and the toolchain are downloaded each time. `suite rust` builds its crate the same way, in `.laravel-test/rust/target/forge`: a cold build takes about half the time and a third of the CPU, and the tests run as fast. It uses Rust 1.101.0 also when there is a `rust-toolchain.toml`, and LLVM when a cargo configuration has `rustflags`. `LARAVEL_TESTING_CODEGEN` overrides it. |
+| `rust_data` | `false` | `suite test` makes the rows of the factories, and asks for those of `assertDatabaseHas()` and the like, in Rust. PostgreSQL only. See [The data in Rust](#the-data-in-rust). |
 | `reuse_postgres` | `true` | Each connection name of the worker database keeps its PostgreSQL session between cases, after `DISCARD ALL`. It also applies when a package binds its own connector. |
 | `[template]` | none | Build the suite database once and copy it for each worker, without hooks. See below. |
 | `parallel_prepare` | `false` | The `prepare` hook copies the worker databases at the same time, in one child process per worker. Turn it on only when the hook does not lock the database. |
@@ -970,6 +971,67 @@ what they change: `refresh()` it.
 In a hook nobody is logged in, so what it takes from
 `Auth::user()` stays empty, and rows that it locks are read without a lock: both are a `difference`.
 
+## The data in Rust
+
+With `rust_data = true`, `suite test` runs the application in PHP and the data of its tests in Rust: the
+models and factories of [`models`](#models-in-rust), as `suite rust` and `suite browser` use them. The same
+line of a test, `Issue::factory()->for($project)->create()` or `assertDatabaseHas('issues', [...])`, then does
+the same with both backends.
+
+```toml
+rust_data = true
+```
+
+The first run writes the models and compiles one more program, in `.laravel-test/data/`; later runs compile it
+again only when the models, the factories or the schema change. One process of it serves all the workers. PHP
+lends it the connection of the case, so its rows are in the transaction of the case, PHP sees them at once and
+the rollback takes them away.
+
+What belongs to the application stays in PHP, around each row: the events of the model and its observers, its
+mutators and casts for what a test gives, its unique ids, and the `afterMaking()` of a factory's `configure()`
+when it calls the application. Also what a step calls before the factory: `$this->owner()`, a function of the
+test file, a facade.
+
+When a state has no form in Rust and only gives values to columns, PHP says those values and Rust makes the row
+with them. It is the same with a value that Rust does not know how to make, such as `Str::slug($name)`.
+
+A step that Rust cannot make runs in PHP, as without `rust_data`. This is the case of:
+
+- a factory whose `definition()` `models` does not translate (`report.json` says why), and a state that it does
+  not translate and does more than give values, such as one with `afterCreating()`;
+- a model with a `$dateFormat` of its own, on another connection than the default one, or with a global scope
+  that limits its queries at that moment;
+- a case that counts, logs or listens to its queries, listens to the events of models, replaces the database with
+  a mock, or has no transaction;
+- a connection with TLS or GSSAPI, whose socket only PHP can use;
+- the rows that the application itself makes, and those of the classes and traits under `tests/`.
+
+The first time that Rust sees a step whose model has events, it makes it twice: once without the events, which it
+takes back, to know that it can make all of it. The events of a row run once.
+
+What the application registers with `DB::listen()`, such as a cache that forgets a table when it changes, hears of
+each row that Rust writes: an `insert` with its table and columns, and nulls in the place of the values. A
+listener that reads the values, and any of a test, leaves the rows to PHP.
+
+One thing differs in the model that `create()` returns. A column without a cast has there what the test gave, as
+with PHP; but what the factory's `definition()` gave is as the database says it: `'10.00'` where PHP has `10`,
+until `refresh()`.
+
+The run ends with the numbers of both, and the most common reasons for PHP:
+
+```text
+Factories: 12637 in Rust, 271 in PHP. Questions about the rows: 2095 in Rust, 217 in PHP
+  73 in PHP: ...
+  All of them: .../.laravel-test/data/steps.jsonl
+```
+
+Each line of `steps.jsonl` has who answered (`rust` or `php`), the step, the reason and its kind (`rows` or
+`reads`). `LARAVEL_TESTING_RS_DATA_CHECK=1` asks each question about the rows to both, and adds a `differs` line
+when their answers are not the same.
+
+It does not make a run faster: a suite of 9,116 cases took 37 s without it and 42 s with it. It is there so that
+the data of a test is the same code with the application in PHP and in Rust.
+
 ## Against the application in Rust
 
 When part of the application moves to Rust (laravel-rust),
@@ -1016,22 +1078,36 @@ test application (`laravel::Application::scope`): a request step goes through
   Laravel's `ModelNotFoundException`. `$this->call($method, $uri, $parameters, $cookies, $files,
   $server, $content)` sends the server's `HTTP_*` and `CONTENT_TYPE` as headers and the content as
   the raw body; `$closure->call($this, ...)` calls an arrow function or closure the evaluator reads.
-- **The test case's setUp.** Before each case the helper `TestCase::setUp`, when the helpers file
-  has it, does what the PHP test case's `setUp()` does (`$this->user = ...`).
+- **The test case.** A case has the class that `uses(...)->in(...)` of `Pest.php` gives it, with its
+  parents and traits: the values of its properties (`protected $tenant = 'acme'`), its methods, and
+  with `rust_data` its `setUp()` and the `setUpName()` of its traits, whose PHP the evaluator runs.
+  When it can't run one of those, the case goes on, and a failure names what `setUp()` left undone.
+  A helper `<TestCase>::setUp` takes its place, by the class or one of its parents. The helper
+  `<TestCase>::beginDatabaseTransaction` runs before anything else, as a multi-tenant project
+  chooses its tenant there: `schemas(&["tenant_acme", "public"])`.
 - **Encrypted casts.** `encrypted` and `encrypted:array` (and the like) columns are written and
   read as Laravel does, with laravel-rust's encrypter and the `APP_KEY`/`APP_CIPHER` of the PHP
-  tests: `suite rust` reads them from phpunit.xml's `<env>`/`<server>`, then `.env.testing` (never
-  `.env`), into `signatures.rs`, so what Rust writes PHP decrypts and the other way round. A cast
+  tests: `suite rust` reads them from `[env]`, then phpunit.xml's `<env>`/`<server>`, then
+  `.env.testing` (never `.env`), into `signatures.rs`, so what Rust writes PHP decrypts and the other way round. A cast
   class of the application is the helpers `Class::set` and `Class::get` (given the value and the
   column); without them, writing or reading that column needs PHP.
 - **Model events.** `factories.php` lists, for each model, the listeners of its events that are
-  the application's code (observers, closures of its models; vendor listeners are left out) and
-  its global scopes (the application's and SoftDeletes). A write runs the helper of each event,
-  `Task::creating`, `Task::saving`, `Task::updating` (given the columns written and the model, and
-  giving the columns back), `Task::created`, `Task::updated`, `Task::saved` (given the model), when
-  the helpers file has it. A listener without one, and a query of a model with global scopes, are
-  noted and not run: a case that fails afterwards says `needs PHP (Task runs PHP on saving: ...);
-  then it failed: ...`, and one that passes passes.
+  the application's code (observers, closures of its models; vendor listeners are left out) with
+  their PHP, and its global scopes (the application's and SoftDeletes). A row that a step writes
+  fires them as Eloquent does: in its order, until the first answer before a write (`false` stops
+  it), with `isDirty()`, `wasChanged()`, `getOriginal()` and what a listener changes in the row,
+  after the transaction for an observer that asks so, and not with `withoutEvents()` or
+  `saveQuietly()`. The helper of an event, `Task::creating`, `Task::saving`, `Task::updating`
+  (given the columns written and the model, and giving the columns back), `Task::created`,
+  `Task::updated`, `Task::saved` (given the model), runs in place of all of them for that event. A
+  listener stops at a class of the application that has no Rust form, and one of the queue doesn't
+  run: a case that fails afterwards says `needs PHP (Task runs PHP on saving: TaskObserver@saving,
+  which stops at ...); then it failed: ...`, and one that passes passes. A step whose
+  row the model of the application in Rust writes runs its hooks and its listeners of `Created`,
+  `Updated` and `Deleted`, and those of PHP only for the events that it doesn't hear. What the
+  application itself writes has only its own. A listener that the test adds
+  (`Task::creating(fn ...)`) hears the writes of the steps; a step that enters the application needs
+  PHP from then on.
 - **Named arguments.** `makeUser(role: 'admin')`, `new Request(uri: ...)`, `->postJson(data: ...)`
   reorder by the PHP signature: `suite rust` reads the functions and methods of the application's
   `tests/` into `signatures.rs` (names and PHP defaults), and the request methods of the test case
@@ -1127,10 +1203,35 @@ test application (`laravel::Application::scope`): a request step goes through
   for every job or for a class that isn't a job of `app/` needs PHP. Two differences aren't seen: a
   job that the PHP application gives to `Queue::push()` itself, which `Bus::fake()` doesn't have,
   and one dispatched in a transaction that rolls back, which PHP's fakes have and laravel-rust's
-  don't. A closure in an assertion needs PHP: it reads the PHP mailable or notification, or a job's
-  fields, which the fake doesn't list. `Queue::pushed(Job::class)->count()`,
+  don't. A closure in an assertion of mail may ask who gets it (`$mail->hasTo('ada@example.org')`); what else it reads of
+  the mail, and a closure for notifications, needs PHP: the fake doesn't list it. `Queue::pushed(Job::class)->count()`,
   `Mail::sent(...)->count()` and `Mail::queued(...)->count()`, which the translation counts with,
   are read in a test too; anything else of what those list needs PHP.
+- **Jobs.** A job is an entry of the application, as a request or a command is: `(new SendInvoiceJob($order))->handle(...)`,
+  `SendInvoiceJob::dispatch($order)`, `dispatch_sync(...)` and `Bus::dispatch(...)` run the job of the application in
+  Rust. It is the one whose documentation starts with the PHP class (`/// `SendInvoiceJob`: ...`), or else the one
+  called as it, with or without `Job`; `suite rust` finds them in `src/jobs` when their module is public. Its fields
+  get the arguments of the constructor by name (`$orderId` is `order_id`, and a model is its key).
+  `withFakeQueueInteractions()`, `setJob(new FakeJob)`, `assertReleased()`, `assertFailed()`, `assertFailedWith()`,
+  `assertDeleted()`, `failed(new RuntimeException('...'))`, `uniqueId()`, `$job->tries`, `$job->backoff` and
+  `$job->timeout` work, and the closures of `assertPushed()` read the parameters, the `queue` and the `delay` of the
+  jobs that the fake recorded. What the names don't tell, two helpers do: `SendInvoiceJob::fields` gets what the job
+  in PHP has and gives the fields of the one in Rust, and `SendInvoiceJob::params` the other way round, or null when a
+  job in Rust that stands for two in PHP is of the other. `SendInvoiceJob::method` and `SendInvoiceJob->method` are
+  its own methods. Services given to `handle()` are ignored when they are the container's; a double needs PHP. The
+  job runs without the middleware of the queue, as in PHP, and `Attempt::connection()` is empty.
+- **Session, users and facades.** `assertAuthenticatedAs()`, `Auth::user()`, `session()`, `assertRedirect()`,
+  `assertSessionHas()`, cookies, signed URLs, `Crypt`, `Password::createToken()`, `Lang::get()`, `trans()`,
+  `Exceptions::fake()`, `Embeddings::fake()` and `DB::listen()` are answered from what the application in Rust did.
+  `Notification::assert...` needs an application that sends through `laravel::notification`: with another one the
+  fake records nothing, so the step needs PHP instead of passing.
+- **What the project says.** Three optional helpers tell what the names don't: `Session::headers`, given the user and
+  the address, is what the application reads of the user before the guard; `App::getLocale`, given the headers, is
+  the language of a request; `Server::abilities` is what a token of an MCP server may do.
+- **What stays in PHP.** A test that runs a class of the application itself (`resolve(PriceService::class)->total(...)`,
+  `Money::parse(...)`) tests that class: its form in Rust is another program, so the project names it with a helper
+  (`PriceService->total`, `Money::parse`). A test that reads PHP source, routes or migrations has nothing to test in
+  Rust.
 - **Helpers.** The PHP helpers of the tests are written in Rust once, in the file of
   `[rust] helpers`, which returns `pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)>`.
   A helper is found by its PHP name (`makeInvoice`), as a static method (`Money::format`), as a
@@ -1180,6 +1281,8 @@ laravel-rust creates its own, always with that name, before it loads the schema.
 stays when `config/database.php` gives it another name, since nothing collides. A `migrations` table
 with columns other than `id`, `migration` and `batch` is the application's own and stays too: the
 cases then fail with `relation "migrations" already exists`, because laravel-rust needs the name.
+When a test case in `tests/*.php` uses `DatabaseTransactions`, its cases begin in a database that
+has its rows already, so the default schema has the rows of `database` too, and all its schemas.
 A `schema` file is loaded as it is, so it must not create `migrations`. The raw output of `pg_dump`
 does not load: it has commands for `psql` and empties the `search_path`.
 
@@ -1187,7 +1290,9 @@ A failure ends with the case's last request, `[last request: GET /api/users]`, w
 route when the application in Rust does not serve it.
 
 `[rust.env]` sets the test application's environment. Without `DATABASE_URL`, it uses a database
-of its own on the PHP suite's server, `<database>_rust`. Tests run with the crate's own
+of its own on the PHP suite's server, `<database>_rust`. The `array` drivers of the PHP tests
+(cache, session, mail) are laravel-rust's `memory` and the like, unless `[rust.env]` names others,
+and `APP_KEY` is that of the PHP tests. Tests run with the crate's own
 `Cargo.lock`, in a target folder of their own, `.laravel-test/rust/target` (ignored by git), whose
 dependencies, the application included, build optimized (`opt-level = 3`): only the tests build
 unoptimized, and a case runs several times faster than in a debug build. The cases share one
@@ -1225,7 +1330,11 @@ application = "app::testing::configure" # what gives its test application
 tests = ["tests/Browser"]             # the default
 helpers = "tests/rust_helpers.rs"     # as in [rust]
 workers = 4
+# database = "tests_template"         # PostgreSQL: a database already prepared, copied for each case; a new one by default
+# boot = "tests/tenant.php"           # PHP that runs when the application has booted, before its models are read
 ```
+
+`LARAVEL_TEST_JOBS` is how many processes translate the files, up to 8 by default. `1` translates one after another.
 
 ```bash
 cargo laravel-test suite browser php                 # today, with the application in PHP
@@ -1256,15 +1365,15 @@ a PHP process for each step.
 | Step | `migrate` | `suite rust` | `suite browser` |
 | --- | --- | --- | --- |
 | `Model::factory()` with states, `count`, `for`, `has`, `hasTasks`, `forWorkspace`, `hasAttached`, sequences | PHP | evaluator, by the PHP of the factory | the factory of the model in Rust |
-| `create`, `update`, `save`, `refresh`, `fresh`, `delete`, `restore` | PHP | evaluator; events need a helper | the model in Rust, with its observers |
+| `create`, `update`, `save`, `refresh`, `fresh`, `delete`, `restore` | PHP | evaluator, with the observers it can read | the model in Rust, with its observers |
 | Attributes with casts, enums, dates and relations in a text, a selector or a URL | PHP | evaluator, dates in UTC | evaluator, in the application's timezone |
 | Queries, `assertDatabaseHas`, `assertDatabaseCount`, `assertSoftDeleted`, `assertModelMissing` | PHP | evaluator | evaluator |
-| `route()`, `url()` | PHP | needs PHP | the routes of the application in PHP |
+| `route()`, `url()` | PHP | the routes of the application in PHP | the routes of the application in PHP |
 | `actingAs` | PHP | Sanctum | the `web` guard; a page that signs out ends it |
 | `travelTo`, `freezeTime`, `travelBack` | PHP | the application's clock | the clock of both applications |
-| `config()`, `cache()`, `session()`, `app()`, a facade's `fake()` | PHP | some | needs PHP |
+| `config()`, `cache()`, `session()`, `app()`, a facade's `fake()` | PHP | what the section above lists | some |
 | An accessor, a state or a sequence with a closure, `make`, `recycle`, `afterCreating`, a date in another timezone (`utc()`) | PHP | some | needs PHP |
-| A model whose observer, cast or factory has no Rust form | PHP | helper, or a note | needs PHP, with the listener's name |
+| A model whose observer calls a class of the application, or whose cast or factory has no Rust form | PHP | helper, or a note | needs PHP, with the listener's name |
 
 A database step doesn't wait, as in Pest: assert what the page shows after the click before asking the database.
 

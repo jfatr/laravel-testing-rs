@@ -9,6 +9,8 @@ mod effects;
 mod frontend;
 pub mod mobile;
 mod snapshots;
+#[doc(hidden)]
+pub use browser::{assert_path_within_limit, limit_waits, set_wait_limit, wait_limit};
 pub use snapshots::ScreenshotSnapshots;
 #[doc(hidden)]
 pub mod pool;
@@ -35,7 +37,7 @@ use tokio::{
     time::timeout,
 };
 #[doc(hidden)]
-pub use unit::page_host;
+pub use unit::{page_host, starting};
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -174,6 +176,21 @@ impl TestApp {
         } else {
             target.to_owned()
         }
+    }
+    /// A path of the case's own server, by another name of this machine: `visit()->withHost()`.
+    ///
+    /// # Panics
+    /// Panics when the server has no port, or `path` is no path.
+    #[doc(hidden)]
+    pub fn address_on(&self, host: &str, path: &str) -> String {
+        assert!(path.starts_with('/'), "expected a path with another host");
+        let port = self
+            .url()
+            .rsplit_once(':')
+            .expect("a server with a port")
+            .1
+            .trim_end_matches('/');
+        format!("http://{host}:{port}{path}")
     }
     pub fn url(&self) -> &str {
         self.served.get().unwrap_or(&self.url)

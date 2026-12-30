@@ -189,6 +189,37 @@ pub fn text(case: &impl serde::Serialize) -> String {
     }
 }
 
+/// PHP's `md5($text)`.
+pub fn md5(text: &str) -> String {
+    const TURNS: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
+    let mut message = text.as_bytes().to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend((text.len() as u64 * 8).to_le_bytes());
+    let mut state = [0x6745_2301_u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    for block in message.chunks_exact(64) {
+        let word = |at: usize| u32::from_le_bytes([block[at * 4], block[at * 4 + 1], block[at * 4 + 2], block[at * 4 + 3]]);
+        let [mut a, mut b, mut c, mut d] = state;
+        for step in 0..64_usize {
+            let (mixed, at) = match step / 16 {
+                0 => ((b & c) | (!b & d), step),
+                1 => ((d & b) | (!d & c), (5 * step + 1) % 16),
+                2 => (b ^ c ^ d, (3 * step + 5) % 16),
+                _ => (c ^ (b | !d), 7 * step % 16),
+            };
+            let constant = (((step + 1) as f64).sin().abs() * 4_294_967_296.0) as u32;
+            let turned = a.wrapping_add(mixed).wrapping_add(constant).wrapping_add(word(at)).rotate_left(TURNS[step / 16][step % 4]);
+            (a, b, c, d) = (d, b.wrapping_add(turned), b, c);
+        }
+        for (kept, new) in state.iter_mut().zip([a, b, c, d]) {
+            *kept = kept.wrapping_add(new);
+        }
+    }
+    state.iter().flat_map(|part| part.to_le_bytes()).map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// PHP's `hash('sha256', $text)`.
 pub fn sha256(text: &str) -> String {
     // The first 32 bits of the fractional part of a root of each prime, as its definition says.
@@ -360,6 +391,11 @@ pub fn shared<T: Clone + Send + 'static>(value: impl FillValue<T>) -> (Later<T>,
         Ok(value)
     });
     (value, kept)
+}
+
+/// A row that a definition makes once, for all the columns that read it.
+pub fn row<T: Clone + Send + 'static>(value: impl Future<Output = laravel::Result<T>> + Send + 'static) -> Kept<T> {
+    Kept(Arc::new(Mutex::new(Slot { value: None, waiting: Some(Box::pin(value)), gone: false, newer: None })))
 }
 
 thread_local! {

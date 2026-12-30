@@ -39,6 +39,17 @@ function browserFrontendCall(E\MethodCall $x): bool
     return !projectFrontend() && in_array((string)$x->name,['frontendUrl','platformFrontendUrl','frontendSignInEntrypoint'],true);
 }
 
+// How long a check of a page waits, in milliseconds: Pest's own time, or pest()->browser()->timeout().
+final class BrowserWait
+{
+    public static int $timeout=5000;
+
+    public static function limit(): string
+    {
+        return self::$timeout.'.0';
+    }
+}
+
 // Pest defaults goto to waiting for load. Only emit explicit options
 // that Playwright can honor on the same tab.
 function browserGotoArguments(E\MethodCall $call): array
@@ -61,6 +72,10 @@ function browserGotoArguments(E\MethodCall $call): array
                 default=>throw new DomainException('unsupported goto wait state'),
             };
             $settings.='.wait_until(pw::WaitUntil::'.$state.')';
+        } elseif ($key==='timeout' && $item->value instanceof E\StaticCall && $item->value->class instanceof Name && !$item->value->args &&
+            ltrim((string)$item->value->class->getAttribute('resolvedName',$item->value->class),'\\')==='Pest\\Browser\\Playwright\\Playwright' &&
+            $item->value->name instanceof Identifier && (string)$item->value->name==='timeout') {
+            $settings.='.timeout(std::time::Duration::from_millis('.BrowserWait::$timeout.'))';
         } else {
             must($key==='timeout' && $item->value instanceof S\Int_ && $item->value->value>=1 &&
                 $item->value->value<=3600000,$call,'expected bounded goto timeout in milliseconds');
@@ -74,6 +89,7 @@ function browserGotoArguments(E\MethodCall $call): array
 // the path fragments in their original evaluation order.
 function browserFrontendPath(E $url): ?E
 {
+    if (projectFrontend()) return null;
     $parts=[];
     while ($url instanceof E\BinaryOp\Concat) {
         $parts[]=$url->right;
@@ -173,9 +189,8 @@ function browserSignIn(string $name): bool
 function browserRoleName(string $name): bool
 {
     if ($name==='browsingAsGuest') return true;
-    if (browserRoleSource()===null) return false;
-    if (browserSignIn($name)) return true;
-    return array_any(['module_roles','plain_roles','admin_roles','employee_roles','platform_roles'],static fn($group)=>in_array($name,projectNames($group),true));
+    return (browserSignIn($name) || array_any(['module_roles','plain_roles','admin_roles','employee_roles','platform_roles'],static fn($group)=>in_array($name,projectNames($group),true))) &&
+        browserRoleSource()!==null;
 }
 
 function browserRole(E\MethodCall $call, ?string $page): array

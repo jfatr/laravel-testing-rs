@@ -24,11 +24,19 @@ chdir($root = realpath($root));
 require $root.'/vendor/autoload.php';
 $app = require $root.'/bootstrap/app.php';
 $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+// The application's own handler may say what failed and end as if nothing had.
+set_exception_handler(static function (Throwable $error): never { fwrite(STDERR, $error."\n"); exit(1); });
+// What starts a tenant, whose tables its models have.
+require dirname(__DIR__).'/tenant-tables.php';
+if ($boot = (string) getenv('LARAVEL_TEST_BOOT')) {
+    TenantTables::before();
+    (static function () use ($boot, $app): void { require $boot; })();
+}
 if (!is_dir($output)) mkdir($output, 0o777, true);
 
-function rust(string $text): string
+function rust(string|int $text): string
 {
-    return '"'.addcslashes($text, "\"\\\n\r\t").'"';
+    return '"'.addcslashes((string) $text, "\"\\\n\r\t").'"';
 }
 
 $report = json_decode(file_get_contents("$models/report.json"), true, flags: JSON_THROW_ON_ERROR);
@@ -39,12 +47,12 @@ foreach ($report['left'] as $entry) $left[$entry['model']][$entry['kind']][] = [
 $written = [];
 foreach (glob("$models/models/*.rs") as $file) {
     $code = file_get_contents($file);
-    if (!preg_match('~^/// `(App\\\\[\w\\\\]+|[\w\\\\]+)`\n(?:#\[[^\n]*\n|//[^\n]*\n)*?pub struct (\w+) \{\n(.*?)^\}~ms', $code, $found)) {
-        // rustfmt can break #[model(...)] into lines.
-        if (!preg_match('~^/// `([\w\\\\]+)`\n#\[model\(.*?\)\]\n(?:#\[[^\n]*\n)*pub struct (\w+) \{\n(.*?)^\}~ms', $code, $found)) continue;
-    }
+    // What it says of its connection may follow the class, and rustfmt can break #[model(...)] into lines.
+    if (!preg_match('~^/// `([\w\\\\]+)`[^\n]*\n(?:(?!pub struct )[^\n]*\n)*?pub struct (\w+) \{\n(.*?)^\}~ms', $code, $found)) continue;
     [, $class, $name, $body] = $found;
-    $columns = [];
+    $columns = $uses = [];
+    preg_match_all('/^use ([\w:]+)::(?:\{([^}]*)\}|(\w+));/m', $code, $imports, PREG_SET_ORDER);
+    foreach ($imports as $import) foreach (preg_split('/[\s,]+/', $import[3] ?? $import[2], -1, PREG_SPLIT_NO_EMPTY) as $one) $uses[$one] = preg_replace('/^crate::/', 'app::', $import[1])."::$one";
     $attributes = '';
     // One field, or one attribute, after another: an attribute can span lines.
     foreach (preg_split('~(?<=[,\]])\n(?=    (?:pub|#|//))~', $body) as $item) {
@@ -65,13 +73,15 @@ foreach (glob("$models/models/*.rs") as $file) {
             $states[$function] = ['async' => $async !== '', 'result' => str_contains($returns, 'Result'), 'types' => $types];
         }
     }
-    $written[$class] = ['name' => $name, 'columns' => $columns, 'factory' => $factory !== null, 'states' => $states];
+    $written[$class] = ['name' => $name, 'columns' => $columns, 'factory' => $factory !== null, 'states' => $states, 'uses' => $uses];
 }
 
 // Every model of the application, translated or not.
 $classes = array_keys($written + $left);
 foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/app', FilesystemIterator::SKIP_DOTS)) as $file) {
     if ($file->getExtension() !== 'php') continue;
+    // A file of functions, which composer has loaded.
+    if (in_array($file->getRealPath(), get_included_files(), true)) continue;
     $class = 'App\\'.str_replace('/', '\\', substr((string) $file, strlen($root.'/app/'), -4));
     try {
         if (class_exists($class)) $classes[] = $class;
@@ -79,25 +89,121 @@ foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/ap
         continue;
     }
 }
+// The models of packages that the tests import, and what the bell of a user has.
+$classes[] = Illuminate\Notifications\DatabaseNotification::class;
+foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/tests', FilesystemIterator::SKIP_DOTS)) as $file) {
+    if ($file->getExtension() !== 'php') continue;
+    preg_match_all('/^use\s+([\w\\\\]+)(?:\s+as\s+\w+)?;/m', (string) file_get_contents((string) $file), $imports);
+    foreach ($imports[1] as $class) {
+        try {
+            if (!str_starts_with($class, 'Tests\\') && class_exists($class) && is_subclass_of($class, Model::class)) $classes[] = $class;
+        } catch (Throwable) {
+        }
+    }
+}
+/** Whether the conditions of a relation are of the model, the clock, the user or the configuration: others in each test. */
+function changes(ReflectionMethod $method): bool
+{
+    $code = implode('', array_slice((array) file((string) $method->getFileName()), $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1));
+    return (bool) preg_match('/\$this->\w+\b(?!\s*\()|\b(?:now|today|date|time|strtotime|auth|request|session)\(|\b(?:Carbon|DateTime)|\b(?:Auth|Date|Request|Session)::|where\w*\([^;]*?\b(?:app|config|resolve)\(|\bwhere\w*\([^;]*?\bConfig::/i', $code);
+}
+
+/**
+ * A relation that is more than its keys, as the SQL of the keys that it gives: with its pivot, its conditions and its
+ * limit. Null for one whose PHP reads the model or the clock, which are others when the test runs.
+ *
+ * @return array{string, string, string, string}|null the column of the model, the SQL, its values and the orders, in Rust
+ */
+function nestedRelation(string $class, ReflectionMethod $method): ?array
+{
+    if (changes($method)) return null;
+    $parent = 918273645;
+    try {
+        $relation = R\Relation::noConstraints(static fn () => (new $class)->{$method->name}());
+        $key = match (true) {
+            $relation instanceof R\BelongsToMany => $relation->getParentKeyName(),
+            $relation instanceof R\HasOneOrMany => $relation->getLocalKeyName(),
+            default => null,
+        };
+        if ($key === null) return null;
+        $model = (new $class)->setRawAttributes([$key => $parent]);
+        // `->limit(1)` of a model that isn't saved is a limit for each parent, for eager loads.
+        $model->exists = true;
+        $relation = $model->{$method->name}();
+        $related = $relation->getRelated();
+        $query = clone $relation->getQuery()->getQuery();
+        $orders = [];
+        foreach ($query->orders ?? [] as $order) {
+            $name = is_string($order['column'] ?? null) && preg_match('/^(?:'.preg_quote($related->getTable(), '/').'\.)?(\w+)$/D', $order['column'], $found) ? $found[1] : null;
+            // With a limit, the order is of the keys too; without one, an order by something else is lost.
+            if ($name === null && !$query->limit) return null;
+            // `order by "name"` of a pivot's column, not of the model's.
+            if ($name !== null && $relation instanceof R\BelongsToMany && !str_contains($order['column'], '.') && in_array($name, $relation->getPivotColumns(), true)) return null;
+            if ($name !== null) $orders[] = '('.rust($name).', '.rust(strtolower($order['direction'])).')';
+        }
+        if (!$query->limit) $query->reorder();
+        $query->grammar = new Illuminate\Database\Query\Grammars\PostgresGrammar($query->getConnection());
+        $query->columns = [$related->getQualifiedKeyName()];
+        $sql = $query->toSql();
+        $values = [];
+        foreach ($query->getBindings() as $value) {
+            if ($value instanceof BackedEnum) $value = $value->value;
+            if (!is_scalar($value) && $value !== null) return null;
+            $values[] = $value === $parent || $value === (string) $parent ? 'parent' : json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR);
+        }
+    } catch (Throwable) {
+        return null;
+    }
+    return in_array('parent', $values, true) ? [rust($key), rust($sql), '&['.implode(', ', array_map(rust(...), $values)).']', '&['.implode(', ', $orders).']'] : null;
+}
+
 $parser = (new PhpParser\ParserFactory)->createForHostVersion();
-$facts = $parents = $casts = $related = $one = $constrained = [];
+$remote = getenv('LARAVEL_TEST_MODELS_EVENTS') === 'php';
+$defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $constrained = $shaped = $nested = $pivots = $serialized = $polymorph = $morphClasses = [];
 $typed = '';
+$hard = $unheard = [];
 foreach (array_unique($classes) as $class) {
     if (!is_subclass_of($class, Model::class) || ($type = new ReflectionClass($class))->isAbstract()) continue;
     $model = new $class;
     $short = class_basename($class);
+    try {
+        $morphClasses[] = '    ('.rust($class).', '.rust($model->getMorphClass()).'),';
+    } catch (Illuminate\Database\ClassMorphViolationException) {
+        // The application asks for a morph map, which this model isn't in.
+    }
+    $names = static fn (array $names): string => '&['.implode(', ', array_map(static fn (mixed $name) => rust((string) $name), array_values($names))).']';
+    // A class that writes its arrays in its own way answers in PHP.
+    if (!array_filter(['toArray', 'attributesToArray', 'relationsToArray', 'serializeDate'], static fn (string $method) => !str_starts_with((new ReflectionMethod($class, $method))->getDeclaringClass()->getName(), 'Illuminate\\')))
+        $serialized[] = '    ('.rust($class).', '.$names($model->getHidden()).', '.$names($model->getVisible()).', '.$names($model->getAppends()).'),';
     $of = $left[$class] ?? [];
     $first = static fn (string $kind, string $what) => isset($of[$kind]) ? "$what of $short has no Rust form: {$of[$kind][0][0]}, {$of[$kind][0][1]}" : null;
     $gap = $updates = null;
     if (!isset($written[$class])) $gap = $first('model', 'the model') ?? "$short has no model in Rust";
-    $gap ??= $first('column', 'a column') ?? $first('default', 'a default') ?? $first('setter', 'a setter');
+    $gap ??= $first('column', 'a column') ?? $first('default', 'a default');
+    // With the events in PHP, what a test gives to a column goes through the model of PHP too.
+    // A mutator without a Rust form is said when a test gives its column.
+    foreach ($remote ? [] : $of['setter'] ?? [] as [$name, $why]) $mutators[] = '    ('.rust($class).', '.rust($name).', '.rust($why).'),';
+    foreach ($remote ? $of['stored'] ?? [] : [] as [$name]) $setters[] = '    ('.rust($class).', '.rust($name).'),';
+    foreach ($remote ? $of['setter'] ?? [] : [] as [$name, $why]) {
+        $setters[] = '    ('.rust($class).', '.rust($name).'),';
+        $file = method_exists($class, 'factory') ? (static function () use ($class) { try { return (new ReflectionClass($class::factory()))->getFileName(); } catch (Throwable) { return false; } })() : false;
+        // The values of the factory itself do not.
+        if ($file && preg_match('/\b(?:'.preg_quote($name, '/').'|'.preg_quote(strtoupper($name), '/').')\b/', (string) file_get_contents($file))) $gap ??= "the factory of $short gives $name, whose mutator has no Rust form: $why";
+    }
+    // What is left of the model, without the events that a helper of the project can answer.
+    $hard[$class] = $gap;
+    $unheard[$class] = [];
     foreach ($of['events'] ?? [] as [$event, $why]) {
         $said = "$short runs PHP on its event $event ($why)";
+        $unheard[$class][$event] ??= $said;
         if (in_array($event, ['creating', 'created', 'saving', 'saved'], true)) $gap ??= $said;
         if (!in_array($event, ['creating', 'created'], true)) $updates ??= $said;
     }
-    foreach ($of['difference'] ?? [] as [$name, $why]) if (in_array($name, ['creating', 'saving', 'updating'], true)) $gap ??= "$short: $why";
-    foreach ($of['cast'] ?? [] as [$name, $why]) if (str_starts_with($why, 'the class')) $gap ??= "$short->$name has a cast of PHP ($why)";
+    // A cast of PHP is a helper of the project, `Money::set`, for the columns that a test gives.
+    foreach ($of['difference'] ?? [] as [$name, $why]) if (in_array($name, ['creating', 'saving', 'updating'], true)) {
+        $gap ??= "$short: $why";
+        $hard[$class] ??= "$short: $why";
+    }
     $states = $accessors = $relations = [];
     $afterCreating = false;
     $factory = null;
@@ -116,9 +222,17 @@ foreach (array_unique($classes) as $class) {
             if ($method->isStatic() || $method->getDeclaringClass()->getName() !== $source->getName() || in_array($method->name, ['definition', 'configure', 'modelName'], true)) continue;
             $why = array_column($of['state'] ?? [], 1, 0)[$method->name] ?? null;
             $known = isset($written[$class]['states'][Str::snake($method->name)]);
+            foreach ($method->getParameters() as $at => $parameter) {
+                $given = $parameter->isDefaultValueAvailable() ? $parameter->getDefaultValue() : null;
+                if ($given instanceof BackedEnum) $given = $given->value;
+                if ($parameter->isDefaultValueAvailable() && (is_scalar($given) || $given === null)) $defaults["$class::{$method->name}"][$at] = json_encode($given, JSON_PRESERVE_ZERO_FRACTION | JSON_UNESCAPED_UNICODE);
+            }
             $states[$method->name] = $known ? null : "the state $short::factory()->{$method->name}() has no Rust form".($why ? ": $why" : '');
         }
-        if ($missing) $gap ??= $missing;
+        if ($missing) {
+            $gap ??= $missing;
+            $hard[$class] ??= $missing;
+        }
         // The rows that its definition makes with it.
         $tree = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\NameResolver))->traverse($parser->parse($code));
         foreach ((new PhpParser\NodeFinder)->findInstanceOf($tree, PhpParser\Node\Expr\StaticCall::class) as $call) {
@@ -129,12 +243,16 @@ foreach (array_unique($classes) as $class) {
         $returns = $method->getReturnType();
         $returns = $returns instanceof ReflectionNamedType ? $returns->getName() : '';
         // The methods of the framework's traits are the class's own for reflection.
-        if (!str_starts_with((string) $method->getFileName(), $root.'/') || str_starts_with((string) $method->getFileName(), $root.'/vendor/')) continue;
+        // A trait of a package may say its relation in the comment alone.
+        if ($returns === '' && preg_match('/@return\s+\\\\?(Illuminate\\\\Database\\\\Eloquent\\\\Relations\\\\\w+)/', (string) $method->getDocComment(), $documented)) $returns = $documented[1];
+        $own = str_starts_with((string) $method->getFileName(), $root.'/') && !str_starts_with((string) $method->getFileName(), $root.'/vendor/');
+        if (!$own && !is_a($returns, R\Relation::class, true) && $method->name !== 'notifications') continue;
         if (preg_match('/^get(\w+)Attribute$/', $method->name, $name)) $accessors[] = Str::snake($name[1]);
         elseif ($returns === Illuminate\Database\Eloquent\Casts\Attribute::class) $accessors[] = Str::snake($method->name);
-        elseif (is_a($returns, R\Relation::class, true) && !$method->getNumberOfRequiredParameters()) {
+        elseif ((is_a($returns, R\Relation::class, true) || $method->name === 'notifications') && !$method->getNumberOfRequiredParameters()) {
             try {
                 $relation = R\Relation::noConstraints(static fn () => $model->{$method->name}());
+                if (!$relation instanceof R\Relation) continue;
             } catch (Throwable) {
                 continue;
             }
@@ -143,12 +261,39 @@ foreach (array_unique($classes) as $class) {
             if ($relation instanceof R\BelongsTo || $relation instanceof R\HasOne) $one[] = '    ('.rust($class).', '.rust($method->name).'),';
             // `hasMany(...)->where(...)->latest()`: the evaluator knows its keys, and not the rest.
             $query = $relation->getQuery()->getQuery();
-            if ($query->wheres || $query->orders || $query->limit || $relation instanceof R\BelongsToMany && $relation->getPivotColumns()) $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
+            if ($relation instanceof R\MorphOneOrMany) $polymorph[] = '    ('.implode(', ', array_map(rust(...), [$class, $method->name, $relation->getRelated()::class, $relation->getMorphType(), $relation->getMorphClass(), $relation->getForeignKeyName(), $relation->getLocalKeyName()])).'),';
+            if ($relation instanceof R\BelongsToMany) $pivots[] = '    ('.rust($class).', '.rust($method->name).', '.rust($relation->getPivotAccessor()).', '.$names([$relation->getForeignPivotKeyName(), $relation->getRelatedPivotKeyName(), ...$relation->getPivotColumns()]).', '.rust($relation->getPivotClass() === R\Pivot::class ? '' : $relation->getPivotClass()).'),';
+            if (!$query->wheres && !$query->orders && !$query->limit && !$relation instanceof R\MorphToMany) continue;
+            // Columns compared with a value, and orders by them; anything else is of PHP.
+            $table = $relation->getRelated()->getTable();
+            $column = static fn (mixed $name) => is_string($name) && preg_match('/^(?:'.preg_quote($table, '/').'\.)?(\w+)$/D', $name, $found) ? $found[1] : null;
+            $wheres = $orders = [];
+            foreach ($query->wheres as $where) {
+                $value = ($where['value'] ?? null) instanceof BackedEnum ? $where['value']->value : $where['value'] ?? null;
+                [$name, $op, $value] = match ($where['type']) {
+                    'Basic' => [$column($where['column']), $where['operator'], $value],
+                    'Null' => [$column($where['column']), '=', null],
+                    'NotNull' => [$column($where['column']), '!=', null],
+                    default => [null, '', null],
+                };
+                $wheres[] = $where['boolean'] === 'and' && $name !== null && in_array($op, ['=', '!=', '<', '>', '<=', '>='], true) && (is_scalar($value) || $value === null)
+                    ? '('.rust($name).', '.rust($op).', '.rust((string) json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION)).')' : null;
+            }
+            foreach ($query->orders ?? [] as $order) $orders[] = ($name = $column($order['column'] ?? null)) !== null ? '('.rust($name).', '.rust(strtolower($order['direction'])).')' : null;
+            // The constraints of its parent's class, which every query of it has, are not the relation's.
+            if ($query->limit || $relation instanceof R\BelongsToMany || changes($method) || in_array(null, [...$wheres, ...$orders], true)) {
+                if ($sql = nestedRelation($class, $method)) $nested[] = '    ('.rust($class).', '.rust($method->name).', '.implode(', ', $sql).'),';
+                else $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
+            }
+            else $shaped[] = '    ('.rust($class).', '.rust($method->name).', &['.implode(', ', $wheres).'], &['.implode(', ', $orders).']),';
         }
     }
     $columns = array_values($written[$class]['columns'] ?? []);
     // An accessor over a column is what reading the column gives.
-    foreach (array_intersect($accessors, $columns) as $name) $gap ??= "$short->$name is changed by an accessor of PHP";
+    if (!$remote) foreach (array_intersect($accessors, $columns) as $name) {
+        $gap ??= "$short->$name is changed by an accessor of PHP";
+        $hard[$class] ??= "$short->$name is changed by an accessor of PHP";
+    }
     $facts[$class] = ['gap' => $gap, 'updates' => $updates, 'states' => $states, 'afterCreating' => $afterCreating, 'relations' => $relations,
         'accessors' => array_values(array_diff($accessors, $columns)), 'columns' => $columns];
     foreach ($model->getCasts() as $column => $cast) {
@@ -165,43 +310,84 @@ do {
         $changed = true;
     }
 } while ($changed);
+foreach ($parents as $class => $made) foreach ($made as $parent) if (($why = $facts[$parent]['gap'] ?? null) !== null) $hard[$class] ??= $why;
 
+$names = array_column($written, 'name');
+// A type with the paths of its names: typed.rs is not in the crate of the models.
+$path = static fn (array $model, string $type): string => preg_replace_callback('/(?<![\w:])[A-Z]\w*/', static fn (array $name) => $model['uses'][$name[0]] ?? $name[0], $type);
+$polymorphic = is_file("$models/models/morphable.rs") ? preg_match_all('/^impl From<&(\w+)> for Morphed/m', (string) file_get_contents("$models/models/morphable.rs"), $morphs) : 0;
+// What a state takes as its argument $i, from what the test gives.
+$take = static function (array $model, int $i, string $type) use ($names, $path): string {
+    $type = preg_match('/^impl Into<(.+)>$/', $type, $into) ? $into[1] : $type;
+    $known = static fn (string $name) => in_array($name, $names, true) ? "crate::models::$name" : null;
+    return match (true) {
+        // A model that the test gives, read by its key.
+        preg_match('/^&(\w+)$/', $type, $of) && ($name = $known($of[1])) => "&parent::<$name>(&arguments, $i)?",
+        preg_match('/^Option<&(\w+)>$/', $type, $of) && ($name = $known($of[1])) => "optional(&arguments, $i, parent::<$name>)?.as_ref()",
+        preg_match('/^Vec<(\w+)>$/', $type, $of) && ($name = $known($of[1])) => "parents::<$name>(&arguments, $i)?",
+        $type === 'Morphed' => "morphed(&arguments, $i)?",
+        $type === 'Option<Morphed>' => "optional(&arguments, $i, morphed)?",
+        default => 'argument::<'.$path($model, $type).">(&arguments, $i)?",
+    };
+};
 foreach ($written as $class => $model) {
     if (!isset($facts[$class])) continue;
     $name = $model['name'];
-    $typed .= "typed_model! {\n    ".rust($class)." => $name in ".Str::snake($name)."_model; //@ the model $name\n    gap: ".($facts[$class]['gap'] === null ? 'None' : 'Some('.rust($facts[$class]['gap']).')').";\n    updates: ".($facts[$class]['updates'] === null ? 'None' : 'Some('.rust($facts[$class]['updates']).')').";\n    columns: [\n";
+    $typed .= "typed_model! {\n    ".rust($class)." => $name in ".Str::snake($name)."_model; //@ the model $name\n    gap: ".($hard[$class] === null ? 'None' : 'Some('.rust($hard[$class]).')').";\n    events: [".implode(', ', array_map(static fn (string $event, string $why) => '('.rust($event).', '.rust($why).')', array_keys($unheard[$class]), $unheard[$class]))."];\n    columns: [\n";
     foreach (array_keys($model['columns']) as $field) $typed .= '        '.(preg_match('/^(?:as|async|await|break|const|continue|dyn|else|enum|extern|false|final|fn|for|gen|if|impl|in|let|loop|macro|match|mod|move|mut|override|priv|pub|ref|return|static|struct|trait|true|try|type|typeof|unsafe|unsized|use|virtual|where|while|yield|abstract|become|box|do)$/', $field) ? "r#$field" : $field).", //@ the column $field of $name\n";
     $typed .= "    ];\n    states: [\n";
     if ($model['factory']) foreach ($facts[$class]['states'] as $state => $why) {
         if ($why !== null) continue;
         $function = Str::snake($state);
         ['async' => $async, 'result' => $result, 'types' => $types] = $model['states'][$function];
-        $arguments = implode(', ', array_map(static function (int $i, string $type): string {
-            $type = preg_match('/^impl Into<(.+)>$/', $type, $into) ? $into[1] : $type;
-            return "argument::<$type>(&arguments, $i)?";
-        }, array_keys($types), $types));
-        $typed .= '        '.rust($state)." => |factory, arguments| { factory.$function($arguments)".($async ? '.await' : '').($result ? '?' : '')." }, //@ the state $state of {$name}Factory\n";
+        $arguments = implode(', ', array_map(static fn (int $i, string $type) => $take($model, $i, $type), array_keys($types), $types));
+        // The arguments that the test leaves out.
+        $own = $defaults["$class::$state"] ?? [];
+        $filled = $own ? 'let arguments = defaults(arguments, &['.implode(', ', array_map(static fn (int $i) => isset($own[$i]) ? 'Some('.rust($own[$i]).')' : 'None', range(0, max(array_keys($own))))).'])?; ' : '';
+        $typed .= '        '.rust($state)." => |factory, arguments| { {$filled}factory.$function($arguments)".($async ? '.await' : '').($result ? '.map_err(database_error)?' : '')." }, //@ the state $state of {$name}Factory\n";
+    }
+    $typed .= "    ];\n    withs: [\n";
+    // The columns that others are computed from: with_tenant_id(), which PHP's factory lacks.
+    if ($model['factory']) foreach ($model['columns'] as $field => $column) {
+        $function = 'with_'.preg_replace('/^r#/', '', (string) $field);
+        if (!isset($model['states'][$function]) || in_array($function, array_map(Str::snake(...), array_keys($facts[$class]['states'])), true) || count($model['states'][$function]['types']) !== 1) continue;
+        $type = preg_match('/^impl Into<(.+)>$/', $model['states'][$function]['types'][0], $into) ? $into[1] : $model['states'][$function]['types'][0];
+        $type = $path($model, $type);
+        $typed .= '        '.rust($column)." => |factory, row| { let value: $type = row(".rust($column).")?; factory.$function(value) }, //@ the column $field of {$name}Factory\n";
     }
     $typed .= "    ];\n    factory: ".($model['factory'] ? 'yes' : 'no').";\n    signs_in: ".(is_subclass_of($class, Illuminate\Contracts\Auth\Authenticatable::class) ? 'yes' : 'no').";\n}\n";
 }
 $list = implode(",\n", array_map(static fn ($class) => '    &'.Str::snake($written[$class]['name']).'_model::MODEL', array_values(array_filter(array_keys($written), static fn ($class) => isset($facts[$class])))));
-file_put_contents("$output/typed.rs", "// Written by `cargo laravel-test browser`: the columns and the factory states of each model.\n$typed\npub static MODELS: &[&TypedModel] = &[\n$list\n];\n");
+// The models that a polymorphic key can hold.
+$arms = implode('', array_map(static fn (string $class) => '        '.rust($class)." => Ok((&parent::<crate::models::{$written[$class]['name']}>(arguments, index)?).into()),\n", array_filter(array_keys($written), static fn ($class) => in_array($written[$class]['name'], $morphs[1] ?? [], true))));
+$morphed = $polymorphic ? "\n/// A model of any class that a state takes for a polymorphic key.\n#[cfg(php_application)]\npub fn morphed(arguments: &[Value], index: usize) -> Result<crate::models::Morphed> {\n    let given = arguments.get(index).and_then(super::model).ok_or(\"needs PHP (a state takes something that is no model)\")?;\n    match given.class.as_str() {\n{$arms}        other => Err(format!(\"needs PHP ({} has no key for a polymorphic relation in Rust)\", short(other)).into()),\n    }\n}\n" : '';
+file_put_contents("$output/typed.rs", "// Written by `cargo laravel-test browser`: the columns and the factory states of each model.\n$typed\npub static MODELS: &[&TypedModel] = &[\n$list\n];\n$morphed");
 
 // What the class of the browser tests does around each one.
-$setup = null;
+$setup = $around = null; // $around: what a test with the code of the project inside does not have either
 foreach (['tests/Pest.php', 'tests/TestCase.php', ...array_map(static fn ($file) => substr($file, strlen($root) + 1), glob("$root/tests/*Case.php"))] as $path) {
     if (!is_file("$root/$path")) continue;
     $tree = $parser->parse(file_get_contents("$root/$path"));
     foreach ((new PhpParser\NodeFinder)->findInstanceOf($tree, PhpParser\Node\Stmt\ClassMethod::class) as $method) {
-        if (in_array((string) $method->name, ['setUp', 'tearDown', 'afterRefreshingDatabase', 'beforeRefreshingDatabase', 'setUpTraits'], true) && $method->stmts) $setup ??= "$path has {$method->name}()";
+        if (in_array((string) $method->name, ['setUp', 'tearDown', 'afterRefreshingDatabase', 'beforeRefreshingDatabase', 'setUpTraits'], true) && $method->stmts) {
+            $setup ??= "$path has {$method->name}()";
+            if (!in_array((string) $method->name, ['setUp', 'tearDown'], true)) $around ??= "$path has {$method->name}()";
+        }
     }
     foreach ((new PhpParser\NodeFinder)->findInstanceOf($tree, PhpParser\Node\PropertyItem::class) as $property) {
-        if (in_array((string) $property->name, ['seed', 'seeder'], true)) $setup ??= "$path seeds the database";
+        if (in_array((string) $property->name, ['seed', 'seeder'], true)) $around ??= $setup ??= "$path seeds the database";
     }
     if (basename($path) !== 'Pest.php') continue;
     foreach ((new PhpParser\NodeFinder)->findInstanceOf($tree, PhpParser\Node\Expr::class) as $x) {
         if (($x instanceof PhpParser\Node\Expr\MethodCall || $x instanceof PhpParser\Node\Expr\FuncCall) && in_array((string) ($x->name instanceof PhpParser\Node\Expr ? '' : $x->name), ['beforeEach', 'afterEach'], true)) $setup ??= "$path has {$x->name}()";
     }
+}
+
+// The others leave their events to PHP: models.php asks the same.
+$silent = [];
+foreach (array_keys($facts) as $class) {
+    $model = new $class;
+    if (!$model->usesUniqueIds() && !array_intersect(array_keys((fn () => $this->dispatchesEvents)->call($model)), ['saving', 'creating', 'created', 'saved']) && !array_filter(['saving', 'creating', 'created', 'saved'], static fn ($event) => app('events')->hasListeners("eloquent.$event: $class"))) $silent[] = '    '.rust($class).',';
 }
 
 $routes = [];
@@ -211,13 +397,64 @@ foreach (Illuminate\Support\Facades\Route::getRoutes() as $route) {
     $routes[] = '    ('.rust($route->getName()).', '.rust(($route->getDomain() ? '//'.$route->getDomain() : '').'/'.ltrim($route->uri(), '/')).', &['.implode(', ', $fields).']),';
 }
 sort($routes);
+// The configuration that the tests name, and nothing else of it: a key may be a secret.
+$named = $configured = [];
+foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests", FilesystemIterator::SKIP_DOTS)) as $file)
+    if ($file->getExtension() === 'php' && preg_match_all('/\'([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)\'/', (string) file_get_contents((string) $file), $found)) $named += array_flip($found[1]);
+ksort($named);
+// The lines of the project in each language, all of them: a test may translate a key that it has in a variable, and one
+// without a line gives itself.
+$json = $groups = [];
+$languages = array_unique([config('app.locale'), config('app.fallback_locale'), ...array_map(static fn (string $path): string => basename($path, '.json'), glob(lang_path('*')) ?: [])]);
+foreach ($languages as $language) {
+    if (!is_string($language) || $language === 'vendor') continue;
+    $json[$language] = (object) array_filter(app('translation.loader')->load($language, '*', '*'), is_string(...));
+    $groups[$language] = [];
+    foreach (array_unique(['auth', 'pagination', 'passwords', 'validation', ...array_map(static fn (string $path): string => basename($path, '.php'), glob(lang_path("$language/*.php")) ?: [])]) as $group)
+        $groups[$language] += array_filter(Illuminate\Support\Arr::dot(app('translation.loader')->load($language, $group), "$group."), is_string(...));
+    $groups[$language] = (object) $groups[$language];
+}
+$lines = json_encode(['locale' => config('app.locale'), 'fallback' => config('app.fallback_locale'), 'json' => $json, 'groups' => $groups], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+foreach (array_keys($named) as $key) {
+    if (!config()->has($key)) continue;
+    $value = config($key);
+    $plain = !is_object($value) && !is_resource($value);
+    if (is_array($value)) array_walk_recursive($value, static function ($item) use (&$plain): void { $plain = $plain && !is_object($item); });
+    if ($plain && ($json = json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION)) !== false) $configured[] = '    ('.rust($key).', '.rust($json).'),';
+}
+// The connections that models name, in the database of the tests: on PostgreSQL, each with its schemas.
+$own = config('database.connections.'.config('database.default').'.database');
+$places = [];
+foreach (array_unique(array_filter(array_map(static fn (string $class): ?string => (new $class)->getConnectionName(), array_keys($facts)))) as $name) {
+    if (TenantTables::shared($name)) continue;
+    $place = config("database.connections.$name");
+    if (($place['database'] ?? null) !== $own || ($place['driver'] ?? '') === 'sqlite') continue;
+    $path = $place['search_path'] ?? $place['schema'] ?? [];
+    $places[] = '    ('.rust($name).', &['.implode(', ', array_map(rust(...), is_array($path) ? $path : preg_split('/[\s,"\']+/', $path, -1, PREG_SPLIT_NO_EMPTY))).']),';
+}
 file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`: the configuration of the application in PHP that its tests' data reads.\n".
+    '/// Where its code is: its tests read files of it.
+'.'pub static ROOT: &str = '.rust($root).";\n".
+    '/// Where its URLs start in a test.
+'.'pub static URL: &str = '.rust((string) config('app.url')).";\n".
     'pub static TIMEZONE: &str = '.rust(config('app.timezone')).";\n\n/// The casts of each model: class, column, cast.\npub static CASTS: &[(&str, &str, &str)] = &[\n".implode("\n", $casts)."\n];\n\n".
+    "/// The configuration that the tests name: key, JSON.\npub static CONFIG: &[(&str, &str)] = &[\n".implode("\n", $configured)."\n];\n\n".
+    "/// The connections that models name, with their schemas.\npub static CONNECTIONS: &[(&str, &[&str])] = &[\n".implode("\n", $places)."\n];\n\n".
+    "/// The lines of the project in each language, as JSON.\npub static LINES: &str = ".rust($lines).";\n\n".
+    "/// The columns whose mutators have no Rust form.\npub static SETTERS: &[(&str, &str)] = &[\n".implode("\n", $setters)."\n];\n\n".
+    "/// The columns that a mutator of PHP changes, and why it has no Rust form.\npub static MUTATORS: &[(&str, &str, &str)] = &[\n".implode("\n", $mutators)."\n];\n\n".
+    "/// The models whose saves nothing of the application hears.\npub static SILENT: &[&str] = &[\n".implode("\n", $silent)."\n];\n\n".
     "/// The named routes: name, URI and the columns that bind its parameters.\npub static ROUTES: &[(&str, &str, &[(&str, &str)])] = &[\n".implode("\n", $routes)."\n];\n\n".
     "/// The relations: class, name, the class that they give.\npub static RELATED: &[(&str, &str, &str)] = &[\n".implode("\n", $related)."\n];\n\n".
     "/// Those that give one model.\npub static ONE: &[(&str, &str)] = &[\n".implode("\n", $one)."\n];\n\n".
-    "/// Those with more than their keys: conditions, an order or columns of the pivot.\npub static CONSTRAINED: &[(&str, &str)] = &[\n".implode("\n", $constrained)."\n];\n\n".
+    "/// Those with more than their keys: conditions or an order.\npub static CONSTRAINED: &[(&str, &str)] = &[\n".implode("\n", $constrained)."\n];\n\n".
+    "/// Those with conditions and orders on their columns: class, name, the conditions (column, operator, JSON), the orders.\n#[allow(clippy::type_complexity)]\npub static SHAPED: &[(&str, &str, &[(&str, &str, &str)], &[(&str, &str)])] = &[\n".implode("\n", $shaped)."\n];\n\n".
+    "/// Those that SQL says: class, name, the column of the model that they compare, the query of their keys, its values as JSON (`parent`, that column) and the orders.\n#[allow(clippy::type_complexity)]\npub static NESTED: &[(&str, &str, &str, &str, &[&str], &[(&str, &str)])] = &[\n".implode("\n", $nested)."\n];\n\n".
+    "/// What the pivot of a relation of many to many has: class, relation, the name of the pivot, its columns and its class when it has one.\npub static PIVOTS: &[(&str, &str, &str, &[&str], &str)] = &[\n".implode("\n", $pivots)."\n];\n\n".
+    "/// What the arrays of a model leave out, keep and add: class, hidden, visible, appended.\npub static SERIALIZED: &[(&str, &[&str], &[&str], &[&str])] = &[\n".implode("\n", $serialized)."\n];\n\n".
+    "/// The polymorphic ones: class, name, the class that they give, the column of the type and its value, the column of the key, the own key.\npub static MORPHS: &[(&str, &str, &str, &str, &str, &str, &str)] = &[\n".implode("\n", $polymorph)."\n];\n\n".
+    "/// What a polymorphic column has for each model.\npub static MORPH_CLASSES: &[(&str, &str)] = &[\n".implode("\n", $morphClasses)."\n];\n\n".
     "/// The states of the factories: class, method.\npub static STATES: &[(&str, &str)] = &[\n".implode('', array_map(static fn ($class, $fact) => implode('', array_map(static fn ($name) => '    ('.rust($class).', '.rust($name)."),\n", array_keys($fact['states']))), array_keys($facts), $facts))."];\n\n".
     "/// What Laravel guesses a relation to each model is called: class, of many, of one.\npub static NAMES: &[(&str, &str, &str)] = &[\n".implode('', array_map(static fn ($class) => '    ('.rust($class).', '.rust(Str::camel(Str::plural(class_basename($class)))).', '.rust(Str::camel(class_basename($class)))."),\n", array_keys($facts)))."];\n\n".
     "/// Accessors, which read what no column has: class, name.\npub static ACCESSORS: &[(&str, &str)] = &[\n".implode('', array_map(static fn ($class, $fact) => implode('', array_map(static fn ($name) => '    ('.rust($class).', '.rust($name)."),\n", $fact['accessors'])), array_keys($facts), $facts))."];\n");
-file_put_contents("$output/facts.json", json_encode(['models' => $facts, 'test_case' => $setup], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)."\n");
+file_put_contents("$output/facts.json", json_encode(['models' => $facts, 'test_case' => $setup, 'around' => $around], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)."\n");

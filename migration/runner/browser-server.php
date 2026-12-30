@@ -40,6 +40,11 @@ $file = realpath($root.'/public'.$path);
 if ($file !== false && is_file($file) && str_starts_with($file, realpath($root.'/public').'/') && !str_ends_with($file, '.php')) return false;
 
 chdir($root);
+// A request of the test itself: Laravel answers those in the console, which has no CSRF token to ask for.
+if (isset($_SERVER['HTTP_X_LARAVEL_TEST'])) {
+    unset($_SERVER['HTTP_X_LARAVEL_TEST']);
+    $_ENV['APP_RUNNING_IN_CONSOLE'] = $_SERVER['APP_RUNNING_IN_CONSOLE'] = 'true';
+}
 $_SERVER['SCRIPT_NAME'] = '/index.php';
 $_SERVER['SCRIPT_FILENAME'] = $root.'/public/index.php';
 unset($_SERVER['PATH_INFO']);
@@ -55,6 +60,14 @@ require $root.'/vendor/autoload.php';
         if ($app->environment() !== 'testing') throw new RuntimeException('Expected the testing environment');
         $config = $app->make('config');
         if (isset($state['now'])) Illuminate\Support\Carbon::setTestNow(Illuminate\Support\Carbon::createFromTimestamp($state['now'], $config->get('app.timezone')));
+        // The URLs of the application are of the origin that the browser asks.
+        if (isset($_SERVER['HTTP_HOST'])) {
+            $origin = 'http://'.$_SERVER['HTTP_HOST'];
+            $config->set('app.url', $origin);
+            $url = $app->make('url');
+            foreach (['useOrigin', 'useAssetOrigin'] as $use) if (method_exists($url, $use)) $url->$use($origin);
+        }
+        foreach ($state['config'] ?? [] as $key => $value) $config->set($key, $value);
         // Every request is a process of its own here, and what the array drivers keep would end with it.
         if ($config->get('session.driver') === 'array') $config->set('session.driver', 'file');
         if ($config->get('session.driver') === 'file') {
@@ -70,6 +83,47 @@ require $root.'/vendor/autoload.php';
             $error = $event->context['exception'] ?? null;
             file_put_contents("$lane/errors.log", strtr($error instanceof Throwable ? $error::class.': '.$error->getMessage() : $event->message, "\r\n", '  ')."\n", FILE_APPEND | LOCK_EX);
         });
+        if ($state['hears'] ?? false) $app->make('events')->listen(Illuminate\Foundation\Http\Events\RequestHandled::class, static function ($event) use ($lane): void {
+            file_put_contents("$lane/handled.log", json_encode([$event->request->method(), $event->request->server('REQUEST_URI'), $event->response->getStatusCode()], JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE)."\n", FILE_APPEND | LOCK_EX);
+        });
+        foreach ($state['disks'] ?? [] as $disk => $given) {
+            $files = Illuminate\Support\Facades\Storage::createLocalDriver(['root' => $given['root'], 'throw' => $config->get("filesystems.disks.$disk.throw", false)]);
+            $files->buildTemporaryUrlsUsing(static fn (string $path, DateTimeInterface $expires): string => isset($given['urls'])
+                ? strtr($given['urls'], ['{path}' => $path])
+                : Illuminate\Support\Facades\URL::to($path.'?expiration='.$expires->getTimestamp()));
+            Illuminate\Support\Facades\Storage::set($disk, $files);
+        }
+        foreach ($state['fakes'] ?? [] as $facade => $how) {
+            $class = "Illuminate\\Support\\Facades\\$facade";
+            if ($how['except']) $class::fakeExcept($how['classes']);
+            else $class::fake(...($how['classes'] ? [$how['classes']] : []));
+        }
+        $ask = static function (int $port, array $what): array {
+            $socket = stream_socket_client("tcp://127.0.0.1:$port", $code, $why, 5) ?: throw new RuntimeException("The test doesn't answer: $why");
+            stream_set_timeout($socket, 30);
+            fwrite($socket, json_encode($what, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE)."\n");
+            $answer = json_decode((string) stream_get_contents($socket), true, flags: JSON_THROW_ON_ERROR);
+            if (isset($answer['failed'])) throw new Illuminate\Http\Client\ConnectionException($answer['failed']);
+            if (isset($answer['error'])) throw new RuntimeException($answer['error']);
+            $headers = [];
+            foreach ($answer['headers'] as [$name, $value]) $headers[$name][] = $value;
+            return [$answer, $headers];
+        };
+        // The routes that the test gives the application: its closures answer them.
+        foreach ($state['routes']['routes'] ?? [] as $index => [$method, $uri, $wheres]) {
+            Illuminate\Support\Facades\Route::match([$method], $uri, static function (Illuminate\Http\Request $request) use ($ask, $state, $index) {
+                [$answer, $headers] = $ask($state['routes']['port'], ['route' => $index, 'method' => $request->method(), 'target' => $request->getRequestUri(),
+                    'host' => $request->getHttpHost(), 'parameters' => (object) $request->route()->originalParameters()]);
+                return new Illuminate\Http\Response(base64_decode($answer['body']), $answer['status'], $headers);
+            })->where($wheres);
+        }
+        // The test answers what the application asks of others, and keeps it.
+        if (isset($state['http'])) Illuminate\Support\Facades\Http::fake(static function ($request) use ($ask, $state) {
+            $headers = [];
+            foreach ($request->headers() as $name => $values) foreach ($values as $value) $headers[] = [(string) $name, $value];
+            [$answer, $headers] = $ask($state['http'], ['method' => $request->method(), 'url' => $request->url(), 'headers' => $headers, 'body' => base64_encode($request->body())]);
+            return Illuminate\Support\Facades\Http::response(base64_decode($answer['body']), $answer['status'], $headers);
+        });
         if ($user === null) return;
         // actingAs(): until the page signs out, or signs somebody else in.
         [$class, $key] = $user;
@@ -84,4 +138,54 @@ require $root.'/vendor/autoload.php';
     $response = $kernel->handle($request);
     $response->send();
     $kernel->terminate($request, $response);
+    // What the test translates after this request is in its language.
+    file_put_contents("$lane/locale", $app->getLocale());
+    $fakes = $state['fakes'] ?? [];
+    if (!$fakes) return;
+    // What the fakes caught, for the assertions of the test.
+    $plain = static function (mixed $value, int $depth = 0) use (&$plain): mixed {
+        if (is_string($value)) return mb_check_encoding($value, 'UTF-8') ? $value : ['__bytes' => base64_encode($value)];
+        if ($value === null || is_scalar($value)) return $value;
+        if ($value instanceof Illuminate\Database\Eloquent\Model) return ['__model' => [$value::class, $value->getKey()]];
+        if ($value instanceof UnitEnum) return $value instanceof BackedEnum ? $value->value : $value->name;
+        if ($value instanceof DateTimeInterface) return $value->format('Y-m-d H:i:s');
+        if ($depth > 5 || $value instanceof Closure || is_resource($value)) return null;
+        if ($value instanceof Illuminate\Support\Collection) $value = $value->all();
+        if (is_array($value)) return array_map(static fn ($item) => $plain($item, $depth + 1), $value);
+        $properties = [];
+        foreach ((array) $value as $name => $item) $properties[substr((string) $name, (int) strrpos("\0".$name, "\0"))] = $plain($item, $depth + 1);
+        if ($depth === 0) {
+            // What the test may ask of it, answered by its own code.
+            if (method_exists($value, 'uniqueId')) try { $properties['uniqueId()'] = $plain($value->uniqueId(), 1); } catch (Throwable) {}
+            foreach (['to', 'cc', 'bcc'] as $field) if ($value instanceof Illuminate\Mail\Mailable) $properties['has'.ucfirst($field).'()'] = array_column($value->$field, 'address');
+        }
+        return ['__object' => [$value::class, (object) $properties]];
+    };
+    $lines = '';
+    $caught = static function (string $facade, object $what, string $how, array $with = []) use (&$lines, $plain): void {
+        $lines .= json_encode(['facade' => $facade, 'class' => $what::class, 'how' => $how, 'with' => $with, 'object' => $plain($what)], JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION)."\n";
+    };
+    $chain = static fn (object $job): array => array_map(static fn ($next) => (is_string($next) ? unserialize($next) : $next)::class, $job->chained ?? []);
+    if (isset($fakes['Mail'])) {
+        $fake = $app->make('mail.manager');
+        foreach ((fn () => $this->mailables)->call($fake) as $mail) $caught('Mail', $mail, 'sent');
+        foreach ((fn () => $this->queuedMailables)->call($fake) as $mail) $caught('Mail', $mail, 'queued');
+    }
+    if (isset($fakes['Notification'])) {
+        $fake = $app->make(Illuminate\Notifications\ChannelManager::class);
+        foreach ($fake->sentNotifications() as $keys) foreach ($keys as $classes) foreach ($classes as $sent) foreach ($sent as $one) {
+            $to = $one['notifiable'];
+            $caught('Notification', $one['notification'], 'sent', array_values(array_filter([(string) ($to->email ?? ''), ...array_filter((array) ($to->routes['mail'] ?? []), is_string(...))])));
+        }
+    }
+    if (isset($fakes['Queue'])) foreach ($app->make('queue')->pushedJobs() as $pushed) foreach ($pushed as $one) {
+        if (is_object($one['job'])) $caught('Queue', $one['job'], 'queued', $chain($one['job']));
+    }
+    if (isset($fakes['Bus'])) {
+        $fake = $app->make(Illuminate\Contracts\Bus\Dispatcher::class);
+        foreach (['commands' => 'queued', 'commandsSync' => 'sync', 'commandsAfterResponse' => 'after'] as $kept => $how) {
+            foreach ((fn () => $this->$kept)->call($fake) as $jobs) foreach ($jobs as $job) $caught('Bus', $job, $how, $chain($job));
+        }
+    }
+    if ($lines !== '') file_put_contents("$lane/caught.log", $lines, FILE_APPEND | LOCK_EX);
 })($root);

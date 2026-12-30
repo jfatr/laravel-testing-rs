@@ -1,5 +1,6 @@
 // Playwright 1.65 maps interrupted isVisible and queryCount calls to false
 // and zero. evalOnSelectorAll propagates the error to the caller.
+use super::browser::wait_limit;
 use laravel_browser::playwright_rs::{
     Error, Result,
     protocol::{Locator, Page, WaitForOptions, WaitForState},
@@ -7,7 +8,6 @@ use laravel_browser::playwright_rs::{
 use std::time::Duration;
 use tokio::time::Instant;
 
-const LIMIT: Duration = Duration::from_secs(5);
 const INTERVAL: Duration = Duration::from_millis(10);
 const COUNT: &str = "els => els.length";
 
@@ -20,8 +20,11 @@ fn sample<T>(
     // out of the stack frame of each step in a long generated test.
     let read = Box::pin(read);
     async move {
-        match tokio::time::timeout(LIMIT, read).await {
-            Err(_) => Err(Error::Timeout("browser read exceeded 5000 ms".into())),
+        match tokio::time::timeout(wait_limit(), read).await {
+            Err(_) => Err(Error::Timeout(format!(
+                "browser read exceeded {} ms",
+                wait_limit().as_millis()
+            ))),
             Ok(Err(error))
                 if error
                     .to_string()
@@ -58,7 +61,7 @@ async fn poll_samples<F: Future<Output = Result<Option<bool>>>>(
             }
             // Navigation interrupted the last sample. Resolve that read,
             // without extending the wait for the requested state.
-            return tokio::time::timeout(LIMIT, async {
+            return tokio::time::timeout(wait_limit(), async {
                 loop {
                     if let Some(value) = sample(read()).await? {
                         return Ok(value);
@@ -68,7 +71,7 @@ async fn poll_samples<F: Future<Output = Result<Option<bool>>>>(
             })
             .await
             .map_err(|_| {
-                Error::Timeout("navigation interrupted visibility reads for 5000 ms".into())
+                Error::Timeout("navigation interrupted visibility reads for the whole limit".into())
             })?;
         }
     }
@@ -147,7 +150,7 @@ impl crate::TestApp {
     /// Count a generated locator on the browser executor, including genuine zeroes.
     #[doc(hidden)]
     pub async fn locator_count(locator: &Locator) -> Result<usize> {
-        read_count(locator, COUNT, LIMIT).await
+        read_count(locator, COUNT, wait_limit()).await
     }
 
     /// Whether the page called `console.log`, and whether an error of it went uncaught.
@@ -204,7 +207,7 @@ impl crate::TestApp {
         }}"#
         );
         Ok(
-            match read_count(&fields.or_(&text), &choose, LIMIT).await? {
+            match read_count(&fields.or_(&text), &choose, wait_limit()).await? {
                 1 => tab.locator(format!("[id={literal}]")),
                 2 => tab.locator(format!("[name={literal}]")),
                 _ => text,
@@ -215,7 +218,7 @@ impl crate::TestApp {
     /// Keep strict matching except where the caller already selected one match.
     #[doc(hidden)]
     pub async fn locator_visible(locator: &Locator) -> Result<bool> {
-        confirmed(locator, LIMIT, || Self::visibility_once(locator)).await
+        confirmed(locator, wait_limit(), || Self::visibility_once(locator)).await
     }
 
     async fn visibility_once(locator: &Locator) -> Result<Option<bool>> {
@@ -339,12 +342,16 @@ impl crate::TestApp {
     /// control in the wrong state fails that read immediately.
     #[doc(hidden)]
     pub async fn expect_enabled(locator: &Locator, enabled: bool) -> Result<()> {
-        let deadline = Instant::now() + LIMIT;
+        let deadline = Instant::now() + wait_limit();
         let mut last = None;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let final_attempt = remaining.is_zero();
-            let budget = if final_attempt { LIMIT } else { remaining };
+            let budget = if final_attempt {
+                wait_limit()
+            } else {
+                remaining
+            };
             match tokio::time::timeout(budget, locator.is_enabled()).await {
                 Ok(Ok(actual)) if actual == enabled => return Ok(()),
                 Ok(Ok(_)) => {
@@ -359,7 +366,10 @@ impl crate::TestApp {
             }
             if final_attempt {
                 return Err(last.unwrap_or_else(|| {
-                    Error::Timeout("enabled state read exceeded 5000 ms".into())
+                    Error::Timeout(format!(
+                        "enabled state read exceeded {} ms",
+                        wait_limit().as_millis()
+                    ))
                 }));
             }
             tokio::time::sleep(INTERVAL.min(deadline.saturating_duration_since(Instant::now())))
@@ -371,7 +381,7 @@ impl crate::TestApp {
     #[doc(hidden)]
     pub async fn expect_hidden(locator: &Locator) -> Result<()> {
         let mut last = String::from("still visible or navigation interrupted the read");
-        let deadline = Instant::now() + LIMIT;
+        let deadline = Instant::now() + wait_limit();
         loop {
             match sample(Self::visibility_once(locator)).await {
                 Ok(Some(false)) => return Ok(()),
@@ -383,8 +393,9 @@ impl crate::TestApp {
             }
             if !retry_after(deadline, INTERVAL).await {
                 return Err(Error::AssertionTimeout(format!(
-                    "expected {} to be hidden within {LIMIT:?}: {last}",
-                    locator.selector()
+                    "expected {} to be hidden within {:?}: {last}",
+                    locator.selector(),
+                    wait_limit()
                 )));
             }
         }
@@ -416,7 +427,7 @@ mod tests {
         let start = Instant::now();
         let result = poll_samples(true, Duration::ZERO, INTERVAL, || async { Ok(None) }).await;
         assert!(matches!(result, Err(Error::Timeout(_))));
-        assert_eq!(start.elapsed(), LIMIT);
+        assert_eq!(start.elapsed(), wait_limit());
     }
 
     #[tokio::test(start_paused = true)]
@@ -556,7 +567,12 @@ mod tests {
                 }
                 return els.length;
             }"#;
-            assert_eq!(read_count(&matches, interrupted, LIMIT).await.unwrap(), 1);
+            assert_eq!(
+                read_count(&matches, interrupted, wait_limit())
+                    .await
+                    .unwrap(),
+                1
+            );
             let result =
                 tokio::time::timeout(Duration::from_millis(250), TestApp::expect_hidden(&matches))
                     .await;
@@ -574,9 +590,13 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            let failed = read_count(&missing, "() => {throw Error('real failure')}", LIMIT)
-                .await
-                .unwrap_err();
+            let failed = read_count(
+                &missing,
+                "() => {throw Error('real failure')}",
+                wait_limit(),
+            )
+            .await
+            .unwrap_err();
             assert!(failed.to_string().contains("real failure"));
         })
         .await;

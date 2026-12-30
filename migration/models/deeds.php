@@ -53,6 +53,8 @@ trait Deeds
                 $rust = $this->deeds($does->stmts, [$does->params[0]->var->name=>['row:'.$m['class'],'draft']]);
                 $making[] = [$rust,[...$this->wanted,...$this->uses]];
             } catch (Throwable $e) {
+                // PHP completes the rows itself, where it runs their events.
+                if (getenv('LARAVEL_TEST_MODELS_EVENTS')==='php' && $does instanceof E\Closure && $this->marks($m)) { $making = [['/*PHP*/',[]]]; break; }
                 $this->skip($m['class'], 'state', 'configure', 'it completes each row before saving it: '.self::why($e));
             }
         }
@@ -68,7 +70,7 @@ trait Deeds
             $own = self::ident($field['field'] ?? $column);
             if (($field['type'] ?? null)!=='Timestamp' || str_contains($m['factory']['definition'][0] ?? '', "\n            $own: ")) continue;
             $mark = $field['nullable'] ? 'Some(crate::dates::MARK)' : 'crate::dates::MARK';
-            $now = $field['zone'] ? 'laravel::now().timestamp()' : 'crate::dates::now_as_stored()';
+            $now = self::nowFor($field);
             $gone = $column===$m['soft'] ? 'None' : ($field['nullable'] ? "Some($now)" : $now);
             $give .= "            $own: crate::dates::MARK,\n";
             $tests[] = "draft.get({$m['name']}::$own) == Some(&$mark)";
@@ -601,6 +603,7 @@ trait Deeds
         }
         $kind = function (E $x) use ($scope): ?array {
             if (!$x instanceof E\Instanceof_ || !$x->class instanceof Node\Name || !$x->expr instanceof E\Variable || ($scope[$x->expr->name][0] ?? '')!=='?morphable' || !isset($this->models[(string)$x->class])) return null;
+            if (!in_array((string)$x->class, $this->morphs(), true)) throw new NoRust('no polymorphic relation stores '.class_basename((string)$x->class));
             return [$scope[$x->expr->name][1],$this->models[(string)$x->class]['name'],$x->expr->name,(string)$x->class];
         };
         if ($found = $kind($x)) return "matches!(&{$found[0]}, Some(crate::models::Morphable::{$found[1]}(_)))";

@@ -250,7 +250,9 @@ UNIT_BOOTSTRAP=/absolute/path/to/bootstrap.php NODE_PATH=/path/to/node_modules \
 
 There is no second process and no database to share, and fakes are the ones
 that Laravel has. `UNIT_TEST_FILE` tells the bootstrap which file the case is
-of, such as `tests/Browser/LoginTest.php`. Rust drives the page of each case
+of, such as `tests/Browser/LoginTest.php`. Each case has the functions, the
+constants and the hooks of its folder that `LARAVEL_TEST_BROWSER_HELPERS` declares. A
+bootstrap whose `setUp()` calls one of those functions runs `\PestRustUnit\projectFunctions()` first. Rust drives the page of each case
 that it can translate whole, [with the project's own code](#code-of-the-project-that-takes-the-page)
 inside. A case that needs something that has no Rust holds its page in PHP
 instead, through Node and Playwright, as
@@ -516,7 +518,8 @@ cargo test --test shop
 - `LARAVEL_TEST_BROWSER` is `chrome`, the default, or `blood`. Any other value is
   an error, and so is a program that doesn't say that it is Blood Browser.
 - The output says which browser the tests ran on, with its version. Tests that
-  the translator left on Playwright always run on its Chromium.
+  the translator left on Playwright always run on its Chromium. `cargo laravel-test suite browser`
+  says it too, and writes it in its report.
 - `--retry-on-chrome` runs again on Chrome the tests that failed on Blood Browser,
   and takes that result. The others that passed there still haven't seen Chrome.
 - The direct engine makes up for what Blood Browser is known to get wrong, such as

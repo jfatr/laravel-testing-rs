@@ -59,7 +59,7 @@ final class BrowserPage
 
     // $context: the options of the browser context. The browser starts and navigates at the first use
     // of the page, as in Pest: what the test does before it is there when the page loads.
-    private function __construct(private string $url,private array $context,private ?self $parent=null,private int $frame=0) {}
+    private function __construct(private string $url,private array $context,private ?self $parent=null,private int $frame=0,private ?string $host=null) {}
 
     public static function visit(string $url,array $options=[]): self
     {
@@ -103,7 +103,9 @@ final class BrowserPage
         if (self::$owner!==getmypid()) self::$open=[];
         self::$owner=getmypid();
         self::$open[]=$this;
-        $this->exchange('open',[self::address($this->url),(object)$this->context,(object)self::$settings]);
+        $address=self::address($this->url);
+        if ($this->host!==null) $address='http://'.$this->host.':'.parse_url((string)getenv('UNIT_BROWSER_URL'),PHP_URL_PORT).applicationPath($address,getenv('UNIT_BROWSER_URL') ?: null);
+        $this->exchange('open',[$address,(object)$this->context,(object)self::$settings]);
     }
 
     // A path of the application, or a whole URL of a host that the project declares.
@@ -140,7 +142,7 @@ final class BrowserPage
     {
         if ($this->pipes) throw new \LogicException('The page is already open');
         // What the test chose first stays, as in Pest.
-        return new self($this->url,$this->context+$options);
+        return new self($this->url,$this->context+$options,host:$this->host);
     }
 
     public function inDarkMode(): self { return $this->with(['colorScheme'=>'dark']); }
@@ -148,6 +150,12 @@ final class BrowserPage
     public function withLocale(string $locale): self { return $this->with(['locale'=>$locale]); }
     public function withTimezone(string $timezone): self { return $this->with(['timezoneId'=>$timezone]); }
     public function withUserAgent(string $userAgent): self { return $this->with(['userAgent'=>$userAgent]); }
+    // The application of this case, by another name of this machine.
+    public function withHost(string $host): self
+    {
+        if ($this->pipes) throw new \LogicException('The page is already open');
+        return new self($this->url,$this->context,host:$host);
+    }
     public function geolocation(float $latitude,float $longitude): self
     {
         return $this->with(['geolocation'=>['latitude'=>$latitude,'longitude'=>$longitude],'permissions'=>['geolocation']]);
@@ -174,8 +182,25 @@ final class BrowserPage
     public function getByTestId(string $id): object { return $this->locator('html')->root('getByTestId',[$id]); }
     public function getByRole(string $role,array $options=[]): object { return $this->locator('html')->root('getByRole',[$role,(object)$options]); }
 
+    // Before Pest Browser 5.3 a document has its own errors and logs, and the next one begins without them.
+    private const SAID=['assertNoJavaScriptErrors'=>['jsErrors'],'assertNoConsoleLogs'=>['consoleLogs'],'assertNoSmoke'=>['consoleLogs','jsErrors']];
+
+    private static function remembersDocuments(): bool
+    {
+        $script='Pest\Browser\Playwright\InitScript';
+        return !class_exists($script) || defined($script.'::BINDING_NAME');
+    }
+
     private function send(string $method,array $args): mixed
     {
+        if (isset(self::SAID[$method]) && !self::remembersDocuments()) {
+            $lists=implode(', ',array_map(static fn($name)=>"...(window.__pestBrowser?.$name ?? [])",self::SAID[$method]));
+            $found=$this->send('evaluate',["[$lists].map(entry => String(entry.message))"]);
+            ++self::$asserted;
+            if (!$found) return null;
+            fwrite(STDERR,$message="$method: expected nothing, but found ".count($found).': '.implode(', ',$found)."\n");
+            throw class_exists(\PHPUnit\Framework\ExpectationFailedException::class) ? new \PHPUnit\Framework\ExpectationFailedException($message) : new \RuntimeException($message);
+        }
         if ($this->parent) return $this->parent->sendTo($this->frame,$method,$args);
         return $this->sendTo(0,$method,$args);
     }

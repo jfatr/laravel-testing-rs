@@ -32,3 +32,22 @@ fn page_failure(tried: Tried) -> Result<(Tried, Option<Value>)> {
         },
     }
 }
+
+/// `expect(fn () => $this->signIn($page))->toThrow(SignInFailed::class, $message)`: what a method of the test threw.
+fn browser_thrown(tried: std::thread::Result<Result<()>>, class: &str, message: Option<String>) -> Result<()> {
+    let tried = tried.or_else(|payload| raised(payload).map(Err));
+    let error = match tried {
+        Ok(Ok(())) => return Err(format!("expected {class} to be thrown").into()),
+        Ok(Err(error)) => error.downcast::<ServiceException>()?,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
+    if !error.classes.check("toContain", &text(class))? {
+        return Err(format!("expected {class} to be thrown, not {error}").into());
+    }
+    match message {
+        Some(message) if !error.message.check("toContain", &text(&message))? => {
+            Err(format!("expected an exception that says {message:?}, not {error}").into())
+        }
+        _ => Ok(()),
+    }
+}

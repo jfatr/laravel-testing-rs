@@ -100,6 +100,12 @@ it('finds no sent email of a parent class', function () {
     Mail::assertNotSent(Mailable::class);
 });
 
+it('finds the email of another address', function () {
+    Mail::fake();
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    Mail::assertSent(Welcome::class, fn (Welcome $mail) => $mail->hasTo('grace@example.org'));
+});
+
 it('finds the notification of a user', function () {
     Notification::fake();
     [$user, $other] = User::factory()->count(2)->create();

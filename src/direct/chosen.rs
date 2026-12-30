@@ -1,16 +1,22 @@
 //! The browser that the direct engine drives, which `LARAVEL_TEST_BROWSER` chooses when the tests run: Chrome,
 //! or Blood Browser for a quick pass.
 use std::cell::Cell;
+use std::future::poll_fn;
 use std::io::Write as _;
+use std::pin::pin;
 use std::sync::Once;
 
 use tokio::sync::Mutex;
 
 use super::engine::{Browser, Error, LaunchOptions};
+use crate::starting;
 
 const CHOICE: &str = "LARAVEL_TEST_BROWSER";
 /// Where Blood Browser is. Nothing looks for it or downloads it.
 const EXECUTABLE: &str = "LARAVEL_BROWSER_BLOOD";
+
+/// How the line begins that says which browser it was.
+const TELLS: &str = "The tests of the direct engine run on ";
 
 thread_local! {
     /// Whether the test of this thread opened a page on Blood Browser. A test has a runtime of one thread.
@@ -29,6 +35,13 @@ pub fn is_quick() -> std::result::Result<bool, String> {
         Some("blood") => Ok(true),
         _ => Err(format!("{CHOICE} is chrome or blood, not {choice:?}")),
     }
+}
+
+/// What the output of a run says of its browser, for who keeps that output to itself.
+#[doc(hidden)]
+pub fn told(output: &str) -> Option<&str> {
+    let line = output.lines().find(|line| line.contains(TELLS))?;
+    line.find(TELLS).map(|at| &line[at..])
 }
 
 /// Whether the test of this thread was on Blood Browser, since the last time that this was asked.
@@ -53,7 +66,10 @@ pub(super) async fn browser() -> std::result::Result<Browser, Error> {
     let browser = if is_quick {
         launch().await?
     } else {
-        let browser = Browser::shared()?;
+        let browser = {
+            let _alone = starting();
+            Browser::shared()?
+        };
         check(&browser, false).await?;
         browser
     };
@@ -72,8 +88,16 @@ pub(super) async fn launch() -> std::result::Result<Browser, Error> {
             ))
         })?;
         options.executable = Some(path.into());
-        Browser::launch_blood(&options).await?
+        let mut launched = pin!(Browser::launch_blood(&options));
+        let mut is_first = true;
+        // Its process starts the first time that this is asked, and then it says what it is.
+        poll_fn(|context| {
+            let _alone = std::mem::take(&mut is_first).then(starting);
+            launched.as_mut().poll(context)
+        })
+        .await?
     } else {
+        let _alone = starting();
         Browser::launch(&options)?
     };
     check(&browser, is_quick).await?;
@@ -96,10 +120,20 @@ async fn check(browser: &Browser, is_quick: bool) -> std::result::Result<(), Err
     };
     // Not with a macro, whose words libtest hides when the tests pass.
     TOLD.call_once(|| {
-        let _ = writeln!(
-            std::io::stderr(),
-            "The tests of the direct engine run on {version}{note}."
-        );
+        let _ = writeln!(std::io::stderr(), "{TELLS}{version}{note}.");
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::told;
+
+    #[test]
+    fn the_browser_is_found_in_the_middle_of_a_line() {
+        let output = "running 1 test\ntest a::php ... The tests of the direct engine run on blood-browser 0.1.12, not on Chrome.\nok\n";
+        let line = "The tests of the direct engine run on blood-browser 0.1.12, not on Chrome.";
+        assert_eq!(told(output), Some(line));
+        assert_eq!(told("running 1 test\nok\n"), None);
+    }
 }

@@ -13,6 +13,10 @@ ln -s "$PWD/baseline/node_modules/playwright-core" "$dest/package"
 export PLAYWRIGHT_DRIVER_PATH="$dest" PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD=1
 export LARAVEL_TEST_PAGES="$PWD/migration/fixtures/BrowserPanel.php"
 export PEST_SCREENSHOTS_DIR="$dest/images"
+# The fixture expects what a page says as Pest Browser before 5.3 does, whichever is installed next to the parser.
+parser=$(printenv LARAVEL_TEST_PARSER_AUTOLOAD || echo "$PWD/tenancy/vendor/autoload.php")
+echo "<?php return require '$parser';" > "$dest/autoload.php"
+export LARAVEL_TEST_PARSER_AUTOLOAD="$dest/autoload.php"
 php migration/migrate.php migration/fixtures/BrowserOperations.php "tests/$suite.rs"
 # Compile the same pure probe classifier outside the generated private module.
 sed -n '/^fn browser_text_probe</,/^}/p' migration/browser-ops.rs >> "tests/$suite.rs"

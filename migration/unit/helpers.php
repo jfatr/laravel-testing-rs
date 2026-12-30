@@ -999,6 +999,11 @@ trait UnitHelpers
                 // Share identical emitted bodies only. Binding ids and call
                 // signatures participate in the hash, not the case label.
                 $symbol='_trait_fn_'.substr(hash('sha256',$definition),0,24);
+                // As outline.php writes its own, for the files that have it too.
+                if ($this->browser?->portable) {
+                    $symbol='project_'.strtolower(preg_replace('/(?<=[a-z0-9])(?=[A-Z])/','_',(string)$fn->name)).'_'.substr(hash('sha256',$definition),0,8);
+                    $definition="#[allow(unused_labels, unused_variables)]\n".preg_replace('/Ok\(([^\n]*)\) \}\z/',"let _out = \$1;\n    Ok(_out)\n}\n",$definition);
+                }
                 $this->sharedFunctions[$symbol]=str_replace($function.'(',$symbol.'(',$definition);
                 $function=$symbol;
             }
@@ -1117,10 +1122,13 @@ trait UnitHelpers
         if ($fn instanceof T\ClassMethod && ($filter=$this->nestedWhitelist($call,$name,$fn))!==null)
             return $filter;
         if (!$call->getAttribute('recursiveBody') && ($fn instanceof T\Function_ || $fn instanceof T\ClassMethod) && $fn->params &&
-            !$fn->attrGroups && !$fn->byRef && count($this->expanding)<8 &&
+            !$fn->attrGroups && !$fn->byRef && count($this->expanding)<($this->drivesPage() ? 24 : 8) &&
+            !array_any($call->args,fn($arg)=>$arg instanceof PhpParser\Node\Arg && $this->browser?->browserArgument($arg->value)) &&
             (isset($this->recursiveHelpers[$name]) || (new PhpParser\NodeFinder)->findFirst($fn->stmts,
                 static fn($node)=>$node instanceof E\FuncCall && $node->name instanceof Name &&
-                    $node->name->isUnqualified() && (string)$node->name===$name)))
+                    $node->name->isUnqualified() && (string)$node->name===$name ||
+                    $own && $fn instanceof T\ClassMethod && ($node instanceof E\MethodCall && $node->var instanceof E\Variable && $node->var->name==='this' || $node instanceof E\StaticCall && $node->getAttribute('projectStatic')) &&
+                    $node->name instanceof Identifier && (string)$node->name===(string)$fn->name)))
             return $this->recursiveCall($call,$name,$fn);
         if ($slots = $call->getAttribute('discardRows')) $fn = $this->markTupleResults($fn,$slots,true);
         if ($slots = $call->getAttribute('discardSlots')) $fn = $this->markTupleResults($fn,$slots);
@@ -1140,7 +1148,15 @@ trait UnitHelpers
             $call = clone $call;
             $call->args = array_slice($call->args,0,$fixed);
         }
-        $actuals = $aliases = $handles = $handleTypes = $closures = $tables = $nulls = [];
+        // f($user, ...$some, ...['more']) is f($user, ...[...$some, ...['more']]).
+        $rest = array_slice($call->args,$fixed);
+        if ($variadic && count($rest)>1 && array_any($rest,static fn($arg)=>$arg->unpack) && !array_any($call->args,static fn($arg)=>$arg->name) &&
+            !array_any(array_slice($call->args,0,$fixed),static fn($arg)=>$arg->unpack)) {
+            $call = clone $call;
+            $list = new E\Array_(array_map(static fn($arg)=>new PhpParser\Node\ArrayItem($arg->value,unpack:$arg->unpack,attributes:$arg->getAttributes()),$rest),['kind'=>E\Array_::KIND_SHORT]+$rest[0]->getAttributes());
+            $call->args = [...array_slice($call->args,0,$fixed),new PhpParser\Node\Arg($list,unpack:true,attributes:$rest[0]->getAttributes())];
+        }
+        $actuals = $aliases = $handles = $handleTypes = $closures = $tables = $objects = $nulls = [];
         $positions = [];
         foreach ($fn->params as $i=>$param) if (!$param->variadic) $positions[$param->var->name] = $i;
         $named = false;
@@ -1188,6 +1204,11 @@ trait UnitHelpers
                     $closures[$fn->params[$i]->var->name] = $bound;
                     continue;
                 }
+                if ($this->objectClass($arg->value)!==null) {
+                    $objects[$fn->params[$i]->var->name] = $this->runObject($arg->value);
+                    $actuals[$i] = '';
+                    continue;
+                }
                 if ($this->givesPage($arg->value,$this->pageNames())) {
                     $arg = clone $arg;
                     $arg->value = $this->runPage($arg->value);
@@ -1227,13 +1248,15 @@ trait UnitHelpers
         must(!($closure['pages'] ?? []) || $closure['visits']===$this->browser->visits,$call,'a closure with a page that the test left');
         $saved = [$this->variables,$this->imports,$this->namespaced,$this->constants,$this->strict,$this->references];
         $receivers = $this->fixtureReceivers;
-        $pageScope = [$this->pageAliases,$this->inlineClosures,$this->knownNull,$this->pageReturn,$this->inlineTables,$this->tableChoices,$this->ownScope];
+        $pageScope = [$this->pageObjects,$this->pageAliases,$this->inlineClosures,$this->knownNull,$this->pageReturn,$this->inlineTables,$this->tableChoices,$this->ownScope,$this->pageDrivers];
         $visits = $this->browser?->visits;
         $browserScope=$this->browser?->enterHelper($own ? [] : $handles);
         if ($this->drivesPage()) {
             // The page has one name for the compiler, and the others of the function lead to it.
-            $this->pageAliases = [];
-            $this->inlineClosures = $closures+($closure['closures'] ?? []);
+            $this->pageAliases = $this->pageDrivers = [];
+            $this->pageObjects = $objects+($closure['objects'] ?? []);
+            // Those of the test case are for all its functions.
+            $this->inlineClosures = $closures+($closure['closures'] ?? [])+array_filter($this->inlineClosures,static fn($name)=>str_starts_with($name,'@this->'),ARRAY_FILTER_USE_KEY);
             $this->inlineTables = $tables;
             $this->tableChoices = [];
             $this->ownScope = $fn;
@@ -1243,7 +1266,7 @@ trait UnitHelpers
             if ($own) {
                 $given = [];
                 foreach ($handleTypes as $i=>$types) $given[$fn->params[$i]->var->name] = $types['kind'];
-                $given += array_fill_keys(array_keys($closure['pages'] ?? []),null);
+                $given += array_fill_keys(array_keys($closure['pages'] ?? []),$closure['kind'] ?? null);
                 $this->browser->namePage($first=array_key_first($given),$first===null ? null : $given[$first]);
                 foreach (array_slice($given,1,null,true) as $other=>$kind) $this->pageAliases[$other] = [$first,$kind];
             }
@@ -1263,7 +1286,7 @@ trait UnitHelpers
             foreach ($fn->params as $i=>$param) {
                 must(!$param->attrGroups && (!$param->byRef || (!$param->variadic &&
                     (!$param->type || ($param->type instanceof Identifier && in_array((string)$param->type,['array','int'],true))))),$param,'helper reference or attribute');
-                if (isset($closures[$param->var->name]) || isset($tables[$param->var->name])) continue;
+                if (isset($closures[$param->var->name]) || isset($tables[$param->var->name]) || isset($objects[$param->var->name])) continue;
                 if ($own && isset($handleTypes[$i])) {
                     must(!$param->type || $this->acceptsPage($param->type,$handleTypes[$i]['kind']),$param,'the type of a parameter that takes the page');
                     continue;
@@ -1319,7 +1342,7 @@ trait UnitHelpers
             $this->strict = $strict;
             $stmts = $this->boundMutators($this->functionBody($fn->stmts),$fn,$call);
             // A typed round-trip helper can only restore payloads recorded in this case.
-            if (count($fn->params)===1 && $fn->returnType instanceof Name && count($stmts)===3 &&
+            if (count($fn->params)===1 && $fn->returnType instanceof Name && !$fn->returnType->isSpecialClassName() && count($stmts)===3 &&
                 str_starts_with($this->name($fn->returnType,true),'\App\Jobs\\') &&
                 ($load=$stmts[0]->expr->expr ?? null) instanceof E\FuncCall && called($load,['unserialize']) &&
                 count($load->args)===1 && ($input=$load->args[0]->value) instanceof E\Variable &&
@@ -1327,7 +1350,7 @@ trait UnitHelpers
                 $input->setAttribute('localJobClass',new E\ClassConstFetch($fn->returnType,'class'));
             }
             // One cell per helper and test, shared by every inlined call.
-            $cells = [];
+            $cells = $closure['shared'] ?? [];
             foreach ($aliases as $index=>$cell) $cells[$fn->params[$index]->var->name] = $cell;
             if (($stmts[0] ?? null) instanceof T\Static_ && count($stmts[0]->vars)===1) {
                 $decl = $stmts[0]->vars[0];
@@ -1440,7 +1463,7 @@ trait UnitHelpers
             if (!empty($inline) && ($marker=$this->sourceMarker($call))!==null) $this->lines[]=$marker;
             if ($browserScope!==null) $this->browser->leaveHelper($browserScope);
             if ($this->drivesPage()) {
-                [$this->pageAliases,$this->inlineClosures,$this->knownNull,$this->pageReturn,$this->inlineTables,$this->tableChoices,$this->ownScope] = $pageScope;
+                [$this->pageObjects,$this->pageAliases,$this->inlineClosures,$this->knownNull,$this->pageReturn,$this->inlineTables,$this->tableChoices,$this->ownScope,$this->pageDrivers] = $pageScope;
                 if ($own) $this->afterHelper($visits,$call);
             }
             unset($this->expanding[$name]);

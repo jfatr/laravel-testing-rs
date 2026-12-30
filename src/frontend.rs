@@ -1,17 +1,24 @@
 use laravel_browser::{Browse, Page};
 
-/// The first document of a test is already open, and the browser has its events. Subsequent documents
-/// need their own flags, including reloads at the same URL. Keep no log arguments or exception contents.
+/// What Pest runs before each document: its `console.log` calls and its errors, where a test of the project can
+/// also read them or take one out. They never leave the page.
 pub(crate) const SIGNALS: &str = r#"(() => {
-    if (window !== window.top) return;
-    const flags = { log: false, error: false };
-    Object.defineProperty(window, "__laravelTestingSignals", {value: flags});
+    window.__pestBrowser = {jsErrors: [], consoleLogs: []};
     const log = console.log;
-    console.log = function (...args) {
-        flags.log = true;
+    console.log = (...args) => {
+        window.__pestBrowser.consoleLogs.push({timestamp: Date.now(), message: args.map(String).join(" ")});
         return log.apply(console, args);
     };
-    window.addEventListener("error", () => { flags.error = true; });
+    window.addEventListener("error", ({message, filename, lineno, colno}) =>
+        window.__pestBrowser.jsErrors.push({message, filename, lineno, colno}));
+})()"#;
+
+/// The same for the first document of a test, which is open already: what it said before is only in the browser.
+pub(crate) const FIRST: &str = r#"(() => {
+    if (window.__pestBrowser) return null;
+    SIGNALS;
+    window.__pestBrowser.began = true;
+    return null;
 })()"#;
 
 impl crate::TestApp {
@@ -37,6 +44,10 @@ impl crate::TestApp {
         let tab = page.playwright().clone();
         let session = laravel_browser::run(async move {
             tab.add_init_script(SIGNALS).await?;
+            // A document that goes to another one at once has nothing to say.
+            let _ = tab
+                .evaluate::<(), serde_json::Value>(&FIRST.replace("SIGNALS", SIGNALS), None)
+                .await;
             let session = tab.context()?.new_cdp_session(&tab).await?;
             session
                 .send(

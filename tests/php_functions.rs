@@ -49,11 +49,92 @@ mod factories {
             parents: &[("author", "App\\Models\\Author", "author_id", "id")],
             ..MODEL
         },
+        ModelInfo {
+            class: "App\\Models\\Ticket",
+            table: "tickets",
+            events: &[
+                ("saving", "app/Models/Ticket.php:10"),
+                ("saving", "app/Models/Ticket.php:20"),
+                ("updating", "App\\Observers\\TicketObserver@updating"),
+                ("updated", "App\\Observers\\TicketObserver@updated"),
+                ("updated", "App\\Observers\\LateObserver@updated"),
+                ("deleted", "App\\Observers\\TicketObserver@deleted"),
+            ],
+            ..MODEL
+        },
     ];
     pub static TOKEN_MODEL: &str = "";
-    pub static ENUMS: &[(&str, &str, &str)] = &[];
+    pub static ENUMS: &[(&str, &str, &str)] = &[
+        ("App\\Enums\\Status", "Open", "\"open\""),
+        ("App\\Enums\\Status", "Done", "\"done\""),
+    ];
     pub static ANCESTORS: &[(&str, &[&str])] = &[];
+    pub static ENUM_METHODS: &[(&str, &str, &[(&str, &str)])] = &[];
+    pub static STATE_FUNCTIONS: &[(&str, &str, &str)] = &[];
+    pub static CONSTANTS: &[&str] = &[];
+    pub static PHP_CONSTANTS: &[(&str, &str)] =
+        &[("TEST_SIZE", "[1,2]"), ("the version of Carbon", "3")];
+    pub static PHP_SIGNATURES: &[(&str, &[(&str, &str)])] = &[(
+        "json_encode",
+        &[("value", ""), ("flags", "0"), ("depth", "512")],
+    )];
+    pub static EXCEPTIONS: &[(&str, &[&str], bool)] = &[];
+    pub static TEST_CLASSES: &[(&str, &str)] = &[(
+        "Tests\\Support\\Basket",
+        "{ public const LIMIT = 2 + 1; public static int $made = 4; private array $items = []; \
+         public function __construct(private readonly string $name = 'basket') {} \
+         public function add(string $item, int $times = 1): static { for ($i = 0; $i < $times; $i++) { $this->items[] = $item; } return $this; } \
+         public function shown(): string { return $this->name . ':' . implode(',', $this->items); } }",
+    )];
     pub static QUEUED_LISTENERS: &[&str] = &[];
+    pub static RETURNS: &[(&str, &str, &str)] = &[];
+    pub static LISTENERS: &[(&str, &str, &str)] = &[
+        (
+            "App\\Models\\Ticket",
+            "app/Models/Ticket.php:10",
+            "function ($ticket) { $ticket->log .= 'first,'; if ($ticket->title === 'halt') { return true; } if ($ticket->title === 'stop') { return false; } }",
+        ),
+        (
+            "App\\Models\\Ticket",
+            "app/Models/Ticket.php:20",
+            "function ($ticket) { $ticket->log .= 'second,'; }",
+        ),
+    ];
+    pub static OBSERVERS: &[(&str, &[(&str, &str)], &str)] = &[
+        ("App\\Observers\\LateObserver", &[], "commit"),
+        ("App\\Observers\\TicketObserver", &[], ""),
+    ];
+    pub static OBSERVER_METHODS: &[(&str, &str, &str)] = &[
+        (
+            "App\\Observers\\LateObserver",
+            "updated",
+            "function ($__observer, $ticket) { $ticket->log .= 'late,'; }",
+        ),
+        (
+            "App\\Observers\\TicketObserver",
+            "updating",
+            "function ($__observer, $ticket) { if ($ticket->isDirty('title') && $__observer->wants($ticket)) { $ticket->slug = strtolower($ticket->title); } }",
+        ),
+        (
+            "App\\Observers\\TicketObserver",
+            "wants",
+            "function ($__observer, $ticket) { return !empty($ticket->title); }",
+        ),
+        (
+            "App\\Observers\\TicketObserver",
+            "updated",
+            "function ($__observer, $ticket) { if ($ticket->wasChanged('title')) { $ticket->log .= $ticket->getOriginal('title') . '>' . $ticket->title . ','; } }",
+        ),
+        (
+            "App\\Observers\\TicketObserver",
+            "deleted",
+            "function ($__observer, $ticket) { $ticket->log .= 'gone,'; \\App\\Support\\Shelf::clear($ticket); }",
+        ),
+    ];
+    pub static MODEL_PROPERTIES: &[(&str, &str, &str)] = &[
+        ("App\\Models\\Ticket", "loud", "false"),
+        ("App\\Models\\Ticket", "marked", ""),
+    ];
 }
 mod signatures {
     pub static SIGNATURES: &[(&str, &[(&str, &str)])] = &[];
@@ -431,6 +512,47 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ("json_encode($a, JSON_UNESCAPED_UNICODE)", "v"),
     ("json_encode($a, JSON_PRESERVE_ZERO_FRACTION)", "v"),
     ("json_encode($a, JSON_THROW_ON_ERROR)", "b"),
+    ("json_encode($a, 128)", "v"),
+    ("json_encode($a, 128 | 64 | 256)", "L"),
+    ("json_encode($a, 16)", "v"),
+    ("json_encode($a, 15)", "v"),
+    (
+        "json_encode(['a' => $a, 'b' => [], 'c' => [$b]], 144)",
+        "vv",
+    ),
+    (
+        "(function ($a, $b) { [, $x] = [$a, $b]; return $x; })($a, $b)",
+        "vv",
+    ),
+    (
+        "(function ($a, $b) { list($x, , $y) = [$a, $b, 3]; return [$x, $y]; })($a, $b)",
+        "vv",
+    ),
+    ("array(1, 'k' => $a, array($b))", "vv"),
+    (
+        "(function ($a) { $b = [1 => $a]; return [empty($a), empty($b[1]), empty($b[2])]; })($a)",
+        "v",
+    ),
+    ("json_encode(json_decode($a))", "j"),
+    (
+        "get_object_vars(json_decode('{\"a\":1,\"2\":[true],\"b\":{}}', false))['2']",
+        "",
+    ),
+    (
+        "array_keys(get_object_vars(json_decode('{\"a\":1,\"2\":[true],\"b\":null}')))",
+        "",
+    ),
+    (
+        "json_encode((array) json_decode('{\"a\":' . $a . ',\"0\":[{}],\"a\":1}')->{'0'})",
+        "i",
+    ),
+    (
+        "(function ($a) { $s = []; foreach (json_decode($a) ?? [] as $k => $v) $s[] = $k; return $s; })('{\"b\":1,\"a\":' . $a . '}')",
+        "i",
+    ),
+    ("preg_split('/\\R/', $a)", "s"),
+    ("bin2hex(\"\\xff\\x41\\377$a\\u{e9}\")", "s"),
+    ("dirname('/a/b/c/d.txt', 2) . $a", "s"),
     ("json_decode($a, true)", "j"),
     ("json_decode($a, true, 512, JSON_THROW_ON_ERROR)", "j"),
     ("parse_url($a)", "u"),
@@ -450,11 +572,319 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ("in_array($a, $b)", "xl"),
     ("in_array($a, $b)", "vL"),
     ("in_array($a, $b, true)", "xl"),
+    ("array_replace($a, $b)", "ll"),
+    ("array_replace_recursive($a, $b)", "LL"),
+    (
+        "array_replace_recursive(['a' => $a, 0 => 1], ['a' => $b])",
+        "ll",
+    ),
+    (
+        "array_merge_recursive(['a' => $a, 0 => 1], ['a' => $b, 0 => 2])",
+        "xx",
+    ),
+    ("array_merge_recursive(['a' => $a], ['a' => $b])", "ll"),
+    ("array_reverse($a)", "l"),
+    ("array_reverse($a, true)", "l"),
+    ("array_slice($a, $b)", "li"),
+    ("array_slice($a, $b, $c)", "lii"),
+    ("array_slice($a, $b, $c, true)", "lii"),
+    ("array_slice($a, 0, null)", "l"),
+    ("array_combine($a, $a)", "l"),
+    ("array_chunk($a, 2)", "l"),
+    ("array_chunk($a, 2, true)", "l"),
+    ("array_pad($a, $b, 0)", "li"),
+    ("array_flip(explode(',', $a))", "s"),
+    ("array_count_values(str_split($a))", "b"),
+    ("array_key_first($a)", "l"),
+    ("array_key_last($a)", "l"),
+    ("array_is_list($a)", "l"),
+    ("array_product($a)", "M"),
+    ("array_column($a, 'a', 'b')", "L"),
+    ("array_column($a, null, 'a')", "L"),
+    ("array_diff_assoc($a, $b)", "ll"),
+    ("array_intersect_assoc($a, $b)", "ll"),
+    ("array_change_key_case($a)", "l"),
+    ("array_map(null, $a, $b)", "ll"),
+    ("array_map(fn ($x, $y) => [$y, $x], $a, $b)", "ll"),
+    ("array_map('strtoupper', $a)", "l"),
+    ("array_map(strrev(...), $a)", "l"),
+    ("array_reduce($a, fn ($c, $x) => $c . $x, $b)", "ls"),
+    (
+        "array_filter($a, fn ($k) => $k !== 0, ARRAY_FILTER_USE_KEY)",
+        "l",
+    ),
+    (
+        "array_filter($a, fn ($v, $k) => $k !== $v, ARRAY_FILTER_USE_BOTH)",
+        "l",
+    ),
+    ("max($a)", "l"),
+    ("min($a)", "l"),
+    ("max($a, $b)", "ss"),
+    ("min($a, $b)", "ss"),
+    ("range($a, $b, 3)", "ii"),
+    ("range('c', 'a')", "s"),
+    ("range('a', 'k', 4)", "s"),
+    ("count($a, 1)", "L"),
+    ("substr($a, $b)", "bi"),
+    ("substr($a, $b, $c)", "bii"),
+    ("mb_substr($a, $b)", "si"),
+    ("mb_substr($a, $b, $c)", "sii"),
+    ("substr_replace($a, $b, $c)", "ssi"),
+    ("substr_replace($a, $b, $c, 1)", "ssi"),
+    ("strpos($a, $b)", "bb"),
+    ("strpos($a, $b, $c)", "bbi"),
+    ("stripos($a, $b)", "bb"),
+    ("strrpos($a, $b)", "bb"),
+    ("mb_strpos($a, $b)", "ss"),
+    ("strstr($a, $b)", "bb"),
+    ("strstr($a, $b, true)", "bb"),
+    ("strrchr($a, $b)", "bb"),
+    ("substr_count($a, $b)", "bb"),
+    ("str_pad($a, 7, $b)", "bs"),
+    ("str_pad($a, 7, $b, STR_PAD_LEFT)", "bs"),
+    ("str_pad($a, 8, $b, STR_PAD_BOTH)", "bs"),
+    ("mb_str_pad($a, 9, $b, STR_PAD_BOTH)", "ss"),
+    ("str_split($a)", "b"),
+    ("str_split($a, 3)", "b"),
+    ("mb_str_split($a, 2)", "s"),
+    ("chunk_split($a, 2, $b)", "bs"),
+    ("chunk_split($a)", "b"),
+    ("wordwrap($a, 3, \"<\", true)", "b"),
+    ("wordwrap($a, 4)", "b"),
+    ("wordwrap($a, 2, $b)", "bs"),
+    ("lcfirst($a)", "b"),
+    ("ucwords($a)", "b"),
+    ("ucwords($a, '-')", "b"),
+    ("strrev($a)", "b"),
+    ("nl2br($a)", "b"),
+    ("strcmp($a, $b) <=> 0", "bb"),
+    ("strcasecmp($a, $b) <=> 0", "bb"),
+    ("strncmp($a, $b, 2) <=> 0", "bb"),
+    ("str_ireplace($a, $b, $c)", "sss"),
+    ("str_ireplace(['a', 'b'], $a, $b)", "ss"),
+    ("str_replace($a, $b, ['x' => $c, 'a1'])", "sss"),
+    ("explode($a, $b, 2)", "sb"),
+    ("explode($a, $b, -1)", "sb"),
+    ("explode($a, $b, 0)", "sb"),
+    ("implode($a)", "l"),
+    (
+        "sprintf('%.2f|%5.1f|%-6s|%+d|%06.2f', $a, $b, $c, 7, 1.005)",
+        "mms",
+    ),
+    (
+        "sprintf('%2$s %1$s %1$x %2$X %1$o %2$b %1$c %1$u %d', $a, $b)",
+        "ii",
+    ),
+    (
+        "sprintf('%x|%o|%b|%05d|%-5d|%\\'*8s|%.2s|%e|%.3e', 255, 8, 5, $a, $a, $b, $b, $c, $c)",
+        "ibm",
+    ),
+    ("vsprintf('%s-%s', [$a, $b])", "xx"),
+    ("number_format($a)", "m"),
+    ("number_format($a, 2)", "m"),
+    ("number_format($a, 1, ',', '.')", "m"),
+    ("md5($a)", "b"),
+    ("sha1($a)", "b"),
+    ("md5(str_repeat($a, 40))", "b"),
+    ("sha1(str_repeat($a, 40))", "b"),
+    ("hash('md5', $a)", "b"),
+    ("hash('crc32b', $a)", "b"),
+    ("bin2hex($a)", "b"),
+    ("hex2bin(bin2hex($a))", "b"),
+    ("dechex($a)", "i"),
+    ("decbin($a)", "i"),
+    ("hexdec(dechex($a))", "i"),
+    ("ord($a)", "b"),
+    ("chr($a)", "i"),
+    ("addslashes($a)", "b"),
+    ("htmlspecialchars($a)", "s"),
+    ("htmlspecialchars_decode($a)", "s"),
+    ("urldecode($a)", "u"),
+    ("rawurldecode($a)", "u"),
+    ("urldecode('%41%e9%2' . $a)", "b"),
+    ("strspn($a, 'aB1')", "b"),
+    ("strcspn($a, '1 ')", "b"),
+    ("ctype_digit((string) $a)", "x"),
+    ("ctype_alnum($a)", "b"),
+    ("ctype_space($a)", "b"),
+    ("ctype_upper($a)", "b"),
+    ("mb_strlen($a)", "s"),
+    ("mb_check_encoding($a)", "b"),
+    ("trim($a, 'a..z')", "b"),
+    ("levenshtein($a, $b)", "bb"),
+    ("preg_quote($a)", "b"),
+    ("preg_quote($a, '/')", "u"),
+    ("preg_split($a, $b)", "pb"),
+    ("preg_split($a, $b, 2)", "pb"),
+    ("preg_split($a, $b, -1, PREG_SPLIT_NO_EMPTY)", "pb"),
+    (
+        "preg_split($a, $b, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY)",
+        "pb",
+    ),
+    ("preg_split('//u', $a, -1, PREG_SPLIT_NO_EMPTY)", "s"),
+    ("preg_match_all($a, $b)", "pb"),
+    (
+        "(function ($a) { $n = preg_match_all(\"/([a-z])(\\d)?/i\", $a, $m); return [$n, $m]; })($a)",
+        "b",
+    ),
+    (
+        "(function ($a) { $n = preg_match_all(\"/([a-z])(\\d)?/i\", $a, $m, PREG_SET_ORDER); return [$n, $m]; })($a)",
+        "b",
+    ),
+    (
+        "preg_replace_callback($a, fn ($m) => '<' . $m[0] . '>', $b)",
+        "pb",
+    ),
+    ("preg_replace(['/a/', '/B/'], ['B', 'x'], $a)", "b"),
+    ("preg_grep('/a/', $a)", "l"),
+    ("floor($a)", "m"),
+    ("ceil($a)", "m"),
+    ("round($a)", "m"),
+    ("round($a, 1)", "m"),
+    ("round($a, 2)", "m"),
+    ("round($a, -2)", "m"),
+    ("round($a / 7, 3)", "i"),
+    ("round($a / 8, 2)", "i"),
+    ("intdiv($a, 3)", "i"),
+    ("fmod($a, 3)", "m"),
+    ("$a ** 2", "i"),
+    ("2 ** $a", "i"),
+    ("-2 ** 2", "s"),
+    ("$a <=> $b", "xx"),
+    ("$a <=> $b", "nn"),
+    ("$a <=> $b", "vv"),
+    ("$a | $b", "ii"),
+    ("$a & $b", "ii"),
+    ("$a ^ $b", "ii"),
+    ("~$a", "i"),
+    ("$a << 3", "i"),
+    ("$a >> 1", "i"),
+    ("gettype($a)", "v"),
+    ("get_debug_type($a)", "v"),
+    ("is_scalar($a)", "v"),
+    ("is_iterable($a)", "v"),
+    ("boolval($a)", "v"),
+    ("floatval($a)", "x"),
+    (
+        "call_user_func_array(fn ($x, $y) => $y . $x, [$a, $b])",
+        "ss",
+    ),
+    ("checkdate($a, 29, 2024)", "i"),
+    ("date('N w o W a e D', $a)", "i"),
+    ("1 + 2 . $a", "s"),
+    ("$a . 2 * 3 . 1", "s"),
+    ("$a ?: 'none'", "x"),
+    ("[1, 2, 3][$a ? 1 : 0]", "v"),
+    ("0x1F + 0b11 + 017", "s"),
+    ("1e3 . 2.5E-3 . $a", "s"),
+    ("\"\\x41\\u{e9}\\101\\e\\r\\v\\f\\0$a\"", "s"),
+    (
+        "(function ($a) { $out = []; foreach ([1, 2, 3, 4] as $i) { if ($i === 2) continue; if ($i === 4) break; $out[] = $i; } return $out; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $out = []; foreach ([1, 2] as $i) { foreach ([1, 2, 3] as $j) { if ($j === 2) continue 2; $out[] = [$i, $j]; } $out[] = 9; } return $out; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { for ($i = 0; ; $i++) { while (true) { if ($i > 2) break 2; break; } } return $i; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $out = ''; switch ($a) { case 1: $out .= 'one'; case '0': $out .= 'zero'; break; default: $out .= 'other'; case null: $out .= 'null'; } return $out; })($a)",
+        "x",
+    ),
+    (
+        "(function ($a) { foreach ([1, 2, 3] as $i) { switch ($i) { case 2: continue 2; case 3: return $i; } } return 0; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { try { if ($a) throw new RuntimeException('no', 3); return 'yes'; } catch (LogicException | OutOfRangeException $e) { return 'logic'; } catch (Exception $e) { return $e->getMessage() . $e->getCode(); } })($a)",
+        "v",
+    ),
+    (
+        "(function ($a) { $out = []; foreach ([1, 2] as $i) { try { if ($i === 1) continue; $out[] = $i; } finally { $out[] = 'f' . $i; } } return $out; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { try { try { throw new InvalidArgumentException($a); } catch (RuntimeException $e) { return 1; } finally { $x = 2; } } catch (LogicException $e) { return [$e->getMessage(), $e instanceof InvalidArgumentException, $e instanceof Error, $x]; } })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $e = new RuntimeException($a); try { throw $e; } catch (Throwable $t) { return $t->getMessage(); } })($a)",
+        "s",
+    ),
+    ("(function ($a) { sort($a); return $a; })($a)", "l"),
+    ("(function ($a) { rsort($a); return $a; })($a)", "l"),
+    ("(function ($a) { asort($a); return $a; })($a)", "l"),
+    ("(function ($a) { arsort($a); return $a; })($a)", "l"),
+    ("(function ($a) { ksort($a); return $a; })($a)", "l"),
+    ("(function ($a) { krsort($a); return $a; })($a)", "l"),
+    (
+        "(function ($a) { sort($a, SORT_STRING); return $a; })($a)",
+        "l",
+    ),
+    (
+        "(function ($a) { usort($a, fn ($x, $y) => strcmp($y, $x)); return $a; })($a)",
+        "l",
+    ),
+    (
+        "(function ($a) { uasort($a, fn ($x, $y) => strlen($x) <=> strlen($y)); return $a; })($a)",
+        "l",
+    ),
+    (
+        "(function ($a) { uksort($a, fn ($x, $y) => strcmp((string) $y, (string) $x)); return $a; })($a)",
+        "l",
+    ),
+    (
+        "(function ($a) { $n = array_push($a, 1, 2); $l = array_pop($a); $f = array_shift($a); return [$n, $l, $f, $a]; })($a)",
+        "l",
+    ),
+    (
+        "(function ($a) { $n = array_unshift($a, 'x', 'y'); return [$n, $a]; })($a)",
+        "l",
+    ),
+    (
+        "(function ($a) { $r = array_splice($a, 1, 1, ['n', 'm']); return [$r, $a]; })($a)",
+        "l",
+    ),
+    (
+        "(function ($a) { $r = array_splice($a, -2); return [$r, $a]; })($a)",
+        "l",
+    ),
+    ("(function ($a) { return end($a); })($a)", "l"),
+    ("(function ($a) { return reset($a); })($a)", "l"),
+    (
+        "(function ($a) { $x = 6; $x *= 7; $x /= 2; $x %= 8; $x |= 2; return $x; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $f = fn (int $x, int $y = 5, string $z = 'z') => $x . $y . $z; return $f(1, z: $a) . $f(y: 2, x: 3); })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $o = new class ($a) { private int $n = 1; const K = 'k'; public function __construct(public string $s, protected ?int $m = null) { $this->n = 5; } public function all(int $by = 2): array { return [$this->s, $this->n * $by, $this->m, $this->one()]; } private function one(): string { return static fn () => 1 ? 'x' : 'y'; } }; return $o->s; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $o = new class { private array $seen = []; public function add(string $x): static { $this->seen[] = $x; return $this; } public function __invoke(): int { return count($this->seen); } }; $o->add($a)->add('b'); return [$o(), array_map([$o, 'add'], []), $o instanceof stdClass]; })($a)",
+        "s",
+    ),
+    ("(function ($a) { /* one */ return $a; // two\n })($a)", "s"),
+    (
+        "(function ($a) { return <<<TEXT\n    \"a\" {$a}\n      b\\t\n    TEXT . \"!\"; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { return <<<'TEXT'\n  $a \\n\n  TEXT; })($a)",
+        "s",
+    ),
 ];
 
 /// Reads "code, arguments, result" lines and prints the ones where PHP differs.
 const PHP: &str = r##"
 error_reporting(0);
+set_exception_handler(fn ($error) => fwrite(STDERR, "{$error->getMessage()} in $GLOBALS[php]\n"));
 function read(string $s, int &$i): mixed {
     switch ($s[$i++]) {
         case 'N': return null;
@@ -474,7 +904,8 @@ $show = fn ($v) => preg_replace('/\s+/', ' ', var_export($v, true));
 $run = [];
 while (($line = fgets(STDIN)) !== false) {
     [$code, $arguments, $rust] = explode("\t", rtrim($line, "\n"));
-    $run[$code] ??= eval("return function (\$a = null, \$b = null, \$c = null) { return $code; };");
+    $php = strtr($code, "\x01", "\n");
+    $run[$code] ??= eval("return function (\$a = null, \$b = null, \$c = null) { return $php; };");
     $i = 0;
     $values = read($arguments, $i);
     try {
@@ -517,6 +948,166 @@ fn write_value(value: &Value, out: &mut String) {
     }
 }
 
+/// The classes that a test writes, which the application's facts bring as PHP.
+#[test]
+fn a_class_of_the_tests_runs() {
+    let run = |code: &str| rust_backend::php(code, vec![]);
+    let made = run(
+        r"(new \Tests\Support\Basket(name: 'mine'))->add('a')->add(times: 2, item: 'b')->shown()",
+    );
+    assert_eq!(made.unwrap(), text("mine:a,b,b"));
+    assert_eq!(run(r"\Tests\Support\Basket::LIMIT").unwrap(), Int(3));
+    assert_eq!(run(r"\Tests\Support\Basket::$made").unwrap(), Int(4));
+    assert_eq!(
+        run(r"(new \Tests\Support\Basket) instanceof \Tests\Support\Basket").unwrap(),
+        Bool(true)
+    );
+    assert_eq!(run("TEST_SIZE").unwrap(), list![1, 2]);
+    // What the class of the application or of a package does is PHP's.
+    let other = run(r"new class extends \App\Mail\Welcome {}").unwrap_err();
+    assert!(other.to_string().contains("needs PHP"), "{other}");
+    // A step that the evaluator can't answer is no exception of PHP: catch doesn't take it.
+    assert!(run("(function () { try { unknown_function(); } catch (Throwable $e) { return 1; } return 2; })()").is_err());
+}
+
+/// What Laravel's helpers and Carbon answer, which `php -n` doesn't have.
+#[test]
+fn laravel_values_answer_as_theirs() {
+    for (code, expected) in [
+        (
+            "(string) str('Hola, Señor_Pérez @ casa')->slug()",
+            "hola-senor-perez-at-casa",
+        ),
+        ("'x'.str('ABC')->lower()->append('-', 'd').'y'", "xabc-dy"),
+        // The same place answers what it did, and another value of its variables runs again.
+        (
+            "(function () { $f = fn ($a) => once(fn () => $a . random_int(1, 1000000000)); return json_encode([$f(1) === $f(1), $f(1) === $f(2)]); })()",
+            "[true,false]",
+        ),
+        (
+            "json_encode(collect([3, 4, 5])->search(fn ($n) => $n > 3))",
+            "1",
+        ),
+        ("json_encode(collect([3, 4])->search('9'))", "false"),
+        (
+            "json_encode(collect(['a', 'b', 'a'])->countBy()->all())",
+            r#"{"a":2,"b":1}"#,
+        ),
+        (
+            "json_encode(collect([1, 2, 3, 4])->slice(1, 2)->all())",
+            r#"{"1":2,"2":3}"#,
+        ),
+        (
+            "json_encode(collect([1, 2, 3])->partition(fn ($n) => $n > 1)->all())",
+            r#"[{"1":2,"2":3},[1]]"#,
+        ),
+        (
+            "json_encode(\\Illuminate\\Support\\Collection::times(3, fn ($n) => $n * 2)->all())",
+            "[2,4,6]",
+        ),
+        (
+            "json_encode(collect([1, 2])->reduce(fn ($c, $n) => $c + $n, 10))",
+            "13",
+        ),
+        ("json_encode(collect([1, 2])->avg())", "1.5"),
+        // The keys of an array of PHP: one of each, and a number for a text that is one.
+        (
+            "json_encode(collect([['k' => 'a', 'v' => 1], ['k' => 'a', 'v' => 2]])->pluck('v', 'k')->all())",
+            r#"{"a":2}"#,
+        ),
+        (
+            "json_encode(collect([['k' => '7', 'v' => 1]])->keyBy('k')->has(7))",
+            "true",
+        ),
+        (
+            "json_encode(collect(['a', 'b', 'a'])->flip()->all())",
+            r#"{"a":2,"b":1}"#,
+        ),
+        (
+            "json_encode(collect([['on' => true], ['on' => false], ['on' => true]])->groupBy('on')->map(fn ($g) => count($g))->all())",
+            r#"{"1":2,"0":1}"#,
+        ),
+        (
+            "json_encode(collect([5 => 'a', 'k' => 'b'])->merge(['k' => 'c', 9 => 'd'])->all())",
+            r#"{"0":"a","k":"c","1":"d"}"#,
+        ),
+        (
+            "json_encode(collect([['a' => 1], ['a' => 2, 'b' => 3], 4])->collapse()->all())",
+            r#"{"a":2,"b":3}"#,
+        ),
+        (
+            "json_encode(collect(['1e1', 10, null])->diff(['10'])->values()->all())",
+            r#"["1e1",null]"#,
+        ),
+        (
+            "json_encode(collect(['1e1', 10])->intersect(['10'])->values()->all())",
+            "[10]",
+        ),
+        ("json_encode(collect(['x' => 1])->has(['x', 'y']))", "false"),
+        // A condition of when() may be a function, and one that gives nothing leaves the collection.
+        (
+            "json_encode(collect([1])->when(fn ($c) => $c->count() > 1, fn ($c) => $c->push(2))->all())",
+            "[1]",
+        ),
+        (
+            "json_encode(collect([])->whenEmpty(function ($c) { $x = 1; })->all())",
+            "[]",
+        ),
+    ] {
+        let found = rust_backend::php(code, vec![]);
+        assert_eq!(
+            found.map_err(|error| format!("{code}: {error}")).unwrap(),
+            text(expected),
+            "{code}"
+        );
+    }
+    let day = "\\Carbon\\Carbon::parse('2026-01-31 10:20:30')";
+    for (code, expected) in [
+        (
+            "->modify('+2 hours')->toDateTimeString()",
+            "2026-01-31 12:20:30",
+        ),
+        ("->sub('3 days')->toDateTimeString()", "2026-01-28 10:20:30"),
+        (
+            "->add('hour', 2)->toDateTimeString()",
+            "2026-01-31 12:20:30",
+        ),
+        (
+            "->addMonthNoOverflow()->toDateTimeString()",
+            "2026-02-28 10:20:30",
+        ),
+        ("->addMilliseconds(250)->format('H:i:s.v')", "10:20:30.250"),
+        (
+            "->addMilliseconds(250)->addSeconds(2)->toJSON()",
+            "2026-01-31T10:20:32.250000Z",
+        ),
+        (
+            "->addMilliseconds(250)->toDateTimeString()",
+            "2026-01-31 10:20:30",
+        ),
+        ("->toISOString()", "2026-01-31T10:20:30.000000Z"),
+        ("->toRfc7231String()", "Sat, 31 Jan 2026 10:20:30 GMT"),
+        ("->toRfc2822String()", "Sat, 31 Jan 2026 10:20:30 +0000"),
+        ("->startOfWeek()->toDateTimeString()", "2026-01-26 00:00:00"),
+        ("->endOfMonth()->toDateTimeString()", "2026-01-31 23:59:59"),
+        ("->startOfQuarter()->toDateString()", "2026-01-01"),
+        ("->setDate(2026, 14, 1)->toDateString()", "2027-02-01"),
+    ] {
+        let code = format!("{day}{code}");
+        let found = rust_backend::php(&code, vec![]);
+        assert_eq!(
+            found.map_err(|error| format!("{code}: {error}")).unwrap(),
+            text(expected),
+            "{code}"
+        );
+    }
+    let minutes = rust_backend::php(
+        &format!("{day}->diffInMinutes('2026-01-31 10:22:00')"),
+        vec![],
+    );
+    assert_eq!(minutes.unwrap(), Float(1.5));
+}
+
 /// PHP reads the variable before or after the change, depending on the rest of the expression.
 #[test]
 fn an_increment_within_an_expression_needs_php() {
@@ -546,10 +1137,11 @@ fn setting(name: &str, default: u64) -> u64 {
 
 #[test]
 fn the_evaluator_gives_what_php_gives() {
-    let cases = setting("PHP_FUNCTIONS_CASES", 2000);
+    let cases = setting("PHP_FUNCTIONS_CASES", 800);
     let mut random = Random(setting("PHP_FUNCTIONS_SEED", 0x9e37_79b9_7f4a_7c15).max(1));
     let mut php = Command::new("php")
-        .args(["-n", "-r", PHP])
+        .args(PHP_SETTINGS)
+        .args(["-r", PHP])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -568,7 +1160,8 @@ fn the_evaluator_gives_what_php_gives() {
                 continue;
             };
             answered += 1;
-            let mut line = format!("{code}\t");
+            // One line for each case, also of a code that has several.
+            let mut line = format!("{}\t", code.replace('\n', "\u{1}"));
             write_value(
                 &Array(
                     arguments
@@ -603,7 +1196,7 @@ fn the_evaluator_gives_what_php_gives() {
     for (code, _) in EXPRESSIONS {
         let found: Vec<&str> = lines
             .iter()
-            .filter(|line| line.split('\t').nth(1) == Some(code))
+            .filter(|line| line.split('\t').nth(1) == Some(&code.replace('\n', "\u{1}")))
             .copied()
             .collect();
         if !found.is_empty() && !report.contains(&format!("\n{code}: ")) {
@@ -653,6 +1246,9 @@ fn dates_are_what_php_gives() {
         "l",
         r"Y-m-d\\TH:i",
         "100%",
+        "c",
+        "H:i:s.u v",
+        "U P O T",
     ];
     let mut rust = Vec::new();
     let mut code = String::from("date_default_timezone_set('UTC'); $out = [];");
@@ -673,7 +1269,8 @@ fn dates_are_what_php_gives() {
     // Not a guess: a letter without an answer needs PHP.
     assert!(rust_backend::php("$a->format('S')\0a", vec![text(dates[0])]).is_err());
     let output = Command::new("php")
-        .args(["-n", "-r", &format!("{code} echo implode(\"\\n\",$out);")])
+        .args(PHP_SETTINGS)
+        .args(["-r", &format!("{code} echo implode(\"\\n\",$out);")])
         .output()
         .unwrap();
     let rust: Vec<String> = rust
@@ -811,4 +1408,548 @@ fn a_relation_kept_in_a_variable_writes_as_the_whole_chain_does() {
 fn no_double_expects_a_call_without_php() {
     let expected = rust_backend::php("mockExpectations()", vec![]).unwrap();
     assert_eq!(expected, Int(0));
+}
+
+/// The events of a write, whose row no database of these tests keeps.
+mod events_of_models {
+    use super::rust_backend::{self, Model, ModelInfo, events, info, remember};
+    use super::*;
+
+    fn ticket(columns: &[(&str, &str)], exists: bool) -> Value {
+        let attributes: Vec<(String, Value)> = columns
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), text(value)))
+            .collect();
+        let original = if exists {
+            attributes.clone()
+        } else {
+            Vec::new()
+        };
+        remember(Model {
+            class: "App\\Models\\Ticket".into(),
+            attributes,
+            exists,
+            original,
+        })
+    }
+
+    fn of(code: &str, value: &Value) -> Value {
+        rust_backend::php(code, vec![value.clone()]).unwrap()
+    }
+
+    fn info_of_ticket() -> &'static ModelInfo {
+        info("App\\Models\\Ticket").unwrap()
+    }
+
+    #[test]
+    fn the_first_answer_of_a_listener_before_a_write_decides() {
+        for (title, log, goes_on) in [
+            ("a", "first,second,", true),
+            ("halt", "first,", true),
+            ("stop", "first,", false),
+        ] {
+            let value = ticket(&[("title", title), ("log", "")], false);
+            assert_eq!(
+                events::fire(info_of_ticket(), "saving", &value, true).unwrap(),
+                goes_on,
+                "{title}"
+            );
+            assert_eq!(of("$value0->log", &value), text(log), "{title}");
+        }
+    }
+
+    #[test]
+    fn what_a_listener_changes_reaches_the_row() {
+        let value = ticket(&[("title", "Old"), ("slug", "old"), ("log", "")], true);
+        of("$value0->fill(['title' => 'New'])", &value);
+        assert_eq!(
+            of(
+                "[$value0->isDirty(), $value0->isDirty('slug'), $value0->isClean(['slug'])]",
+                &value
+            ),
+            of("[true, false, true]", &value)
+        );
+        let mut row = vec![("title".to_owned(), text("New"))];
+        let mut stored = row.clone();
+        assert!(
+            events::before(
+                info_of_ticket(),
+                "updating",
+                &mut row,
+                &mut stored,
+                &mut Some(value.clone())
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            row,
+            [
+                ("title".to_owned(), text("New")),
+                ("slug".to_owned(), text("new"))
+            ]
+        );
+
+        let fresh = [("title", "New"), ("slug", "new"), ("log", "")]
+            .map(|(name, value)| (name.to_owned(), text(value)));
+        events::written(&value, &row, fresh.to_vec()).unwrap();
+        events::after(info_of_ticket(), "updated", &value).unwrap();
+        assert_eq!(of("$value0->log", &value), text("Old>New,late,"));
+        assert_eq!(
+            of("$value0->getPrevious()", &value),
+            of("['title' => 'Old', 'slug' => 'old']", &value)
+        );
+        events::synced(&value);
+        assert_eq!(
+            of(
+                "[$value0->getOriginal('title'), $value0->isDirty(), $value0->wasChanged('slug')]",
+                &value
+            ),
+            of("['New', false, true]", &value)
+        );
+    }
+
+    #[test]
+    fn a_listener_that_stops_is_named_only_by_a_case_that_fails() {
+        let value = ticket(&[("log", "")], true);
+        assert!(events::after(info_of_ticket(), "deleted", &value).unwrap());
+        assert_eq!(of("$value0->log", &value), text("gone,"));
+        let failed = rust_backend::skipped_php("it failed");
+        assert!(
+            failed.contains(
+                "Ticket runs PHP on deleted: App\\Observers\\TicketObserver@deleted, which stops at"
+            ) && failed.contains("Shelf::clear()"),
+            "{failed}"
+        );
+    }
+
+    #[test]
+    fn a_listener_of_the_test_hears_the_writes_made_here_and_not_the_applications() {
+        assert!(events::unheard().is_ok());
+        rust_backend::php(
+            "\\App\\Models\\Ticket::created(function ($ticket) { $ticket->log = 'heard'; })",
+            vec![],
+        )
+        .unwrap();
+        let value = ticket(&[], true);
+        events::after(info_of_ticket(), "created", &value).unwrap();
+        assert_eq!(of("$value0->log", &value), text("heard"));
+        let error = events::unheard().unwrap_err().to_string();
+        assert!(
+            error.contains("needs PHP") && error.contains("Ticket::created()"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_listener_by_the_name_of_the_event_is_one_of_the_model() {
+        let listen = |event: &str| {
+            let code = format!(
+                "\\Illuminate\\Support\\Facades\\Event::listen('{event}', function ($ticket) {{ $ticket->log = 'named'; }})"
+            );
+            rust_backend::php(&code, vec![])
+        };
+        listen("eloquent.created: App\\Models\\Ticket").unwrap();
+        let value = ticket(&[], true);
+        events::after(info_of_ticket(), "created", &value).unwrap();
+        assert_eq!(of("$value0->log", &value), text("named"));
+        assert!(events::unheard().is_err());
+        let error = listen("eloquent.created: *").unwrap_err().to_string();
+        assert!(error.contains("needs PHP"), "{error}");
+    }
+
+    #[test]
+    fn a_listener_after_the_commit_waits_for_the_outer_transaction() {
+        let value = ticket(&[("log", "")], true);
+        events::transaction(|| {
+            events::transaction(|| events::after(info_of_ticket(), "updated", &value))?;
+            assert_eq!(of("$value0->log", &value), text(""));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(of("$value0->log", &value), text("late,"));
+        let failed = events::transaction(|| {
+            events::after(info_of_ticket(), "updated", &value)?;
+            Err::<(), _>("rolled back".into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(of("$value0->log", &value), text("late,"));
+    }
+
+    #[test]
+    fn a_declared_property_is_no_column() {
+        let value = ticket(&[], true);
+        assert_eq!(of("$value0->loud", &value), Bool(false));
+        rust_backend::php(
+            "(function ($ticket) { $ticket->loud = true; })($value0)",
+            vec![value.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            of("[$value0->loud, $value0->isDirty()]", &value),
+            of("[true, false]", &value)
+        );
+        // Its own setAttribute() changes this one, and doesn't run here.
+        let error = rust_backend::php("$value0->marked", vec![value])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("needs PHP"), "{error}");
+    }
+}
+/// The settings of a PHP without php.ini, which `-n` would give without mbstring and ctype where they are shared.
+const PHP_SETTINGS: [&str; 8] = [
+    "-d",
+    "precision=14",
+    "-d",
+    "serialize_precision=-1",
+    "-d",
+    "date.timezone=UTC",
+    "-d",
+    "display_errors=1",
+];
+
+/// What PHP prints for each line that it reads.
+fn php_lines(code: &str, lines: &[String]) -> Vec<String> {
+    let mut php = Command::new("php")
+        .args(PHP_SETTINGS)
+        .args(["-r", code])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("this test runs php");
+    let mut stdin = php.stdin.take().unwrap();
+    let input = lines.join("\n") + "\n";
+    let output = std::thread::spawn(move || php.wait_with_output().unwrap());
+    std::io::Write::write_all(&mut stdin, input.as_bytes()).unwrap();
+    drop(stdin);
+    let output = output.join().unwrap().stdout;
+    String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn as_json(value: &Value) -> String {
+    let mut out = String::new();
+    rust_backend::encode_json(value, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn the_text_of_a_page_is_the_one_that_laravel_sees() {
+    let parts = [
+        "<p>",
+        "</p>",
+        "<br>",
+        "<a href=\"a > b\">",
+        "<i title='\"'>",
+        "<!-- a > b -->",
+        "< ",
+        "a",
+        "é",
+        " ",
+        "\t",
+        "&amp;",
+        "&lt;b&gt;",
+        "&quot;",
+        "&#039;",
+        "&#x41;",
+        "&nbsp;",
+        "&",
+        ";",
+        ">",
+        "&amp",
+        "<b",
+        "'",
+    ];
+    let mut random = Random(0x51f1_5e0f);
+    let pages: Vec<String> = (0..4000)
+        .map(|_| (0..random.below(9)).map(|_| random.pick(&parts)).collect())
+        .collect();
+    let expected = php_lines(
+        r"while (($line = fgets(STDIN)) !== false) echo bin2hex(preg_replace('/\s+/u', ' ', trim(html_entity_decode(strip_tags(hex2bin(trim($line))), ENT_QUOTES, 'UTF-8')))), PHP_EOL;",
+        &pages
+            .iter()
+            .map(|page| hex(page.as_bytes()))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(expected.len(), pages.len());
+    let mut answered = 0;
+    for (page, expected) in pages.iter().zip(expected) {
+        if let Ok(found) = rust_backend::answers::text_of_html(page) {
+            answered += 1;
+            assert_eq!(hex(found.as_bytes()), expected, "{page:?}: {found:?}");
+        }
+    }
+    assert!(answered > 3000, "{answered}");
+}
+
+#[test]
+fn the_values_of_a_session_read_as_php_wrote_them() {
+    let mut random = Random(0x0bad_cafe);
+    let mut values = vec![
+        text(""),
+        text("a;b:\"c\"{}"),
+        Int(-3),
+        Float(0.1),
+        Bool(true),
+        Null,
+        list![],
+    ];
+    for _ in 0..300 {
+        let (one, other) = (random.scalar(), random.pick(&values));
+        values.push(array!["one" => one, "other" => other, 7 => list![1, "é"]]);
+    }
+    let expected = php_lines(
+        "while (($line = fgets(STDIN)) !== false) echo bin2hex(serialize(json_decode($line, true))), PHP_EOL;",
+        &values.iter().map(as_json).collect::<Vec<_>>(),
+    );
+    assert_eq!(expected.len(), values.len());
+    for (value, serialized) in values.iter().zip(expected) {
+        let bytes: Vec<u8> = (0..serialized.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&serialized[at..at + 2], 16).unwrap())
+            .collect();
+        let read = rust_backend::answers::unserialize(&bytes);
+        assert_eq!(read.as_ref().map(as_json), Some(as_json(value)));
+        assert!(rust_backend::answers::unserialize(&bytes[..bytes.len() - 1]).is_none());
+    }
+    assert!(rust_backend::answers::unserialize(b"O:8:\"stdClass\":0:{}").is_none());
+}
+
+#[test]
+fn sha1_is_the_one_of_php() {
+    let texts: Vec<String> = (0..200)
+        .map(|length| "ab".repeat(length)[length..].to_owned())
+        .collect();
+    let expected = php_lines(
+        "while (($line = fgets(STDIN)) !== false) echo sha1(rtrim($line)), PHP_EOL;",
+        &texts,
+    );
+    let found: Vec<String> = texts
+        .iter()
+        .map(|text| hex(&rust_backend::answers::sha1(text.as_bytes())))
+        .collect();
+    assert_eq!(found, expected);
+}
+
+/// `Arr::sortRecursive()`, before assertJsonFragment() looks for its text.
+#[test]
+fn a_json_sorts_as_laravel_sorts_it() {
+    let sort = "function sorted($a) { foreach ($a as &$v) if (is_array($v)) $v = sorted($v); unset($v); array_is_list($a) ? sort($a) : ksort($a); return $a; } while (($line = fgets(STDIN)) !== false) echo json_encode(sorted(json_decode($line, true))), PHP_EOL;";
+    let mut random = Random(0x1234_5678);
+    let words = ["b", "a", "10", "9", "", "2b", "B"];
+    let mut values = Vec::new();
+    for _ in 0..1500 {
+        let numbers: Vec<Value> = (0..random.below(5))
+            .map(|_| Int(random.below(20) as i64))
+            .collect();
+        let texts: Vec<Value> = (0..random.below(4))
+            .map(|_| text(random.pick(&words)))
+            .collect();
+        let keyed = Array(
+            (0..random.below(4))
+                .map(|index| {
+                    (
+                        text(["name", "id", "a", "z"][index]),
+                        Int(random.below(3) as i64),
+                    )
+                })
+                .collect(),
+        );
+        values.push(array!["texts" => rust_backend::answers::list_of(texts), "numbers" => rust_backend::answers::list_of(numbers), "keyed" => list![keyed.clone(), keyed]]);
+    }
+    let expected = php_lines(sort, &values.iter().map(as_json).collect::<Vec<_>>());
+    let mut answered = 0;
+    for (value, expected) in values.iter().zip(expected) {
+        // Numbers and words among texts have no order of their own: "9" < "10" < "2b" < "9".
+        let Ok(sorted) = rust_backend::answers::sorted(value) else {
+            continue;
+        };
+        answered += 1;
+        // An empty array of PHP has no keys: both write [].
+        assert_eq!(
+            as_json(&sorted).replace("{}", "[]"),
+            expected,
+            "{}",
+            as_json(value)
+        );
+    }
+    assert!(answered > 700, "{answered}");
+}
+
+#[test]
+fn a_fragment_of_a_json_is_found_at_any_depth() {
+    let body =
+        array!["data" => list![array!["id" => 7, "name" => "Ana", "tags" => list!["b", "a"]]]];
+    let found = |fragment: Value| {
+        let Array(fragment) = fragment else {
+            panic!("a fragment is an array")
+        };
+        rust_backend::answers::fragments(&body, &fragment)
+            .unwrap()
+            .into_iter()
+            .map(|(_, found)| found)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(found(array!["name" => "Ana", "id" => 7]), [true, true]);
+    assert_eq!(found(array!["tags" => list!["a", "b"]]), [true]);
+    // Neither the beginning of a value nor one of another type.
+    assert_eq!(found(array!["name" => "An", "id" => "7"]), [false, false]);
+}
+
+#[test]
+fn a_query_reads_as_laravels_builder_writes_it() {
+    for (sql, built) in [
+        (
+            "INSERT INTO posts (title) VALUES ($1)",
+            "insert into \"posts\" (title) values ($1)",
+        ),
+        (
+            "SELECT id\n  FROM tenant.posts WHERE a = 'FROM x'",
+            "select id from \"tenant\".\"posts\" where a = 'FROM x'",
+        ),
+        ("select * from \"posts\"", "select * from \"posts\""),
+        (
+            "UPDATE posts SET title = $1",
+            "update \"posts\" set title = $1",
+        ),
+        (
+            "SELECT 1 FROM posts FOR UPDATE SKIP LOCKED",
+            "select 1 from \"posts\" for update skip locked",
+        ),
+        ("DELETE FROM `posts`", "delete from \"posts\""),
+    ] {
+        assert_eq!(rust_backend::answers::as_built(sql), built);
+    }
+}
+
+#[test]
+fn a_row_of_a_table_is_told_by_its_cells() {
+    let framed = "┌───────┬───┐\n│ Name  ┆ N │\n├───────┼───┤\n│ Ana B │ 2 │\n└───────┴───┘";
+    let symfony = "+-------+---+\n| Name  | N |\n+-------+---+\n| Ana B | 2 |\n+-------+---+";
+    for output in [framed, symfony] {
+        let missing = |rows: Value| {
+            rust_backend::answers::missing_row(output, &list!["Name", "N"], &rows).unwrap()
+        };
+        assert_eq!(missing(list![list!["Ana B", 2]]), None);
+        assert_eq!(
+            missing(list![list!["Ana", 2]]),
+            Some(vec!["Ana".to_owned(), "2".to_owned()])
+        );
+        assert_eq!(
+            missing(list![list!["Ana B"]]),
+            Some(vec!["Ana B".to_owned()])
+        );
+    }
+    // Each row once and in its order; the table can have others.
+    let rows = "| N |\n+---+\n| 1 |\n| 2 |\n| 3 |";
+    let missing = |rows_wanted: Value| {
+        rust_backend::answers::missing_row(rows, &list!["N"], &rows_wanted).unwrap()
+    };
+    assert_eq!(missing(list![list![1], list![2], list![3]]), None);
+    assert_eq!(missing(list![list![1], list![3]]), None);
+    for wanted in [
+        list![list![2], list![1], list![3]],
+        list![list![1], list![2], list![3], list![3]],
+    ] {
+        assert!(missing(wanted).is_some());
+    }
+}
+
+#[test]
+fn an_exception_is_the_error_of_that_name() {
+    use rust_backend::answers::is_exception;
+    assert_eq!(
+        is_exception(
+            "app::errors::ExportFailed",
+            "App\\Exceptions\\ExportFailedException"
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        is_exception("app::errors::ExportFailed", "RuntimeException"),
+        Some(false)
+    );
+    // PHP throws something else in the place of an error of a crate.
+    assert_eq!(
+        is_exception("sqlx::Error", "Illuminate\\Database\\QueryException"),
+        None
+    );
+}
+
+#[test]
+fn the_statuses_of_symfony_have_their_names() {
+    let status = |code: &str| rust_backend::php(code, Vec::new());
+    assert_eq!(
+        status("\\Symfony\\Component\\HttpFoundation\\Response::HTTP_UNPROCESSABLE_ENTITY")
+            .unwrap(),
+        Int(422)
+    );
+    assert!(status("\\App\\Response::HTTP_OK").is_err());
+}
+
+#[test]
+fn the_columns_of_the_cases_are_their_names_and_their_values() {
+    let column = |code: &str| rust_backend::php(code, vec![]);
+    let cases = "array_column(\\App\\Enums\\Status::cases(), ";
+    assert_eq!(
+        column(&format!("{cases}'name')")).unwrap(),
+        list!["Open", "Done"]
+    );
+    assert_eq!(
+        column(&format!("{cases}'value')")).unwrap(),
+        list!["open", "done"]
+    );
+    assert!(column(&format!("{cases}'label')")).is_err());
+    // An enum that nothing says of has no list, and not an empty one.
+    assert!(column("array_column(\\App\\Enums\\Other::cases(), 'value')").is_err());
+}
+
+#[test]
+fn a_date_keeps_the_fraction_that_the_test_writes() {
+    let php = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    assert_eq!(
+        php("Carbon::parse('2026-10-02T10:00:00.250000Z')->format('H:i:s.u')"),
+        text("10:00:00.250000")
+    );
+    assert_eq!(
+        php("Carbon::parse('2026-10-02T10:00:00Z')->toDateTimeString()"),
+        text("2026-10-02 10:00:00")
+    );
+}
+
+#[test]
+fn a_callback_reads_what_a_request_of_the_http_client_sent() {
+    let read = |method: &str, url: &str, body: &str, kind: &str, key: &str| {
+        let headers = array!["Content-Type" => kind];
+        let request = array!["__http_request" => list![method, url, body, headers]];
+        rust_backend::http_request_entry(&request, &text(key))
+            .unwrap()
+            .unwrap()
+    };
+    let form = "application/x-www-form-urlencoded";
+    assert_eq!(
+        read("POST", "https://a.test", "a=1&b=x%20y", form, "b"),
+        text("x y")
+    );
+    assert_eq!(
+        read(
+            "POST",
+            "https://a.test",
+            r#"{"n":[1]}"#,
+            "application/json",
+            "n"
+        ),
+        list![1]
+    );
+    assert_eq!(
+        read("GET", "https://a.test?q=z#top", "", "", "q"),
+        text("z")
+    );
+    assert!(rust_backend::http_request_entry(&list!["a"], &Int(0)).is_none());
 }

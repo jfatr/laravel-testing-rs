@@ -17,6 +17,8 @@ require_once __DIR__.'/unit/objects.php';
 
 require_once __DIR__.'/unit/references.php';
 require_once __DIR__.'/unit/native.php';
+require_once __DIR__.'/runner/rust-data.php';
+use PestRustUnit\RustData;
 require_once __DIR__.'/unit/readable.php';
 require_once __DIR__.'/unit/testing-api.php';
 
@@ -27,6 +29,8 @@ require_once __DIR__.'/unit/classes.php';
 require_once __DIR__.'/unit/page-rules.php';
 require_once __DIR__.'/unit/case-aliases.php';
 require_once __DIR__.'/unit/project-methods.php';
+require_once __DIR__.'/unit/page-objects.php';
+require_once __DIR__.'/unit/page-rewrites.php';
 require_once __DIR__.'/unit/datasets.php';
 require_once __DIR__.'/unit/json-datasets.php';
 require_once __DIR__.'/unit/catalogues.php';
@@ -40,7 +44,7 @@ final class PestCompiler
     use BrowserRoleBinding;
     private ?BrowserCompiler $browser = null;
 
-    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitPackages, UnitPageRules, UnitProjectMethods, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes, UnitReadable, UnitTestingApi, UnitLoadedNames, UnitTestClasses;
+    use PestCasePlanning, UnitCatalogues, UnitDatasetExpressions, UnitJsonDatasets, UnitArchitecture, UnitInactive, UnitSources, UnitPackages, UnitPageRules, UnitProjectMethods, UnitPageObjects, UnitReferences, UnitNative, UnitObjects, UnitHelpers, UnitControl, UnitFakes, UnitReadable, UnitTestingApi, UnitLoadedNames, UnitTestClasses;
     private const BUILTIN_CONSTANTS = [
         'PHP_FLOAT_MAX','IMAGETYPE_JPEG','PREG_SPLIT_NO_EMPTY',
         'E_DEPRECATED','FILE_IGNORE_NEW_LINES','FILE_SKIP_EMPTY_LINES','T_ABSTRACT','T_ATTRIBUTE','T_BOOLEAN_AND','T_BOOLEAN_OR','T_CLASS_C','T_COALESCE','T_CONST',
@@ -97,7 +101,7 @@ final class PestCompiler
         'array_last','array_first','strrev','hexdec','str_pad','substr_count','array_fill',
         'parse_url','array_filter','is_numeric','is_null','is_int','is_bool','is_float','array_key_last',
         'array_combine','array_reverse','array_sum','array_replace','array_replace_recursive',
-        'str_split','explode','ltrim','rtrim','mb_strtolower','mb_strtoupper','mb_substr','ucwords','lcfirst',
+        'str_split','mb_str_split','explode','ltrim','rtrim','mb_strtolower','mb_strtoupper','mb_substr','ucwords','lcfirst',
         'number_format','intval','floatval','strval','ceil','floor','time','sys_get_temp_dir','array_map','strtok','round','substr','ucfirst','uniqid','array_slice','abs','max','min','array_key_exists','class_basename',
     ];
     private string $caseName = '';
@@ -860,6 +864,20 @@ final class PestCompiler
                 $this->recordCheck(2);
                 continue;
             }
+            if (!isset($status[$method]) && !in_array($method,['assertStatus','assertStatusCode'],true)) {
+                // An assertion of an object of the project, such as a fake or a page that PHP holds. It throws when it
+                // fails, and only what it gives to PHPUnit counts.
+                must(!$check->isFirstClassCallable(),$check,'assertion callable');
+                $before = $this->invoke('\PHPUnit\Framework\Assert::getCount()',[]);
+                $result = $this->call('$args[0]->'.$method,$check,[$response.'.clone()']);
+                $response = '_response_'.count($this->lines);
+                $this->lines[] = "let $response = $result;";
+                $after = $this->invoke('\PHPUnit\Framework\Assert::getCount()',[]);
+                $this->lines[] = 'if '.$after.'.check("toBeGreaterThan", &'.$before.')? {';
+                $this->recordCheck();
+                $this->lines[] = '}';
+                continue;
+            }
             if (in_array($method,['assertStatus','assertStatusCode'],true)) {
                 $args = argsOf($check,count($check->args)===2 ? 2 : 1);
                 $want = $this->value($args[0]);
@@ -1036,6 +1054,12 @@ final class PestCompiler
     {
         if ($this->testingApi) $this->privateTemp = $this->hasTemporaryFile = true;
         must($this->hasTemporaryFile,$x,"$action outside temporary fixture");
+    }
+
+    // A function of the project that takes the page writes where the project says, as it does with Pest.
+    private function writesItself(): bool
+    {
+        return $this->drivesPage() && $this->expanding && !$this->hasTemporaryFile;
     }
 
     private ?bool $isOrdered = null; // whether the page's answers of this expression have to be lines of their own
@@ -2394,6 +2418,7 @@ final class PestCompiler
             $args = [$this->value($path),$this->value($contents)];
             if (!$this->hasTemporaryFile && $path instanceof E\Variable && $contents instanceof E\Variable &&
                 $this->inTemporaryWriter) $this->hasTemporaryFile=$this->privateTemp=true;
+            if ($this->writesItself()) return $this->invoke('\\file_put_contents($args[0],$args[1])',$args);
             $this->temporaryPath($x,'write');
             return $this->invoke('TemporaryFiles::write($args[0],$args[1])',$args);
         }
@@ -2415,6 +2440,7 @@ final class PestCompiler
             $values = array_map($this->value(...),argsOf($x,$count));
             if ($x->args[0]->value instanceof S\String_ && $x->args[0]->value->value==='/tmp')
                 return $this->invoke('(is_dir("/tmp") ?: throw new \LogicException("Missing system temp directory"))',[]);
+            if ($this->writesItself()) return $this->invoke('\\mkdir(...$args)',$values);
             $this->temporaryPath($x,'directory');
             return $this->invoke('TemporaryFiles::makeDirectory(...$args)',$values);
         }
@@ -2944,6 +2970,8 @@ final class PestCompiler
                 }
                 // The component that Livewire::test() mounts has its own checks.
                 $guard = $guard || ((string)$x->name==='test' && in_array($class,['\\Livewire\\Livewire','\\Livewire\\Volt\\Volt'],true));
+                // One of the project that the application answers by its name.
+                $guard = $guard || $this->browser?->portable && ($entry=$this->staticEntry($x)) && !$this->needsBody($entry,$x->args);
                 must($guard || !preg_match('/^(assert|expect|test|mock|should)/i',(string)$x->name),$x,'test helper');
                 if ($x->isFirstClassCallable()) {
                     must(!isset($this->referenceMethods()[strtolower((string)$x->name)]),$x,'method callable with possible reference parameters');
@@ -3622,6 +3650,13 @@ final class PestCompiler
                 $stmt = clone $stmt;
                 $stmt->cond = new E\Variable('matchCount',['rustReceiver'=>$this->captureMatches($stmt->cond)]);
             }
+            // `preg_match($pattern,$text,$found) !== 1`: what it finds is of use after the branch too.
+            if ($stmt->cond instanceof E\BinaryOp && called($stmt->cond->left,['preg_match','preg_match_all']) && count($stmt->cond->left->args)>=3 &&
+                in_array($stmt->cond->getOperatorSigil(),['===','!==','==','!=','>','>=','<','<='],true)) {
+                $stmt = clone $stmt;
+                $stmt->cond = clone $stmt->cond;
+                $stmt->cond->left = new E\Variable('matchCount',['rustReceiver'=>$this->captureMatches($stmt->cond->left)]);
+            }
             if (!$owner || !$this->returnGuard($owner,$stmt)) $this->branch($stmt,$owner);
             return;
         }
@@ -3636,6 +3671,12 @@ final class PestCompiler
         }
         must($stmt instanceof T\Expression,$stmt,'non-expression statement');
         $x = $stmt->expr;
+        // exists() || create(), as a statement.
+        if ($x instanceof E\BinaryOp\BooleanOr || $x instanceof E\BinaryOp\LogicalOr || $x instanceof E\BinaryOp\BooleanAnd || $x instanceof E\BinaryOp\LogicalAnd) {
+            $isOr = $x instanceof E\BinaryOp\BooleanOr || $x instanceof E\BinaryOp\LogicalOr;
+            $this->statement(new T\If_($isOr ? new E\BooleanNot($x->left) : $x->left,['stmts'=>[new T\Expression($x->right,$x->right->getAttributes())]],$stmt->getAttributes()),$owner);
+            return;
+        }
         if ($x instanceof E\Match_) {
             if (array_filter($x->arms,static fn($arm)=>$arm->body instanceof E\Assign)) {
                 $this->matchStatement($x,$owner);
@@ -3953,7 +3994,7 @@ final class PestCompiler
             $symbol = $this->name($x->class).'::'.$x->name;
             if (isset($this->architectureChecks[$symbol])) $this->architectureCheck($x,$symbol);
             elseif ($this->staticAssertion($x)) return;
-            elseif (str_starts_with($symbol,'\\App\\')) $this->value($x);
+            elseif (str_starts_with($symbol,'\\App\\') || $this->browser?->portable && self::isKept(ltrim($symbol,'\\').'@'.ltrim($this->name($x->class),'\\'),$this->name($x->class))) $this->value($x);
             else $this->fakeCheck($x);
             return;
         }
@@ -5306,15 +5347,21 @@ final class PestCompiler
         return $result;
     }
 
+    private int $statementDepth = 0;
+
     private function caseStatement(T $stmt): void
     {
+        // Not inside of a block, after which the rest of the test would have the other page.
+        if ($this->browser && !$this->statementDepth) array_push($this->lines,...$this->browser->focus($stmt));
+        ++$this->statementDepth;
         $isOrdered = $this->isOrdered;
         $this->isOrdered = $stmt instanceof T\Expression && $this->browser && $this->mayInline($stmt->expr) ? true : null;
-        try { $this->writeStatement($stmt); } finally { $this->isOrdered = $isOrdered; }
+        try { $this->writeStatement($stmt); } finally { $this->isOrdered = $isOrdered; --$this->statementDepth; }
     }
 
     private function writeStatement(T $stmt): void
     {
+        if ($this->setsUp($stmt)) return;
         if (!$stmt->getAttribute('plainPage') && ($stmt=$this->pageStatement($stmt))===null) return;
         if ($stmt instanceof T\If_ && $this->browser?->omitNullAction($stmt,$this->variables)) return;
         // A runtime guard can skip this row only. Keep the condition and
@@ -5460,7 +5507,7 @@ final class PestCompiler
         must(called($x,['it','test']),$x,'modifier or dataset');
         [$title,$body] = argsOf($x,2);
         $this->caseBody = $body;
-        $this->inlineTables = $this->tableChoices = $this->inlineClosures = $this->pageAliases = $this->knownNull = $this->inlinedMethods = [];
+        $this->inlineTables = $this->tableChoices = $this->inlineClosures = $this->pageAliases = $this->pageDrivers = $this->pageObjects = $this->knownNull = $this->inlinedMethods = [];
         $this->pageReturn = $this->returnedPage = null;
         $this->ownScope = $body instanceof PhpParser\Node\FunctionLike ? $body : null;
         $label = $this->caseName = $this->caseLabel($x,$parents,$dataset);
@@ -5500,12 +5547,21 @@ final class PestCompiler
         $this->context = false;
         $this->freshApplication = false;
         $projectChecks = 0;
+        $this->inFolders = false;
         if ($this->browser) {
             must($exception===null,$x,'browser exception modifier');
-            if ($this->browser->served) $this->ownPages([$body,...array_merge(...$hooks)]);
+            if ($this->browser->portable && $this->browser->served) [$hooks,$cleanup] = $this->withFolderHooks($hooks,$cleanup);
+            if ($this->browser->served) {
+                $this->ownScope = $body = rewrittenForPage($body);
+                $this->ownPages([$body,...array_merge(...$hooks)]);
+            }
             [$hooks,$body,$cleanup] = $this->browser->begin($hooks,$body,$cleanup);
             $body=$this->browserForwarders($body,$locals);
-            if ($this->browser->served) $this->lines[] = $this->browser->serve($this->invoke('caseServer()',[]));
+            if ($this->browser->served) {
+                $this->folderHooks();
+                // Without PHP the application is already on the origin that the page opens.
+                if (!$this->browser->portable) $this->lines[] = $this->browser->serve($this->invoke('caseServer()',[]));
+            }
             $projectChecks = count($this->lines);
         }
         if ($dir = $this->fixtureOutputDirectory($cleanup)) {
@@ -5526,7 +5582,9 @@ final class PestCompiler
             $this->invoke('TemporaryFiles::resourceRoot($args)',array_values($inputs));
         }
         if ($this->doubleLoader) $this->invoke($this->doubleLoader.'()',[]);
-        foreach ($this->required as $class) {
+        if ($this->browserPage && getenv('LARAVEL_TEST_BROWSER_SERVER')==='case') $this->folderHooks();
+        // A test without PHP has their code as its own.
+        if (!$this->browser?->portable) foreach ($this->required as $class) {
             $this->context = true;
             $this->invoke('requireContext('.$this->name($class).'::class)',[]);
         }
@@ -5552,7 +5610,7 @@ final class PestCompiler
             }
             foreach ($hook as $stmt) {
                 if (($marker=$this->sourceMarker($stmt))!==null) $this->lines[] = $marker;
-                $this->caseStatement($stmt);
+                $this->hookStatement($stmt);
             }
             $this->browser?->scope();
             $this->callbackOutputs=array_filter($this->callbackOutputs,static fn($key)=>str_starts_with($key,'this->'),ARRAY_FILTER_USE_KEY);
@@ -5898,7 +5956,8 @@ final class PestCompiler
             }
             $this->prepareReferences($cleanup[0],$sharedCleanup);
             $this->browser?->scope(cleanup:true);
-            foreach ($this->testStatements($cleanup[0],setup:true) as $stmt) $this->caseStatement($stmt);
+            if ($this->inFolders) $this->invoke('Project::leave()',[]);
+            foreach ($this->testStatements($cleanup[0],setup:true) as $stmt) $this->hookStatement($stmt);
             // The cleanup can call methods that nothing else does.
             $check = $this->projectCheck();
             if ($setup) array_splice($setup,$projectChecks,0,$check); else array_splice($main,$projectChecks,0,$check);
@@ -5920,9 +5979,11 @@ final class PestCompiler
                     'let fixture = app.after_body(&outcome, &['.implode(', ',array_map(fn($slot)=>'&'.$slot,$sharedCleanup)).']);',
                     'let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {',
                 ] : []),
-                ...$this->lines,
+                ...($this->browser?->portable ? ['let cleanup = catch_case(async {', ...$this->lines, 'Ok(()) }).await;'] : $this->lines),
                 ...($fixture ? ['Ok(()) }));', 'finish_body(outcome, fixture, cleanup)?;']
-                    : ['match outcome { Ok(result) => result?, Err(error) => std::panic::resume_unwind(error) }']),
+                    : ['match outcome { Ok(result) => result?, Err(error) => std::panic::resume_unwind(error) }',
+                        // What failed first is what the test says.
+                        ...($this->browser?->portable ? ['match cleanup { Ok(result) => result?, Err(error) => std::panic::resume_unwind(error) }'] : [])]),
             ];
         } elseif (!$this->browser && (!$compact || $setupEnd) && ($this->calls || str_starts_with($i,'f'))) {
             array_splice($this->lines,$setupEnd,0,['app.before_body()?;']);
@@ -6336,7 +6397,8 @@ final class PestCompiler
                         try {
                             $generated[] = $this->compileCase($node,$node->getAttribute('groupParents',$parents),$rowLocals,$hooks,$cleanup,$id,$dataset,$params,$exception);
                             // Each row is a function of its own: hundreds of a long test take minutes and gigabytes of rustc.
-                            if (!$j && $this->testingApi && ($size=strlen($generated[0][1])*count($variants))>self::MOST_CODE)
+                            // Those of a portable file call the functions that they share.
+                            if (!$j && $this->testingApi && !$this->browser?->portable && ($size=strlen($generated[0][1])*count($variants))>self::MOST_CODE)
                                 throw new DomainException(count($variants).' rows are '.round($size/1_000_000).' MB of Rust');
                         } finally {
                             $this->helpers = $originalHelpers;
@@ -6354,6 +6416,11 @@ final class PestCompiler
                     $this->sharedFunctions=$savedFunctions;
                     $this->bindings = $saved;
                     // As it was read: before after() and the preloaded classes.
+                    if ($this->keepsMore) {
+                        $this->keepsMore = false;
+                        [$case,$parents,$locals,$hooks,$cleanup] = $cases[$i];
+                        goto retry;
+                    }
                     if ($this->prefersRust()) {
                         // A loop in Rust does not leave the last value of its variables, and one in PHP does.
                         $this->rustFirst = false;
@@ -6393,7 +6460,7 @@ final class PestCompiler
             $header = $mode ? '' : ($strict ? "require __DIR__.'/strict.php';\n" : '').
                 ($this->browserPage ? "require_once __DIR__.'/page.php';\nBrowserPage::\$settings = ".var_export($this->browserSettings,true).";\n" : '').
                 // The adapter answers the test as PHP loads it.
-                (array_any(array_keys($this->bindings),static fn($symbol)=>preg_match('/^[01](?:Project::(?:check|method|address)\(|\(Project::)/',$symbol)===1) ? "require_once __DIR__.'/project.php';\n" : '').
+                (array_any(array_keys($this->bindings),static fn($symbol)=>preg_match('/^[01](?:Project::(?:check|method|address|enter|leave)\(|\(Project::)/',$symbol)===1) ? "require_once __DIR__.'/project.php';\n" : '').
                 "require __DIR__.'/adapter.php';\n";
             $loaders = implode("\n",$this->doubleLoaders[$mode] ?? []);
             $scope = $loaders ? "$loaders\nnamespace PestRustUnit {" : "namespace PestRustUnit;";
@@ -6402,7 +6469,7 @@ final class PestCompiler
             $parameters = 'int $id,#[\SensitiveParameter] array $args';
             $bindings .= "function $fn($parameters): mixed {\n    return ".($inTest ? "inTest(static fn($parameters): mixed => " : '')."match (\$id) {\n";
             foreach ($this->bindings as $symbol=>$id) {
-                if ((int)$symbol[0] === $mode) $bindings .= "        $id => ".substr($symbol,1).",\n";
+                if ((int)$symbol[0] === $mode) $bindings .= "        $id => ".($this->browser && !$this->browser->portable || $this->browserPage ? RustData::binding(substr($symbol,1),(bool)$mode) : substr($symbol,1)).",\n";
             }
             $default = $mode || !$strict ? "throw new \\RuntimeException('Unknown service')" : 'invokeStrict($id,$args)';
             $sources[] = $bindings."        default => $default,\n    }".($inTest ? ')($id,$args)' : '').";\n}\n".

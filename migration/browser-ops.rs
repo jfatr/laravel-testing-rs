@@ -53,10 +53,10 @@ fn browser_script_subset(value: Value, allowed: &[i64]) -> Result<bool> {
 }
 
 fn browser_string(value: Value) -> Result<String> {
-    let Text(bytes) = value else {
-        return Err("expected browser string".into());
-    };
-    Ok(String::from_utf8(bytes)?)
+    match value {
+        Text(bytes) => Ok(String::from_utf8(bytes)?),
+        other => Err(format!("expected browser string, got {other:?}").into()),
+    }
 }
 
 // PHP's /\D+/ without Unicode mode keeps ASCII digits only. Empty labels
@@ -136,9 +136,91 @@ async fn browser_script(page: &laravel_browser::Page, source: String) -> Result<
     browser_value(result)
 }
 
+// The value of PHP that a script takes: a list is an array, and an array with keys is an object.
+fn browser_json(value: &Value) -> Result<serde_json::Value> {
+    use serde_json::Value as Json;
+    Ok(match value {
+        Null => Json::Null,
+        Bool(value) => Json::from(*value),
+        Int(value) => Json::from(*value),
+        Float(value) => Json::from(*value),
+        Text(bytes) => Json::from(std::str::from_utf8(bytes)?),
+        Array(items) => {
+            let is_list = items
+                .iter()
+                .enumerate()
+                .all(|(at, (key, _))| matches!(key, Int(key) if *key == at as i64));
+            if is_list {
+                let values = items.iter().map(|(_, value)| browser_json(value));
+                Json::Array(values.collect::<Result<_>>()?)
+            } else {
+                let mut object = serde_json::Map::new();
+                for (key, value) in items {
+                    let key = match key {
+                        Int(key) => key.to_string(),
+                        key => browser_string(key.clone())?,
+                    };
+                    object.insert(key, browser_json(value)?);
+                }
+                Json::Object(object)
+            }
+        }
+        _ => return Err("a script of the page cannot take this value".into()),
+    })
+}
+
+async fn browser_script_with(
+    page: &laravel_browser::Page,
+    source: String,
+    given: Value,
+) -> Result<Value> {
+    let tab = page.playwright().clone();
+    let given = browser_json(&given)?;
+    let result = laravel_browser::run(async move {
+        tab.evaluate::<_, serde_json::Value>(&source, Some(&given))
+            .await
+    })
+    .await?;
+    browser_value(result)
+}
+
+// The place of an element that is there now, if any. Pest does not wait for it.
+async fn browser_box(
+    tab: &pw::Page,
+    locator: pw::Locator,
+) -> laravel_browser::playwright_rs::Result<Option<[f64; 4]>> {
+    let Some(element) = tab.query_selector(locator.selector()).await? else {
+        return Ok(None);
+    };
+    let place = element.bounding_box().await?;
+    Ok(place.map(|place| [place.x, place.y, place.width, place.height]))
+}
+
+fn browser_place(place: Option<[f64; 4]>) -> Value {
+    place.map_or(Null, |place| {
+        let names = ["x", "y", "width", "height"];
+        Array(names.into_iter().zip(place).map(|(name, side)| (text(name), Float(side))).collect())
+    })
+}
+
+// Whether the element is there, and had this state in time.
+async fn browser_element_state(
+    tab: &pw::Page,
+    locator: pw::Locator,
+    state: &str,
+    limit: Option<f64>,
+) -> laravel_browser::playwright_rs::Result<bool> {
+    let Some(element) = tab.query_selector(locator.selector()).await? else {
+        return Ok(false);
+    };
+    let limit = limit.unwrap_or(laravel_testing::wait_limit().as_millis() as f64);
+    element.wait_for_element_state(state, Some(limit)).await?;
+    Ok(true)
+}
+
 // A script of the test itself. Pest runs it again while it throws, for as long as it repeats a check.
 async fn browser_script_until(page: &laravel_browser::Page, source: String) -> Result<Value> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + laravel_testing::wait_limit();
     loop {
         let result = browser_script(page, source.clone()).await;
         if result.is_ok() || std::time::Instant::now() >= deadline {
@@ -155,7 +237,7 @@ macro_rules! until_held {
     ($check:block) => {{
         use tokio::time::{Duration, Instant, sleep_until, timeout_at};
         use laravel_browser::playwright_rs::Error as BrowserError;
-        let limit = Duration::from_secs(5);
+        let limit = laravel_testing::wait_limit();
         let deadline = Instant::now() + limit;
         let mut last = None;
         loop {
@@ -178,7 +260,7 @@ macro_rules! until_held {
                 Err(_) => {}
             }
             if final_attempt {
-                return Err(last.unwrap_or_else(|| "browser assertion timed out after 5000 ms".into()));
+                return Err(last.unwrap_or_else(|| "browser assertion timed out".into()));
             }
             sleep_until(deadline.min(Instant::now() + Duration::from_millis(10))).await;
         }
@@ -224,25 +306,76 @@ async fn browser_check_document(
     page: &laravel_browser::Page,
     logs: bool,
     errors: bool,
+    // Since Pest Browser 5.3, also those of the documents before this one.
+    of_all: bool,
 ) -> Result<()> {
     let tab = page.playwright().clone();
     let (logged, failed) = laravel_browser::run(async move {
-        let observed = tab.evaluate::<(), Option<(bool, bool)>>(
-            "(() => { const flags = window.__laravelTestingSignals; return flags ? [flags.log, flags.error] : null; })()",
+        let observed = tab.evaluate::<(), Option<(Vec<String>, Vec<String>, bool)>>(
+            "(() => { const said = window.__pestBrowser; const texts = list => (list ?? []).map(entry => String(entry.message)); return said ? [texts(said.consoleLogs), texts(said.jsErrors), said.began === true] : null; })()",
             None,
         ).await?;
-        match observed {
-            Some(flags) => Ok(flags),
-            None => TestApp::first_document_signals(&tab).await,
+        let (mut logged, mut failed, began) = observed.unwrap_or((vec![], vec![], true));
+        // What the first document said before the script that writes it down, only the browser knows.
+        if began || of_all {
+            let (log, error) = TestApp::first_document_signals(&tab).await?;
+            if log && logged.is_empty() { logged.push("a log that only the browser has".into()); }
+            if error && failed.is_empty() { failed.push("an error that only the browser has".into()); }
         }
+        Ok::<_, laravel_browser::playwright_rs::Error>((logged, failed))
     }).await?;
-    if logs && logged {
-        return Err("unexpected console.log in current document".into());
+    if logs && !logged.is_empty() {
+        return Err(format!("unexpected console.log in current document: {}", logged.join(", ")).into());
     }
-    if errors && failed {
-        return Err("unexpected JavaScript error in current document".into());
+    if errors && !failed.is_empty() {
+        return Err(format!("unexpected JavaScript error in current document: {}", failed.join(", ")).into());
     }
     Ok(())
+}
+
+/// A script that the page runs before each document that it opens from here on.
+async fn browser_init_script(page: &laravel_browser::Page, script: String) -> Result<()> {
+    let tab = page.playwright().clone();
+    laravel_browser::run(async move { tab.add_init_script(&script).await }).await?;
+    Ok(())
+}
+
+/// `expect(fn () => $page->assertSee(...))->toThrow(...)`: a check of the page that has to fail, with this text.
+fn browser_failed(outcome: std::thread::Result<Result<()>>, message: Option<String>) -> Result<()> {
+    let said = match outcome {
+        Ok(Ok(())) => return Err("expected a check of the page to fail".into()),
+        Ok(Err(error)) => error.to_string(),
+        Err(panic) => match panic.downcast::<String>() {
+            Ok(text) => *text,
+            Err(panic) => panic.downcast_ref::<&str>().map_or_else(String::new, |text| (*text).to_owned()),
+        },
+    };
+    match message {
+        Some(message) if !said.contains(&message) => {
+            Err(format!("expected a failure that says {message:?}, not {said:?}").into())
+        }
+        _ => Ok(()),
+    }
+}
+
+// A picture as the protocol of Playwright gives it to PHP.
+fn browser_base64(bytes: &[u8]) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for part in bytes.chunks(3) {
+        let given = [part[0], *part.get(1).unwrap_or(&0), *part.get(2).unwrap_or(&0)];
+        let bits = given
+            .iter()
+            .fold(0_usize, |bits, byte| bits << 8 | usize::from(*byte));
+        for at in 0..4 {
+            text.push(if at <= part.len() {
+                char::from(LETTERS[bits >> (18 - 6 * at) & 63])
+            } else {
+                '='
+            });
+        }
+    }
+    text
 }
 
 async fn browser_capture(
@@ -378,6 +511,58 @@ async fn browser_field(
     } else {
         fields.first()
     })
+}
+
+// assertVisible(), assertMissing(), assertEnabled() and assertDisabled() of a selector that is no CSS. An element
+// can appear later by its id, so each attempt finds it again.
+async fn browser_state(
+    page: &laravel_browser::Page,
+    name: &str,
+    enabled: bool,
+    wanted: bool,
+) -> Result<()> {
+    let tab = page.playwright().clone();
+    let field = name.to_owned();
+    laravel_browser::run(async move {
+        let deadline = std::time::Instant::now() + laravel_testing::wait_limit();
+        loop {
+            let locator = browser_field(&tab, &field).await?;
+            // An element that is not there has no state yet, and it is not visible.
+            let held = if !enabled {
+                TestApp::locator_visible(&locator).await? == wanted
+            } else {
+                TestApp::locator_count(&locator).await? > 0 && locator.is_enabled().await? == wanted
+            };
+            if held {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(laravel_browser::playwright_rs::Error::AssertionTimeout(format!(
+                    "expected {}={wanted} for {field}",
+                    if enabled { "enabled" } else { "visible" }
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+// A width or a height that only the test knows.
+fn browser_size(pixels: usize) -> Result<u32> {
+    match u32::try_from(pixels) {
+        Ok(size @ 1..=65535) => Ok(size),
+        _ => Err(format!("invalid browser size {pixels}").into()),
+    }
+}
+
+// The place of an element among those of a locator.
+fn browser_position(place: Value) -> Result<i32> {
+    match place {
+        Int(place) => Ok(i32::try_from(place)?),
+        _ => Err("expected a whole number for the browser".into()),
+    }
 }
 
 // Click the element of this id, name, test id or text.

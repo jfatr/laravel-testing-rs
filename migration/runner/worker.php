@@ -17,6 +17,7 @@ require_once __DIR__.'/permits.php';
 require_once __DIR__.'/clock.php';
 require_once __DIR__.'/order.php';
 require_once __DIR__.'/memory.php';
+if (getenv('LARAVEL_TESTING_RS_DATA')) require_once __DIR__.'/rust-data.php';
 $slot = getenv('UNIT_OCTANE_SLOT');
 if (!$slot || !ctype_digit($slot) || getenv('APP_ENV')!=='testing') throw new \RuntimeException('Expected a numbered worker slot');
 Suite::useWorkerDatabases($slot);
@@ -70,6 +71,14 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
         // dispatch TaskTerminated. Prepare a separate copy for this isolated case.
         $app = clone $worker->application();
         CurrentApplication::set($app);
+        // The console of the original runs its commands with the original's services: a double of the case wouldn't be seen.
+        $kernel = $app->make(Kernel::class);
+        if ($kernel instanceof \Illuminate\Foundation\Console\Kernel) {
+            $kernel = clone $kernel;
+            (new \ReflectionProperty(\Illuminate\Foundation\Console\Kernel::class,'app'))->setValue($kernel,$app);
+            $kernel->setArtisan(null);
+            $app->instance(Kernel::class,$kernel);
+        }
         $event = new TaskReceived($app,$app,static fn()=>null);
         foreach (Octane::prepareApplicationForNextOperation() as $listener) $app->make($listener)->handle($event);
         // Octane clones the URL generator and gives it its request again only for a request, not for a

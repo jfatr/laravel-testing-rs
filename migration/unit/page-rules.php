@@ -20,7 +20,7 @@ trait UnitPageRules
     private bool $pestVisits = false;
     private array $browserSettings = []; // of pest()->browser(), or a reason that keeps every visit in review
     private ?string $browserReview = null;
-    private array $contextMethods = []; // tests folder => [method => whether it checks something]
+    private static array $contextMethods = []; // tests folder => [method => whether it checks something]
 
     // pest()->browser()->timeout(10_000)...
     private function indexBrowserSettings(E $x): void
@@ -31,7 +31,7 @@ trait UnitPageRules
         foreach (array_slice($calls,1) as $call) {
             $value = $call->args[0]->value ?? null;
             match ((string)$call->name) {
-                'timeout'=>$value instanceof S\Int_ ? $this->browserSettings['timeout'] = $value->value : $this->browserReview = 'dynamic browser timeout',
+                'timeout'=>$value instanceof S\Int_ ? BrowserWait::$timeout = $this->browserSettings['timeout'] = $value->value : $this->browserReview = 'dynamic browser timeout',
                 'userAgent'=>$value instanceof S\String_ ? $this->browserSettings['userAgent'] = $value->value : $this->browserReview = 'dynamic browser user agent',
                 'inDarkMode'=>$this->browserSettings['colorScheme'] = 'dark',
                 'inLightMode'=>$this->browserSettings['colorScheme'] = 'light',
@@ -53,7 +53,7 @@ trait UnitPageRules
             $guard = $stmt instanceof T\If_ && !$stmt->else && !$stmt->elseifs && called($stmt->cond,['class_exists']) &&
                 ($known=$stmt->cond->args[0]->value ?? null) instanceof E\ClassConstFetch && $is($known->class) ? $stmt->stmts : [$stmt];
             if ($value instanceof S\Int_ && array_any($guard,static fn($s)=>$s instanceof T\Expression && $s->expr===$call))
-                $this->browserSettings['timeout'] = $value->value;
+                BrowserWait::$timeout = $this->browserSettings['timeout'] = $value->value;
             else $this->browserReview = 'dynamic browser timeout';
         }
     }
@@ -63,10 +63,10 @@ trait UnitPageRules
     {
         if ($path===null || ($at=strrpos($path=realpath($path) ?: $path,'/tests/'))===false) return [];
         $root = substr($path,0,$at).'/tests';
-        if (isset($this->contextMethods[$root])) return $this->contextMethods[$root];
+        if (isset(self::$contextMethods[$root])) return self::$contextMethods[$root];
         global $parser;
         $calls = $checks = [];
-        if (!is_dir($root)) return $this->contextMethods[$root] = [];
+        if (!is_dir($root)) return self::$contextMethods[$root] = [];
         foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root,FilesystemIterator::SKIP_DOTS)) as $file) {
             if (!$file->isFile() || $file->isLink() || $file->getExtension()!=='php' || str_ends_with($file->getFilename(),'Test.php')) continue;
             $source = (string)file_get_contents($file->getPathname());
@@ -88,7 +88,7 @@ trait UnitPageRules
             $before = count(array_filter($checks));
             foreach ($calls as $name=>$targets) $checks[$name] = $checks[$name] || array_any($targets,static fn($target)=>$checks[$target] ?? false);
         } while (count(array_filter($checks))>$before);
-        return $this->contextMethods[$root] = $checks;
+        return self::$contextMethods[$root] = $checks;
     }
 
     // $this->visit() and test()->visit() are the visit() of Pest's test case, unless the project has its own.
@@ -154,7 +154,9 @@ trait UnitPageRules
             if (!$call->name instanceof Identifier) continue;
             // Only a page has these.
             must(!($call->var instanceof E\Variable && is_string($call->var->name) && isset($given[$call->var->name]) &&
-                in_array((string)$call->name,['script','click','press','fill','type','hover','resize','navigate','screenshot','withinFrame'],true)),
+                in_array((string)$call->name,['script','click','press','fill','type','hover','resize','navigate','screenshot','withinFrame'],true) &&
+                // A model has a fill() too, with an array.
+                ((string)$call->name!=='fill' || count($call->args)===2)),
                 $call,'a page that PHP opens');
             if (!in_array((string)$call->name,self::PAGE_CHECKS,true)) continue;
             for ($root=$call->var; $root instanceof E\MethodCall && $root->name instanceof Identifier &&
@@ -162,7 +164,9 @@ trait UnitPageRules
                 (!$root->var instanceof E\Variable || $root->var->name!=='this'); $root=$root->var);
             if ($this->ownCall($root) || $call->var instanceof E\StaticCall && $this->ownCall($call->var)) continue;
             if ($root instanceof E\MethodCall ? !isset(self::REQUESTS[(string)$root->name]) :
-                (($root instanceof E\FuncCall && !called($root,['visit','get','post','put','patch','delete','test'])) ||
+                (($root instanceof E\FuncCall && !called($root,['visit','get','post','put','patch','delete','test']) &&
+                    // ($this->look)($page), a closure of beforeEach(). PHP cannot take the page, so Rust has the closure or stops there.
+                    !($root->name instanceof E\PropertyFetch && self::isTestCase($root->name->var) && $root->args)) ||
                  ($root instanceof E\StaticCall && !$this->isComponent($call->var))))
                 must(false,$call,'a page that PHP opens');
         }

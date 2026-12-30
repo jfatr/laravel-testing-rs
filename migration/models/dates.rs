@@ -22,7 +22,18 @@ pub fn now() -> ZonedDateTime {
 
 /// A date as Eloquent stores it.
 pub fn stored(at: &ZonedDateTime) -> Timestamp {
+    whole(finely(at))
+}
+
+/// The same with its fraction of a second, for a model whose `$dateFormat` has one.
+pub fn finely(at: &ZonedDateTime) -> Timestamp {
     TimeZone::UTC.to_timestamp(at.datetime()).unwrap_or(at.timestamp())
+}
+
+/// Eloquent leaves the fraction out. The column would round it, to a second that has not come.
+fn whole(at: Timestamp) -> Timestamp {
+    let second = i64::try_from(at.as_nanosecond().div_euclid(1_000_000_000)).ok();
+    second.and_then(|second| Timestamp::from_second(second).ok()).unwrap_or(at)
 }
 
 /// The current time as Eloquent stores it.
@@ -37,7 +48,12 @@ pub fn moment_of(stored: Timestamp) -> Option<Timestamp> {
 
 /// A date for a column that has a timezone.
 pub fn instant(at: &ZonedDateTime) -> Timestamp {
-    at.timestamp()
+    whole(at.timestamp())
+}
+
+/// The current time for such a column.
+pub fn now_as_instant() -> Timestamp {
+    whole(laravel::now().timestamp())
 }
 
 /// A day as Eloquent stores it in a column with a time.

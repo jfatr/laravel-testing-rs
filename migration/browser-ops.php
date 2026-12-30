@@ -11,13 +11,13 @@ trait BrowserOperations
     use BrowserPageOperations;
 
     public const READS = ['allInnerTexts','content','innerHTML','script','evaluate','value','attribute','innerText','text','textContent','inputValue',
-        'getAttribute','isVisible','isEnabled','isDisabled','isHidden','isChecked','count'];
-    public const ACTIONS = [...self::PAGE_ACTIONS,'assertScreenshotMatches','assertNoAccessibilityIssues','script','evaluate','screenshot','resize','type','typeSlowly','select','selectOption',
+        'getAttribute','isVisible','isEnabled','isDisabled','isHidden','isChecked','count','boundingBox'];
+    public const ACTIONS = [...self::PAGE_ACTIONS,'assertScreenshotMatches','assertNoAccessibilityIssues','script','evaluate','addInitScript','screenshot','resize','type','typeSlowly','select','selectOption',
         'screenshotElement','append','rightClick','drag','assertSelected','assertNotSelected','assertValueIsNot',
         'assertDataAttribute','assertAriaAttribute','assertPresent','assertNotPresent','assertSeeLink','assertDontSeeLink',
         'assertSeeAnythingIn','assertSeeNothingIn','assertSourceInHas','assertSourceInMissing','assertButtonEnabled',
         'assertButtonDisabled','radio','assertRadioSelected','assertRadioNotSelected','assertIndeterminate',
-        'keys','check','uncheck','hover','focus','clear','doubleClick','attach','setInputFiles',
+        'keys','check','uncheck','hover','focus','clear','scrollIntoViewIfNeeded','waitForElementState','doubleClick','attach','setInputFiles',
         'assertPathIsNot','assertQueryStringHas','assertQueryStringMissing',
         'assertAttribute','assertAttributeMissing','assertAttributeContains','assertAttributeDoesntContain',
         'assertValue','assertChecked','assertNotChecked','assertCount','assertSeeIn','assertDontSeeIn',
@@ -30,6 +30,26 @@ trait BrowserOperations
         $x=$this->argument($x);
         must($x instanceof S\Int_ && $x->value >= $min && $x->value <= $max,$x,'invalid browser integer');
         return $x->value;
+    }
+
+    // A number that a step takes, also when only the test knows it.
+    private function runtimeInteger(E $x, int $min, int $max): string
+    {
+        $x=$this->argument($x);
+        if ($x instanceof S\Int_ || $x instanceof E\UnaryMinus || $this->written===null) return (string)$this->integer($x,$min,$max);
+        $id='browser_count_'.count($this->written);
+        $this->written[$id]=[$x,null];
+        return 'browser_size('.$id.')?';
+    }
+
+    // The milliseconds between two keys, a float in Rust.
+    private function pause(E $x): string
+    {
+        $limit=$this->argument($x);
+        if ($limit instanceof S\Int_ || $limit instanceof E\UnaryMinus || $this->written===null) return $this->integer($limit).'.0';
+        $id='browser_count_'.count($this->written);
+        $this->written[$id]=[$limit,null];
+        return $id.' as f64';
     }
 
     private function strings(E $x, bool $numbers=false): string
@@ -58,13 +78,47 @@ trait BrowserOperations
         return $id;
     }
 
+    // The selectors that PHP computes, `$page->page()->locator($selector)->first()`, asked for once and before the read.
+    private function withSelectors(E $x, callable $value, array &$lines): E
+    {
+        if ($this->late() || !$x instanceof E\MethodCall || !$x->name instanceof Identifier || $x->isFirstClassCallable()) return $x;
+        $method=(string)$x->name;
+        for ($root=$x->var; $root instanceof E\MethodCall; $root=$root->var);
+        if (!$root instanceof E\Variable || !is_string($root->name) || $root->name!==$this->page && !isset($this->handles[$root->name])) return $x;
+        $copy=clone $x;
+        $copy->var=$this->withSelectors($x->var,$value,$lines);
+        $first=$x->args[0]->value ?? null;
+        if ($method==='unstrict' && $first instanceof E\ArrowFunction && !$first->params) {
+            $callback=clone $first;
+            $callback->expr=$this->withSelectors($first->expr,$value,$lines);
+            $copy->args=[new PhpParser\Node\Arg($callback)];
+            return $copy;
+        }
+        if ($method==='nth' && $first && !$this->argument($first) instanceof S\Int_ && !$this->argument($first) instanceof E\UnaryMinus && !$first->hasAttribute('rustPosition')) {
+            $name='_position_'.$this->readIndex++;
+            $this->usesOperations=true;
+            $lines[]="let $name = browser_position(".$value($first).')?;';
+            $copy->args=[new PhpParser\Node\Arg(new E\Variable($name,['rustPosition'=>$name]+$first->getAttributes()))];
+            return $copy;
+        }
+        $isRead=in_array($method,self::READS,true) && !in_array($method,['script','evaluate','content'],true) && $this->handle($copy->var)==='tab';
+        if (!$first || $method!=='locator' && !$isRead || $this->argument($first) instanceof S\String_ || $first->hasAttribute('rustSelector')) return $copy;
+        $name='_selector_'.$this->readIndex++;
+        $this->usesOperations=true;
+        $lines[]="let $name: &'static str = browser_string(".$value($first).')?.leak();';
+        $copy->args=[new PhpParser\Node\Arg(new E\Variable($name,['rustSelector'=>$name]+$first->getAttributes())),...array_slice($x->args,1)];
+        return $copy;
+    }
+
     private function target(E $selector): string
     {
+        if ($name=$selector->getAttribute('rustSelector')) return "tab.locator($name)";
         return 'tab.locator('.quoteRs(lit($this->argument($selector))).')';
     }
 
     private function field(E $selector): string
     {
+        if ($name=$selector->getAttribute('rustSelector')) return "browser_field(&tab,$name).await?";
         $selector=$this->argument($selector);
         if ($selector instanceof S\String_ && self::isLate($selector->value)) return 'browser_field(&tab,'.quoteRs($selector->value).').await?';
         if (!$selector instanceof S\String_ && $this->written!==null) return 'browser_field(&tab,&'.$this->computed($selector).').await?';
@@ -100,6 +154,7 @@ trait BrowserOperations
         if ($parent==='tab') return null;
         if ($method==='nth') {
             [$pos]=argsOf($node,1);
+            if ($name=$pos->getAttribute('rustPosition')) return $parent.".nth($name)";
             $n=$pos instanceof E\UnaryMinus ? -$this->integer($pos->expr) : $this->integer($pos);
             return $parent.'.nth('.$n.')';
         }
@@ -159,8 +214,10 @@ trait BrowserOperations
         }
         $this->usesOperations=true;
         if (in_array($method,['script','evaluate'],true)) {
-            must(count($args)===1 && $handle==='tab',$call,'expected page script');
-            return 'browser_script_until(&page, browser_string('.$value($args[0]).')?).await?';
+            must($handle==='tab' && (count($args)===1 || $method==='evaluate' && count($args)===2),$call,'expected page script');
+            if (count($args)===2) return 'browser_script_with(&page, browser_string('.$value($args[0]).')?, '.$value($args[1]).').await?';
+            // Pest repeats the script of its own page, and never one that Playwright's page evaluates.
+            return ($method==='evaluate' ? 'browser_script' : 'browser_script_until').'(&page, browser_string('.$value($args[0]).')?).await?';
         }
         if ($method==='text') must($handle==='tab',$call,'expected page text selector');
         if ($method==='content') {
@@ -178,6 +235,14 @@ trait BrowserOperations
             if ($method==='count') $read.='.min(100)';
             return 'browser_value(serde_json::to_value('.($method==='isHidden'?'!':'').$read.')?)?';
         }
+        if ($method==='screenshot') {
+            must(count($args)<2 && !$this->frameScope,$call,'unexpected locator arguments');
+            return 'text(&browser_base64(&'.$this->driver($handle.'.screenshot('.$this->pictureOptions($args[0] ?? null,$call).').await').'))';
+        }
+        if ($method==='boundingBox') {
+            must(!$args && !$this->frameScope,$call,'unexpected locator arguments');
+            return 'browser_place('.$this->driver('browser_box(&tab, '.$handle.').await').')';
+        }
         $access=match($method) {
             'value','inputValue'=>'input_value(None)',
             'allInnerTexts'=>'all_inner_texts()', 'innerHTML'=>'inner_html()', 'innerText'=>'inner_text()', 'text','textContent'=>'text_content()',
@@ -188,6 +253,23 @@ trait BrowserOperations
         must(!$args,$call,'unexpected locator arguments');
         return 'browser_value(serde_json::to_value('.$this->driver("$handle.$access.await").')?)?';
     }
+
+    // Pest checks the top-level parse_str key. Bracketed values
+    // are arrays, which exist but cannot equal a string. A later
+    // scalar replaces an earlier array or scalar of the same name.
+    private const QUERY_VALUE = <<<'JS'
+        (key => {
+            let result = null;
+            for (const [raw, value] of new URLSearchParams(location.search)) {
+                const name = raw.replace(/^ +/, "").split("\0", 1)[0];
+                const bracket = name.indexOf("[");
+                const nested = bracket >= 0 && name.includes("]", bracket + 1);
+                const root = nested ? name.slice(0, bracket) : name;
+                if (root && root.replace(/[ .\[]/g, "_") === key) result = nested ? [] : value;
+            }
+            return result;
+        })
+        JS;
 
     private function screenshotOptions(E\MethodCall $call, array $names): array
     {
@@ -258,10 +340,32 @@ trait BrowserOperations
         return $calls ? 'pw::ClickOptions::builder().'.implode('.',$calls).'.build()' : 'None';
     }
 
+    // The options of `$locator->screenshot([...])`, whose picture the test keeps.
+    private function pictureOptions(?E $options, E\MethodCall $call): string
+    {
+        if (!$options) return 'None';
+        must($options instanceof E\Array_,$call,'unsupported screenshot options');
+        $calls=[];
+        foreach ($options->items as $item) {
+            must($item && !$item->unpack && !$item->byRef && $item->key instanceof S\String_ && !isset($calls[$item->key->value]),$call,'unsupported screenshot options');
+            $value=$this->argument($item->value);
+            $text=$value instanceof S\String_ ? $value->value : '';
+            $calls[$item->key->value]=match ([$item->key->value,$text]) {
+                ['type','jpeg']=>'screenshot_type(pw::ScreenshotType::Jpeg)', ['type','png']=>'screenshot_type(pw::ScreenshotType::Png)',
+                ['quality','']=>'quality('.$this->integer($value,0,100).')',
+                ['animations','disabled']=>'animations(pw::Animations::Disabled)', ['animations','allow']=>'animations(pw::Animations::Allow)',
+                ['caret','hide']=>'caret(pw::Caret::Hide)', ['caret','initial']=>'caret(pw::Caret::Initial)',
+                ['scale','css']=>'scale(pw::Scale::Css)', ['scale','device']=>'scale(pw::Scale::Device)',
+                default=>throw new DomainException('unsupported screenshot option '.$item->key->value),
+            };
+        }
+        return $calls ? 'pw::ScreenshotOptions::builder().'.implode('.',$calls).'.build()' : 'None';
+    }
+
     // Pest repeats a check until it holds or its time ends: a page renders after the request ends.
     private function operation(E\MethodCall $call, string $handle, callable $value): string
     {
-        if ($this->portable) {
+        if ($this->late()) {
             [$call,$late]=$this->lateArguments($call,$value);
             $step=$this->stepCode($call,$handle,$value);
             if ($late!=='') $step=$this->withLate($step,$call);
@@ -335,6 +439,10 @@ trait BrowserOperations
         if ($method==='script' || $method==='evaluate') {
             return 'let _ = '.$this->readOperation($call,$handle,$value).';';
         }
+        if ($method==='addInitScript') {
+            must($handle==='tab' && !$this->late(),$call,'expected a page for its script');
+            return 'browser_init_script(&page, browser_string('.$value(argsOf($call,1)[0]).')?).await?;';
+        }
         $args=array_map($this->argument(...),argsOf($call,count($call->args)));
         if (in_array($method,self::PAGE_ACTIONS,true)) {
             must($handle==='tab',$call,'expected page receiver');
@@ -342,31 +450,26 @@ trait BrowserOperations
         }
         if ($method==='resize') {
             must($handle==='tab' && count($args)===2,$call,'expected viewport dimensions');
-            $w=$this->integer($args[0],1,65535);
-            $h=$this->integer($args[1],1,65535);
+            $w=$this->runtimeInteger($args[0],1,65535);
+            $h=$this->runtimeInteger($args[1],1,65535);
             return "browser.pest_resize(&page, &_pest_desktop, $w, $h).await?;";
         }
         if (in_array($method,['assertPathIsNot','assertQueryStringHas','assertQueryStringMissing'],true)) {
             must($handle==='tab' && count($args)>=1 && count($args)<=($method==='assertQueryStringHas'?2:1),$call,'invalid URL assertion');
-            $name=lit($args[0]);
+            $name=$method==='assertPathIsNot' && !$args[0] instanceof S ? '' : lit($args[0]);
+            $given=$args[1] ?? null;
+            if ($given && !$this->late() && $this->written!==null && !$given instanceof S && !($given instanceof E\ConstFetch && strtolower((string)$given->name)==='null')) {
+                $id=$this->computed($given,true);
+                return 'let predicate=format!("() => {} === {}", '.quoteRs(self::QUERY_VALUE.'('.json_encode($name,JSON_THROW_ON_ERROR).')').', serde_json::to_string(&'.$id.')?); '.
+                    $this->driver('tab.wait_for_function(&predicate, pw::WaitForFunctionOptions::default().timeout('.BrowserWait::limit().')).await').';';
+            }
+            if ($method==='assertPathIsNot' && !$this->late() && $this->written!==null && !$args[0] instanceof S) {
+                $id=$this->computed($args[0]);
+                return 'let predicate=format!("() => location.pathname !== {}", serde_json::to_string(&'.$id.')?); '.
+                    $this->driver('tab.wait_for_function(&predicate, pw::WaitForFunctionOptions::default().timeout('.BrowserWait::limit().')).await').';';
+            }
             if ($method==='assertPathIsNot') return $this->awaitLocation('location.pathname !== '.json_encode($name,JSON_THROW_ON_ERROR));
-            // Pest checks the top-level parse_str key. Bracketed values
-            // are arrays, which exist but cannot equal a string. A later
-            // scalar replaces an earlier array or scalar of the same name.
-            $script=<<<'JS'
-                (key => {
-                    let result = null;
-                    for (const [raw, value] of new URLSearchParams(location.search)) {
-                        const name = raw.replace(/^ +/, "").split("\0", 1)[0];
-                        const bracket = name.indexOf("[");
-                        const nested = bracket >= 0 && name.includes("]", bracket + 1);
-                        const root = nested ? name.slice(0, bracket) : name;
-                        if (root && root.replace(/[ .\[]/g, "_") === key) result = nested ? [] : value;
-                    }
-                    return result;
-                })
-                JS;
-            $read=$script.'('.json_encode($name,JSON_THROW_ON_ERROR).')';
+            $read=self::QUERY_VALUE.'('.json_encode($name,JSON_THROW_ON_ERROR).')';
             $expected=$args[1] ?? null;
             if ($expected instanceof E\ConstFetch && strtolower((string)$expected->name)==='null') $expected=null;
             if ($expected) return $this->awaitLocation($read.' === '.json_encode(lit($expected),JSON_THROW_ON_ERROR));
@@ -374,6 +477,18 @@ trait BrowserOperations
         }
         $locator=$handle!=='tab';
         $prefix='';
+        if ($method==='waitForElementState') {
+            must($locator && !$this->frameScope && in_array(count($args),[1,2],true),$call,'expected a locator and the state of its element');
+            $state=lit($args[0]);
+            must(in_array($state,['visible','hidden','stable','enabled','disabled','editable'],true),$call,'unknown state of an element');
+            $limit='None';
+            if (isset($args[1])) {
+                $item=$args[1] instanceof E\Array_ && count($args[1]->items)===1 ? $args[1]->items[0] : null;
+                must($item && $item->key instanceof S\String_ && $item->key->value==='timeout' && !$item->unpack && !$item->byRef,$call,'unsupported options of an element state');
+                $limit='Some('.$this->integer($item->value).'.0)';
+            }
+            return 'if !'.$this->driver('browser_element_state(&tab, '.$handle.', '.quoteRs($state).', '.$limit.').await').' { return Err("Element not found".into()); }';
+        }
         if (!$locator) {
             must($args,$call,'expected action selector');
             $selector=array_shift($args);
@@ -399,7 +514,7 @@ trait BrowserOperations
                 };
             }
             if ($method==='assertCount' && !$this->frameScope) {
-                $handle='browser_fields(&tab,'.quoteRs(lit($selector)).').await?';
+                $handle='browser_fields(&tab,'.($selector instanceof S\String_ || $this->written===null ? quoteRs(lit($selector)) : '&'.$this->computed($selector)).').await?';
             } elseif (!$selector instanceof S\String_ && in_array($method,['type','typeSlowly','fill'],true)) {
                 $prefix='let browser_selector=browser_string('.$value($selector).')?; ';
                 $handle='browser_field(&tab,&browser_selector).await?';
@@ -504,7 +619,7 @@ trait BrowserOperations
         }
         $action=match($method) {
             'type','fill'=>$locator && $method==='type' ? 'press_sequentially(&browser_input, None)' : 'fill(&browser_input, None)',
-            'typeSlowly'=>'press_sequentially(&browser_input, pw::PressSequentiallyOptions::builder().delay('.($n===2?$this->integer($args[1]):100).'.0).build())',
+            'typeSlowly'=>'press_sequentially(&browser_input, pw::PressSequentiallyOptions::builder().delay('.($n===2 ? $this->pause($args[1]) : '100.0').').build())',
             'press'=>'press('.$get(0).', None)',
             'click'=>'click('.$clickOptions.')',
             'doubleClick'=>'dblclick(None)',
@@ -512,6 +627,7 @@ trait BrowserOperations
             'drag'=>'drag_to(&'.$this->field($args[0]).', None)',
             'check','uncheck','clear','hover'=>$method.'(None)',
             'focus'=>'focus()',
+            'scrollIntoViewIfNeeded'=>'scroll_into_view_if_needed()',
             'attach','setInputFiles'=>'set_input_files(&std::path::PathBuf::from(browser_input), None)',
             default=>throw new DomainException("unsupported locator action $method"),
         };
