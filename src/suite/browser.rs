@@ -581,18 +581,24 @@ impl<'a> Project<'a> {
         Ok(fs::read(self.suite.asset(asset))?)
     }
 
-    /// PHP of the runner, in the application, on the template's database.
-    fn php(&self, script: &str) -> Command {
+    /// PHP in the application, on the template's database.
+    fn template_php(&self) -> Command {
         let mut command = Command::new("php");
         command
             .current_dir(&self.suite.root)
-            .arg(self.suite.asset(script))
             .envs(&self.suite.config.env)
             .env("APP_ENV", "testing")
             .env("DB_CONNECTION", &self.driver)
             .env("DB_DATABASE", &self.template)
             .env("DB_URL", "")
             .env("DATABASE_URL", "");
+        command
+    }
+
+    /// PHP of the runner, in the application, on the template's database.
+    fn php(&self, script: &str) -> Command {
+        let mut command = self.template_php();
+        command.arg(self.suite.asset(script));
         if let Some(boot) = &self.browser.boot {
             command.env("LARAVEL_TEST_BOOT", self.suite.resolve(boot));
         }
@@ -746,8 +752,8 @@ impl<'a> Project<'a> {
                 "load [rust] schema",
             );
         }
-        let output = Command::new("php")
-            .current_dir(&self.suite.root)
+        let output = self
+            .template_php()
             .args(["artisan", "migrate:fresh", "--force", "--no-interaction"])
             .args(match &self.suite.config.template {
                 Some(template) => match (&template.seeder, template.seed) {
@@ -757,12 +763,6 @@ impl<'a> Project<'a> {
                 },
                 None => Vec::new(),
             })
-            .envs(&self.suite.config.env)
-            .env("APP_ENV", "testing")
-            .env("DB_CONNECTION", &self.driver)
-            .env("DB_DATABASE", &self.template)
-            .env("DB_URL", "")
-            .env("DATABASE_URL", "")
             .output()
             .context("Cannot start php")?;
         // Laravel makes a database that is missing when it may ask, and --force doesn't.
