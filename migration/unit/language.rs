@@ -904,6 +904,31 @@ pub(super) fn spaceship(a: &Value, b: &Value) -> Result<i64> {
     Ok(ordering as i64)
 }
 
+/// Whether PHP's order of these values doesn't contradict itself, as `'10' < '9a' < '9' < '10'` does.
+pub(super) fn one_order(items: &[(Value, Value)]) -> bool {
+    let mut values: Vec<&Value> = Vec::new();
+    for (_, item) in items {
+        if !values.contains(&item) {
+            values.push(item);
+        }
+    }
+    // Objects are what they are here: equal ones are the same.
+    let alike = |is: &dyn Fn(&Value) -> bool| values.iter().all(|value| is(value));
+    if alike(&|value| matches!(value, Int(_))) || alike(&|value| matches!(value, Object(_))) || alike(&|value| matches!(value, Text(text) if Number::read(text).is_none())) {
+        return true;
+    }
+    if values.len() > 100 {
+        return false;
+    }
+    let mut order = Vec::new();
+    for a in &values {
+        let Ok(row) = values.iter().map(|b| spaceship(a, b)).collect::<Result<Vec<_>>>() else { return false };
+        order.push(row);
+    }
+    let all = 0..values.len();
+    all.clone().all(|a| all.clone().all(|b| order[a][b] == -order[b][a] && all.clone().all(|c| order[a][b] > 0 || order[b][c] > 0 || order[a][c] == order[a][b].min(order[b][c]))))
+}
+
 pub(super) fn power(base: &Value, exponent: &Value) -> Result<Value> {
     let number = |value: &Value| match value {
         Int(_) | Float(_) => Ok(value.clone()),

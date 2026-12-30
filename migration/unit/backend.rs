@@ -11198,6 +11198,10 @@ pub mod rust_backend {
                 found
             }
             ("unique", [] | [_]) => {
+                // array_unique() sorts them and compares neighbours: equal ones may stay apart without one order.
+                if matches!(chosen, None | Some(Null)) && !language::one_order(items) && items.iter().enumerate().any(|(at, (_, item))| items[..at].iter().any(|(_, other)| same(item, other))) {
+                    return Err("needs PHP (->unique() of values that have no single order)".into());
+                }
                 let mut seen: Vec<Value> = Vec::new();
                 Array(items.iter().map(|entry| Ok((entry, part(chosen, entry)?))).collect::<Result<Vec<_>>>()?.into_iter().filter(|(_, value)| {
                     let new = !seen.iter().any(|one| same(one, value));

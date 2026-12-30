@@ -1349,6 +1349,11 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("collect([1, 2, 3])->forPage(3, -1)", Some("[1,2]")),
     ("collect([1, 2, 3, 4])->forPage(-1, -2)", Some("[]")),
     ("collect([1, 2, 3])->forPage(2, 2)", Some(r#"{"2":3}"#)),
+    // unique() of values of several types depends on the order that PHP sorts them in.
+    ("collect([1, '1', 2, 'a', 'a'])->unique()", Some(r#"{"0":1,"2":2,"3":"a"}"#)),
+    ("collect([['a' => 1], ['a' => 1], ['a' => 2]])->unique()", Some(r#"{"0":{"a":1},"2":{"a":2}}"#)),
+    ("collect([3, null, 'x', 3])->unique()", Some(r#"[3,null,"x"]"#)),
+    ("collect(['a', '0', false, '9', null])->unique()", None),
 ];
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.
