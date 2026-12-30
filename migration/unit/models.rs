@@ -2872,7 +2872,6 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
         }
         (method, given) if has_method(own, method) => return written_method(factory, own, method, given),
         // What the methods of the application ask of Laravel's factory.
-        ("newModel", []) => return super::unsaved(own, Vec::new()),
         ("getRawAttributes", given) if given.len() <= 1 => {
             let made = make_all(own, &states, &relations, &Null, Vec::new())?;
             let columns = model(&made).ok_or("expected a model")?.attributes;
