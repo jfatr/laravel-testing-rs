@@ -3723,18 +3723,9 @@ pub mod objects {
             Expr::Method(_, name, ..) if date(name) => Kind::Date,
             Expr::Static(class, name, _) if matches!(short(class), "Carbon" | "CarbonImmutable" | "Date") && matches!(name.as_str(), "parse" | "now" | "today" | "createFromTimestamp") => Kind::Date,
             Expr::Static(class, name, _) if short(class) == "Collection" && matches!(name.as_str(), "times" | "make" | "range" | "wrap" | "empty") => Kind::Collection,
-            Expr::Static(class, name, _) if is_array && matches!(short(class), "Notification" | "Mail" | "Queue" | "Bus" | "Event") && matches!(name.as_str(), "sent" | "queued" | "pushed" | "dispatched" | "dispatchedSync" | "dispatchedAfterResponse") => Kind::Collection,
-            Expr::Static(class, name, _) if is_array && short(class) == "Notification" && name == "sent" => Kind::Collection,
             // What a fake recorded.
-            Expr::Static(class, name, _)
-                if is_array
-                    && matches!(
-                        (short(class), name.as_str()),
-                        ("Notification", "sent") | ("Mail", "sent" | "queued") | ("Bus", "dispatched" | "dispatchedSync" | "dispatchedAfterResponse" | "batched") | ("Queue", "pushed") | ("Event", "dispatched") | ("Http", "recorded")
-                    ) =>
-            {
-                Kind::Collection
-            }
+            Expr::Static(class, name, _) if is_array && matches!(short(class), "Notification" | "Mail" | "Queue" | "Bus" | "Event") && matches!(name.as_str(), "sent" | "queued" | "pushed" | "dispatched" | "dispatchedSync" | "dispatchedAfterResponse") => Kind::Collection,
+            Expr::Static(class, name, _) if is_array && matches!((short(class), name.as_str()), ("Bus", "batched") | ("Http", "recorded")) => Kind::Collection,
             Expr::Static(class, name, _) if is_array && returned(class, name).is_some() => returned(class, name)?,
             // `is_array($row) ? $row['status'] : $row->status`: a column, when what it read last is the value.
             Expr::Ternary(..) | Expr::Binary("??", ..) if !is_array && last() != Kind::Plain && SEEN.with_borrow(|seen| seen.last() == Some(value)) && reads_a_column(expression) => last(),
