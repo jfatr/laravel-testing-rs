@@ -1018,10 +1018,15 @@ pub fn equivalent(info: &ModelInfo, column: &str, before: &Value, value: &Value)
 
 // --- Rows ------------------------------------------------------------------------
 
+/// A model as its row is in the database.
+fn kept(class: &str, attributes: Vec<(String, Value)>) -> Model {
+    Model { class: class.to_owned(), original: attributes.clone(), attributes, exists: true }
+}
+
 /// The model of a key that was just written or read.
 fn fresh_model(info: &ModelInfo, key: &Value) -> Result<Value> {
     let attributes = read_key(info, key)?.ok_or_else(|| format!("the row {} of {} is not there after its insert", shown(key), info.table))?;
-    Ok(remember(Model { class: info.class.to_owned(), original: attributes.clone(), attributes, exists: true }))
+    Ok(remember(kept(info.class, attributes)))
 }
 
 /// The columns of `[...]`, as the model stores them.
@@ -1251,7 +1256,7 @@ fn save_row(value: &Value, events: bool) -> Result<bool> {
         };
         eloquent_dates()?;
         let attributes = read_key(info, &key)?.ok_or("the row that was saved is not there")?;
-        replace(value, Model { class: found.class, original: attributes.clone(), attributes, exists: true });
+        replace(value, kept(&found.class, attributes));
         for event in after {
             after_event(info, event, value)?;
         }
@@ -1282,7 +1287,7 @@ fn save_row(value: &Value, events: bool) -> Result<bool> {
     }
     let key = changed.iter().find(|(name, _)| name == info.key).map_or(key, |(_, key)| key.clone());
     let attributes = read_key(info, &key)?.ok_or("the row that was saved is not there")?;
-    replace(value, Model { class: found.class, original: attributes.clone(), attributes, exists: true });
+    replace(value, kept(&found.class, attributes));
     for event in after.iter().filter(|_| events) {
         after_event(info, event, value)?;
     }
@@ -1297,7 +1302,7 @@ pub fn refresh(value: &Value) -> Result<Value> {
     let Some(attributes) = read_key(info, &row_key(value)?)? else {
         return Err(Box::new(Failed(format!("No query results for model [{}] {}", info.class, string(&row_key(value)?)?))));
     };
-    replace(value, Model { class: found.class, original: attributes.clone(), attributes, exists: true });
+    replace(value, kept(&found.class, attributes));
     events::refreshed(value);
     // PHP reads the row into another model.
     if events::of_test_any(info, &["retrieved"]) {
@@ -2146,7 +2151,7 @@ fn finished(info: Option<&'static ModelInfo>, mut attributes: Vec<(String, Value
             let [kind, relation, function] = count.as_slice() else { return Err("a relation to count".into()) };
             let relation = string(relation)?;
             let (relation, alias) = relation.split_once(" as ").map_or((relation.as_str(), None), |(relation, alias)| (relation, Some(alias.to_owned())));
-            let whole = remember(Model { class: info.class.to_owned(), original: attributes.clone(), attributes: attributes.clone(), exists: true });
+            let whole = remember(kept(info.class, attributes.clone()));
             let inside = if *function == Null { list![] } else { list![function.clone()] };
             let found = related_count(&whole, relation, &inside)?;
             let exists = *kind == text("withExists");
@@ -2166,7 +2171,7 @@ fn finished(info: Option<&'static ModelInfo>, mut attributes: Vec<(String, Value
     }
     attributes.extend(counts);
     let Some(info) = info else { return Ok(Array(attributes.into_iter().map(|(column, value)| (text(&column), value)).collect())) };
-    let made = remember(Model { class: info.class.to_owned(), original: attributes.clone(), attributes, exists: true });
+    let made = remember(kept(info.class, attributes));
     if let Some((accessor, pivot)) = pivot {
         STATE.with_borrow_mut(|state| state.pivots.push((made.clone(), accessor, pivot)));
     }
@@ -2212,7 +2217,7 @@ fn pivot_row(parent: &Value, relation: &str, attributes: &[(String, Value)]) -> 
     let pivot = if class.is_empty() {
         object("Illuminate\\Database\\Eloquent\\Relations\\Pivot", row)
     } else {
-        remember(Model { class: (*class).to_owned(), original: row.clone(), attributes: row, exists: true })
+        remember(kept(class, row))
     };
     Ok(Some(((*accessor).to_owned(), pivot)))
 }
@@ -2249,7 +2254,7 @@ fn keys_with(wanted: &Value) -> Result<(&'static ModelInfo, Value)> {
     let (info, relation, op, count) = (info(&string(class)?)?, string(relation)?, string(op)?, int_of(count)?);
     let mut keys = Vec::new();
     for attributes in read(info.table, "", Vec::new())? {
-        let row = remember(Model { class: info.class.to_owned(), original: attributes.clone(), attributes, exists: true });
+        let row = remember(kept(info.class, attributes));
         let found = related_count(&row, &relation, inside)?;
         let holds = match op.as_str() {
             ">=" => found >= count,
@@ -3263,7 +3268,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             Bool(saved)
         }
         ("fresh", []) => match read_key(info, &row_key(target)?)? {
-            Some(attributes) => events::retrieved(vec![remember(Model { class: found.class, original: attributes.clone(), attributes, exists: true })])?.remove(0),
+            Some(attributes) => events::retrieved(vec![remember(kept(&found.class, attributes))])?.remove(0),
             None => Null,
         },
         ("updateQuietly", [Array(changes)]) => {
