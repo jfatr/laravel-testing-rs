@@ -640,11 +640,7 @@ impl Suite {
     // Those of these test files that have no translation or that changed after it, themselves or a
     // file they took something from, such as the value of a constant.
     fn stale(&self, files: &[String]) -> Result<Vec<String>> {
-        let known = if self.tests.join("manifest.json").is_file() {
-            source::read_manifest(&self.tests)?
-        } else {
-            BTreeMap::new()
-        };
+        let known = manifest(&self.tests)?;
         let whole = self.config.translate.untranslated == Untranslated::Php;
         let left_out = self.left_out()?;
         let mut stale = Vec::new();
@@ -802,8 +798,8 @@ impl Suite {
                 selected.display()
             );
             if selected.is_dir() {
-                folders.push((self.root.join(path), false));
-            } else if is_test(path) && self.root.join(path).is_file() {
+                folders.push((selected, false));
+            } else if is_test(path) && selected.is_file() {
                 files.insert(path.clone());
             }
         }
@@ -813,9 +809,10 @@ impl Suite {
                 .filter(|file| source::selected(only, file) && self.root.join(file).is_file())
                 .cloned(),
         );
-        if only.is_empty() && self.root.join("tests").is_dir() {
-            ensure!(!self.root.join("tests").is_symlink(), "Linked tests folder");
-            folders.push((self.root.join("tests"), false));
+        let tests = self.root.join("tests");
+        if only.is_empty() && tests.is_dir() {
+            ensure!(!tests.is_symlink(), "Linked tests folder");
+            folders.push((tests, false));
         }
         while let Some((folder, linked)) = folders.pop() {
             for entry in fs::read_dir(&folder)? {
@@ -2442,21 +2439,23 @@ fn settle(mut owed: Owed, ran: &Ran, root: &Path, manifest: &BTreeMap<String, Va
     owed
 }
 
+// The file with this end after its whole name.
+fn beside(path: &Path, end: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(end);
+    name.into()
+}
+
 // Replace a JSON file that several runs write: each one applies its change to what the last one
 // left, one at a time. The lock is the file `<path>.lock`, which stays. When the change fails the
 // file stays as it was.
 fn replace<T: serde::Serialize>(path: &Path, change: impl FnOnce() -> Result<T>) -> Result<()> {
-    let beside = |end: &str| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(end);
-        PathBuf::from(name)
-    };
-    let lock = beside(".lock");
+    let lock = beside(path, ".lock");
     let lock =
         fs::File::create(&lock).with_context(|| format!("Cannot write {}", lock.display()))?;
     lock.lock()
         .with_context(|| format!("Cannot lock {}", path.display()))?;
-    let stage = beside(".tmp");
+    let stage = beside(path, ".tmp");
     fs::write(&stage, serde_json::to_vec(&change()?)?)?;
     fs::rename(stage, path)?;
     Ok(())
@@ -3098,16 +3097,9 @@ fn follow(
 ) -> Result<()> {
     let mut log = fs::File::open(path)?;
     let mut pending = Vec::new();
-    let mut chunk = vec![0; 1 << 16];
     loop {
         let done = finished.load(Ordering::SeqCst);
-        loop {
-            let read = std::io::Read::read(&mut log, &mut chunk)?;
-            if read == 0 {
-                break;
-            }
-            pending.extend_from_slice(&chunk[..read]);
-        }
+        std::io::Read::read_to_end(&mut log, &mut pending)?;
         let complete = if done {
             pending.len()
         } else {
@@ -4081,11 +4073,7 @@ fn store_contexts(suite: &Suite, (new, whole): (Answers, bool)) -> Result<()> {
 // Write the files that do not have this content, in order, and give their paths. None is replaced
 // until all are written, so a full disk leaves the old ones. Another run can read them meanwhile.
 fn write_changed(files: &[(PathBuf, Vec<u8>)]) -> Result<Vec<PathBuf>> {
-    let stage = |path: &Path| {
-        let mut stage = path.as_os_str().to_owned();
-        stage.push(".tmp");
-        PathBuf::from(stage)
-    };
+    let stage = |path: &Path| beside(path, ".tmp");
     let changed: Vec<_> = files
         .iter()
         .filter(|(path, text)| !fs::read(path).is_ok_and(|now| now == *text))
@@ -4318,10 +4306,8 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
     if !only.is_empty() {
         source::merge(&suite.tests, stage.path())?;
     }
-    {
-        for path in kept.keys().filter(|path| source::selected(only, path)) {
-            let _ = fs::remove_file(source::rust_path(&suite.tests, path)?);
-        }
+    for path in kept.keys().filter(|path| source::selected(only, path)) {
+        let _ = fs::remove_file(source::rust_path(&suite.tests, path)?);
     }
     kept.retain(|path, _| !source::selected(only, path));
     for path in source::shared_files(&suite.tests)
@@ -4661,10 +4647,7 @@ pub fn main(args: &[String]) -> Result<()> {
                     return Ok(());
                 }
             }
-            if chosen && !drop_idle(&suite, &mut o.only)? {
-                return Ok(());
-            }
-            if !take_part(&suite, &mut o)? {
+            if chosen && !drop_idle(&suite, &mut o.only)? || !take_part(&suite, &mut o)? {
                 return Ok(());
             }
             fs::create_dir_all(&home)?;
@@ -4689,10 +4672,7 @@ pub fn main(args: &[String]) -> Result<()> {
             o.cases = cases;
         }
         _ => {
-            if chosen && !drop_idle(&suite, &mut o.only)? {
-                return Ok(());
-            }
-            if !take_part(&suite, &mut o)? {
+            if chosen && !drop_idle(&suite, &mut o.only)? || !take_part(&suite, &mut o)? {
                 return Ok(());
             }
             suite.plan(&o.only, &Cases::new())?
@@ -4702,10 +4682,8 @@ pub fn main(args: &[String]) -> Result<()> {
         .output
         .clone()
         .context("Set --output to a directory for the binaries")?;
-    let output = {
-        fs::create_dir_all(&output)?;
-        output.canonicalize()?
-    };
+    fs::create_dir_all(&output)?;
+    let output = output.canonicalize()?;
     let _lock = lock_output(&output, o.phase == "run")?;
     let jobs = o.jobs.unwrap_or_else(workers);
     let cache = o
