@@ -176,6 +176,8 @@ do {
 } while ($changed);
 
 $names = array_column($written, 'name');
+preg_match_all('/^pub enum (\w+)/m', (string) @file_get_contents("$models/enums.rs"), $enums);
+$enums = array_flip($enums[1]);
 foreach ($written as $class => $model) {
     if (!isset($facts[$class])) continue;
     $name = $model['name'];
@@ -186,10 +188,12 @@ foreach ($written as $class => $model) {
         if ($why !== null) continue;
         $function = Str::snake($state);
         ['async' => $async, 'result' => $result, 'types' => $types] = $model['states'][$function];
-        $arguments = implode(', ', array_map(static function (int $i, string $type) use ($names): string {
+        $arguments = implode(', ', array_map(static function (int $i, string $type) use ($names, $enums): string {
             $type = preg_match('/^impl Into<(.+)>$/', $type, $into) ? $into[1] : $type;
             // `&Product`: the model that the test gives, read by its key.
             if (preg_match('/^&(\w+)$/', $type, $of) && in_array($of[1], $names, true)) return "&parent::<crate::models::$of[1]>(&arguments, $i)?";
+            // The types of the columns, by their path: this file is not in the crate of the models.
+            $type = preg_replace_callback('/(?<![\w:])[A-Z]\w*(?!\w*::)/', static fn (array $name) => isset($enums[$name[0]]) ? "app::enums::$name[0]" : $name[0], $type);
             return "argument::<$type>(&arguments, $i)?";
         }, array_keys($types), $types));
         $typed .= '        '.rust($state)." => |factory, arguments| { factory.$function($arguments)".($async ? '.await' : '').($result ? '?' : '')." }, //@ the state $state of {$name}Factory\n";

@@ -362,6 +362,11 @@ pub fn shared<T: Clone + Send + 'static>(value: impl FillValue<T>) -> (Later<T>,
     (value, kept)
 }
 
+/// A row that a definition makes once, for all the columns that read it.
+pub fn row<T: Clone + Send + 'static>(value: impl Future<Output = laravel::Result<T>> + Send + 'static) -> Kept<T> {
+    Kept(Arc::new(Mutex::new(Slot { value: None, waiting: Some(Box::pin(value)), gone: false, newer: None })))
+}
+
 thread_local! {
     /// What the last definition or state gave to the columns that a later state reads. A factory builds
     /// a row at once: its definition and then its states, on one thread.

@@ -12,6 +12,8 @@ use std::process::{Child, Command, Stdio};
 pub(super) struct Data {
     process: Child,
     folder: tempfile::TempDir,
+    /// Where the steps of the last run stay, one per line: who made the rows, the step and why PHP made them.
+    kept: PathBuf,
 }
 
 impl Data {
@@ -38,7 +40,12 @@ impl Data {
         let mut ready = String::new();
         let output = process.stdout.take().context("No output of the data")?;
         BufReader::new(output).read_line(&mut ready)?;
-        let data = Self { process, folder };
+        let kept = suite.base.join(".laravel-test/data/steps.jsonl");
+        let data = Self {
+            process,
+            folder,
+            kept,
+        };
         ensure!(
             ready.trim() == "ready",
             "The process of the data in Rust did not start"
@@ -62,7 +69,12 @@ impl Data {
 
     /// Who made the rows, and why PHP made some.
     pub(super) fn report(&self) -> String {
-        summary(&std::fs::read_to_string(self.log()).unwrap_or_default())
+        let steps = std::fs::read_to_string(self.log()).unwrap_or_default();
+        let mut text = summary(&steps);
+        if steps.contains("[\"php\"") && std::fs::write(&self.kept, &steps).is_ok() {
+            text.push_str(&format!("\n  All of them: {}", self.kept.display()));
+        }
+        text
     }
 }
 
