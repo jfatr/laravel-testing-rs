@@ -40,12 +40,13 @@ final class RustData
         try {
             $connection = self::connection($match[1],$why);
             if (!$connection) return self::refuse($code,$why,false);
+            [$told,$args] = self::told($code,$args);
             $values = self::$held = [];
             foreach ($args as $value) $values[] = self::out($value);
             if (self::$lent!==$connection->getPdo() && !self::lend($connection,$path)) return null;
             $now = \Carbon\Carbon::hasTestNow() ? now()->utc()->format('Y-m-d\TH:i:s.u\Z') : null;
             [self::$pending,self::$made,self::$thrown] = [[],[],null];
-            for ($answer = self::ask(['code'=>$code,'args'=>$values,'now'=>$now]); isset($answer['event']); $answer = self::ask($told)) {
+            for ($answer = self::ask(['code'=>$told,'args'=>$values,'now'=>$now]); isset($answer['event']); $answer = self::ask($told)) {
                 try {
                     $columns = self::columns($answer['columns']);
                     $told = match ($answer['event']) {
@@ -66,6 +67,28 @@ final class RustData
         if (isset($answer['php'])) return self::refuse($code,$answer['php'],str_contains($answer['php'],'needs PHP'));
         self::note('rust',$code,'');
         return [self::in($answer['value'])];
+    }
+
+    // The step with the values that only PHP has in the place of $this->user and of the constants of classes.
+    private static function told(string $code, array $args): array
+    {
+        $given = array_values($args);
+        $at = 0;
+        $values = [];
+        $code = preg_replace_callback('/\x01|(?:\$this|\x02)->(\w+)(?![\w(])|(?<![\w\\\\])((?:\\\\\w+)+)::([A-Za-z_]\w*)(?![\w(])/',static function (array $found) use ($given, &$at, &$values): string {
+            if ($found[0]==="\1") $values[] = $given[$at++];
+            elseif (($found[2] ?? '')!=='') {
+                if ($found[3]==='class' || enum_exists($found[2]) || !defined("$found[2]::$found[3]") || !is_scalar($value = constant("$found[2]::$found[3]"))) return $found[0];
+                $values[] = $value;
+            } else {
+                $test = context();
+                $read = \Closure::bind(static fn(string $name) => isset($test->$name) ? [$test->$name] : null,null,$test::class);
+                if (!$value = $read($found[1])) return $found[0];
+                $values[] = $value[0];
+            }
+            return "\1";
+        },$code);
+        return [$code,$values];
     }
 
     /** The models whose events began, the last one last, and those with their row, by class and key. */

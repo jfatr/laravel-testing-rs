@@ -39,20 +39,30 @@ pub enum Layer {
 /// How a column of a model takes a value that the database decoded.
 pub struct Setter<M: Typed> {
     name: &'static str,
+    /// `Issue.user_id`, as the factory calls a column that it computes from others.
+    given: &'static str,
     create: Box<dyn Fn(CreateBuilder<M>, &Row) -> laravel::Result<CreateBuilder<M>> + Send + Sync>,
     update: Box<dyn for<'a> Fn(UpdateBuilder<'a, M>, &Row) -> laravel::Result<UpdateBuilder<'a, M>> + Send + Sync>,
 }
 
-pub fn setter<M: Typed, T: laravel::db::Decode + Send + 'static>(column: Column<M, T>) -> Setter<M>
+pub fn setter<M: Typed, T: laravel::db::Decode + Send + 'static>(model: &str, column: Column<M, T>) -> Setter<M>
 where
     Column<M, T>: laravel::model::ColumnsOf<M, Value = T>,
 {
     let name = column.name();
     Setter {
         name,
+        given: Box::leak(format!("{model}.{name}").into_boxed_str()),
         create: Box::new(move |create, row| Ok(create.set(column, row.try_get::<T>(name)?))),
         update: Box::new(move |update, row| Ok(update.set(column, row.try_get::<T>(name)?))),
     }
+}
+
+/// Tells the factory that a state gave that column, which it does not compute from others then. The models of
+/// the application itself compute none.
+fn given_to_row(column: &'static str) {
+    #[cfg(php_application)]
+    app::fake::give(column);
 }
 
 /// An argument of a factory's state, as the type that it declares.
@@ -67,6 +77,23 @@ pub fn argument<T: serde::de::DeserializeOwned>(arguments: &[Value], index: usiz
 pub fn parent<M: Typed>(arguments: &[Value], index: usize) -> Result<M> {
     let value = arguments.get(index).ok_or_else(|| format!("the state needs its argument {}", index + 1))?;
     find(&super::key(value)?)
+}
+
+/// An argument that may not be there, or be null.
+pub fn optional<T>(arguments: &[Value], index: usize, read: fn(&[Value], usize) -> Result<T>) -> Result<Option<T>> {
+    match arguments.get(index) {
+        None | Some(Null) => Ok(None),
+        Some(_) => read(arguments, index).map(Some),
+    }
+}
+
+/// The models of a list, or of the arguments of a variadic parameter.
+pub fn parents<M: Typed>(arguments: &[Value], index: usize) -> Result<Vec<M>> {
+    let given: Vec<Value> = match arguments.get(index) {
+        Some(list @ Array(_)) => array_items(list.clone()).into_iter().map(|(_, item)| item).collect(),
+        _ => arguments.iter().skip(index).cloned().collect(),
+    };
+    given.iter().map(|model| find(&super::key(model)?)).collect()
 }
 
 /// The columns of `row` that the model has a setter for; one that it lacks fails the case.
@@ -135,6 +162,7 @@ macro_rules! typed_model {
         updates: $updates:expr;
         columns: [$($column:ident,)*];
         states: [$($state:literal => |$factory:ident, $arguments:ident| $call:block,)*];
+        withs: [$($with:literal => |$with_factory:ident, $row:ident| $with_call:block,)*];
         factory: $made:ident;
         signs_in: $signs_in:ident;) => {
         #[allow(unused_variables, unreachable_code, non_upper_case_globals)]
@@ -145,18 +173,22 @@ macro_rules! typed_model {
 
             fn setters() -> &'static [Setter<$name>] {
                 static SETTERS: std::sync::OnceLock<Vec<Setter<$name>>> = std::sync::OnceLock::new();
-                SETTERS.get_or_init(|| vec![$(setter($name::$column)),*])
+                SETTERS.get_or_init(|| vec![$(setter(stringify!($name), $name::$column)),*])
             }
 
             fn columns() -> Vec<&'static str> {
                 setters().iter().map(Setter::name).collect()
             }
 
-            typed_model!(@create $made $name $class [$($state => |$factory, $arguments| $call,)*]);
+            typed_model!(@create $made $name $class [$($state => |$factory, $arguments| $call,)*] [$($with => |$with_factory, $row| $with_call,)*]);
 
             fn create(layers: Vec<Layer>, factory: bool, given: &Array_) -> Result<Value> {
-                let create = if factory { wait(made(layers))? } else { CreateBuilder::<$name>::new() };
-                let create = state_of(setters(), $class, given)?(create);
+                let create = if factory {
+                    // create([...]) is one more state.
+                    wait(made([layers, vec![Layer::Columns(given.to_vec())]].concat()))?
+                } else {
+                    state_of(setters(), $class, given)?(CreateBuilder::<$name>::new())
+                };
                 let model: $name = wait(std::future::IntoFuture::into_future(create)).map_err(database_error)?;
                 key_value(&model)
             }
@@ -185,13 +217,31 @@ macro_rules! typed_model {
             };
         }
     };
-    (@create yes $name:ident $class:literal [$($state:literal => |$factory:ident, $arguments:ident| $call:block,)*]) => {
+    (@create yes $name:ident $class:literal [$($state:literal => |$factory:ident, $arguments:ident| $call:block,)*] [$($with:literal => |$with_factory:ident, $row:ident| $with_call:block,)*]) => {
         async fn made(layers: Vec<Layer>) -> Result<CreateBuilder<$name>> {
             let mut factory = $name::factory();
             for layer in layers {
                 factory = match layer {
+                    Layer::Columns(row) if row.is_empty() => factory,
                     Layer::Columns(row) => {
+                        // The columns that the factory computes others from tell them their value, unless the
+                        // test gives those too.
+                        const WITHS: &[&str] = &[$($with),*];
+                        let named: Vec<&'static str> = columns_of(setters(), $class, &row)?.into_iter().map(|setter| setter.given).collect();
+                        let (read, row): (Vec<_>, Vec<_>) = row.into_iter().partition(|(column, _)| WITHS.contains(&column.as_str()));
                         let state = state_of(setters(), $class, &row)?;
+                        let mut factory = factory.state(move |create, _| {
+                            named.iter().copied().for_each(given_to_row);
+                            create
+                        });
+                        for (column, value) in read {
+                            let values = decoded(<$name as laravel::model::Model>::META.table, &[(column.clone(), value)])?;
+                            let said = |error: laravel::Error| written($class, &column, &error);
+                            factory = match column.as_str() {
+                                $($with => { let $with_factory = factory; let $row = |name: &str| -> Result<_> { values.try_get(name).map_err(|error| said(error.into())) }; $with_call })*
+                                _ => factory,
+                            };
+                        }
                         factory.state(move |create, _| state(create.into()).into())
                     }
                     Layer::State(name, given) => match name.as_str() {
@@ -203,7 +253,7 @@ macro_rules! typed_model {
             Ok(factory.create().into())
         }
     };
-    (@create no $name:ident $class:literal [$($rest:tt)*]) => {
+    (@create no $name:ident $class:literal [$($rest:tt)*] [$($more:tt)*]) => {
         async fn made(_: Vec<Layer>) -> Result<CreateBuilder<$name>> {
             Err(format!("{} has no factory in Rust", short($class)).into())
         }
