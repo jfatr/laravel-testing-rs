@@ -11005,20 +11005,19 @@ pub mod rust_backend {
             || all(&|value| matches!(value, Bool(_)))
             || all(&|value| integer(value).is_some())
             || all(&small)
-            // Null is less than a number, but the same as 0.
+            // Null is less than a number, but the same as 0, and "" for a text.
             || all(&|value| matches!(value, Null) || small(value) && (matches!(value, Int(n) if *n > 0) || matches!(value, Float(n) if *n > 0.0)))
-            || all(&|value| matches!(value, Text(_))) && items.iter().filter(|(_, item)| read(item).is_some()).count() < 2;
+            || all(&|value| matches!(value, Null | Bool(_)))
+            || all(&|value| matches!(value, Text(_)) || small(value)) && items.iter().filter(|(_, item)| !matches!(item, Text(_)) || read(item).is_some()).count() < 2
+            || all(&|value| matches!(value, Null | Text(_))) && items.iter().filter(|(_, item)| read(item).is_some()).count() < 2;
         if !known {
             return Err("the order of these values".into());
         }
-        let mut items = items.to_vec();
-        items.sort_by(|(_, a), (_, b)| if descending { compare(b, a) } else { compare(a, b) });
-        Ok(items)
+        language::sorted_with(items.to_vec(), &|(_, a), (_, b)| Ok(if descending { language::spaceship(b, a)? } else { language::spaceship(a, b)? }.cmp(&0)))
     }
 
     /// The methods of a Laravel collection that choose by a closure, by the path of a value, or by nothing.
     fn collected(items: &[(Value, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
-        use std::cmp::Ordering;
         let part = |chosen: Option<&Value>, (key, item): &(Value, Value)| -> Result<Value> {
             match chosen {
                 None | Some(Null) => Ok(item.clone()),
@@ -11074,10 +11073,10 @@ pub mod rust_backend {
                             "===" => found == *value,
                             "!=" | "<>" => !same(&found, value),
                             "!==" => found != *value,
-                            "<" => compare(&found, value) == Ordering::Less,
-                            ">" => compare(&found, value) == Ordering::Greater,
-                            "<=" => compare(&found, value) != Ordering::Greater,
-                            ">=" => compare(&found, value) != Ordering::Less,
+                            "<" => language::spaceship(&found, value)? < 0,
+                            ">" => language::spaceship(&found, value)? > 0,
+                            "<=" => language::spaceship(&found, value)? <= 0,
+                            ">=" => language::spaceship(&found, value)? >= 0,
                             other => return Err(format!("a collection's where() with {other}").into()),
                         })
                     })
@@ -11179,8 +11178,8 @@ pub mod rust_backend {
                 let mut found = Null;
                 for entry in items {
                     let value = part(chosen, entry)?;
-                    let better = if name == "max" { Ordering::Greater } else { Ordering::Less };
-                    if value != Null && (found == Null || compare(&value, &found) == better) {
+                    let better = if name == "max" { 1 } else { -1 };
+                    if value != Null && (found == Null || language::spaceship(&value, &found)? == better) {
                         found = value;
                     }
                 }
@@ -11197,15 +11196,11 @@ pub mod rust_backend {
                 }).map(|(entry, _)| entry.clone()).collect())
             }
             ("sortBy" | "sortByDesc", [_]) => {
-                let mut found = items.iter().map(|entry| Ok((part(chosen, entry)?, entry.clone()))).collect::<Result<Vec<_>>>()?;
-                found.sort_by(|(a, _), (b, _)| if name == "sortBy" { compare(a, b) } else { compare(b, a) });
-                Array(found.into_iter().map(|(_, entry)| entry).collect())
+                let by = items.iter().enumerate().map(|(at, entry)| Ok((Int(at as i64), part(chosen, entry)?))).collect::<Result<Vec<_>>>()?;
+                Array(sorted(&by, name == "sortByDesc")?.iter().filter_map(|(at, _)| Some(items[usize::try_from(integer(at)?).ok()?].clone())).collect())
             }
-            ("sortKeys", []) => {
-                let mut found = items.to_vec();
-                found.sort_by(|(a, _), (b, _)| compare(a, b));
-                Array(found)
-            }
+            ("sortKeys", []) => language::changing("ksort", &Array(items.to_vec()), &[])?.1,
+            ("sortKeysDesc", []) => language::changing("krsort", &Array(items.to_vec()), &[])?.1,
             ("keyBy", [_]) => {
                 keyed(items.iter().map(|entry| Ok((part(chosen, entry)?, entry.1.clone()))).collect::<Result<_>>()?)?
             }
@@ -11287,23 +11282,6 @@ pub mod rust_backend {
             Int(n) => Some(*n),
             Text(bytes) => Number::read(bytes).filter(|number| number.exact).map(|number| number.int),
             _ => None,
-        }
-    }
-
-    fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
-        if let (Some(x), Some(y)) = (integer(a), integer(b)) {
-            return x.cmp(&y);
-        }
-        match (a, b) {
-            (Bool(x), Bool(y)) => x.cmp(y),
-            (Text(x), Text(y)) => text_order(x, y).unwrap_or(std::cmp::Ordering::Equal),
-            _ => {
-                let float = |value: &Value| match value {
-                    Text(bytes) => Number::read(bytes).map(|number| number.float),
-                    value => value.number().ok(),
-                };
-                float(a).partial_cmp(&float(b)).unwrap_or(std::cmp::Ordering::Equal)
-            }
         }
     }
 }

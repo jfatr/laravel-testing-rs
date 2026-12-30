@@ -828,7 +828,7 @@ fn ordering_of(answer: Value) -> Result<std::cmp::Ordering> {
 
 /// A stable sort, as PHP's, by a function that may fail. The standard library's may panic when the order that a
 /// test writes contradicts itself.
-fn sorted_with(mut items: Vec<(Value, Value)>, order: &dyn Fn(&(Value, Value), &(Value, Value)) -> Result<std::cmp::Ordering>) -> Result<Vec<(Value, Value)>> {
+pub(super) fn sorted_with(mut items: Vec<(Value, Value)>, order: &dyn Fn(&(Value, Value), &(Value, Value)) -> Result<std::cmp::Ordering>) -> Result<Vec<(Value, Value)>> {
     if items.len() < 2 {
         return Ok(items);
     }
@@ -892,6 +892,9 @@ pub(super) fn spaceship(a: &Value, b: &Value) -> Result<i64> {
             }
             None => bytes_of(a)?.cmp(&bytes_of(b)?),
         },
+        // An array is more than any number or text.
+        (Array(_), Int(_) | Float(_) | Text(_)) => Ordering::Greater,
+        (Int(_) | Float(_) | Text(_), Array(_)) => Ordering::Less,
         _ => return Err(format!("the order of {} and {}", shown(a), shown(b)).into()),
     };
     Ok(ordering as i64)
@@ -2795,7 +2798,6 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
             listed([Array(passed), Array(failed)])
         }
         ("sort", [function @ Callback(_)]) => Array(sorted_with(items.to_vec(), &|a, b| Ok(int_of(&call(function, vec![a.1.clone(), b.1.clone()])?)?.cmp(&0)))?),
-        ("sortKeysDesc", []) => php("array_reverse", vec![collected(items, "sortKeys", &[])?.ok_or("a list")?, Bool(true)])?,
         ("avg" | "average", [] | [_]) => {
             let mut values = Vec::new();
             for entry in items {

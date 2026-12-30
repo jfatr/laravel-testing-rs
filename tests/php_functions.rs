@@ -1289,6 +1289,21 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("collect([['t' => ['x' => 1, 5]], ['t' => ['x' => 2, 6]]])->flatMap(fn ($r) => $r['t'])", Some(r#"{"x":2,"0":5,"1":6}"#)),
     ("collect([1, 2])->flatMap(fn ($v) => $v)->all()", Some("[]")),
     ("collect([[1, 2], [3]])->flatMap(fn ($v) => collect($v))", Some("[1,2,3]")),
+    // The order of values of several types is the one of PHP's <=>, and one that depends on where the sort starts needs PHP.
+    ("collect([2, 'b'])->max()", Some(r#""b""#)),
+    ("collect([1, []])->max()", Some("[]")),
+    ("collect(['A', 'b', 1])->min()", Some("1")),
+    ("collect([null, 3, false])->min()", Some("false")),
+    ("collect([['t' => []]])->every('t', '<', '10')", Some("false")),
+    ("collect([['n' => 'Ann']])->where('n', '>', 1)", Some(r#"[{"n":"Ann"}]"#)),
+    ("collect([['n' => null], ['n' => 'b']])->where('n', '<=', 'a')", Some(r#"[{"n":null}]"#)),
+    ("collect([['n' => 'b'], ['n' => null], ['n' => 'a']])->sortBy('n')->pluck('n')", Some(r#"[null,"a","b"]"#)),
+    ("collect([['n' => 2], ['n' => null], ['n' => 0]])->sortByDesc('n')->pluck('n')", None),
+    ("collect(['b' => 1, 'a' => 2, 10 => 3])->sortKeys()", Some(r#"{"10":3,"a":2,"b":1}"#)),
+    ("collect(['b' => 1, 'a' => 2])->sortKeysDesc()", Some(r#"{"b":1,"a":2}"#)),
+    ("collect([1 => 'x', 3 => 'z', 2 => 'y'])->sortKeysDesc()", Some(r#"{"3":"z","2":"y","1":"x"}"#)),
+    ("collect([true, null, false])->sort()->values()", Some("[null,false,true]")),
+    ("collect([['n' => 'b'], ['n' => 3], ['n' => '20']])->sortBy('n')", None),
 ];
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.
