@@ -1982,8 +1982,23 @@ fn a_row_given_to_a_function_of_a_std_class_has_properties() {
         list!["stdClass"]
     );
     assert_eq!(php("$rows[0]->total"), Int(2));
+    assert_eq!(php("collect($rows)->map->total->all()"), list![2]);
+    assert_eq!(php("collect($rows)->sum->total"), Int(2));
     assert_eq!(
         php("collect($rows)->map(fn (array $row) => $row['total'])->all()"),
         list![2]
+    );
+}
+
+#[test]
+fn a_method_of_each_item_of_a_collection() {
+    let php = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    assert_eq!(
+        php("collect([collect([1, 2]), collect([3])])->map->count()->all()"),
+        list![2, 1]
+    );
+    assert_eq!(
+        php("collect([collect([1, 2]), collect([])])->filter->isNotEmpty()->count()"),
+        Int(1)
     );
 }

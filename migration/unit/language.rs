@@ -183,7 +183,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("UnexpectedValueException", "RuntimeException"),
 ];
 
-fn known_parents(class: &str) -> Option<Vec<String>> {
+pub(super) fn known_parents(class: &str) -> Option<Vec<String>> {
     let class = class.trim_start_matches('\\');
     if let Some((_, parents, _)) = crate::factories::EXCEPTIONS.iter().find(|(known, ..)| *known == class) {
         return Some(std::iter::once(class).chain(parents.iter().copied()).map(str::to_owned).collect());
