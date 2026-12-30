@@ -956,6 +956,7 @@ const EXPRESSIONS: &[(&str, &str)] = &[
         "l",
     ),
     ("ucwords($a, 'a')", "b"),
+    ("range($a, $b, -1)", "ii"),
 ];
 
 /// Reads "code, arguments, result" lines and prints the ones where PHP differs.

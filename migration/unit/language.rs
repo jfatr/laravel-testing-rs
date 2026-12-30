@@ -1622,6 +1622,9 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("max" | "min", [_, _, ..]) => return function(name, &[listed(args.iter().cloned())]),
         ("range", [Int(from), Int(to), Int(step)]) if *step != 0 => {
+            if from < to && *step < 0 {
+                return Err("range() of a negative step that goes up, which throws".into());
+            }
             let step = step.unsigned_abs() as i64;
             if from != to && step.unsigned_abs() > from.abs_diff(*to) {
                 return Err("range() with a step larger than it, which throws".into());
