@@ -2765,7 +2765,7 @@ pub mod rust_backend {
             replaced.push(column);
         }
         for (column, php) in closures {
-            let attributes = Array(row.iter().map(|(name, value)| (text(name), value.clone())).collect());
+            let attributes = events::columns(&row);
             let value = read(php, &locals)
                 .and_then(|function| invoke(&function, vec![attributes]))
                 .and_then(expanded)
@@ -2774,7 +2774,7 @@ pub mod rust_backend {
             replaced.push(column);
         }
         for (column, function) in functions {
-            let attributes = Array(row.iter().map(|(name, value)| (text(name), value.clone())).collect());
+            let attributes = events::columns(&row);
             events::put(&mut row, &column, expanded(invoke(&function, vec![attributes])?)?);
             replaced.push(column);
         }
@@ -9163,7 +9163,7 @@ pub mod rust_backend {
             return Ok(());
         }
         if let Some(hook) = helper(&format!("{}::{event}", short(info.class))).filter(|_| !events::is_muted(event)) {
-            let columns = Array(row.iter().map(|(column, value)| (text(column), value.clone())).collect());
+            let columns = events::columns(row);
             if let Array(changed) = hook(vec![columns, model.clone()])? {
                 *row = by_name(changed)?;
             }

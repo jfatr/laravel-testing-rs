@@ -806,7 +806,8 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
 
 // --- What a model says of its changes --------------------------------------------------------
 
-fn columns(given: &[(String, Value)]) -> Value {
+/// The array of PHP that these names and values are.
+pub fn columns(given: &[(String, Value)]) -> Value {
     Array(given.iter().map(|(column, value)| (text(column), value.clone())).collect())
 }
 
