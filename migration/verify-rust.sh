@@ -51,7 +51,7 @@ cp app/.env app/.env.testing
 
 suite() { "$bin" laravel-test suite "$@"; }
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=74 rows=80
+cases=98 rows=104
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
@@ -103,7 +103,18 @@ cp fakes/*.php app/tests/Feature/
 suite translate
 suite contexts
 if suite pipeline --output fakes-out tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php > php-fakes.log 2>&1; then cat php-fakes.log; exit 1; fi
-grep -q '23 passed, 0 skipped, 23 failed of 46 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
+grep -q '31 passed, 0 skipped, 23 failed of 54 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
+
+# An application in Rust that keeps the language it answers in elsewhere leaves APP_LOCALE as it was: nobody chose that one.
+cp language/LanguageTest.php app/tests/Feature/
+sed '/^\[rust.env\]/,$s/"es"/"en"/' laravel-testing.toml > language.toml
+grep -q '"en"' language.toml
+suite translate
+suite contexts
+suite pipeline --output language-out tests/Feature/LanguageTest.php | grep '1 passed, 0 skipped, 0 failed of 1 cases'
+rust --config language.toml tests/Feature/LanguageTest.php | tee language.log
+grep -q 'test result: ok. 1 passed; 0 failed; 0 ignored' language.log
+rm app/tests/Feature/LanguageTest.php
 
 # A case whose connection the server closes has lost its rows: it fails, though it finds none.
 cp lost/ClosedConnectionTest.php app/tests/Feature/
@@ -112,7 +123,7 @@ export PGHOST=127.0.0.1 PGPORT=$port PGUSER=suite
 # In one run, which compiles the four files once.
 if rust tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
 found() { [[ $(grep -cE "$2" fails.log) == "$1" ]] || { cat fails.log; echo "Expected $1 of: $2"; exit 1; }; }
-found 1 'test result: FAILED\. 0 passed; 47 failed; 0 ignored'
+found 1 'test result: FAILED\. 0 passed; 55 failed; 0 ignored'
 found 1 "^it .*: the PostgreSQL server closed the case's connection"
 found 23 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
 found 4 '^it .*: needs PHP \(.* with a callback'
@@ -122,4 +133,9 @@ found 2 '^it .*: needs PHP \(.*Bus::fake\(\).* after the application dispatched'
 found 4 "^it .*: needs PHP \(.*(which have one short name|their names don't tell)"
 found 1 '^it runs a command .*: the application in Rust has no command `inspire`, which'
 found 2 '^it .*: needs PHP \(.* reads a binding of a query'
+found 1 '^it .*: needs PHP \(->timestamps = true of Visit, whose dates are off'
+found 4 '^it .*: needs PHP \(the rule ".*" of a validator'
+found 1 '^it .*: needs PHP \(has\(\) of the relation newestReading of Dial'
+found 1 '^it .*: needs PHP \(the relation pastReading of Meter'
+found 1 '^it .*: needs PHP \(the message of the rule boolean has more than its field'
 echo "Verified $cases cases on PHP and on laravel-rust with PostgreSQL, one that does not apply to Rust, $rows on PHP with their rows in Rust, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP"

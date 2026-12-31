@@ -76,6 +76,33 @@ it('checks plain fields by the rules of a validator', function () {
         ->and($errors(['fuel' => 1], ['plate' => ['required_without:']]))->toBe(['plate' => ['El campo plate es obligatorio sin .']]);
 });
 
+it('leaves a field that is not there to no rule when it is there sometimes', function () {
+    $errors = fn (array $data, string $rules) => Validator::make($data, ['plate' => $rules])->errors()->getMessages();
+
+    expect($errors([], 'sometimes|required_without:frame'))->toBe([])
+        ->and($errors([], 'sometimes|required'))->toBe([])
+        ->and($errors([], 'required|sometimes'))->toBe([])
+        ->and($errors(['plate' => null], 'sometimes|required'))->toBe(['plate' => ['El campo plate es obligatorio.']])
+        ->and($errors(['plate' => ''], 'sometimes|required_without:frame'))->toBe(['plate' => ['El campo plate es obligatorio sin frame.']]);
+});
+
+it('writes the name of a field in words', function () {
+    $errors = Validator::make(['engineSize' => 'big'], ['fuelType' => 'required_without:frameId,car_id,VIN', 'engineSize' => 'integer'])->errors();
+
+    expect($errors->getMessages())->toBe([
+        'fuelType' => ['El campo fuel type es obligatorio sin frame id / car id / v i n.'],
+        'engineSize' => ['El campo engine size debe ser un entero.'],
+    ]);
+});
+
+it('says once what two rules say of a field, and knows the blanks of PHP', function () {
+    $errors = fn (array $data, string $rules) => Validator::make($data, ['name' => $rules])->errors()->getMessages();
+
+    expect($errors(['name' => 'abc'], 'max:2|max:2'))->toBe(['name' => ['El campo name no pasa de 2 letras.']])
+        ->and($errors(['name' => "\x0b\0"], 'required'))->toBe(['name' => ['El campo name es obligatorio.']])
+        ->and($errors(['name' => "\x0c"], 'required'))->toBe([]);
+});
+
 it('takes the attributes of a model as its row has them', function () {
     $user = (new User)->setRawAttributes(['name' => 'Ada', 'email_verified_at' => '2026-01-02 03:04:05'], true);
     $other = (new User(['name' => 'Joan']))->setRawAttributes(['email' => 'grace@example.org']);
@@ -96,4 +123,22 @@ it('knows whether a model writes its dates', function () {
         ->and((new User)->getUpdatedAtColumn())->toBe('updated_at')
         ->and($still->usesTimestamps())->toBeFalse()
         ->and((new Visit)->usesTimestamps())->toBeFalse();
+});
+
+it('writes no dates of a model that has them off', function () {
+    $still = User::factory()->make();
+    $still->timestamps = false;
+    $still->save();
+    $user = User::factory()->create(['updated_at' => '2020-01-02 03:04:05']);
+    $user->timestamps = false;
+    $user->update(['name' => 'Ada']);
+
+    expect($still->fresh()->created_at)->toBeNull()
+        ->and($still->fresh()->updated_at)->toBeNull()
+        ->and($user->touch())->toBeFalse()
+        ->and($user->fresh()->name)->toBe('Ada')
+        ->and($user->fresh()->updated_at->format('Y-m-d'))->toBe('2020-01-02')
+        ->and($user->timestamps)->toBeFalse()
+        ->and((new User)->timestamps)->toBeTrue()
+        ->and((new Visit)->timestamps)->toBeFalse();
 });

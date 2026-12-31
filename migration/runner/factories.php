@@ -1060,6 +1060,8 @@ $rust .= "];\n\n/// What the methods of the enums that the tests call answer: cl
 foreach ($enumMethods as [$class, $method, $answers]) $rust .= '    ('.rustString($class).', '.rustString($method).', &['.implode(', ', array_map(static fn ($answer) => rustTuple($answer[0], $answer[1]), $answers))."]),\n";
 $rust .= "];\n\n/// The states that take arguments: class, state and the function of their columns, in PHP.\npub static STATE_FUNCTIONS: &[(&str, &str, &str)] = &[\n$stateFunctions";
 $rust .= "];\n\n/// The other methods of the factories: model, method and what it does, in PHP, with the factory as its first argument.\n/// `$name` is a property of the factory, and what it begins with.\npub static FACTORY_METHODS: &[(&str, &str, &str)] = &[\n$factoryMethods";
+$rust .= "];\n\n/// The models whose rows are a tree of franzose/closure-table: class, and the columns of the parent and of the place.\npub static TREES: &[(&str, &str, &str)] = &[\n";
+foreach (array_keys($models) as $class) if (is_subclass_of($class, 'Franzose\ClosureTable\Models\Entity')) $rust .= '    '.rustTuple($class, (new $class)->getParentIdColumn(), (new $class)->getPositionColumn()).",\n";
 $rust .= "];\n\n/// The static properties of the factories, `CountryFactory::\$ids`, with their first values as JSON.\npub static FACTORY_STATICS: &[(&str, &str)] = &[\n$factoryStatics";
 $rust .= "];\n\n/// The factories, by class, and the model of each one.\npub static FACTORY_CLASSES: &[(&str, &str)] = &[\n";
 foreach ($factories as $class => [$factoryClass]) if (isset($models[$class])) $rust .= '    '.rustTuple($factoryClass, $class).",\n";
@@ -2403,8 +2405,10 @@ function closureTableListener(string $class, string $event): ?string
             if (! \$entity->isDirty($position) && \$entity->exists) {
                 return;
             }
+            // The package doesn't set the null that a new row is given.
+            \$given = \$entity->isDirty($position) && (\$entity->exists || \$entity->getAttribute($position) !== null);
             \$last = \\$class::query()->where($parent, \$entity->getAttribute($parent))->max($position) ?? -1;
-            \$entity->setAttribute($position, \$entity->isDirty($position) ? max(0, min((int) \$entity->getAttribute($position), \$last)) : \$last + 1);
+            \$entity->setAttribute($position, \$given ? max(0, min((int) \$entity->getAttribute($position), \$last)) : \$last + 1);
         }",
         'created' => "function (\$entity) {
             foreach ({$rows}->where($descendant, \$entity->getAttribute($parent) ?? \$entity->getKey())->get() as \$above) {
@@ -2412,7 +2416,7 @@ function closureTableListener(string $class, string $event): ?string
             }
             {$rows}->insert([$ancestor => \$entity->getKey(), $descendant => \$entity->getKey(), $depth => 0]);
         }",
-        // What a row was before is unknown to the package in the object that created it.
+        // What a row was before is what the package keeps in the object, which isn't always the last thing saved.
         'saved' => "function (\$entity) {
             \$moved = \$entity->isDirty($parent);
             if (! \$moved && ! \$entity->isDirty($position)) {
@@ -2421,9 +2425,9 @@ function closureTableListener(string $class, string $event): ?string
             \$id = \$entity->getKey();
             \$under = \$entity->getAttribute($parent);
             \$place = \$entity->getAttribute($position);
-            \$before = \$entity->wasRecentlyCreated && ! \$entity->isDirty($position) ? null : \$entity->getOriginal($position);
+            \$before = \$entity->previousInTree($position);
             if (\$before !== null) {
-                \$from = \$entity->wasRecentlyCreated && ! \$moved ? null : \$entity->getOriginal($parent);
+                \$from = \$entity->previousInTree($parent);
                 \\$class::query()->where($key, '<>', \$id)->where($position, '>', \$before)->where($parent, \$from)->decrement($position);
             }
             \\$class::query()->where($parent, \$under)->where($key, '<>', \$id)->where($position, '>=', \$place)->increment($position);
@@ -2645,6 +2649,8 @@ function modelProperties(string $class): array
     $setter = new ReflectionMethod($class, 'setAttribute');
     $setterSource = str_starts_with((string) $setter->getFileName(), app_path().'/') ? sourceOf($setter) : '';
     $defaults = (new ReflectionClass($class))->getDefaultProperties();
+    // One of Eloquent, which is on unless the class says otherwise.
+    if (!$defaults['timestamps']) $found['timestamps'] = 'false';
     foreach ((new ReflectionClass($class))->getProperties() as $property) {
         if ($property->isStatic() || property_exists(Illuminate\Database\Eloquent\Model::class, $property->name) || !str_starts_with((string) $property->getDeclaringClass()->getFileName(), app_path().'/')) continue;
         $json = json_encode($defaults[$property->name] ?? null, PLAIN_JSON);

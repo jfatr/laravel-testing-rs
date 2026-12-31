@@ -168,7 +168,7 @@ function nestedRelation(string $class, ReflectionMethod $method): ?array
 
 $parser = (new PhpParser\ParserFactory)->createForHostVersion();
 $remote = getenv('LARAVEL_TEST_MODELS_EVENTS') === 'php';
-$castKinds = $castDates = $jsonKeys = $defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $constrained = $shaped = $nested = $pivots = $joined = $pivotKeys = $serialized = $polymorph = $morphClasses = $morphTos = $morphOwners = [];
+$castKinds = $castDates = $jsonKeys = $defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $constrained = $trashed = $shaped = $nested = $pivots = $joined = $pivotKeys = $serialized = $polymorph = $morphClasses = $morphTos = $morphOwners = [];
 $typed = '';
 $hard = $unheard = [];
 foreach (array_unique($classes) as $class) {
@@ -284,6 +284,18 @@ foreach (array_unique($classes) as $class) {
             if ($relation instanceof R\BelongsToMany) $joined[] = '    ('.rust($class).', ('.implode(', ', array_map(rust(...), [
                 $method->name, TenantTables::name($relation->getRelated()->getConnectionName(), $relation->getTable()), $relation->getForeignPivotKeyName(), $relation->getRelatedPivotKeyName(), $relation->getParentKeyName(), $relation->getRelatedKeyName(), $relation->createdAt() ?? '', $relation->updatedAt() ?? '',
             ])).', '.(in_array($relation->createdAt(), $relation->getPivotColumns(), true) ? 'true' : 'false').'), '.($relation instanceof R\MorphToMany ? rust($relation->getMorphType()).', '.rust($relation->getMorphClass()) : '"", ""').'),';
+            // `->withTrashed()` of the relation: its deleted rows too. Another scope that it leaves out is of PHP.
+            $removed = array_intersect($relation->getQuery()->removedScopes(), array_keys($relation->getRelated()->getGlobalScopes()));
+            if (in_array(Illuminate\Database\Eloquent\SoftDeletingScope::class, $removed, true)) $trashed[] = '    ('.rust($class).', '.rust($method->name).'),';
+            if (array_diff($removed, [Illuminate\Database\Eloquent\SoftDeletingScope::class])) {
+                $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
+                continue;
+            }
+            $ofMany = method_exists($relation, 'isOneOfMany') && $relation->isOneOfMany();
+            // has() asks for the one of many with a method that staudenmeir/eloquent-json-relations replaces, where any of
+            // them will do, and that has two tables of one name when the model is related to itself.
+            if ($ofMany && (!str_starts_with((new ReflectionMethod($relation, 'getRelationExistenceQuery'))->getFileName(), dirname((string) (new ReflectionClass(R\Relation::class))->getFileName()).'/') || $relation->getRelated()->getTable() === $model->getTable()))
+                $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
             // One of a package, as belongsToJson(), finds its rows in a way of its own. That of a morphTo() is only the column
             // of the other row, which $morphOwners has by asking the relation.
             if (!$relation instanceof R\MorphTo && !str_starts_with((new ReflectionMethod($relation, 'addConstraints'))->getDeclaringClass()->getName(), 'Illuminate\\')) {
@@ -297,7 +309,6 @@ foreach (array_unique($classes) as $class) {
                 continue;
             }
             // `->latestOfMany()`: which of the rows it is, is in a join.
-            $ofMany = method_exists($relation, 'isOneOfMany') && $relation->isOneOfMany();
             if (!$query->wheres && !$query->orders && !$query->limit && !$ofMany && !$relation instanceof R\MorphToMany) continue;
             // Columns compared with a value, and orders by them; anything else is of PHP.
             $table = $relation->getRelated()->getTable();
@@ -658,6 +669,7 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// The relations: class, name, the class that they give.\npub static RELATED: &[(&str, &str, &str)] = &[\n".implode("\n", $related)."\n];\n\n".
     "/// Those that give one model.\npub static ONE: &[(&str, &str)] = &[\n".implode("\n", $one)."\n];\n\n".
     "/// Those with more than their keys: conditions or an order.\npub static CONSTRAINED: &[(&str, &str)] = &[\n".implode("\n", $constrained)."\n];\n\n".
+    "/// Those that have the deleted rows too.\npub static TRASHED: &[(&str, &str)] = &[\n".implode("\n", $trashed)."\n];\n\n".
     "/// The casts that are a class: its name, its parents and its interfaces.\npub static CAST_KINDS: &[(&str, &[&str])] = &[\n".implode("\n", $castKinds)."\n];\n\n".
     "/// The casts of a class whose get() says that it gives a date.\npub static CAST_DATES: &[&str] = &[\n".implode("\n", $castDates)."\n];\n\n".
     "/// Those whose keys are in a column of JSON: class, name, the path of the keys, the column that has each one.\npub static JSON_KEYS: &[(&str, &str, &str, &str)] = &[\n".implode("\n", $jsonKeys)."\n];\n\n".

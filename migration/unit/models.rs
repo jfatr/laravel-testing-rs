@@ -1760,6 +1760,12 @@ fn told_before(info: &ModelInfo, row: &mut Vec<(String, Value)>, events: &[&'sta
 fn told_after(info: &ModelInfo, value: &Value, before: Option<&Model>, events: &[&'static str]) -> Result<()> {
     let new = Model { class: String::new(), attributes: Vec::new(), exists: false, original: Vec::new() };
     let before = before.unwrap_or(&new);
+    if let Some(mut written) = model(value).filter(|_| before.exists) {
+        let is_written = |column: &str| before.attributes.iter().find(|(name, _)| name == column) != before.original.iter().find(|(name, _)| name == column);
+        events::keep_place(before, &mut written.attributes, is_written);
+        events::keep_place(before, &mut written.original, is_written);
+        replace(value, written);
+    }
     events::changed(value, before);
     if !is_listened(info, events, !before.exists) {
         return Ok(());
@@ -3238,6 +3244,10 @@ fn pivot_of(conditions: &[Value]) -> Result<(&'static str, &'static str, &'stati
 fn related_count(value: &Value, relation: &str, inside: &Value) -> Result<i64> {
     let (first, rest) = relation.split_once('.').map_or((relation, None), |(first, rest)| (first, Some(rest)));
     let class = model(value).ok_or("expected a model")?.class;
+    // One of many of these can be read, and has() asks in another way.
+    if crate::app_facts::CONSTRAINED.contains(&(class.as_str(), first)) {
+        return Err(format!("needs PHP (has() of the relation {first} of {})", short(&class)).into());
+    }
     let query = relation_query(value, first)?.ok_or_else(|| format!("the relation {first} of {}", short(&class)))?;
     let inside: Vec<Value> = items_of(inside).into_iter().filter(|given| *given != Null).collect();
     let query = match (rest, inside.as_slice()) {
@@ -3520,6 +3530,10 @@ pub fn own_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
             let info = info(&found.class)?;
             let is_stamped = info.created_at.is_some() || info.updated_at.is_some();
             return match name {
+                // Without columns for them, or with dates that its constructor turned off.
+                "usesTimestamps" if !is_stamped && super::events::property(target, "timestamps")? != Some(Bool(false)) => {
+                    Err(format!("needs PHP (->{name}() of {}, which names no column for its dates)", short(info.class)).into())
+                }
                 "usesTimestamps" => Ok(Some(Bool(is_stamped && super::events::stamps(Some(target))))),
                 _ if !is_stamped => Err(format!("needs PHP (->{name}() of a model without its dates)").into()),
                 "getCreatedAtColumn" => Ok(Some(info.created_at.map_or(Null, text))),
@@ -3850,6 +3864,9 @@ pub fn folder_hooks() -> Result<()> {
 pub fn relation_query(value: &Value, name: &str) -> Result<Option<Value>> {
     let Some(mut query) = keyed_query(value, name)? else { return Ok(None) };
     let class = model(value).ok_or("expected a model")?.class;
+    if crate::app_facts::TRASHED.contains(&(class.as_str(), name)) {
+        query = query_method(&query, "withTrashed", &[])?;
+    }
     if let Some((_, _, conditions, orders)) = crate::app_facts::SHAPED.iter().find(|(owner, relation, ..)| *owner == class && *relation == name) {
         for (column, op, json) in *conditions {
             query = query_method(&query, "where", &[text(column), text(op), parse_json(json.as_bytes()).ok_or("the value of a condition")?])?;

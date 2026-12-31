@@ -9,6 +9,8 @@ pub struct Memory {
     changes: HashMap<u64, (Vec<(String, Value)>, Vec<(String, Value)>)>,
     /// `$model->wasRecentlyCreated`.
     created: HashSet<u64>,
+    /// What the package of a tree keeps in the object of a row, by its column: the parent and the place before.
+    previous: HashMap<(u64, &'static str), Value>,
     /// setRelation(): the relations that the model has without a query.
     relations: HashMap<u64, Vec<(String, Value)>>,
     /// The relations that were read or loaded, for relationLoaded().
@@ -366,9 +368,12 @@ pub fn after(info: &ModelInfo, event: &'static str, value: &Value) -> Result<boo
 
 /// The model of a row that was written: `written` are the columns of the write, which are dirty until the end of
 /// `saved`, as Eloquent has them for its listeners. `fresh`: the row as the database has it.
-pub fn written(value: &Value, written: &[(String, Value)], fresh: Vec<(String, Value)>) -> Result<()> {
+pub fn written(value: &Value, written: &[(String, Value)], mut fresh: Vec<(String, Value)>) -> Result<()> {
     let found = model(value).ok_or("expected a model")?;
     let is_written = |column: &str| written.iter().any(|(name, _)| name == column);
+    if found.exists {
+        keep_place(&found, &mut fresh, is_written);
+    }
     let before = |column: &str| found.original.iter().find(|(name, _)| name == column).cloned();
     let original = fresh.iter().filter_map(|(column, value)| if is_written(column) { before(column) } else { Some((column.clone(), value.clone())) }).collect();
     let id = id_of(value);
@@ -379,8 +384,80 @@ pub fn written(value: &Value, written: &[(String, Value)], fresh: Vec<(String, V
     } else {
         memory(|memory| memory.created.insert(id));
     }
+    let class = found.class.clone();
     replace(value, Model { class: found.class, attributes: fresh, exists: true, original });
+    if !found.exists {
+        forget_place(id, &class);
+    }
     Ok(())
+}
+
+// --- The rows of a tree ------------------------------------------------------------
+
+/// The columns of the parent and of the place of a row, for a class of franzose/closure-table.
+fn tree(class: &str) -> Option<(&'static str, &'static str)> {
+    crate::factories::TREES.iter().find(|(known, ..)| *known == class).map(|(_, parent, position)| (*parent, *position))
+}
+
+fn held(columns: &[(String, Value)], column: &str) -> Value {
+    columns.iter().find(|(name, _)| name == column).map_or(Null, |(_, value)| value.clone())
+}
+
+/// The place that the setter of the package keeps: none for the null of a new row, and no negative one.
+pub fn place(model: &mut Model) {
+    let Some((_, position)) = tree(&model.class).filter(|_| !model.exists) else { return };
+    model.attributes.retain(|(name, value)| name != position || *value != Null);
+    if let Some((_, value)) = model.attributes.iter_mut().find(|(name, value)| name == position && matches!(value, Int(..0))) {
+        *value = Int(0);
+    }
+}
+
+/// The package keeps the parent and the place that a row had when it was read. It changes each one when its setter
+/// gets another value, and to what the row was saved with then: neither save() nor refresh() change them.
+pub fn placed(value: &Value, model: &mut Model) {
+    let Some((parent, position)) = tree(&model.class) else { return };
+    let Some(before) = self::model(value) else { return };
+    let id = id_of(value);
+    for column in [parent, position] {
+        let (old, new) = (held(&before.original, column), held(&model.original, column));
+        if old != new {
+            memory(|memory| {
+                let kept = if memory.created.contains(&id) { Null } else { old };
+                memory.previous.entry((id, column)).or_insert(kept);
+            });
+        } else if held(&before.attributes, column) != held(&model.attributes, column) {
+            memory(|memory| memory.previous.insert((id, column), old));
+            if let Some((_, set)) = model.attributes.iter_mut().find(|(name, set)| before.exists && name == position && column == position && matches!(set, Null | Int(..0))) {
+                *set = Int(0);
+            }
+        }
+    }
+    place(model);
+}
+
+/// The package forgets both in the object that creates a row.
+fn forget_place(id: u64, class: &str) {
+    if let Some((parent, position)) = tree(class) {
+        memory(|memory| memory.previous.extend([((id, parent), Null), ((id, position), Null)]));
+    }
+}
+
+/// `previousInTree('position')`: what the package has there for the object.
+fn previous(target: &Value, found: &Model, column: &str) -> Value {
+    let id = id_of(target);
+    let kept = memory(|memory| memory.previous.iter().find(|((of, name), _)| *of == id && *name == column).map(|(_, value)| value.clone()));
+    kept.unwrap_or_else(|| if memory(|memory| memory.created.contains(&id)) { Null } else { held(&found.original, column) })
+}
+
+/// The row as it was written, with the parent and the place that the object has: another row that moved may have
+/// changed those of the table, which Eloquent doesn't read again.
+pub fn keep_place(before: &Model, fresh: &mut [(String, Value)], is_written: impl Fn(&str) -> bool) {
+    let Some((parent, position)) = tree(&before.class) else { return };
+    for (name, value) in fresh.iter_mut().filter(|(name, _)| (name == parent || name == position) && !is_written(name)) {
+        if let Some((_, own)) = before.attributes.iter().find(|(own, _)| own == name) {
+            value.clone_from(own);
+        }
+    }
 }
 
 /// The end of save(): nothing is dirty.
@@ -397,6 +474,7 @@ pub fn changed(value: &Value, before: &Model) {
     let id = id_of(value);
     if !before.exists {
         memory(|memory| memory.created.insert(id));
+        forget_place(id, &found.class);
         return;
     }
     let old = |column: &str| before.original.iter().find(|(name, _)| name == column).cloned();
@@ -1340,6 +1418,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             data::read_as(info, &column, &value);
             value
         }
+        ("previousInTree", [column]) => previous(target, &found, &string(column)?),
         ("getRawOriginal", [] | [Null]) => columns(&found.original),
         ("getRawOriginal", [column, rest @ ..]) if rest.len() <= 1 => {
             let column = string(column)?;
@@ -1456,10 +1535,8 @@ pub fn relation(target: &Value, name: &str) -> Option<Value> {
 }
 
 fn declared(class: &str, name: &str) -> Option<&'static str> {
-    if name == "timestamps" {
-        return Some("true");
-    }
-    crate::factories::MODEL_PROPERTIES.iter().find(|(owner, property, _)| *owner == class && *property == name).map(|(.., json)| *json)
+    let own = crate::factories::MODEL_PROPERTIES.iter().find(|(owner, property, _)| *owner == class && *property == name).map(|(.., json)| *json);
+    own.or_else(|| (name == "timestamps").then_some("true"))
 }
 
 /// `$model->wasRecentlyCreated`, and the properties that the class declares.
@@ -1477,11 +1554,13 @@ pub fn property(target: &Value, name: &str) -> Result<Option<Value>> {
 }
 
 /// Sets one of those, which is no column. False: the class declares none with that name.
-pub fn set_property(target: &Value, name: &str, value: Value) -> bool {
-    let Some(found) = model(target) else { return false };
-    if declared(&found.class, name).is_none() {
-        return false;
+pub fn set_property(target: &Value, name: &str, value: Value) -> Result<bool> {
+    let Some(found) = model(target) else { return Ok(false) };
+    let Some(first) = declared(&found.class, name) else { return Ok(false) };
+    // A class that has its dates off doesn't say which columns they would be.
+    if name == "timestamps" && value != Bool(false) && (first == "false" || value != Bool(true)) {
+        return Err(format!("needs PHP (->timestamps = {} of {}, whose dates are {})", shown(&value), short(&found.class), if first == "false" { "off" } else { "on" }).into());
     }
     memory(|memory| memory.properties.insert((id_of(target), name.to_owned()), value));
-    true
+    Ok(true)
 }

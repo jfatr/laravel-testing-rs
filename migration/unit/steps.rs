@@ -1290,7 +1290,13 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
                 let shared = *on == Null;
                 let named = format!("{}{}{method}", short(&class), if shared { "::" } else { "->" });
                 match helper(&named) {
-                    Some(helper) => helper(if shared { given.to_vec() } else { args.to_vec() })?,
+                    Some(helper) => {
+                        let answer = helper(if shared { given.to_vec() } else { args.to_vec() })?;
+                        // As when the test calls the method by its name: PHP's array, and no collection.
+                        #[cfg(rust_data)]
+                        super::data::objects::listed_by_helper(&answer);
+                        answer
+                    }
                     None if shared => return Err(format!("needs PHP ({named}(), by reflection)").into()),
                     None => super::rust_backend::call_method(on, &method, given.to_vec())?,
                 }
