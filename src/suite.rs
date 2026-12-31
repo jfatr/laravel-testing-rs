@@ -1983,14 +1983,23 @@ pub(crate) fn reuse(entry: &Path, key: &str, binary: &Path) -> Option<String> {
     Some(saved[1].to_string())
 }
 
+struct BuildQueue {
+    path: PathBuf,
+    start_php: Option<std::sync::mpsc::Sender<()>>,
+}
+
 fn build(
     suite: &Suite,
     output: &Path,
     jobs: usize,
     cache: Option<PathBuf>,
-    ready: Option<PathBuf>,
+    queue: Option<BuildQueue>,
     order: Option<Vec<usize>>,
 ) -> Result<()> {
+    let (ready, start_php) = match queue {
+        Some(queue) => (Some(queue.path), queue.start_php),
+        None => (None, None),
+    };
     let run_started = std::time::SystemTime::now();
     let manifests: Vec<Value> = suite
         .batches
@@ -2018,6 +2027,44 @@ fn build(
         files.len(),
         suite.batches.len()
     ));
+    // The largest batches first, so the last worker is busy for less time; a
+    // pipelined run builds in the order the runner will claim them.
+    let order: Vec<usize> = match order {
+        Some(order) => order,
+        None => {
+            let mut sized: Vec<(u64, usize)> = suite
+                .batches
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (fs::metadata(b.join("tests.rs")).map_or(0, |m| m.len()), i))
+                .collect();
+            sized.sort_by(|a, b| b.cmp(a));
+            sized.into_iter().map(|(_, i)| i).collect()
+        }
+    };
+    let names: Vec<String> = suite
+        .batches
+        .iter()
+        .map(|b| {
+            b.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+    let groups = groups(&names, &order);
+    // With one group, no case can run until its libraries are linked. On a
+    // fresh SQLite build, boot PHP as the last batch finishes and the
+    // linker starts. The runtime and the parallel wave compile alone.
+    let defer_php = start_php.is_some()
+        && groups.len() == 1
+        && groups[0].len() > 1
+        && !in_output(&suite.batches[groups[0][0]], output)
+            .join("run")
+            .is_file();
+    if !defer_php && let Some(start) = &start_php {
+        let _ = start.send(());
+    }
     // The caller has staged the runtime before any concurrent PHP work.
     let rustc = codegen::Rustc::select(&suite.config.codegen)?;
     report_line(&format!("Compiling with {}.", rustc.name()));
@@ -2054,32 +2101,6 @@ fn build(
         }
     }
     let builder = builder;
-    // The largest batches first, so the last worker is busy for less time; a
-    // pipelined run builds in the order the runner will claim them.
-    let order: Vec<usize> = match order {
-        Some(order) => order,
-        None => {
-            let mut sized: Vec<(u64, usize)> = suite
-                .batches
-                .iter()
-                .enumerate()
-                .map(|(i, b)| (fs::metadata(b.join("tests.rs")).map_or(0, |m| m.len()), i))
-                .collect();
-            sized.sort_by(|a, b| b.cmp(a));
-            sized.into_iter().map(|(_, i)| i).collect()
-        }
-    };
-    let names: Vec<String> = suite
-        .batches
-        .iter()
-        .map(|b| {
-            b.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string()
-        })
-        .collect();
-    let groups = groups(&names, &order);
     let work: Vec<(usize, usize)> = groups
         .iter()
         .enumerate()
@@ -2109,7 +2130,14 @@ fn build(
                         let result = builder.one(&suite.batches[index], alone).and_then(|batch| {
                             results.lock().unwrap().push((batch.cases, batch.hit));
                             *compiled[index].lock().unwrap() = Some(batch);
-                            if left[group].fetch_sub(1, Ordering::SeqCst) > 1 {
+                            let unfinished = left[group].fetch_sub(1, Ordering::SeqCst);
+                            if defer_php
+                                && unfinished == 2
+                                && let Some(start) = &start_php
+                            {
+                                let _ = start.send(());
+                            }
+                            if unfinished > 1 {
                                 return Ok(());
                             }
                             let members: Vec<Compiled> = groups[group]
@@ -3542,11 +3570,27 @@ fn execute(
         // Show the log as the batches finish, not only at the end of the run.
         let follower =
             (!quiet).then(|| scope.spawn(|| follow(&log_path, &finished, &mut readable)));
+        let defer_php = cfg!(target_os = "linux")
+            && pipeline
+            && o.phase == "test"
+            && suite.batches.len() > 1
+            && config.database == ":memory:"
+            && config.template.is_none()
+            && config.hooks.is_none();
+        let (start_php, wait_for_build) = if defer_php {
+            let (start, wait) = std::sync::mpsc::channel();
+            (Some(start), Some(wait))
+        } else {
+            (None, None)
+        };
         let builder = pipeline.then(|| {
             // Leave CPU for PHP and the database while rustc runs.
             let jobs = o.jobs.unwrap_or((workers * 5 / 8).max(1));
             let order = order.clone();
-            let ready = queue.path().to_path_buf();
+            let ready = BuildQueue {
+                path: queue.path().to_path_buf(),
+                start_php,
+            };
             scope.spawn(move || {
                 build(
                     suite,
@@ -3558,7 +3602,9 @@ fn execute(
                 )
             })
         });
-        let status = command.status().context("Cannot start php");
+        let status = wait_for_build
+            .is_none_or(|wait| wait.recv().is_ok())
+            .then(|| command.status().context("Cannot start php"));
         finished.store(true, Ordering::SeqCst);
         let followed = follower.map_or(Ok(()), |follower| {
             follower.thread().unpark();
@@ -3594,7 +3640,13 @@ fn execute(
     // Before anything else can end the run: the cases have already run.
     let ran = sort_cases(suite, queue.path(), &outcome)?;
     let remembered = remember(suite, o, &ran);
-    let status = status?;
+    let status = match status {
+        Some(status) => status?,
+        None => {
+            built?;
+            bail!("The build ended before starting PHP");
+        }
+    };
     followed?;
     built?;
     let completed = (0..suite.batches.len())
