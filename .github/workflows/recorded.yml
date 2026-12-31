@@ -1,0 +1,36 @@
+name: Recorded PHP answers
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: The seed of a run to repeat. Empty for a new one.
+      count:
+        description: How many expressions
+        default: '50000'
+permissions:
+  contents: read
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      SEED: ${{ inputs.seed }}
+      COUNT: ${{ inputs.count || '50000' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: mbstring, intl
+          coverage: none
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/composer/files
+          key: recorded-${{ runner.os }}-${{ hashFiles('php/composer.lock') }}
+      - run: composer install --working-dir=php --no-interaction --prefer-dist
+      - name: Compare random expressions with PHP
+        run: php migration/record.php "${SEED:-$RANDOM$RANDOM}" "$COUNT"
