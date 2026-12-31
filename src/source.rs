@@ -1224,8 +1224,8 @@ fn fixture(code: &str, at: usize) -> Option<(usize, String)> {
 /// Lines keep their numbers, which errors cite.
 pub fn raising(code: &str) -> Result<String> {
     let bytes = code.as_bytes();
-    // Where each parenthesis that opens a closure called in place closes.
-    let mut closes = BTreeMap::new();
+    // Only a parenthesis followed by a call can enclose an immediately called closure.
+    let mut called = Vec::new();
     let mut tries = Vec::new();
     let mut open = Vec::new();
     let mut at = 0;
@@ -1283,8 +1283,11 @@ pub fn raising(code: &str) -> Result<String> {
                     ),
                     "Unbalanced brackets"
                 );
-                if bytes[at] == b')' {
-                    closes.insert(start, at);
+                if bytes[at] == b')'
+                    && code[at + 1..].starts_with("()")
+                    && !code[at + 3..].starts_with('?')
+                {
+                    called.push((start, at));
                 }
             }
             // The try operator follows an expression.
@@ -1303,7 +1306,7 @@ pub fn raising(code: &str) -> Result<String> {
     // (position, bytes replaced, replacement)
     let mut edits: Vec<(usize, usize, &str)> =
         tries.into_iter().map(|at| (at, 1, ".or_raise()")).collect();
-    for (&start, &end) in &closes {
+    for (start, end) in called {
         let inner = code[start + 1..end].trim_start();
         let inner = inner
             .strip_prefix("move")
@@ -1312,10 +1315,7 @@ pub fn raising(code: &str) -> Result<String> {
         let Some(rest) = inner.strip_prefix("||") else {
             continue;
         };
-        if !rest.trim_start().starts_with("->")
-            || !code[end + 1..].starts_with("()")
-            || code[end + 3..].starts_with('?')
-        {
+        if !rest.trim_start().starts_with("->") {
             continue;
         }
         edits.push((start, 1, "catching("));
