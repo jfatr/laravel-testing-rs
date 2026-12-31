@@ -557,6 +557,14 @@ fn write_batch(
         }
         let code = file.source.as_ref().map(fs::read_to_string).transpose()?;
         let strict = code.as_deref().is_some_and(strict_types);
+        let mut async_functions: Vec<_> = code
+            .as_deref()
+            .unwrap_or_default()
+            .split("pub async fn ")
+            .skip(1)
+            .filter_map(|tail| tail.split_once('(').map(|(name, _)| name))
+            .collect();
+        async_functions.sort_unstable();
         for (n, case) in file.row["cases"]
             .as_array()
             .into_iter()
@@ -568,10 +576,7 @@ fn write_batch(
             };
             let id = format!("case_f{index}_{n}");
             // Only a future needs a closure. Synchronous cases already have the runner's signature.
-            if code
-                .as_ref()
-                .is_some_and(|code| code.contains(&format!("pub async fn {function}(")))
-            {
+            if async_functions.binary_search(&function).is_ok() {
                 writeln!(
                     active,
                     "        (\"{id}\", false, || run(f{index}::{function}())),"
@@ -1685,8 +1690,7 @@ mod tests {
         let tests = dir.path().join("tests");
         fs::create_dir(&tests).unwrap();
         for file in ["A", "B", "C"] {
-            let code =
-                "pub fn one() -> Result<()> { Ok(()) }\npub fn two() -> Result<()> { Ok(()) }\n";
+            let code = "pub async fn one() -> Result<()> { Ok(()) }\npub fn two() -> Result<()> { Ok(()) }\n";
             let flag = if file == "A" {
                 "strict_types!();\n"
             } else {
@@ -1750,8 +1754,10 @@ mod tests {
         assert!(code.contains(", false, f1::two),"));
         // The binary runs what the report lists.
         assert_eq!(code.matches("::two),").count(), 2);
-        assert_eq!(code.matches("::one),").count(), 0);
-        assert_eq!(generated(&[], &[]).0.len(), 6);
+        assert!(!code.contains("::one("));
+        let (cases, code) = generated(&[], &[]);
+        assert_eq!(cases.len(), 6);
+        assert_eq!(code.matches("|| run(").count(), 3);
     }
 
     #[test]
