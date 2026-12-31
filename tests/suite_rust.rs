@@ -34,6 +34,11 @@ case "$1" in
         : > "$target/project.rs"
         printf '%s\n' '{"tests/Browser/SmokeTest.php":{"cases":[{"status":"generated","data":"php","data_reason":"fixture needs PHP"}]}}' > "$target/manifest.json"
         ;;
+    *browser-schema.php)
+        if [ "$2" = load ]; then
+            case "$DB_DATABASE" in /*) touch "$DB_DATABASE";; esac
+        fi
+        ;;
     *databases.php)
         if [ "$4" = --drop-template ]; then
             printf 'retire %s at %s\n' "$3" "$DB_PORT" >> "$CALLS"
@@ -653,6 +658,9 @@ fn facts_only_refresh_cannot_leave_previously_generated_models_current() {
         &base.join("app/app/Models/Example.php"),
         "<?php // changed model\n",
     );
+    let dump = base.join("bin/pg_dump");
+    write(&dump, "#!/bin/sh\nprintf 'SELECT 1;\\n'\n");
+    std::fs::set_permissions(&dump, std::fs::Permissions::from_mode(0o755)).unwrap();
     let rust = suite(
         base,
         &["rust", "tests/Alpha.php", "--config", "rust-only.toml"],
@@ -738,6 +746,7 @@ fn suite_data_rejects_a_child_waiting_for_its_application_lock() {
             "tests/Alpha.php",
         ],
     )
+    .env("DATABASES", "there\n")
     .spawn()
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(8);
