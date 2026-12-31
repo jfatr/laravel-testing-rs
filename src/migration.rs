@@ -107,6 +107,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "runner/login-wait.php",
     "runner/doctor.php",
     "runner/loose.php",
+    "runner/reaches.php",
     "runner/order.php",
     "runner/memory.php",
     "runner/patched.php",

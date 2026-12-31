@@ -23,12 +23,16 @@ if (!$output) {
 chdir($root = realpath($root));
 require $root.'/vendor/autoload.php';
 $app = require $root.'/bootstrap/app.php';
+$limit = (string) ini_get('memory_limit');
 $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+// An application may start without one, and then a fault of ours takes the memory of the machine and not a message.
+ini_set('memory_limit', $limit);
 // The application's own handler may say what failed and end as if nothing had.
 set_exception_handler(static function (Throwable $error): never { fwrite(STDERR, $error."\n"); exit(1); });
 // What starts a tenant, whose tables its models have.
 require dirname(__DIR__).'/tenant-tables.php';
 require dirname(__DIR__).'/relation-type.php';
+require __DIR__.'/reaches.php';
 if ($boot = (string) getenv('LARAVEL_TEST_BOOT')) {
     TenantTables::before();
     (static function () use ($boot, $app): void { require $boot; })();
@@ -532,8 +536,7 @@ if (is_string($tenantModel) && class_exists($tenantModel)) {
     // Whether the database of a tenant is made with it: the job may be in a pipeline.
     $creates = false;
     foreach (app('events')->getRawListeners()['Stancl\\Tenancy\\Events\\TenantCreated'] ?? [] as $listener) {
-        $jobs = $listener instanceof Closure ? (new ReflectionFunction($listener))->getClosureThis() ?? (new ReflectionFunction($listener))->getStaticVariables() : $listener;
-        $creates = $creates || str_contains(print_r($jobs, true), 'Stancl\\Tenancy\\Jobs\\CreateDatabase');
+        $creates = $creates || reaches($listener, 'Stancl\\Tenancy\\Jobs\\CreateDatabase');
     }
     // Whether the tenants share the tables, each row with its tenant: nothing changes the database for one.
     $shared = !array_filter((array) config('tenancy.bootstrappers'), static fn ($class): bool => is_string($class) && preg_match('/Database|Postgres|RLS/', class_basename($class)) === 1);

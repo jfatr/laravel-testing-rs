@@ -34,7 +34,10 @@ putenv('APP_ENV=testing');
 $_ENV['APP_ENV'] = $_SERVER['APP_ENV'] = 'testing';
 require $root.'/vendor/autoload.php';
 $app = require $root.'/bootstrap/app.php';
+$limit = (string) ini_get('memory_limit');
 $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+// An application may start without one, and then a fault of ours takes the memory of the machine and not a message.
+ini_set('memory_limit', $limit);
 // The application's own handler may say what failed and end as if nothing had.
 set_exception_handler(static function (Throwable $error): never { fwrite(STDERR, $error."\n"); exit(1); });
 // What starts a tenant, whose tables its models have.
