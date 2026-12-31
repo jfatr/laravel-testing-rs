@@ -204,7 +204,7 @@ fn main() -> Result<()> {
     } else {
         let mut command = Command::new("cargo");
         // Forge is another compiler, for which cargo builds the dependencies again: only when asked.
-        codegen::Rustc::select("llvm")?.cargo(&mut command);
+        codegen::Rustc::select(Some("llvm"), true)?.cargo(&mut command);
         parts::cargo(&mut command, &cfg.suite)?;
         let output = command
             .args([

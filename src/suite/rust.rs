@@ -544,7 +544,7 @@ pub(super) fn run(
         );
         crate::codegen::Rustc::llvm()?
     } else {
-        crate::codegen::Rustc::select(&suite.config.codegen)?
+        crate::codegen::Rustc::select(suite.config.codegen.as_deref(), true)?
     };
     println!("Compiling with {}.", rustc.name());
     // Its own build: the application's own target builds the dependencies unoptimized. Each

@@ -81,8 +81,7 @@ struct Config {
     #[serde(default)]
     split_isolated: bool,
     /// The code generator of the compiled tests: "forge", where a release of it is known, or "llvm".
-    #[serde(default = "forge")]
-    codegen: String,
+    codegen: Option<String>,
     /// Directories whose batches share the pool's boot.
     #[serde(default)]
     shared: Option<Vec<String>>,
@@ -190,9 +189,6 @@ fn function() -> String {
     "function".into()
 }
 
-fn forge() -> String {
-    "forge".into()
-}
 fn here() -> PathBuf {
     PathBuf::from(".")
 }
@@ -1417,9 +1413,22 @@ fn digest_text(text: &str) -> String {
 }
 
 pub(crate) fn digest(path: &Path) -> Result<String> {
-    Ok(hex(&Sha256::digest(fs::read(path).with_context(|| {
-        format!("Cannot read {}", path.display())
-    })?)))
+    let read = || -> std::io::Result<String> {
+        let mut file = fs::File::open(path)?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 32 * 1024];
+        loop {
+            let count = match file.read(&mut buffer) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if count == 0 {
+                return Ok(hex(&hash.finalize()));
+            }
+            hash.update(&buffer[..count]);
+        }
+    };
+    read().with_context(|| format!("Cannot read {}", path.display()))
 }
 
 // The digest of a source as the translation records it (usedSources in migration/unit/sources.php):
@@ -1544,19 +1553,62 @@ impl Build<'_> {
         Ok(())
     }
 
-    // Compile the runtime crate, or take it from the cache. Its key covers the sources and toolchain.
-    // Its digest is in the key of every batch.
+    // The runtime has no project inputs. Keep it across projects under the same compiler,
+    // command and source digests, with the project cache as a fallback.
     fn runtime(&self, command: &[String]) -> Result<String> {
-        Ok(self
-            .compile(
-                "unit_runtime",
-                &self.output.join("unit_runtime.rs"),
-                &self.runtime,
-                command,
-                &[],
-                &[],
-            )?
-            .2)
+        let source = self.output.join("unit_runtime.rs");
+        let project = || self.compile("unit_runtime", &source, &self.runtime, command, &[], &[]);
+        let Some((cache, _lock)) = runtime_cache(&self.runtime) else {
+            return Ok(project()?.2);
+        };
+        let Some(compiler) = self.rustc.executable() else {
+            return Ok(project()?.2);
+        };
+        let Some(output) = self.output.to_str() else {
+            return Ok(project()?.2);
+        };
+        // Remap the source names recorded in the library so diagnostics in another
+        // project never refer to the checkout that originally compiled it.
+        const RUNTIME_SOURCE_ROOT: &str = "/laravel-testing-runtime";
+        let project_key = self.compile_key(&source, command, &[])?;
+        let key = hex(&Sha256::digest(
+            [
+                project_key.as_bytes(),
+                compiler.as_os_str().as_encoded_bytes(),
+                RUNTIME_SOURCE_ROOT.as_bytes(),
+            ]
+            .concat(),
+        ));
+        let entry = cache.join(&key[..32]);
+        let started = std::time::SystemTime::now();
+        if let Some(sum) = reuse(&entry, &key, &self.runtime) {
+            return Ok(sum);
+        }
+        let remap = format!("--remap-path-prefix={output}={RUNTIME_SOURCE_ROOT}");
+        let sum = self.compile_source(
+            "unit_runtime",
+            &source,
+            &self.runtime,
+            command,
+            &[remap.into()],
+        )?;
+        // The lock covers both compilation and publication. A killed publisher leaves
+        // either a complete entry or a miss. Keep the project's copy independent.
+        let publish = || -> Result<()> {
+            let stage = tempfile::tempdir_in(&cache)?;
+            fs::copy(&self.runtime, stage.path().join("run"))?;
+            fs::write(stage.path().join("stamp"), format!("{key} {sum}\n"))?;
+            if entry.symlink_metadata().is_ok() {
+                fs::remove_dir_all(&entry)?;
+            }
+            fs::rename(stage.path(), entry)?;
+            Ok(())
+        };
+        if let Err(error) = publish() {
+            eprintln!("unit_runtime is not in the user cache: {error:#}");
+        }
+        prune_cache(&cache, started, max_cache_size());
+        Ok(sum)
     }
 
     // Compile a batch or take it from the cache, and check its PHP.
@@ -1828,6 +1880,24 @@ impl Build<'_> {
         {
             return Ok((true, Some(entry.clone()), sum));
         }
+        let sum = self.compile_source(name, source, binary, command, unkeyed)?;
+        // The build has what it compiled: without its entry, only the next one compiles it again.
+        if let Some(entry) = &entry
+            && let Err(error) = publish(binary, entry, &format!("{key} {sum}\n"))
+        {
+            eprintln!("{name} is not in the cache: {error:#}");
+        }
+        Ok((false, entry, sum))
+    }
+
+    fn compile_source(
+        &self,
+        name: &str,
+        source: &Path,
+        binary: &Path,
+        command: &[String],
+        unkeyed: &[std::ffi::OsString],
+    ) -> Result<String> {
         let _ = fs::remove_file(binary);
         // command[0] is "rustc" in the key; the compiler that runs is self.rustc, also in the key.
         let done = self
@@ -1850,14 +1920,51 @@ impl Build<'_> {
             );
             bail!("rustc failed for batch {name}{}", self.rustc.advice());
         }
-        let sum = digest(binary)?;
-        // The build has what it compiled: without its entry, only the next one compiles it again.
-        if let Some(entry) = &entry
-            && let Err(error) = publish(binary, entry, &format!("{key} {sum}\n"))
-        {
-            eprintln!("{name} is not in the cache: {error:#}");
+        digest(binary)
+    }
+}
+
+// Compare ownership with the private build directory created by this invocation. Never
+// read a shared runtime out of a directory writable or searchable by another user.
+fn runtime_cache(runtime: &Path) -> Option<(PathBuf, fs::File)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .map(|path| path.join(".cache"))
+            })?;
+        let cache = base.join("laravel-testing-rs/suite-runtime");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&cache)
+            .ok()?;
+        let directory = cache.symlink_metadata().ok()?;
+        let owner = runtime.parent()?.metadata().ok()?.uid();
+        if !directory.is_dir() || directory.uid() != owner || directory.mode() & 0o077 != 0 {
+            return None;
         }
-        Ok((false, entry, sum))
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(cache.join("lock"))
+            .ok()?;
+        lock.lock().ok()?;
+        Some((cache, lock))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = runtime;
+        None
     }
 }
 
@@ -1935,15 +2042,15 @@ pub(crate) fn publish(binary: &Path, entry: &Path, stamp: &str) -> Result<()> {
 fn compress(from: &Path, to: &Path) -> Result<()> {
     let mut file =
         flate2::write::GzEncoder::new(fs::File::create(to)?, flate2::Compression::fast());
-    file.write_all(&fs::read(from)?)?;
+    std::io::copy(&mut fs::File::open(from)?, &mut file)?;
     file.finish()?;
     Ok(())
 }
 
 fn decompress(from: &Path, to: &Path) -> Result<()> {
-    let mut bytes = Vec::new();
-    flate2::read::GzDecoder::new(fs::File::open(from)?).read_to_end(&mut bytes)?;
-    fs::write(to, bytes)?;
+    let mut compressed = flate2::read::GzDecoder::new(fs::File::open(from)?);
+    let mut file = fs::File::create(to)?;
+    std::io::copy(&mut compressed, &mut file)?;
     Ok(())
 }
 
@@ -2019,7 +2126,11 @@ fn build(
         suite.batches.len()
     ));
     // The caller has staged the runtime before any concurrent PHP work.
-    let rustc = codegen::Rustc::select(&suite.config.codegen)?;
+    // A small pipelined suite can finish with LLVM while a new machine is still
+    // downloading Forge. Use Forge if it is ready, or provision it on request.
+    const SMALL_SUITE_CASES: usize = 64;
+    let provision = ready.is_none() || cases > SMALL_SUITE_CASES;
+    let rustc = codegen::Rustc::select(suite.config.codegen.as_deref(), provision)?;
     report_line(&format!("Compiling with {}.", rustc.name()));
     let mut shared = rustc.describe.clone();
     shared.extend(digest(&output.join("runtime.rs"))?.bytes());

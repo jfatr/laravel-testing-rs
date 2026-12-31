@@ -37,18 +37,24 @@ pub struct Rustc {
 }
 
 impl Rustc {
-    /// The compiler named by `codegen` ("forge" or "llvm"), or by LARAVEL_TESTING_CODEGEN when set.
-    pub fn select(codegen: &str) -> Result<Self> {
-        let codegen =
-            std::env::var("LARAVEL_TESTING_CODEGEN").unwrap_or_else(|_| codegen.to_string());
-        match codegen.as_str() {
-            "llvm" => Self::llvm(),
-            "forge" => Self::forge().or_else(|error| {
-                eprintln!("Forge is not available, so the batches compile with LLVM: {error:#}");
-                Self::llvm()
-            }),
-            other => bail!("Unknown codegen {other:?}: use \"forge\" or \"llvm\""),
+    /// Select the compiler. An explicit Forge request may install its toolchain and backend.
+    pub fn select(codegen: Option<&str>, provision: bool) -> Result<Self> {
+        let override_name = std::env::var("LARAVEL_TESTING_CODEGEN").ok();
+        match override_name.as_deref().or(codegen) {
+            Some("llvm") => Self::llvm(),
+            Some("forge") => Self::forge_or_llvm(true),
+            None => Self::forge_or_llvm(provision),
+            Some(other) => bail!("Unknown codegen {other:?}: use \"forge\" or \"llvm\""),
         }
+    }
+
+    fn forge_or_llvm(provision: bool) -> Result<Self> {
+        Self::forge(provision).or_else(|error| {
+            if provision {
+                eprintln!("Forge is not available, so the batches compile with LLVM: {error:#}");
+            }
+            Self::llvm()
+        })
     }
 
     pub fn llvm() -> Result<Self> {
@@ -62,7 +68,7 @@ impl Rustc {
         Ok(rustc)
     }
 
-    fn forge() -> Result<Self> {
+    fn forge(provision: bool) -> Result<Self> {
         let target = target();
         let Some(&(_, sha256)) = FORGE_RELEASES.iter().find(|(name, _)| *name == target) else {
             bail!("no release of Forge {FORGE_VERSION} for {target}");
@@ -74,6 +80,7 @@ impl Rustc {
             .join(&target);
         let backend = dir.join(backend());
         if !backend.is_file() {
+            ensure!(provision, "Forge is not installed");
             // Before a download that would be of no use without it.
             let rustup = Command::new("rustup").arg("--version").output();
             ensure!(
@@ -82,7 +89,7 @@ impl Rustc {
             );
             install(&dir, &target, sha256)?;
         }
-        let program = toolchain()?;
+        let program = toolchain(provision)?;
         let mut rustc = Rustc {
             program,
             args: vec![format!("-Zcodegen-backend={}", backend.display())],
@@ -149,6 +156,18 @@ impl Rustc {
                 command.env(key, value);
             }
         }
+    }
+
+    pub fn executable(&self) -> Option<PathBuf> {
+        if self.program.components().count() > 1 {
+            return self.program.canonicalize().ok();
+        }
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(&self.program))
+            .find(|path| path.is_file())?
+            .canonicalize()
+            .ok()
     }
 
     pub fn command(&self) -> Command {
@@ -253,14 +272,17 @@ fn backend() -> String {
 }
 
 // The rustc of FORGE_TOOLCHAIN, installed by rustup when missing.
-fn toolchain() -> Result<PathBuf> {
+fn toolchain(provision: bool) -> Result<PathBuf> {
     let which = || {
         Command::new("rustup")
             .args(["which", "--toolchain", FORGE_TOOLCHAIN, "rustc"])
+            // Recent rustup can install the toolchain as a side effect of lookup.
+            .env("RUSTUP_AUTO_INSTALL", "0")
             .output()
     };
     let mut out = which().context("Cannot run rustup")?;
     if !out.status.success() {
+        ensure!(provision, "Rust {FORGE_TOOLCHAIN} is not installed");
         eprintln!("Installing Rust {FORGE_TOOLCHAIN} for Forge");
         let status = Command::new("rustup")
             .args([

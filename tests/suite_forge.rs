@@ -40,7 +40,7 @@ echo other > "$2"
 /// Has the toolchain only when the folder `toolchain` is there, and cannot install it.
 const RUSTUP: &str = r#"#!/bin/sh
 [ "$1" = --version ] && exit 0
-[ "$1" = which ] && [ -d "$HOME/toolchain" ] && echo "$HOME/bin/rustc"
+[ "$1" = which ] && [ "$RUSTUP_AUTO_INSTALL" = 0 ] && [ -d "$HOME/toolchain" ] && echo "$HOME/bin/rustc"
 "#;
 
 fn write(path: &Path, text: &str) {
@@ -86,16 +86,19 @@ fn batches_compile_with_forge_or_without_it() {
     let path = std::env::var("PATH").unwrap();
     let log = base.join("rustc.log");
     // The output of a run that ends well, and whether a rustc ran with Forge's backend.
-    let run = || {
+    let run = |codegen: Option<&str>| {
         let _ = std::fs::remove_file(&log);
-        let output = Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"));
+        command
             .current_dir(base)
             .env("PATH", format!("{}:{path}", base.join("bin").display()))
             .env("HOME", base)
             .env_remove("LARAVEL_TESTING_CODEGEN")
-            .args(["suite", "test"])
-            .output()
-            .unwrap();
+            .args(["suite", "test"]);
+        if let Some(codegen) = codegen {
+            command.env("LARAVEL_TESTING_CODEGEN", codegen);
+        }
+        let output = command.output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout).to_string()
             + &String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{text}");
@@ -105,7 +108,11 @@ fn batches_compile_with_forge_or_without_it() {
         (text, forge)
     };
 
-    let (text, forge) = run();
+    let (text, forge) = run(None);
+    assert!(!text.contains("Downloading Forge"), "{text}");
+    assert!(text.contains("Compiling with LLVM.") && !forge, "{text}");
+
+    let (text, forge) = run(Some("forge"));
     assert!(text.contains(" has digest "), "{text}");
     assert!(text.contains("Compiling with LLVM.") && !forge, "{text}");
 
@@ -127,11 +134,15 @@ fn batches_compile_with_forge_or_without_it() {
         &release.join(format!("backend/librustc_codegen_forge{DLL_SUFFIX}")),
         "",
     );
-    let (text, forge) = run();
+    let (text, forge) = run(None);
+    assert!(!text.contains("Installing Rust"), "{text}");
+    assert!(text.contains("Compiling with LLVM.") && !forge, "{text}");
+
+    let (text, forge) = run(Some("forge"));
     assert!(text.contains("rustup could not install"), "{text}");
     assert!(text.contains("Compiling with LLVM.") && !forge, "{text}");
 
     std::fs::create_dir(base.join("toolchain")).unwrap();
-    let (text, forge) = run();
+    let (text, forge) = run(None);
     assert!(text.contains("Compiling with Forge.") && forge, "{text}");
 }
