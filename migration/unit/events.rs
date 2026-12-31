@@ -123,8 +123,11 @@ enum Listener {
 fn run(info: &ModelInfo, event: &str, place: &'static str, value: &Value) -> Result<Value> {
     let done = if let Some((class, method)) = place.split_once('@').or_else(|| (!place.contains(".php:")).then_some((place, "handle"))) {
         let Some((_, properties, hears)) = crate::factories::OBSERVERS.iter().find(|(name, ..)| *name == class) else { return Ok(skipped(info, event, place, "")) };
-        let observer = given(class, properties, 0);
+        // The container makes the observer for each event, or gives what the test put in its place.
+        let double = super::doubles::resolved(class);
+        let observer = double.clone().unwrap_or_else(|| given(class, properties, 0));
         match *hears {
+            _ if double.is_some_and(|double| super::doubles::is_double(&double)) => super::doubles::call(&observer, method, std::slice::from_ref(value)).map(Some),
             "queue" => return Ok(skipped(info, event, place, "a listener of the queue")),
             "commit" => {
                 let Some(source) = method_source(class, method) else { return Ok(skipped(info, event, place, "")) };
@@ -140,9 +143,21 @@ fn run(info: &ModelInfo, event: &str, place: &'static str, value: &Value) -> Res
     settled(info, event, place, done)
 }
 
-/// An object that the container makes, with those that it gives to the constructor.
+/// A class whose object only PHP can make: nothing of it has a Rust form.
+const ONLY_PHP: &str = "what the container makes of ";
+
+/// An object that the container makes, with those that it gives to the constructor: what the test put there, what a
+/// provider of the application binds, or one of the class itself.
 fn given(class: &str, properties: &[(&str, &str)], depth: usize) -> Value {
     let of = |kind: &str| {
+        if let Some(bound) = super::doubles::resolved(kind) {
+            return bound;
+        }
+        let bound = crate::factories::LISTENER_BINDINGS.iter().find(|(asked, _)| *asked == kind).map(|(_, made)| *made);
+        if bound == Some("") {
+            return object(&format!("{ONLY_PHP}{kind}"), Vec::new());
+        }
+        let kind = bound.unwrap_or(kind);
         let known = crate::factories::LISTENER_SERVICES.iter().find(|(name, _)| *name == kind);
         // Those of Laravel, by the contract that asks for them.
         #[cfg(rust_data)]

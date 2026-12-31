@@ -1209,6 +1209,8 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("Config", "set", [values @ Array(_)]) => super::rust_backend::function("config", vec![values.clone()])?,
         ("Config", "set", [key, value]) => super::rust_backend::function("config", vec![array![string(key)?.as_str() => value.clone()]])?,
         ("Config", "get" | "string" | "integer" | "boolean" | "float" | "array", [key @ Text(_), rest @ ..]) if rest.len() <= 1 => read_config(&string(key)?, rest.first())?,
+        ("Crypt", "encrypt", [value]) => function("encrypt", std::slice::from_ref(value))?.ok_or("encrypt()")?,
+        ("Crypt", "decrypt", [value]) => function("decrypt", std::slice::from_ref(value))?.ok_or("decrypt()")?,
         ("Crypt", "encryptString", [value]) => text(&encrypt_string(&string(value)?)?),
         ("Crypt", "decryptString", [value]) => text(&decrypt_string(&string(value)?)?),
         ("Password", "broker", []) => object(BROKER, Vec::new()),

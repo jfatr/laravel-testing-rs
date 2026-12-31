@@ -321,7 +321,7 @@ pub(super) fn data(suite: &Suite) -> Result<PathBuf> {
     let project = Project::new(suite, browser, home.clone(), "data")?;
     ensure!(
         project.driver == "pgsql",
-        "rust_data needs PostgreSQL, and DB_CONNECTION is {}",
+        "needs PHP (rust_data supports PostgreSQL and SQLite, and DB_CONNECTION is {})",
         project.driver
     );
     project.models()?;
@@ -2177,6 +2177,7 @@ fn runner_digest(suite: &Suite) -> Result<String> {
         "models/backend.rs",
         "models/fake.rs",
         "runner/browser-app.php",
+        "runner/reaches.php",
         "runner/factories.php",
         "runner/browser-schema.php",
     ] {

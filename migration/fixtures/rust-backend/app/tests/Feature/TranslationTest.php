@@ -1,5 +1,6 @@
 <?php
 
+use App\Models\Letter;
 use App\Models\Notice;
 use App\Models\PlainNotice;
 use App\Models\WrappedNotice;
@@ -32,4 +33,13 @@ it('reads one with a method of its own that gives the text of the language', fun
 
     expect($notice->title)->toBe('Aviso')
         ->and($notice->getTranslation('title', 'fr'))->toBe('Avis');
+});
+
+it('reads a language without a text', function () {
+    $letter = Letter::create(['title' => ['fr' => 'Salut', 'de' => '']])->fresh();
+
+    expect($letter->title)->toBe('')
+        ->and($letter->getTranslation('title', 'de'))->toBe('')
+        ->and($letter->getTranslation('title', 'es', false))->toBe('')
+        ->and(Letter::create(['owner_id' => null])->fresh()->title)->toBeNull();
 });

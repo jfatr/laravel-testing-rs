@@ -23,12 +23,16 @@ if (!$output) {
 chdir($root = realpath($root));
 require $root.'/vendor/autoload.php';
 $app = require $root.'/bootstrap/app.php';
+$limit = (string) ini_get('memory_limit');
 $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+// An application may start without one, and then a fault of ours takes the memory of the machine and not a message.
+ini_set('memory_limit', $limit);
 // The application's own handler may say what failed and end as if nothing had.
 set_exception_handler(static function (Throwable $error): never { fwrite(STDERR, $error."\n"); exit(1); });
 // What starts a tenant, whose tables its models have.
 require dirname(__DIR__).'/tenant-tables.php';
 require dirname(__DIR__).'/relation-type.php';
+require __DIR__.'/reaches.php';
 if ($boot = (string) getenv('LARAVEL_TEST_BOOT')) {
     TenantTables::before();
     (static function () use ($boot, $app): void { require $boot; })();
@@ -293,8 +297,8 @@ foreach (array_unique($classes) as $class) {
             }
             $ofMany = method_exists($relation, 'isOneOfMany') && $relation->isOneOfMany();
             // has() asks for the one of many with a method that staudenmeir/eloquent-json-relations replaces, where any of
-            // them will do, and that has two tables of one name when the model is related to itself.
-            if ($ofMany && (!str_starts_with((new ReflectionMethod($relation, 'getRelationExistenceQuery'))->getFileName(), dirname((string) (new ReflectionClass(R\Relation::class))->getFileName()).'/') || $relation->getRelated()->getTable() === $model->getTable()))
+            // them will do.
+            if ($ofMany && !str_starts_with((new ReflectionMethod($relation, 'getRelationExistenceQuery'))->getFileName(), dirname((string) (new ReflectionClass(R\Relation::class))->getFileName()).'/'))
                 $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
             // One of a package, as belongsToJson(), finds its rows in a way of its own. That of a morphTo() is only the column
             // of the other row, which $morphOwners has by asking the relation.
@@ -550,8 +554,7 @@ if (is_string($tenantModel) && class_exists($tenantModel)) {
     // Whether the database of a tenant is made with it: the job may be in a pipeline.
     $creates = false;
     foreach (app('events')->getRawListeners()['Stancl\\Tenancy\\Events\\TenantCreated'] ?? [] as $listener) {
-        $jobs = $listener instanceof Closure ? (new ReflectionFunction($listener))->getClosureThis() ?? (new ReflectionFunction($listener))->getStaticVariables() : $listener;
-        $creates = $creates || str_contains(print_r($jobs, true), 'Stancl\\Tenancy\\Jobs\\CreateDatabase');
+        $creates = $creates || reaches($listener, 'Stancl\\Tenancy\\Jobs\\CreateDatabase');
     }
     // Whether the tenants share the tables, each row with its tenant: nothing changes the database for one.
     $shared = !array_filter((array) config('tenancy.bootstrappers'), static fn ($class): bool => is_string($class) && preg_match('/Database|Postgres|RLS/', class_basename($class)) === 1);
@@ -637,26 +640,38 @@ if (interface_exists('Spatie\\MediaLibrary\\HasMedia') && ($generator = config('
     }
 }
 // The package of translations. What the application writes over it, or a mutator of the column, is of its PHP.
-$translatable = [];
-if ($translates && !($texts = app('Spatie\\Translatable\\Translatable'))->missingKeyCallback && !$texts->allowNullForTranslation && !$texts->allowEmptyStringForTranslation) foreach ($translates as $class) {
+$translatable = $untranslated = [];
+$regular = $translates && !($texts = app('Spatie\\Translatable\\Translatable'))->missingKeyCallback && !$texts->allowNullForTranslation && !$texts->allowEmptyStringForTranslation;
+foreach ($translates as $class) {
     $model = new $class;
     $own = static fn (string $method): bool => !str_contains((string) (new ReflectionMethod($class, $method))->getFileName(), 'laravel-translatable');
-    if (method_exists($class, 'getFallbackLocale') || array_filter(['setAttribute', 'getTranslation', 'getTranslations', 'setTranslation', 'setTranslations', 'getLocale', 'normalizeLocale', 'filterTranslations'], $own)) continue;
+    $known = $regular && !method_exists($class, 'getFallbackLocale') && !array_filter(['setAttribute', 'getTranslation', 'getTranslations', 'setTranslation', 'setTranslations', 'getLocale', 'normalizeLocale', 'filterTranslations'], $own);
     $columns = array_values(array_filter($model->getTranslatableAttributes(), static fn ($column) => is_string($column) && !$model->hasGetMutator($column) && !$model->hasAttributeMutator($column) && !$model->hasSetMutator($column) && !$model->hasAttributeSetMutator($column)));
+    if (!$columns) continue;
     // Another package may read the columns, or a method of the application: what they give then is the text of the
-    // language, or those of every one.
-    $text = true;
-    if ($columns && $own('getAttributeValue')) {
-        $two = [app()->getLocale() => 'one', 'zz' => 'two'];
-        try {
-            $reads = array_map(static fn ($column) => (new $class)->setRawAttributes([$column => json_encode($two)])->getAttributeValue($column), $columns);
-        } catch (Throwable) {
-            continue;
+    // language as this package gives it, or those of every one. Each has to be so for whatever a row may have: a text, an
+    // empty one, only that of another language or of the fallback, none, or no value at all.
+    $text = $every = true;
+    $locales = array_unique([app()->getLocale(), 'zz']);
+    $falls = (string) ($texts->fallbackLocale ?? config('app.fallback_locale'));
+    try {
+        foreach ($locales as $locale) {
+            app()->setLocale($locale);
+            foreach ([[$locale => 'oNe <b>& ', 'xx' => 'two'], [$locale => '', 'xx' => 'two'], [$locale => '0'], ['xx' => 'two'], [$falls => 'three', 'xx' => 'two'], [], null] as $stored) foreach ($columns as $column) {
+                $row = (new $class)->setRawAttributes([$column => $stored === null ? null : json_encode($stored)]);
+                $read = $row->getAttribute($column);
+                if ($read !== $row->getTranslation($column, $row->getLocale(), $row->useFallbackLocale())) $text = false;
+                if ($read !== $stored) $every = false;
+            }
         }
-        $text = array_unique($reads, SORT_REGULAR) === ['one'];
-        if (!$text && array_unique($reads, SORT_REGULAR) !== [$two]) continue;
+    } catch (Throwable) {
+        $text = $every = false;
+    } finally {
+        app()->setLocale($locales[0]);
     }
-    if ($columns) $translatable[] = '    ('.rust($class).', &['.implode(', ', array_map(rust(...), $columns)).'], '.($model->useFallbackLocale() ? 'true' : 'false').', '.(($texts->fallbackLocale ?? null) === null ? 'None' : 'Some('.rust($texts->fallbackLocale).')').', '.($texts->fallbackAny ? 'true' : 'false').', '.($text ? 'true' : 'false').'),';
+    $names = '&['.implode(', ', array_map(rust(...), $columns)).']';
+    if (!$every && !($known && $text)) $untranslated[] = '    ('.rust($class).", $names),";
+    elseif ($known) $translatable[] = '    ('.rust($class).", $names, ".($model->useFallbackLocale() ? 'true' : 'false').', '.(($texts->fallbackLocale ?? null) === null ? 'None' : 'Some('.rust($texts->fallbackLocale).')').', '.($texts->fallbackAny ? 'true' : 'false').', '.($text ? 'true' : 'false').'),';
 }
 // The package of features: its table, and the features that are classes.
 $pennant = $features = [];
@@ -713,6 +728,7 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// The models whose dates have a format of their own in the table: class, that format.\npub static DATE_FORMATS: &[(&str, &str)] = &[\n".implode("\n", $dateFormats)."\n];\n\n".
     "/// The models of the permissions and of the roles.\npub static ROLES: &[(&str, &str)] = &[\n".implode("\n", $roles)."\n];\n\n".
     "/// The models whose columns have a text for each language: class, columns, whether one without a text takes another's, the language and whether any will do, and whether reading the column gives the text.\npub static TRANSLATABLE: &[(&str, &[&str], bool, Option<&str>, bool, bool)] = &[\n".implode("\n", $translatable)."\n];\n\n".
+    "/// Those that read theirs in a way of their own, which only PHP knows: class, columns.\npub static UNTRANSLATED: &[(&str, &[&str])] = &[\n".implode("\n", $untranslated)."\n];\n\n".
     "/// The models that have them: class, the guard of its names, all its guards.\npub static GUARDED: &[(&str, &str, &[&str])] = &[\n".implode("\n", $guarded)."\n];\n\n".
     "/// The files of the package that keeps them: their disk, that of what is made of them, the bytes that one may have, whether their address is the one of their disk.\npub static MEDIA_SETTINGS: &[(&str, &str, i64, bool)] = &[\n".implode("\n", $mediaSettings)."\n];\n\n".
     "/// The models with files: class, the class of the files, the collections (name, disk, disk of what is made of them, how many it keeps, the types that it takes), those that something is made of (`*`, one without a name), where a file goes in the collection `default` and in another one, why it is only in PHP.\n#[allow(clippy::type_complexity)]\npub static MEDIA: &[(&str, &str, &[(&str, &str, &str, i64, &[&str])], &[&str], &str, &str, &str)] = &[\n".implode("\n", $media)."\n];\n\n".

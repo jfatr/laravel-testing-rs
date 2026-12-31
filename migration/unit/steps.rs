@@ -221,6 +221,10 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 None => text(&base),
             }
         }
+        ("watchQueries", [Int(count), Null]) => {
+            expect_queries(*count)?;
+            Null
+        }
         ("databaseHas", [_, Array(_), _]) => super::rust_backend::step(2, args.to_vec())?,
         ("ob_get_level", []) => Int(STATE.with_borrow(|state| state.buffers.len()) as i64),
         ("is_callable", [Callback(_)]) => Bool(true),

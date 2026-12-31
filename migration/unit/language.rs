@@ -976,6 +976,9 @@ fn of_container(kind: &str) -> Result<Option<Value>> {
     if !kind.contains('\\') {
         return Ok(None);
     }
+    if let Some(bound) = super::doubles::resolved(kind) {
+        return Ok(Some(bound));
+    }
     #[cfg(rust_data)]
     if kind == super::packages::REGISTRAR {
         return Ok(Some(super::packages::registrar()));
@@ -1282,13 +1285,26 @@ pub(super) fn class_constant(class: &str, name: &str) -> Result<Option<Value>> {
     lineage(&class)?.iter().flat_map(|class| &class.constants).find(|(constant, _)| constant == name).map(|(_, value)| Scope { locals: Vec::new() }.eval(value)).transpose()
 }
 
+/// The name that a static property has whoever asks for it: that of the class that declares it, for a child shares the
+/// one of its parent, and in full, for two classes may have one short name.
+pub(super) fn static_name(member: &str) -> Result<String> {
+    let Some((class, name)) = member.split_once("::$") else { return Ok(member.to_owned()) };
+    if let Some((_, declared, _)) = crate::factories::FACTORY_STATICS.iter().find(|(known, ..)| *known == member) {
+        return Ok((*declared).to_owned());
+    }
+    // A name alone is that of the class of the tests that has it.
+    let mut known = crate::factories::TEST_CLASSES.iter().filter(|(known, _)| *known == class || !class.contains('\\') && short(known) == class);
+    let (Some((class, _)), None) = (known.next(), known.next()) else { return Ok(member.to_owned()) };
+    let Some(class) = class_of(class)? else { return Ok(member.to_owned()) };
+    let declares = lineage(&class)?.into_iter().find(|class| class.properties.iter().any(|(property, shared, _)| property == name && *shared));
+    Ok(declares.map_or_else(|| member.to_owned(), |class| format!("{}::${name}", class.name.trim_start_matches('\\'))))
+}
+
 pub(super) fn static_property(member: &str) -> Result<Option<Value>> {
     let Some((class, name)) = member.split_once("::$") else { return Ok(None) };
-    if let Some((_, first)) = crate::factories::FACTORY_STATICS.iter().find(|(known, _)| *known == member) {
+    if let Some((.., first)) = crate::factories::FACTORY_STATICS.iter().find(|(_, declared, _)| *declared == member) {
         return Ok(parse_json(first.as_bytes()));
     }
-    let mut known = crate::factories::TEST_CLASSES.iter().filter(|(known, _)| short(known) == class);
-    let (Some((class, _)), None) = (known.next(), known.next()) else { return Ok(None) };
     let Some(class) = class_of(class)? else { return Ok(None) };
     match class.properties.iter().find(|(property, shared, _)| property == name && *shared) {
         Some((.., Some(default))) => Scope { locals: Vec::new() }.eval(default).map(Some),
@@ -3004,6 +3020,15 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("ord", [_]) => Int(i64::from(bytes(0)?.first().copied().unwrap_or(0))),
         ("chr", [Int(number)]) => Text(vec![number.rem_euclid(256) as u8]),
         ("addslashes", [_]) => Text(bytes(0)?.into_iter().flat_map(|byte| match byte { 0 => b"\\0".to_vec(), b'\'' | b'"' | b'\\' => vec![b'\\', byte], byte => vec![byte] }).collect()),
+        ("addcslashes", [_, _]) => {
+            let listed = in_a_mask(name, &bytes(1)?)?;
+            Text(bytes(0)?.into_iter().flat_map(|byte| match byte {
+                _ if !listed.contains(&byte) => vec![byte],
+                7..=13 => vec![b'\\', b"abtnvfr"[usize::from(byte - 7)]],
+                32..=126 => vec![b'\\', byte],
+                _ => format!("\\{byte:03o}").into_bytes(),
+            }).collect())
+        }
         ("htmlspecialchars", [value, Int(flags), rest @ ..])
             if flags & !(3 | 8 | 48) == 0 && flags & 3 != 1 && rest.first().is_none_or(|kind| *kind == Null || string(kind).is_ok_and(|kind| kind.eq_ignore_ascii_case("utf-8"))) && rest.get(1).is_none_or(|again| *again == Bool(true)) =>
         {
@@ -3102,22 +3127,7 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("mb_substr_count", [value, part]) if *part != text("") => Int(utf8(value)?.matches(&utf8(part)?).count() as i64),
         ("trim" | "ltrim" | "rtrim", [_, set]) => {
-            // 'a..z': from one byte to another.
-            let set = bytes_of(set)?;
-            let (mut all, mut at) = (Vec::new(), 0);
-            while at < set.len() {
-                match (set.get(at + 1..at + 3), set.get(at + 3)) {
-                    (Some(b".."), Some(end)) if *end >= set[at] => {
-                        all.extend(set[at]..=*end);
-                        at += 4;
-                    }
-                    (Some(b".."), _) => return Err(format!("{name}() with an incomplete range, which warns").into()),
-                    _ => {
-                        all.push(set[at]);
-                        at += 1;
-                    }
-                }
-            }
+            let all = in_a_mask(name, &bytes_of(set)?)?;
             let value = bytes(0)?;
             let start = if name == "rtrim" { 0 } else { value.iter().take_while(|byte| all.contains(byte)).count() };
             let end = if name == "ltrim" { 0 } else { value[start..].iter().rev().take_while(|byte| all.contains(byte)).count() };
@@ -3755,6 +3765,25 @@ pub(super) fn laid_out(json: &str, flags: i64) -> String {
 
 const STRINGABLE: &str = "Illuminate\\Support\\Stringable";
 const HTML: &str = "Illuminate\\Support\\HtmlString";
+
+/// The bytes of a list of letters, where 'a..z' goes from one byte to another.
+fn in_a_mask(name: &str, set: &[u8]) -> Result<Vec<u8>> {
+    let (mut all, mut at) = (Vec::new(), 0);
+    while at < set.len() {
+        match (set.get(at + 1..at + 3), set.get(at + 3)) {
+            (Some(b".."), Some(end)) if *end >= set[at] => {
+                all.extend(set[at]..=*end);
+                at += 4;
+            }
+            (Some(b".."), _) => return Err(format!("{name}() with an incomplete range, which warns").into()),
+            _ => {
+                all.push(set[at]);
+                at += 1;
+            }
+        }
+    }
+    Ok(all)
+}
 
 /// The text of `str('...')`, of Str::of() and of an HtmlString.
 pub(super) fn stringable(value: &Value) -> Option<Value> {

@@ -13,12 +13,15 @@ use App\Mail\OldWelcome;
 use App\Mail\Welcome;
 use App\Models\Dial;
 use App\Models\Meter;
+use App\Models\Owner;
 use App\Models\Probe;
 use App\Models\Reading;
+use App\Models\SaidLetter;
 use App\Models\User;
 use App\Models\Visit;
 use App\Notifications\AccountOpened;
 use App\Notifications\Archive\AccountClosed;
+use App\Services\OwnerNames;
 use Illuminate\Bus\ChainedBatch;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
@@ -204,6 +207,10 @@ it('has a message that writes its field in another way', function () {
     expect(Validator::make(['open' => 'x'], ['open' => 'boolean'])->errors()->first('open'))->toBe('El campo OPEN debe ser sí o no.');
 });
 
+it('has a message for each field with such a name', function () {
+    expect(Validator::make(['zip_code' => 'abc'], ['zip_code' => 'max:2'])->errors()->first('zip_code'))->toBe('Un código corto.');
+});
+
 it('asks for the one of many in the way of a package', function () {
     $dial = Dial::create(['name' => 'A']);
     foreach (['paid', 'free'] as $kind) {
@@ -215,4 +222,18 @@ it('asks for the one of many in the way of a package', function () {
 
 it('finds the one of many of the days before', function () {
     expect(Meter::create(['name' => 'A'])->pastReading)->toBeNull();
+});
+
+it('has a title that a method of its own gives when there is none', function () {
+    expect(SaidLetter::create(['title' => ['fr' => 'Salut']])->title)->toBe('untitled');
+});
+
+it('has a service that only a function of a provider makes', function () {
+    expect(Owner::create(['name' => '*x'])->name)->toBe('waxed *x');
+});
+
+it('has a double that leaves a method to its class', function () {
+    $this->partialMock(OwnerNames::class);
+
+    expect(Owner::create(['name' => '@x'])->name)->toBe('plain @x');
 });

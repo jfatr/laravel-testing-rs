@@ -142,3 +142,11 @@ it('writes no dates of a model that has them off', function () {
         ->and((new User)->timestamps)->toBeTrue()
         ->and((new Visit)->timestamps)->toBeFalse();
 });
+
+it('encrypts any value with the key of the application, and a text alone in another way', function () {
+    $kept = \Illuminate\Support\Facades\Crypt::encrypt(['a' => 'one', 'b' => 2]);
+
+    expect(\Illuminate\Support\Facades\Crypt::decrypt($kept))->toBe(['a' => 'one', 'b' => 2])
+        ->and(\Illuminate\Support\Facades\Crypt::decryptString($kept))->toBe(serialize(['a' => 'one', 'b' => 2]))
+        ->and(decrypt(\Illuminate\Support\Facades\Crypt::encrypt('one')))->toBe('one');
+});

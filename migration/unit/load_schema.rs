@@ -17,14 +17,15 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     };
     let undone = attempt.rollback().await.is_ok();
     let cause = message(&error);
-    let place = if cause == "out of shared memory" {
+    let (cause, place) = if cause == "out of shared memory" {
         // One statement at a time would take as many locks again.
-        ". The PostgreSQL server has no room for more locks: raise its max_locks_per_transaction and restart it, or run with fewer --workers".to_owned()
+        (cause, ". The PostgreSQL server has no room for more locks: raise its max_locks_per_transaction and restart it, or run with fewer --workers".to_owned())
     } else if !undone {
-        String::new()
+        (said(&cause, ""), String::new())
     } else {
         match find(tx, &cause).await {
-            Ok(place) => place,
+            Ok(Some((line, statement))) => (said(&cause, statement), format!(", at line {line}: {}", start(statement))),
+            Ok(None) => (said(&cause, ""), String::new()),
             Err(()) => return Ok(()),
         }
     };
@@ -60,19 +61,48 @@ fn message(error: &laravel::Error) -> String {
 
 /// The statement that fails so, which PostgreSQL doesn't name: runs them again one by one. An error when
 /// they all run this time.
-async fn find(tx: &mut Transaction<'_>, cause: &str) -> Result<String, ()> {
+async fn find(tx: &mut Transaction<'_>, cause: &str) -> Result<Option<(usize, &'static str)>, ()> {
     for (line, statement) in statements(SCHEMA) {
         if let Err(error) = run(tx, statement).await {
             // Another error is of a statement that was cut where it doesn't end.
-            return Ok(if message(&error) == cause { format!(", at line {line}: {}", start(statement)) } else { String::new() });
+            return Ok((message(&error) == cause).then_some((line, statement)));
         }
     }
     Err(())
 }
 
-/// The first line of a statement, or what fits of it.
+/// Whether a statement is of the tables. Any other may have the data of a row, which no log should.
+fn is_of_the_tables(statement: &str) -> bool {
+    let word = statement.split_whitespace().next().unwrap_or_default().to_ascii_uppercase();
+    matches!(word.as_str(), "CREATE" | "ALTER" | "DROP" | "COMMENT" | "SET" | "GRANT" | "REVOKE")
+}
+
+/// What the database says of a statement, without the value that it refuses: `invalid input syntax for type integer: "x"`.
+fn said(cause: &str, statement: &str) -> String {
+    let first = cause.lines().next().unwrap_or_default();
+    if is_of_the_tables(statement) {
+        return first.to_owned();
+    }
+    let end = [": \"", " at or near \""].iter().filter_map(|value| first.find(value)).min();
+    end.map_or(first, |end| &first[..end]).to_owned()
+}
+
+/// The first line of a statement, or what fits of it: of one with data, what comes before them.
 fn start(statement: &str) -> String {
-    let first = statement.lines().next().unwrap_or_default();
+    let mut first = statement.lines().next().unwrap_or_default();
+    if !is_of_the_tables(statement) {
+        let upper = first.to_ascii_uppercase();
+        let word = upper.split(|letter: char| !letter.is_ascii_alphabetic()).next().unwrap_or_default().len();
+        if !matches!(&upper[..word], "INSERT" | "COPY" | "UPDATE" | "DELETE" | "SELECT" | "DO") {
+            // The rows of a COPY.
+            return "…".to_owned();
+        }
+        let ends = ["VALUES", " SELECT ", " SET ", " WHERE ", " INSERT ", "'", "$"];
+        // The body of a DO is code, up to what it writes.
+        let ends = if word == 2 { &ends[..ends.len() - 1] } else { &ends[..] };
+        let end = ends.iter().filter_map(|end| upper[word..].find(end)).min();
+        first = end.map_or(first, |end| first[..word + end].trim_end());
+    }
     let short: String = first.chars().take(200).collect();
     if short.len() < statement.trim_end().len() { short + " …" } else { short }
 }

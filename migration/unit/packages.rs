@@ -53,6 +53,9 @@ fn language() -> Result<String> {
 
 /// What a column of those reads: the text of the language of the application.
 pub fn translation(info: &ModelInfo, column: &str, stored: &Value) -> Result<Option<Value>> {
+    if crate::app_facts::UNTRANSLATED.iter().any(|(class, columns)| *class == info.class && columns.contains(&column)) {
+        return Err(format!("needs PHP (the {column} of {}, which reads its texts in a way of its own)", short(info.class)).into());
+    }
     // Another package may read the columns of a model, which then gives all the texts.
     let Some(settings) = translatable(info, column).filter(|settings| settings.5) else { return Ok(None) };
     text_of(settings, stored, &language()?, settings.2).map(Some)

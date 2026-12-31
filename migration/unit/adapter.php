@@ -824,7 +824,8 @@ function databaseQuery(string|\Illuminate\Database\Eloquent\Model $table, ?strin
 
 function databaseHas($table, array $data, ?string $connection): bool
 {
-    if ($data && array_is_list($data)) throw new \RuntimeException('Expected one row of column values');
+    // Laravel asserts on each row of a list of them. Any other list has numbers for columns.
+    if ($data && array_is_list($data) && array_all($data,static fn($row)=>is_array($row))) throw new \RuntimeException('Expected one row of column values');
     if ($table instanceof \Illuminate\Database\Eloquent\Model) {
         $data = [$table->getKeyName()=>$table->getKey(),...$data];
     }
@@ -1553,7 +1554,7 @@ final class TemporaryFiles
     // It asks for the birth time, which PHP does not know: the ctime of an older file renews.
     private static function stored(string $path): bool
     {
-        $root = function_exists('storage_path') ? realpath(\storage_path('app')) : false;
+        $root = self::storage() ? realpath(self::storage().'/app') : false;
         if (!$root || str_contains($path,"\0") || is_link($path) || !is_file($path)) return false;
         $path = realpath(dirname($path)).'/'.basename($path);
         if (!str_starts_with($path,$root.'/') || stat($path)['nlink']!==1 || fileowner($path)!==posix_geteuid()) return false;
@@ -1631,12 +1632,19 @@ final class TemporaryFiles
     }
 
     // File writes of a helper that stays in PHP. Same roots as the application.
+    // Laravel's helpers are there with its package; the folder, only with an application that a test boots.
+    private static function storage(): ?string
+    {
+        return function_exists('storage_path') &&
+            method_exists(\Illuminate\Container\Container::getInstance(),'storagePath') ? \storage_path() : null;
+    }
+
     public static function nativeWrite(string $function, mixed ...$args): mixed
     {
         $reads = $function==='fopen' && (in_array($args[1] ?? '',['r','rb'],true) || str_starts_with((string)$args[0],'php://'));
         $paths = $reads ? [] : ($function==='copy' ? [$args[1]] : ($function==='rename' ? [$args[0],$args[1]] : [$args[0]]));
         $roots = array_filter(array_unique([self::directory(),sys_get_temp_dir(),realpath(sys_get_temp_dir()),'/tmp',
-            function_exists('storage_path') ? \storage_path() : null]));
+            self::storage()]));
         foreach ($paths as $path) {
             $inside = array_filter($roots,static fn($root)=>str_starts_with((string)$path,$root.'/'));
             if (self::inApplication((string)$path)) {
@@ -2655,19 +2663,22 @@ function dispatch(#[\SensitiveParameter] string $line): void
 {
     $words = explode(' ',trim($line));
     // A cast would run binding 0 for a frame that is out of step.
-    if (!ctype_digit($words[0])) throw new \Error('Unexpected frame: '.substr($line,0,80));
+    $catchesAssertion = str_starts_with($words[0],'+');
+    $binding = $catchesAssertion ? substr($words[0],1) : $words[0];
+    if (!ctype_digit($binding)) throw new \Error('Unexpected frame: '.substr($line,0,80));
     $args = [];
     $index = 1;
     while ($index < count($words)) $args[] = token($words,$index);
     try {
         if (function_exists(__NAMESPACE__.'\collectWhenFull')) collectWhenFull();
         Registry::$browserSync?->beforeService();
-        $id = (int)$words[0];
+        $id = (int)$binding;
         $result = $id>=1<<62 ? testingStep($id-(1<<62),$args) : invokeService($id,$args);
         Registry::$browserSync?->afterService($result);
     } catch (\Throwable $e) {
-        // An Error, such as a division by zero, can come from the PHP of a test, which may expect it.
-        if ($e!==Registry::$failure && ($e->getFile() === __FILE__ || $e instanceof Stopped || $e instanceof \PHPUnit\Framework\AssertionFailedError)) throw $e;
+        // A caller expecting an exception needs the assertion object. Keep the usual diagnostic for uncaught assertions.
+        if ($e!==Registry::$failure && ($e->getFile() === __FILE__ || $e instanceof Stopped ||
+            (!$catchesAssertion && $e instanceof \PHPUnit\Framework\AssertionFailedError))) throw $e;
         reply("! ".encode([$e::class,...array_values(class_parents($e)),...array_values(class_implements($e))]).encode($e->getMessage()).encode($e));
         return;
     }

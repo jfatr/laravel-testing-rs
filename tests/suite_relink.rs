@@ -9,6 +9,7 @@ use std::process::Command;
 const PHP: &str = r#"#!/bin/sh
 [ "$1" = -l ] && exit "${LINT_STATUS:-0}"
 while [ "${1##*/}" != run.php ]; do shift; done
+[ -z "$PHP_STARTED" ] || touch "$PHP_STARTED"
 for batch in 0 1; do
     [ $batch = 0 ] && time=$FIRST || time=$SECOND
     printf 'BATCH %s\nPASS case_f0_0 %s\n' $batch "$time"
@@ -24,6 +25,7 @@ if [ -n "$COMPILES" ]; then
 fi
 while [ $# -gt 0 ] && [ "$1" != -o ]; do shift; done
 [ $# -gt 0 ] || { echo "rustc 1.0.0"; exit 0; }
+[ -z "$FAIL_COMPILER" ] || { echo "deliberate compiler failure" >&2; exit 1; }
 printf '#!/bin/sh\necho "case_f0_0: test"\n' > "$2"
 chmod +x "$2"
 case "$2" in *.rlib) touch "${2%.rlib}.forge-lto";; esac
@@ -124,6 +126,34 @@ fn other_durations_keep_the_linked_binary() {
             "{text}"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cold_sqlite_build_failure_reaches_the_caller_before_php_starts() {
+    let dir = fixture();
+    let base = dir.path();
+    let config = base.join("laravel-testing.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    write(&config, &text.replace("app_testing", ":memory:"));
+    let started = base.join("php-started");
+    let path = std::env::var("PATH").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"))
+        .current_dir(base)
+        .env("PATH", format!("{}:{path}", base.join("bin").display()))
+        .env("PHP_STARTED", &started)
+        .env("FAIL_COMPILER", "1")
+        .env_remove("LARAVEL_TESTING_CODEGEN")
+        .args(["suite", "test"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains("Cannot compile the runtime crate"),
+        "{error}"
+    );
+    assert!(!started.exists());
 }
 
 #[test]
