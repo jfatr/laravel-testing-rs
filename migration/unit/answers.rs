@@ -3,7 +3,17 @@
 // compares it with PHP.
 
 pub fn list_of(items: impl IntoIterator<Item = Value>) -> Value {
-    Array(items.into_iter().enumerate().map(|(index, item)| (Int(index as i64), item)).collect())
+    make_list(items.into_iter().collect())
+}
+
+/// A property of an object, or null.
+pub fn property<'a>(properties: &'a [(String, Value)], name: &str) -> &'a Value {
+    properties.iter().find(|(key, _)| key == name).map_or(&Null, |(_, value)| value)
+}
+
+/// The same of the object itself.
+pub fn property_of(object: &Value, name: &str) -> Value {
+    plain_object(object).map_or(Null, |(_, properties)| property(&properties, name).clone())
 }
 
 /// `Arr::wrap()`.
@@ -124,6 +134,83 @@ pub fn unserialize(data: &[u8]) -> Option<Value> {
     }
     let mut rest = data;
     next(&mut rest, 0).filter(|_| rest.is_empty())
+}
+
+/// A float as serialize() and var_export() write it, with the digits that tell it from any other: `echo` rounds it.
+fn all_digits(number: f64) -> String {
+    json_float(number, false).replace('e', "E")
+}
+
+/// PHP's var_export() of what has no objects, with this many spaces before it.
+pub fn exported(value: &Value, indent: usize) -> Result<Vec<u8>> {
+    let quoted = |text: &[u8]| {
+        let mut out = vec![b'\''];
+        for byte in text {
+            match byte {
+                b'\\' | b'\'' => out.extend([b'\\', *byte]),
+                0 => out.extend(b"' . \"\\0\" . '"),
+                byte => out.push(*byte),
+            }
+        }
+        out.push(b'\'');
+        out
+    };
+    Ok(match value {
+        Null => b"NULL".to_vec(),
+        Bool(value) => value.to_string().into_bytes(),
+        // The lowest number has no way to be written as one.
+        Int(i64::MIN) => b"-9223372036854775807-1".to_vec(),
+        Int(number) => number.to_string().into_bytes(),
+        Float(number) if number.is_nan() => b"NAN".to_vec(),
+        Float(number) if number.is_infinite() => if *number < 0.0 { b"-INF".to_vec() } else { b"INF".to_vec() },
+        Float(number) => {
+            let digits = all_digits(*number);
+            if digits.contains(['.', 'E']) { digits } else { format!("{digits}.0") }.into_bytes()
+        }
+        Text(text) => quoted(text),
+        Array(items) => {
+            let margin = " ".repeat(indent);
+            let mut out = b"array (\n".to_vec();
+            for (key, item) in items {
+                let key = match key {
+                    Text(key) => quoted(key),
+                    key => exported(key, 0)?,
+                };
+                out.extend([margin.as_bytes(), b"  ", &key, b" => "].concat());
+                if matches!(item, Array(_)) {
+                    out.extend(format!("\n{margin}  ").into_bytes());
+                }
+                out.extend(exported(item, indent + 2)?);
+                out.extend(b",\n");
+            }
+            out.extend([margin.as_bytes(), b")"].concat());
+            out
+        }
+        _ => return Err("needs PHP (var_export() of an object)".into()),
+    })
+}
+
+/// PHP's serialize() of what has no objects.
+pub fn serialize(value: &Value) -> Result<Vec<u8>> {
+    Ok(match value {
+        Null => b"N;".to_vec(),
+        Bool(value) => format!("b:{};", u8::from(*value)).into_bytes(),
+        Int(number) => format!("i:{number};").into_bytes(),
+        Float(number) if number.is_nan() => b"d:NAN;".to_vec(),
+        Float(number) if number.is_infinite() => format!("d:{}INF;", if *number < 0.0 { "-" } else { "" }).into_bytes(),
+        Float(number) => format!("d:{};", all_digits(*number)).into_bytes(),
+        Text(bytes) => [format!("s:{}:\"", bytes.len()).as_bytes(), bytes, b"\";"].concat(),
+        Array(items) => {
+            let mut all = format!("a:{}:{{", items.len()).into_bytes();
+            for (key, item) in items {
+                all.extend(serialize(key)?);
+                all.extend(serialize(item)?);
+            }
+            all.push(b'}');
+            all
+        }
+        other => return Err(format!("needs PHP (serialize() of {})", shown(other)).into()),
+    })
 }
 
 /// PHP's order of the values that JSON has, for `Arr::sortRecursive()`. None where PHP 8 compares in another way.
@@ -353,6 +440,28 @@ pub fn missing_row(output: &str, headers: &Value, rows: &Value) -> Result<Option
     Ok(absent.or(wanted.first()).cloned())
 }
 
+/// `= any (?)` as `in (?, ?)` for each list of this size; a value that isn't one has none.
+pub fn spread_marks(sql: &str, sizes: &[Option<usize>]) -> String {
+    // One that uses a value twice has more marks than values.
+    if sql.matches('?').count() != sizes.len() {
+        return sql.to_owned();
+    }
+    let mut parts = sql.split('?');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for (part, size) in parts.zip(sizes) {
+        let start = size.and_then(|_| out.to_ascii_lowercase().trim_end_matches('(').trim_end().strip_suffix("= any").map(str::len));
+        match (size, start) {
+            (Some(size), Some(start)) => {
+                out.truncate(start);
+                out.push_str(&format!("in ({}", vec!["?"; *size].join(", ")));
+            }
+            _ => out.push('?'),
+        }
+        out.push_str(part);
+    }
+    out
+}
+
 /// SQL as Laravel's query builder writes it, which is what a test looks for: `insert into "posts"` of an
 /// `INSERT INTO posts` that the application wrote.
 pub fn as_built(sql: &str) -> String {
@@ -397,6 +506,94 @@ pub fn as_built(sql: &str) -> String {
             out.push_str(part);
             table = table && part == ".";
         }
+    }
+    named_as_built(&out)
+}
+
+/// Whether the select list ends in `null::text as ` or `'' as `, whose name is of no column: the query reads none there.
+fn names_a_literal(sql: &str) -> bool {
+    let Some(sql) = sql.trim_end().strip_suffix("as") else { return false };
+    let value = sql.trim_end().rsplit([',', '(']).next().unwrap_or_default().trim();
+    let value = value.strip_prefix("select ").unwrap_or(value);
+    let value = value.split_once("::").map_or(value, |(value, _)| value);
+    value.eq_ignore_ascii_case("null") || value.len() > 1 && value.starts_with('\'') && value.ends_with('\'') || value.parse::<f64>().is_ok()
+}
+
+/// The columns and the bindings as the builder writes them: `"id" = ?` of an `id = CAST($1 AS uuid)`. An expression
+/// that the application wrote stays, with its names quoted.
+fn named_as_built(sql: &str) -> String {
+    // Those of a query that are no names. The ones that may be a column too are told by the word before them.
+    const WORDS: [&str; 87] = [
+        "select", "from", "where", "insert", "into", "values", "update", "set", "delete", "join", "inner", "left", "right", "on", "and", "or", "not", "in", "is", "null", "exists", "order", "group", "by", "having", "limit", "offset", "asc",
+        "desc", "as", "returning", "for", "share", "skip", "locked", "nowait", "between", "like", "ilike", "union", "all", "distinct", "conflict", "do", "nothing", "using", "case", "when", "then", "else", "end", "with", "recursive", "true",
+        "false", "interval", "over", "partition", "filter", "lateral", "nulls", "cross", "full", "outer", "only", "of", "no", "default", "any", "some", "rows", "preceding", "following", "unbounded", "current", "current_timestamp",
+        "current_date", "at", "zone", "escape", "within", "ordinality", "except", "intersect", "similar", "epoch", "array",
+    ];
+    if !["select ", "insert ", "update ", "delete ", "with "].iter().any(|start| sql.get(..start.len()).is_some_and(|head| head.eq_ignore_ascii_case(start))) {
+        return sql.to_owned();
+    }
+    let mut out = String::new();
+    let mut rest = sql;
+    // The word before, and whether each open parenthesis is the one of a cast.
+    let (mut before, mut casts) = (String::new(), Vec::new());
+    while let Some(first) = rest.chars().next() {
+        let binding = |text: &str| text.strip_prefix('$').map(|number| 1 + number.len() - number.trim_start_matches(|digit: char| digit.is_ascii_digit()).len()).filter(|length| *length > 1);
+        if let Some(length) = binding(rest) {
+            out.push('?');
+            rest = &rest[length..];
+            before.clear();
+            continue;
+        }
+        if matches!(first, '"' | '\'') {
+            let end = rest[1..].find(first).map_or(rest.len(), |end| end + 2);
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            before.clear();
+            continue;
+        }
+        if !(first.is_alphabetic() || first == '_') {
+            match first {
+                '(' => casts.push(before == "cast"),
+                ')' => drop(casts.pop()),
+                _ => {}
+            }
+            if first != ' ' {
+                before.clear();
+            }
+            // A number has no name in it.
+            let end = if first.is_numeric() { rest.find(|letter: char| !(letter.is_alphanumeric() || letter == '_')).unwrap_or(rest.len()) } else { first.len_utf8() };
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
+        let end = rest.find(|letter: char| !(letter.is_alphanumeric() || letter == '_')).unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end);
+        let lower = word.to_ascii_lowercase();
+        rest = after;
+        // The cast of a whole binding, which the builder leaves to the database.
+        let of_binding = after.strip_prefix('(').filter(|_| lower == "cast").and_then(|inside| {
+            let (kind, after) = inside[binding(inside)?..].strip_prefix(" as ")?.split_once(')')?;
+            (!kind.contains('(')).then_some(after)
+        });
+        if let Some(after) = of_binding {
+            out.push('?');
+            rest = after;
+            before.clear();
+            continue;
+        }
+        let dotted = out.ends_with('.') || after.starts_with('.');
+        let is_word = WORDS.contains(&lower.as_str()) || matches!((before.as_str(), lower.as_str()), ("no", "key") | ("nulls", "first" | "last") | ("at", "time") | ("current", "row"));
+        let is_type = out.ends_with("::") || before == "as" && casts.last() == Some(&true) || after.trim_start().starts_with('\'');
+        if before == "no" && lower == "key" {
+            // `for no key update` is one of the builder's locks.
+            out.truncate(out.len() - "no ".len());
+            out.push_str("no key");
+        } else if after.starts_with('(') || !dotted && is_word || is_type || before == "as" && names_a_literal(&out) {
+            out.push_str(word);
+        } else {
+            out.push_str(&format!("\"{word}\""));
+        }
+        before = lower;
     }
     out
 }
@@ -451,4 +648,67 @@ pub fn is_exception(rust: &str, class: &str) -> Option<bool> {
     // One type per exception: an error of the application with another name is another exception.
     let own = |name: &str| !["laravel", "anyhow", "std", "core", "alloc", "sqlx", "reqwest"].iter().any(|root| name == *root || name.starts_with(&format!("{root}::")) || name.starts_with(&format!("{root}_")));
     (own(rust) && rust.contains("::")).then_some(false)
+}
+
+/// The entities of HTML 4.01, each before its letter.
+const ENTITIES: &str = "quot \" amp & lt < gt > nbsp \u{a0} iexcl ¡ cent ¢ pound £ curren ¤ yen ¥ brvbar ¦ sect § uml ¨ copy © \
+    ordf ª laquo « not ¬ shy \u{ad} reg ® macr ¯ deg ° plusmn ± sup2 ² sup3 ³ acute ´ micro µ para ¶ middot · \
+    cedil ¸ sup1 ¹ ordm º raquo » frac14 ¼ frac12 ½ frac34 ¾ iquest ¿ Agrave À Aacute Á Acirc Â Atilde Ã \
+    Auml Ä Aring Å AElig Æ Ccedil Ç Egrave È Eacute É Ecirc Ê Euml Ë Igrave Ì Iacute Í Icirc Î Iuml Ï ETH Ð \
+    Ntilde Ñ Ograve Ò Oacute Ó Ocirc Ô Otilde Õ Ouml Ö times × Oslash Ø Ugrave Ù Uacute Ú Ucirc Û Uuml Ü \
+    Yacute Ý THORN Þ szlig ß agrave à aacute á acirc â atilde ã auml ä aring å aelig æ ccedil ç egrave è \
+    eacute é ecirc ê euml ë igrave ì iacute í icirc î iuml ï eth ð ntilde ñ ograve ò oacute ó ocirc ô \
+    otilde õ ouml ö divide ÷ oslash ø ugrave ù uacute ú ucirc û uuml ü yacute ý thorn þ yuml ÿ OElig Œ \
+    oelig œ Scaron Š scaron š Yuml Ÿ fnof ƒ circ ˆ tilde ˜ Alpha Α Beta Β Gamma Γ Delta Δ Epsilon Ε Zeta Ζ \
+    Eta Η Theta Θ Iota Ι Kappa Κ Lambda Λ Mu Μ Nu Ν Xi Ξ Omicron Ο Pi Π Rho Ρ Sigma Σ Tau Τ Upsilon Υ Phi Φ \
+    Chi Χ Psi Ψ Omega Ω alpha α beta β gamma γ delta δ epsilon ε zeta ζ eta η theta θ iota ι kappa κ lambda λ \
+    mu μ nu ν xi ξ omicron ο pi π rho ρ sigmaf ς sigma σ tau τ upsilon υ phi φ chi χ psi ψ omega ω thetasym ϑ \
+    upsih ϒ piv ϖ ensp \u{2002} emsp \u{2003} thinsp \u{2009} zwnj \u{200c} zwj \u{200d} lrm \u{200e} \
+    rlm \u{200f} ndash – mdash — lsquo ‘ rsquo ’ sbquo ‚ ldquo “ rdquo ” bdquo „ dagger † Dagger ‡ bull • \
+    hellip … permil ‰ prime ′ Prime ″ lsaquo ‹ rsaquo › oline ‾ frasl ⁄ euro € image ℑ weierp ℘ real ℜ \
+    trade ™ alefsym ℵ larr ← uarr ↑ rarr → darr ↓ harr ↔ crarr ↵ lArr ⇐ uArr ⇑ rArr ⇒ dArr ⇓ hArr ⇔ forall ∀ \
+    part ∂ exist ∃ empty ∅ nabla ∇ isin ∈ notin ∉ ni ∋ prod ∏ sum ∑ minus − lowast ∗ radic √ prop ∝ infin ∞ \
+    ang ∠ and ∧ or ∨ cap ∩ cup ∪ int ∫ there4 ∴ sim ∼ cong ≅ asymp ≈ ne ≠ equiv ≡ le ≤ ge ≥ sub ⊂ sup ⊃ \
+    nsub ⊄ sube ⊆ supe ⊇ oplus ⊕ otimes ⊗ perp ⊥ sdot ⋅ lceil ⌈ rceil ⌉ lfloor ⌊ rfloor ⌋ lang 〈 rang 〉 loz ◊ \
+    spades ♠ clubs ♣ hearts ♥ diams ♦";
+
+/// `html_entity_decode()` with the flags that it has by default, of HTML 4.01. A name that this doesn't have needs PHP.
+pub fn entities_decoded(html: &str) -> Result<String> {
+    let mut decoded = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find('&') {
+        decoded.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = rest.find(';').filter(|end| *end > 1 && rest[1..*end].bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'#'));
+        let Some(end) = end else {
+            decoded.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let name = &rest[1..end];
+        let number = match name.strip_prefix('#') {
+            Some(number) => match number.strip_prefix(['x', 'X']) {
+                Some(digits) => u32::from_str_radix(digits, 16).ok(),
+                None => number.parse().ok(),
+            },
+            None => None,
+        };
+        match (name, number.and_then(char::from_u32)) {
+            // The control characters, which HTML 4.01 has no entity for.
+            (_, Some(letter)) if !letter.is_control() || matches!(letter, '\t' | '\n' | '\r') => decoded.push(letter),
+            // HTML 4.01 doesn't have this one.
+            ("apos", _) => decoded.push_str("&apos;"),
+            _ if name.starts_with('#') => decoded.push_str(&rest[..=end]),
+            _ => {
+                let mut words = ENTITIES.split(' ');
+                match words.by_ref().step_by(2).position(|known| known == name).and_then(|at| ENTITIES.split(' ').nth(at * 2 + 1)) {
+                    Some(letter) => decoded.push_str(letter),
+                    None => decoded.push_str(&rest[..=end]),
+                }
+            }
+        }
+        rest = &rest[end + 1..];
+    }
+    decoded.push_str(rest);
+    Ok(decoded)
 }

@@ -18,12 +18,24 @@ pub enum Value {
 }
 pub use Value::*;
 
+thread_local! {
+    /// What the test's Http::fake() said when it failed the connection of the application in Rust.
+    pub static CONNECTION_FAILURE: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The text of an error of the application in Rust with the reason that the test gave to the failed connection, in the
+/// place of the one that laravel-rust's fake has for all of them.
+fn connection_failure(text: &[u8]) -> Option<Vec<u8>> {
+    const FAKED: &[u8] = b"the connection failed (faked)";
+    let at = text.windows(FAKED.len()).position(|part| part == FAKED)?;
+    let reason = CONNECTION_FAILURE.with_borrow(Clone::clone)?;
+    Some([&text[..at], &reason, &text[at + FAKED.len()..]].concat())
+}
+
 pub fn text(s: &str) -> Value {
     Text(s.as_bytes().to_vec())
 }
 
-/// `Foo::class`: PHP resolves the name without loading the class.
-#[allow(dead_code)]
 /// PHP's `(string)` of a float: the `precision` ini (14 significant digits, `%.14G`), as
 /// `1.5`, `1`, `0.3`, `1.0E-5`, `1.0E+20`, `-0`.
 pub fn php_float(number: f64) -> String {
@@ -67,6 +79,7 @@ pub fn php_float(number: f64) -> String {
     }
 }
 
+/// `Foo::class`: PHP resolves the name without loading the class.
 pub fn class_name(name: &str) -> Value {
     text(name)
 }
@@ -318,7 +331,7 @@ impl Value {
     pub fn peek(&self, op: &str, keys: &[Value]) -> Option<Value> {
         let mut value = self;
         for key in keys {
-            if !matches!(key, Int(_)) && !key.plain_offset() {
+            if !key.plain_offset() {
                 return None;
             }
             match value {
@@ -455,7 +468,7 @@ impl Value {
 
     pub fn put(&mut self, key: Value, value: Value) -> Result<()> {
         let Array(items) = self else {
-            return Err("expected array for keyed write".into());
+            return Err(format!("expected array for keyed write, not {self:?}").into());
         };
         if let Some((_, current)) = items.iter_mut().find(|(k, _)| k == &key) {
             *current = value;
@@ -634,6 +647,11 @@ impl Value {
     }
 
     pub fn has_key(&self, key: &[u8]) -> bool {
+        self.at_key(key).is_some()
+    }
+
+    /// What `Arr::get()` finds: the entry of that key, or the one that its parts lead to.
+    pub fn at_key(&self, key: &[u8]) -> Option<&Self> {
         fn lookup<'a>(value: &'a Value, segment: &[u8]) -> Option<&'a Value> {
             let Array(entries) = value else { return None };
             entries.iter().find_map(|(key, item)| match key {
@@ -643,11 +661,7 @@ impl Value {
             })
         }
         // Literal keys win over nested paths, including validation errors.
-        lookup(self, key).is_some()
-            || key
-                .split(|byte| *byte == b'.')
-                .try_fold(self, lookup)
-                .is_some()
+        lookup(self, key).or_else(|| key.split(|byte| *byte == b'.').try_fold(self, lookup))
     }
 
     pub fn number(&self) -> Result<f64> {
@@ -692,7 +706,10 @@ impl Value {
             ("toBeBool", _, _) => matches!(self, Bool(_)),
             ("toHaveCount", Array(a), Int(n)) => usize::try_from(*n) == Ok(a.len()),
             ("toContain", Array(a), _) => a.iter().any(|(_, v)| v == want),
-            ("toContain", Text(s), Text(t)) => t.is_empty() || s.windows(t.len()).any(|w| w == t),
+            ("toContain", Text(s), Text(t)) => {
+                let holds = |s: &[u8]| s.windows(t.len()).any(|w| w == t);
+                t.is_empty() || holds(s) || connection_failure(s).is_some_and(|s| holds(&s))
+            }
             // PHPUnit throws, so `not` fails as well.
             ("toStartWith" | "toEndWith", Text(_), Text(t)) if t.is_empty() => {
                 return Err(format!("{method} needs a text that is not empty").into());
@@ -1185,6 +1202,8 @@ thread_local! {
     static NEXT_RAISED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     // A throws() mismatch belongs to the step that raised the PHP exception.
     pub static THROWN_AT: std::cell::Cell<Option<&'static std::panic::Location<'static>>> = const { std::cell::Cell::new(None) };
+    /// Why an exception that a test expects doesn't show, when the application answers with one instead of throwing it.
+    pub static UNSHOWN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     // Where the case raised its last error or failed its assertion, for the batch runner's report.
     pub static PLACE: std::cell::Cell<Option<&'static std::panic::Location<'static>>> = const { std::cell::Cell::new(None) };
 }
@@ -1391,16 +1410,23 @@ pub fn checked_exception(
 ) -> Result<Value> {
     let error = result
         .err()
-        .ok_or("service did not throw")?
+        .ok_or_else(|| {
+            UNSHOWN
+                .take()
+                .unwrap_or_else(|| "service did not throw".into())
+        })?
         .downcast::<ServiceException>()?;
     assert!(
         error.classes.check("toContain", &class)?,
-        "wrong exception type"
+        "wrong exception type: {:?}, {:?}",
+        error.classes,
+        error.message
     );
     if let Some(expected) = message {
         assert!(
             error.message.check("toContain", &expected)?,
-            "wrong exception message"
+            "wrong exception message: {:?}",
+            error.message
         );
     }
     Ok(error.exception)
@@ -1511,6 +1537,22 @@ pub struct IdleChannel {
 }
 // Storage::fake clears a disk shared by all PHP workers of this test binary.
 pub static FAKE_DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The lock of a case that only fakes disks. None where no other case has its folder: Laravel ends the name of each one
+/// with the token of the worker, and each application in Rust has disks of its own.
+pub fn fake_disk_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+    let by_token = || {
+        std::env::var("UNIT_OCTANE_DISKS").as_deref() == Ok("token")
+            && std::env::var_os("UNIT_OCTANE_DIR").is_some()
+    };
+    let is_shared = !cfg!(rust_backend) && !by_token();
+    is_shared.then(|| {
+        FAKE_DISK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    })
+}
+
 pub static IDLE: std::sync::Mutex<Vec<IdleChannel>> = std::sync::Mutex::new(Vec::new());
 // Class constants without handles, by step: the same in every PHP process of the suite.
 pub static CONSTANTS: std::sync::Mutex<std::collections::BTreeMap<usize, Value>> =
@@ -1655,6 +1697,27 @@ pub struct Connection {
     pub lease: Option<std::fs::File>,
 }
 
+impl Connection {
+    fn new(
+        input: Option<Box<dyn Write + Send>>,
+        reader: BufReader<Box<dyn std::io::Read + Send>>,
+    ) -> Self {
+        Connection {
+            pre: false,
+            fixture: false,
+            tokens: Default::default(),
+            _directory: None,
+            callbacks: Vec::new(),
+            depth: 0,
+            child: None,
+            persistent: false,
+            input,
+            reader,
+            lease: None,
+        }
+    }
+}
+
 // PHPUnit calls such a test risky. Only a runner that compares with it may accept one.
 // Counts the assertions a case executed.
 pub type Checks = std::rc::Rc<std::cell::Cell<usize>>;
@@ -1791,19 +1854,8 @@ impl Application {
     // The application in Rust answers the case's steps (backend.rs): no PHP process.
     #[cfg(rust_backend)]
     pub fn without_php() -> Self {
-        Self::with(Connection {
-            pre: false,
-            fixture: false,
-            tokens: Default::default(),
-            _directory: None,
-            callbacks: Vec::new(),
-            depth: 0,
-            child: None,
-            persistent: false,
-            input: None,
-            reader: BufReader::with_capacity(0, Box::new(std::io::empty())),
-            lease: None,
-        })
+        let nothing = BufReader::with_capacity(0, Box::new(std::io::empty()) as Box<_>);
+        Self::with(Connection::new(None, nothing))
     }
 
     #[allow(dead_code)]
@@ -1995,6 +2047,11 @@ impl Application {
             let value = if matches!(value, Text(_) | Int(_)) {
                 value
             } else {
+                #[cfg(rust_backend)]
+                {
+                    text(&crate::rust_backend::string(&value)?)
+                }
+                #[cfg(not(rust_backend))]
                 self.call((1 << 62) | 5, vec![value])?
             };
             out.extend(value.concat_bytes()?);
@@ -2061,19 +2118,10 @@ impl Application {
                     drop(idle);
                     WAITED.set(asked.elapsed());
                     writeln!(channel.input, "keep {suite}{suffix}")?;
-                    return Ok(Self::with(Connection {
-                        pre: false,
-                        fixture: false,
-                        _directory: None,
-                        child: None,
-                        persistent: true,
-                        input: Some(channel.input),
-                        reader: channel.reader,
-                        lease: Some(channel.lease),
-                        tokens: Default::default(),
-                        callbacks: Vec::new(),
-                        depth: 0,
-                    }));
+                    let mut connection = Connection::new(Some(channel.input), channel.reader);
+                    connection.persistent = true;
+                    connection.lease = Some(channel.lease);
+                    return Ok(Self::with(connection));
                 }
                 for i in 0..workers {
                     let lease = File::open(dir.join(format!("{i}.lock")))?;
@@ -2115,19 +2163,10 @@ impl Application {
                     } else {
                         false
                     };
-                    return Ok(Self::with(Connection {
-                        pre: false,
-                        fixture: false,
-                        _directory: None,
-                        child: None,
-                        persistent,
-                        input: Some(input),
-                        reader,
-                        lease: Some(lease),
-                        tokens: Default::default(),
-                        callbacks: Vec::new(),
-                        depth: 0,
-                    }));
+                    let mut connection = Connection::new(Some(input), reader);
+                    connection.persistent = persistent;
+                    connection.lease = Some(lease);
+                    return Ok(Self::with(connection));
                 }
                 drop(idle);
                 if !shared {
@@ -2196,19 +2235,11 @@ impl Application {
         let mut child = shell.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let reader = BufReader::new(Box::new(child.stdout.take().ok_or("missing output pipe")?)
             as Box<dyn std::io::Read + Send>);
-        Ok(Self::with(Connection {
-            pre: false,
-            fixture: false,
-            input: Some(Box::new(child.stdin.take().ok_or("missing input pipe")?)),
-            _directory: directory,
-            child: Some(child),
-            persistent: false,
-            lease: None,
-            reader,
-            tokens: Default::default(),
-            callbacks: Vec::new(),
-            depth: 0,
-        }))
+        let input = child.stdin.take().ok_or("missing input pipe")?;
+        let mut connection = Connection::new(Some(Box::new(input)), reader);
+        connection._directory = directory;
+        connection.child = Some(child);
+        Ok(Self::with(connection))
     }
 
     pub fn register(
@@ -2373,13 +2404,10 @@ impl Application {
                 Some(Text(value[start..end].to_vec()))
             }
             ("key", [key @ Text(_)]) if key.plain_offset() => Some(key.clone()),
-            ("explode", [Text(separator), Text(value)]) if separator.len() == 1 => Some(Array(
-                value
-                    .split(|byte| *byte == separator[0])
-                    .enumerate()
-                    .map(|(i, part)| (Int(i as i64), Text(part.to_vec())))
-                    .collect(),
-            )),
+            ("explode", [Text(separator), Text(value)]) if separator.len() == 1 => {
+                let parts = value.split(|byte| *byte == separator[0]);
+                Some(make_list(parts.map(|part| Text(part.to_vec())).collect()))
+            }
             ("count" | "values", [Array(items)]) => {
                 // Duplicate/coercible keys need PHP array normalization.
                 let mut last = -1;
@@ -2577,6 +2605,8 @@ impl Application {
         outcome: &std::thread::Result<Result<()>>,
         keep: &[&Shared],
     ) -> Result<()> {
+        #[cfg(rust_backend)]
+        rust_backend::body_ended();
         if self.shared.borrow().fixture {
             // Prefix the first cleanup request (or teardown). PHP reports
             // verification errors at close, so cleanup still runs.

@@ -2,16 +2,21 @@
 // after a request, the session, what a response has, the exceptions that the application reported, the embeddings of
 // laravel/ai and the queries that the test waits for. Compiled inside backend.rs, as models.rs.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use super::answers::*;
+use super::steps::failed;
 
 const SESSION: &str = "Illuminate\\Session\\Store";
 const BROKER: &str = "Illuminate\\Auth\\Passwords\\PasswordBroker";
-const CONNECTION: &str = "Illuminate\\Database\\Connection";
+const DISPATCHER: &str = "Illuminate\\Events\\Dispatcher";
+pub const CONNECTION: &str = "Illuminate\\Database\\Connection";
+const QUEUE_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\QueueFake";
 const COOKIE: &str = "Symfony\\Component\\HttpFoundation\\Cookie";
 const GATEWAY: &str = "Laravel\\Ai\\Gateway\\FakeEmbeddingGateway";
 const FAILED_CONNECTION: &str = "a connection that fails";
+pub const HTTP_FACTORY: &str = "Illuminate\\Http\\Client\\Factory";
+const MAILER: &str = "Illuminate\\Mail\\Mailer";
 const PROMPT: &str = "Laravel\\Ai\\Prompts\\EmbeddingsPrompt";
 
 /// What a case holds of the session that the application gave it, and of these fakes.
@@ -23,6 +28,8 @@ pub struct Held {
     pub untold: Option<String>,
     /// The values of the session, as the last request left them.
     session: Vec<(Value, Value)>,
+    /// `$this->withSession()`, until the application opens a session.
+    given: Vec<(Value, Value)>,
     /// The cookies of the session that signs in: PHP's test keeps the session itself from one request to the next.
     jar: Vec<(String, String)>,
     /// `$this->withCookie()` and `$this->withUnencryptedCookie()`, as they are sent.
@@ -40,10 +47,6 @@ pub struct Held {
 
 fn held<T>(read: impl FnOnce(&mut Held) -> T) -> T {
     STATE.with_borrow_mut(|state| read(&mut state.held))
-}
-
-fn failed<T>(why: impl Into<String>) -> Result<T> {
-    Err(Box::new(Failed(why.into())))
 }
 
 /// The value under a key, or under the keys that its dots separate.
@@ -135,7 +138,7 @@ pub fn answered(headers: &[(Value, Value)], native: Option<&serde_json::Value>, 
             None => Ok(()),
         }
     };
-    let sent = held(|held| !held.jar.is_empty());
+    let sent = held(|held| held.user.is_some() && !held.jar.is_empty());
     let set = cookies_of(headers.iter().filter_map(|(name, value)| match (name, value) {
         (Text(name), Text(value)) => Some((name.as_slice(), value.as_slice())),
         _ => None,
@@ -154,9 +157,12 @@ pub fn answered(headers: &[(Value, Value)], native: Option<&serde_json::Value>, 
         };
         let key = login_key("web");
         let user = values.iter().find(|(name, _)| *name == text(&key)).map(|(_, id)| id.clone());
+        // One with only what every session has says nothing to the next request; a second step waits in one without a user.
+        let tells = user.is_some() || values.iter().any(|(name, _)| !["_token", "_flash", "_previous"].iter().any(|own| *name == text(own)));
         held(|held| {
             held.session = values;
-            held.jar = opened.iter().filter(|(other, id)| user.is_some() && (other.name == cookie.name || *id == cookie.name)).map(|(cookie, _)| (cookie.name.clone(), cookie.raw.clone())).collect();
+            held.given.clear();
+            held.jar = opened.iter().filter(|(other, id)| tells && (other.name == cookie.name || *id == cookie.name)).map(|(cookie, _)| (cookie.name.clone(), cookie.raw.clone())).collect();
         });
         return known(user, sent);
     }
@@ -195,9 +201,44 @@ pub fn forget_guards() -> Result<()> {
     let user = held(|held| held.user.clone());
     STATE.with_borrow_mut(|state| (state.actor, state.token) = (None, None));
     match user {
+        // The application has that session, and it says whether the user is still in: the requests go without a token.
+        Some(_) if held(|held| !held.jar.is_empty()) => Ok(()),
         Some(user) => signs_in(&key(&user)?),
         None => Ok(()),
     }
+}
+
+/// Whom the guard finds in the session that the test keeps, when it has forgotten its user.
+pub fn remembered() -> Result<Option<Value>> {
+    match held(|held| held.user.clone().filter(|_| !held.jar.is_empty())) {
+        Some(user) => self::user(&key(&user)?).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The cookie of the session with the values that the test leaves in it, for a `cookie` driver.
+fn seal_session() -> Result<()> {
+    let (jar, values) = held(|held| (held.jar.clone(), held.session.clone()));
+    let mut sealed = Vec::new();
+    for (name, raw) in jar {
+        let prefix = cookie_prefix(&name)?;
+        let plain = decrypt_string(&url_decode(&raw))?;
+        let stored = plain.strip_prefix(&prefix).and_then(|plain| parse_json(plain.as_bytes())).filter(|_| is_session_id(&name));
+        let Some(Array(mut stored)) = stored else {
+            sealed.push((name, raw));
+            continue;
+        };
+        let old = stored.iter_mut().find(|(key, _)| *key == text("data")).ok_or("the data of a session")?;
+        old.1 = if matches!(&old.1, Text(data) if data.starts_with(b"{")) {
+            text(&json_text(&Array(values.clone()))?)
+        } else {
+            Text(serialize(&Array(values.clone()))?)
+        };
+        let json = json_text(&Array(stored))?;
+        sealed.push((name, url_encode(&encrypt_string(&format!("{prefix}{json}"))?, false)));
+    }
+    held(|held| held.jar = sealed);
+    Ok(())
 }
 
 pub fn log_out() -> Result<()> {
@@ -209,8 +250,13 @@ pub fn log_out() -> Result<()> {
     signs_out()
 }
 
+/// What `$this->withSession()` put in a session that no answer of the application has opened yet.
+pub fn unopened_session() -> Vec<(Value, Value)> {
+    held(|held| held.given.clone())
+}
+
 fn session(name: &str, args: &[Value]) -> Result<Value> {
-    if let ("get" | "has" | "exists" | "missing" | "pull" | "all", Some(why)) = (name, held(|held| held.untold.clone())) {
+    if let ("get" | "has" | "exists" | "missing" | "pull" | "all" | "token", Some(why)) = (name, held(|held| held.untold.clone())) {
         return Err(format!("needs PHP (session()->{name}(): {why})").into());
     }
     let values = || Array(held(|held| held.session.clone()));
@@ -231,6 +277,7 @@ fn session(name: &str, args: &[Value]) -> Result<Value> {
             Bool(found.iter().all(|found| *found) == (name != "missing"))
         }
         ("all", []) => values(),
+        ("token", []) => at(&values(), "_token").cloned().unwrap_or(Null),
         ("put", [wanted, value]) => {
             let wanted = string(wanted)?;
             if wanted.contains('.') {
@@ -240,6 +287,7 @@ fn session(name: &str, args: &[Value]) -> Result<Value> {
                 held.session.retain(|(name, _)| *name != text(&wanted));
                 held.session.push((text(&wanted), value.clone()));
             });
+            seal_session()?;
             // The key that a sign-in writes: the guard finds that user.
             if wanted == login_key("web") {
                 signs_in(value)?;
@@ -248,15 +296,15 @@ fn session(name: &str, args: &[Value]) -> Result<Value> {
         }
         ("forget", [wanted]) => {
             let wanted = wrapped(wanted).iter().map(string).collect::<Result<Vec<_>>>()?;
-            // The application has its session already, and gets no other.
-            if wanted.iter().any(|key| key.contains('.')) || held(|held| !held.jar.is_empty()) {
-                return Err("needs PHP (session()->forget() of a session of the application)".into());
+            if wanted.iter().any(|key| key.contains('.')) {
+                return Err("needs PHP (session()->forget() inside of a value)".into());
             }
             held(|held| held.session.retain(|(name, _)| !wanted.iter().any(|key| *name == text(key))));
+            seal_session()?;
             Null
         }
         ("flush" | "invalidate", []) => {
-            held(|held| (held.session, held.jar, held.user) = (Vec::new(), Vec::new(), None));
+            held(|held| (held.session, held.given, held.jar, held.user) = (Vec::new(), Vec::new(), Vec::new(), None));
             Null
         }
         _ => return Err(format!("needs PHP (session()->{name}())").into()),
@@ -278,6 +326,15 @@ fn test_case(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>
         // The guards keep the user that they found: only a new one asks the session.
         ("flushSession", []) => {
             session("flush", &[])?;
+        }
+        ("withSession", [Array(values)]) => {
+            for (key, value) in values {
+                session("put", &[key.clone(), value.clone()])?;
+                held(|held| {
+                    held.given.retain(|(name, _)| name != key);
+                    held.given.push((key.clone(), value.clone()));
+                });
+            }
         }
         ("withCredentials", []) => held(|held| held.credentials = true),
         ("withCookie" | "withUnencryptedCookie", [key, value]) => cookie(&string(key)?, value, name == "withCookie")?,
@@ -323,10 +380,7 @@ fn response(target: &Value, response: &Response, name: &str, args: &[Value]) -> 
     };
     let set = || cookies_of(response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())));
     match (name, args) {
-        ("isSuccessful", []) => Ok(Some(Bool((200..300).contains(&response.status)))),
-        ("isOk", []) => Ok(Some(Bool(response.status == 200))),
         ("isRedirect", []) => Ok(Some(Bool(is_redirect(response.status)))),
-        ("isClientError" | "isServerError", []) => Ok(Some(Bool(response.status / 100 == if name == "isClientError" { 4 } else { 5 }))),
         ("assertHeader", [header, rest @ ..]) if rest.len() <= 1 => {
             let header = string(header)?;
             let Some(actual) = response.header(&header) else { return failed(format!("Header [{header}] not present on response.\n{}", shown_body())) };
@@ -387,6 +441,14 @@ fn response(target: &Value, response: &Response, name: &str, args: &[Value]) -> 
             }
         }
         ("assertLocation", [uri]) => redirects(uri),
+        ("assertRedirectContains", [part]) => {
+            if !is_redirect(response.status) {
+                return failed(format!("Expected response status code [201, 301, 302, 303, 307, 308] but received {}.\n{}", response.status, shown_body()));
+            }
+            let (part, location) = (string(part)?, response.header("location").unwrap_or_default());
+            // Str::contains() of nothing is false.
+            holds(!part.is_empty() && location.contains(&part), format!("Redirect location [{location}] does not contain [{part}]."))
+        }
         ("assertJsonFragment", [Array(wanted)]) => {
             let missing = fragments(response.json(), wanted)?.into_iter().find(|(_, found)| !found);
             holds(missing.is_none(), format!("Unable to find JSON fragment: {}", missing.map_or(String::new(), |(needle, _)| needle)))
@@ -480,44 +542,58 @@ fn response(target: &Value, response: &Response, name: &str, args: &[Value]) -> 
 
 // --- What the application reported ------------------------------------------------------------
 
-/// The errors that each case's application reported, by the thread of the case: the type and the message.
-static REPORTED: Mutex<Vec<(std::thread::ThreadId, String, String)>> = Mutex::new(Vec::new());
+type Reported = std::sync::Arc<Mutex<Vec<(String, String)>>>;
+
+thread_local! {
+    /// The errors that the application of this case reported: the type and the message.
+    static REPORTED: Reported = Reported::default();
+}
 
 /// The reporter of a case's application, which its errors go through beside those of its own.
 pub fn reporter() -> impl Fn(&laravel::Error) + Send + Sync + 'static {
-    let case = std::thread::current().id();
-    let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
-    reported.retain(|(owner, ..)| *owner != case);
-    move |error| {
-        let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
-        reported.push((case, error.type_name().to_owned(), error.to_string()));
-    }
+    let reported = REPORTED.with(Clone::clone);
+    locked(&reported).clear();
+    move |error| locked(&reported).push((error.type_name().to_owned(), error.to_string()))
+}
+
+/// How many errors the application of this case has reported.
+pub fn reported_count() -> usize {
+    REPORTED.with(|reported| locked(reported).len())
+}
+
+/// The messages of those that it reported after so many.
+pub fn reported_after(count: usize) -> Vec<String> {
+    REPORTED.with(|reported| locked(reported).iter().skip(count).map(|(_, message)| message.clone()).collect())
 }
 
 fn reported(name: &str, args: &[Value]) -> Result<Value> {
     if name == "fake" {
         held(|held| held.exceptions = true);
-        let case = std::thread::current().id();
-        REPORTED.lock().unwrap_or_else(PoisonError::into_inner).retain(|(owner, ..)| *owner != case);
+        app()?;
+        crate::browser_data::quiet_reports();
+        REPORTED.with(|reported| locked(reported).clear());
         return if args.iter().all(|classes| wrapped(classes).is_empty()) { Ok(Null) } else { Err("needs PHP (Exceptions::fake() of some exceptions)".into()) };
     }
     if !held(|held| held.exceptions) {
         return Err(format!("needs PHP (Exceptions::{name}() without Exceptions::fake())").into());
     }
-    let case = std::thread::current().id();
-    let all: Vec<(String, String)> = REPORTED.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(owner, ..)| *owner == case).map(|(_, kind, message)| (kind.clone(), message.clone())).collect();
+    let all = REPORTED.with(|reported| locked(reported).clone());
     let list = || all.iter().map(|(kind, message)| format!("{kind}: {message}")).collect::<Vec<_>>().join("; ");
     match (name, args) {
         ("assertNothingReported", []) => if all.is_empty() { Ok(Null) } else { failed(format!("The following exceptions were reported: {}.", list())) },
         ("assertReportedCount", [count]) => if Int(all.len() as i64) == *count { Ok(Null) } else { failed(format!("The total number of exceptions reported was {} instead of {}.", all.len(), shown(count))) },
         ("assertReported" | "assertNotReported", [wanted]) => {
             let class = match wanted {
-                Callback(id) => id.checked_sub(CLOSURES).and_then(|index| STATE.with_borrow(|state| state.closures.get(index)?.params.first().map(|param| param.kind.clone()))).filter(|kind| !kind.is_empty()).ok_or("needs PHP (the exception that a function takes)")?,
+                Callback(id) => first_type(*id).filter(|kind| !kind.is_empty()).ok_or("needs PHP (the exception that a function takes)")?,
                 class => string(class)?,
             };
             let (mut found, mut unclear) = (false, None);
             for (kind, message) in &all {
-                let is = is_exception(kind, &class);
+                // What the test itself threw into the application has the classes that it has in PHP.
+                let is = match super::classes_thrown(message) {
+                    Some(classes) => Some(array_items(classes).iter().any(|(_, own)| string(own).is_ok_and(|own| own.trim_start_matches('\\') == class.trim_start_matches('\\')))),
+                    None => is_exception(kind, &class),
+                };
                 if is == Some(false) {
                     continue;
                 }
@@ -528,7 +604,7 @@ fn reported(name: &str, args: &[Value]) -> Result<Value> {
                 match is {
                     // PHP's plain exceptions are what Rust has no type for: the message tells them apart.
                     None if passes && matches!(wanted, Callback(_)) && matches!(short(&class), "RuntimeException" | "Exception") => found = true,
-                    None if passes => unclear = Some(kind.clone()),
+                    None if passes => unclear = Some(format!("{kind} ({message})")),
                     _ => found |= passes,
                 }
             }
@@ -636,13 +712,11 @@ pub fn answer_embeddings() -> Result<()> {
     if STATE.with_borrow(|state| state.http_patterns) {
         return Err("needs PHP (Embeddings::fake() after Http::fake() with addresses)".into());
     }
-    let case = std::thread::current().id();
-    let asked = asks::sender();
+    let home = asks::Home::here();
     let handler = laravel::http::client::FakeHandler::from(move |request: &laravel::http::client::Request| -> laravel::http::client::FakeHandler {
         let body = request.body().to_vec();
-        let answer = if std::thread::current().id() == case { embed(&body) } else { asks::on_case(&asked, "Embeddings::fake()", move || embed(&body)) };
-        answer.unwrap_or_else(|why| {
-            HANDLER_ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push((case, why));
+        home.run("Embeddings::fake()", move || embed(&body)).unwrap_or_else(|why| {
+            home.fail(&why);
             laravel::http::client::FakeHandler::from(500)
         })
     });
@@ -654,8 +728,9 @@ pub fn answer_embeddings() -> Result<()> {
 /// The client answers these requests and sends the others where they went.
 fn answer_only(pattern: &str, handler: laravel::http::client::FakeHandler) -> Result<()> {
     let faked = HTTP.with_borrow(Option::is_some);
-    http_fake(|fake| {
-        let fake = fake.with(pattern, handler);
+    let pattern = pattern.to_owned();
+    http_fake(move |fake| {
+        let fake = fake.with(&pattern, handler.clone());
         if faked { fake } else { fake.allow_stray_requests(["*"]) }
     })?;
     held(|held| held.strays |= !faked);
@@ -684,14 +759,135 @@ fn keep_broadcasts() -> Result<()> {
     Ok(())
 }
 
+/// `config()` of the case's application once the test calls Event::fake(): PHP records an event whether something
+/// broadcasts it or not, and an application in Rust may only make one when it has a broadcaster.
+pub const EVENT_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\EventFake";
+pub const RECORDS_EVENTS: &str = "laravel-test.records-events";
+
+thread_local! {
+    /// What the application in Rust broadcasts after Event::fake(), until the case ends.
+    static EVENTS: std::cell::RefCell<Option<Events>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Events {
+    fake: laravel::broadcast::BroadcastFake,
+    /// Those of the applications that the case was in before.
+    before: Vec<laravel::broadcast::BroadcastFake>,
+    /// Event::fake([...]) keeps these only, and Event::fakeExcept([...]) all but these.
+    except: bool,
+    classes: Vec<String>,
+}
+
+pub fn fakes_events() -> bool {
+    EVENTS.with_borrow(Option::is_some)
+}
+
+/// The fake goes before the application's scope ends.
+pub fn forget_events() {
+    EVENTS.with_borrow_mut(Option::take);
+    // The session of the database goes to another case.
+    let _ = commits_with(&Null);
+}
+
+/// The case went to another application, whose events the test records too.
+pub fn follow_events() {
+    if !fakes_events() {
+        return;
+    }
+    let fake = here(laravel::broadcast::fake);
+    EVENTS.with_borrow_mut(|events| {
+        if let Some(events) = events {
+            let had = std::mem::replace(&mut events.fake, fake);
+            events.before.push(had);
+        }
+    });
+}
+
+/// Event::fake(), which starts to record again when it is called twice.
+fn fake_events(except: bool, classes: Option<&Value>) -> Result<()> {
+    if cfg!(php_application) {
+        return Ok(());
+    }
+    let classes = match classes {
+        None | Some(Null) => Vec::new(),
+        Some(given) => wrapped(given).iter().map(string).collect::<Result<_>>()?,
+    };
+    if !STATE.with_borrow(|state| state.config.iter().any(|(key, _)| key == RECORDS_EVENTS)) {
+        return Err(super::rust_backend::again_with(RECORDS_EVENTS, Bool(true)));
+    }
+    let fake = here(laravel::broadcast::fake);
+    EVENTS.with_borrow_mut(|events| *events = Some(Events { fake, before: Vec::new(), except, classes }));
+    Ok(())
+}
+
+/// `Event::dispatched(OrderShipped::class, fn (...) => ...)`. laravel-rust records what was broadcast, by its name: the
+/// project's helper `OrderShipped::broadcastAs` tells the one of the class, and `OrderShipped::dispatched` makes the
+/// events of what was recorded with it.
+fn dispatched(class: &Value, filter: Option<&Value>) -> Result<Value> {
+    let class = string(class)?;
+    let class = class.trim_start_matches('\\');
+    let helper = |name: &str| super::rust_backend::helper(&format!("{}::{name}", short(class)));
+    let (Some(name), Some(events)) = (helper("broadcastAs"), helper("dispatched")) else {
+        return Err(format!("needs PHP (Event::dispatched() needs the helpers {0}::broadcastAs and {0}::dispatched)", short(class)).into());
+    };
+    let name = string(&name(Vec::new())?)?;
+    super::rust_backend::reconfigured()?;
+    let recorded = EVENTS.with_borrow(|recorded| {
+        let recorded = recorded.as_ref()?;
+        let named = recorded.classes.iter().any(|named| named.trim_start_matches('\\') == class);
+        let kept = if recorded.except { !named } else { named || recorded.classes.is_empty() };
+        Some(if kept { recorded.before.iter().chain([&recorded.fake]).flat_map(|fake| fake.broadcast_named(&name)).collect() } else { Vec::new() })
+    });
+    let recorded = recorded.ok_or("needs PHP (Event::dispatched() without Event::fake())")?;
+    let recorded = recorded.into_iter().map(|broadcast| {
+        let payload = parse_json(broadcast.payload.to_string().as_bytes()).unwrap_or(Null);
+        let channels = list_of(broadcast.channels.iter().map(|channel| text(channel)));
+        array!["name" => broadcast.name.as_str(), "channels" => channels, "payload" => payload, "queued" => Bool(broadcast.queued)]
+    });
+    let recorded = list_of(recorded);
+    let mut found = Vec::new();
+    for event in wrapped(&events(vec![recorded])?) {
+        if match filter {
+            Some(filter) if *filter != Null => super::rust_backend::invoke(filter, vec![event.clone()])?.truthy(),
+            _ => true,
+        } {
+            // PHP keeps the arguments of dispatch(): the event, its payload and whether to stop at an answer.
+            found.push((Int(found.len() as i64), list![event, list![], Bool(false)]));
+        }
+    }
+    Ok(Array(found))
+}
+
+/// The broadcaster of an application whose events the test records, which publishes nothing: in the place of none, when
+/// the test names none, and of one that lacks its credentials, with which PHP starts.
+pub fn record_events(config: &mut laravel::config::Config, overrides: &[(String, Value)]) {
+    use laravel::config::broadcasting::ConnectionConfig;
+    if !overrides.iter().any(|(key, _)| key == RECORDS_EVENTS) {
+        return;
+    }
+    let broadcasting = &mut config.broadcasting;
+    let silent = matches!(broadcasting.connections.get(&broadcasting.default), None | Some(ConnectionConfig::Discard));
+    if silent && !overrides.iter().any(|(key, _)| key == "broadcasting.default") {
+        broadcasting.default = "recorded".to_owned();
+        broadcasting.connections.insert("recorded".to_owned(), ConnectionConfig::Log);
+    } else if lacks_credentials(broadcasting) {
+        broadcasting.connections.insert(broadcasting.default.clone(), ConnectionConfig::Log);
+    }
+}
+
+fn lacks_credentials(broadcasting: &laravel::config::broadcasting::Broadcasting) -> bool {
+    use laravel::config::broadcasting::ConnectionConfig;
+    let Some(ConnectionConfig::Reverb(connection)) = broadcasting.connections.get(&broadcasting.default) else { return false };
+    let named = |id: &str| !id.is_empty() && id.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '_' | '-'));
+    !named(&connection.app_id) || connection.key.is_empty() || connection.secret.is_empty()
+}
+
 /// Why the application can't start with its broadcaster, which is then taken away: PHP starts without the
 /// credentials of a connection, and laravel-rust checks them first.
 pub fn unfinished_broadcaster(config: &mut laravel::config::Config) -> Option<String> {
     use laravel::config::broadcasting::ConnectionConfig;
     let broadcasting = &mut config.broadcasting;
-    let Some(ConnectionConfig::Reverb(connection)) = broadcasting.connections.get(&broadcasting.default) else { return None };
-    let named = |id: &str| !id.is_empty() && id.chars().all(|letter| letter.is_ascii_alphanumeric() || matches!(letter, '_' | '-'));
-    if named(&connection.app_id) && !connection.key.is_empty() && !connection.secret.is_empty() {
+    if !lacks_credentials(broadcasting) {
         return None;
     }
     let reason = format!("needs PHP (laravel-rust doesn't start with the broadcaster {} without its app_id, key and secret)", broadcasting.default);
@@ -735,83 +931,315 @@ fn embeddings(name: &str, args: &[Value]) -> Result<Value> {
 
 /// `DB::beforeExecuting()`: the function runs before each query of the application, on the thread of the case.
 fn before_executing(function: &Value) -> Result<()> {
-    let Callback(id) = function else { return Err("needs PHP (DB::beforeExecuting() without a function)".into()) };
     if cfg!(php_application) {
         return Err("needs PHP (the queries of the application in PHP)".into());
     }
     // A function that looks for a query that the application writes in another way never does its part.
     skip("DB::beforeExecuting(): the queries of the application in Rust, which the test tells by their SQL".into());
+    before_queries(function, |_| true)
+}
+
+/// The same before the queries that this picks: for a helper whose method takes a function that PHP runs in the middle
+/// of its work, as a query of it that isn't built yet.
+pub fn before_queries(function: &Value, picks: impl Fn(&str) -> bool + Send + Sync + 'static) -> Result<()> {
+    let Callback(id) = function else { return Err("needs PHP (a function for a query, without a function)".into()) };
     let id = *id;
-    let case = std::thread::current().id();
-    let asked = asks::sender();
+    let home = asks::Home::here();
     laravel::db::default_connection().map_err(|error| error.to_string())?.before_executing(move |query| {
         // The evaluator's own queries have no place in PHP's.
-        if steps::own_query(query.location) {
+        if steps::own_query(query.location) || !picks(&query.sql) {
             return Ok(());
         }
-        let (sql, connection) = (query.sql.clone(), query.connection.clone());
+        let (sql, bindings, connection) = (query.sql.clone(), query.bindings.clone(), query.connection.clone());
         let work = move || -> std::result::Result<(), String> {
             let connection = object(CONNECTION, vec![("getName()".into(), text(&connection))]);
-            // Its bindings are of Rust: a function that reads them needs PHP.
             let sql = text(&as_built(&sql));
-            data::objects::aside(|| invoke(&Callback(id), vec![sql, object("the bindings of a query", Vec::new()), connection])).map(|_| ()).map_err(|error| match error.downcast_ref::<ServiceException>() {
-                Some(thrown) => format!("\0{}", string(&thrown.message).unwrap_or_default()),
-                None => error.to_string(),
-            })
+            data::objects::aside(|| catching(|| invoke(&Callback(id), vec![sql, super::bindings::list(&bindings, None), connection]).and_then(|_| super::bindings::ended()))).map(|_| ()).map_err(told_of)
         };
-        let done = if std::thread::current().id() == case { work() } else { asks::on_case(&asked, "DB::beforeExecuting()", work) };
-        done.map_err(|why| match why.strip_prefix('\0') {
-            // What the function throws is what the query fails with.
-            Some(message) => laravel::Error::msg(message.to_owned()),
-            None => {
-                HANDLER_ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push((case, why.clone()));
-                laravel::Error::msg(why)
-            }
-        })
+        home.run("DB::beforeExecuting()", work).map_err(|why| refusal(&home, why))
     });
     Ok(())
+}
+
+// --- The transactions ------------------------------------------------------------------------------
+
+const BEGINNING: &str = "Illuminate\\Database\\Events\\TransactionBeginning";
+const COMMITTED: &str = "Illuminate\\Database\\Events\\TransactionCommitted";
+const ROLLED_BACK: &str = "Illuminate\\Database\\Events\\TransactionRolledBack";
+
+/// The transactions that are open on the connection of the case, besides the one that its rows are in.
+#[derive(Default)]
+struct Transactions {
+    open: std::sync::atomic::AtomicI64,
+    has_listeners: std::sync::atomic::AtomicBool,
+    /// Those that began and have no statement yet.
+    begun: std::sync::atomic::AtomicI64,
+    /// Whether a listener of the test hears the emails, which are told once the step is over.
+    has_emails_told: std::sync::atomic::AtomicBool,
+}
+
+thread_local! {
+    static TRANSACTIONS: RefCell<(std::sync::Arc<Transactions>, Vec<(&'static str, Value)>)> = RefCell::default();
+}
+
+/// How the savepoint of a transaction that the test begins starts its name.
+pub const SAVEPOINT: &str = "laravel_test_step_";
+
+/// What a statement of laravel-rust, or of a test that begins a transaction, does to them: how many it opens, and the
+/// event of Laravel.
+fn transaction_event(sql: &str) -> Option<(i64, &'static str)> {
+    let sql = sql.strip_prefix("RELEASE SAVEPOINT laravel_checkout; ").unwrap_or(sql);
+    let saved = |start: &str| {
+        let name = sql.strip_prefix(start).and_then(|rest| rest.strip_prefix("SAVEPOINT "));
+        name.is_some_and(|name| name.starts_with("laravel_savepoint_") || name.starts_with(SAVEPOINT))
+    };
+    match sql {
+        "BEGIN" | "BEGIN IMMEDIATE" => Some((1, BEGINNING)),
+        "COMMIT" => Some((-1, COMMITTED)),
+        "ROLLBACK" => Some((-1, ROLLED_BACK)),
+        _ if saved("") => Some((1, BEGINNING)),
+        _ if saved("RELEASE ") => Some((-1, COMMITTED)),
+        _ if saved("ROLLBACK TO ") => Some((-1, ROLLED_BACK)),
+        _ => None,
+    }
+}
+
+/// From the start of a case: a transaction may be open when its PHP first asks.
+pub fn watch_transactions() {
+    let transactions = std::sync::Arc::new(Transactions::default());
+    TRANSACTIONS.set((transactions.clone(), Vec::new()));
+    // A case without a database has none.
+    let Ok(connection) = laravel::db::default_connection() else { return };
+    let home = asks::Home::here();
+    connection.listen(move |query| {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some((opened, event)) = transaction_event(&query.sql) else { return };
+        let open = transactions.open.fetch_add(opened, SeqCst);
+        if transactions.has_emails_told.load(SeqCst) {
+            on_case(&home, move || mailer::sent_until_now(open).map_err(|error| error.to_string()));
+        }
+        if !transactions.has_listeners.load(SeqCst) {
+            return;
+        }
+        if event == BEGINNING {
+            transactions.begun.fetch_add(1, SeqCst);
+            return;
+        }
+        tell_transaction(&home, event, &query.connection);
+    });
+}
+
+fn tell_transaction(home: &asks::Home, event: &'static str, connection: &str) {
+    let name = connection.to_owned();
+    let work = move || {
+        data::objects::aside(|| {
+            for (_, listener) in TRANSACTIONS.with_borrow(|(_, listeners)| listeners.clone()).into_iter().filter(|(heard, _)| *heard == event) {
+                let connection = object(CONNECTION, vec![("getName()".into(), text(&name))]);
+                let event = object(event, vec![("connection".into(), connection), ("connectionName".into(), text(&name))]);
+                catching(|| invoke(&listener, vec![event])).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        })
+    };
+    on_case(home, work);
+}
+
+/// Runs what a transaction tells on the thread of the case, whose error it is.
+fn on_case(home: &asks::Home, work: impl FnOnce() -> std::result::Result<(), String> + Send + 'static) {
+    if let Err(why) = home.run("a listener of the transactions", work) {
+        home.fail(&why);
+    }
+}
+
+/// `Event::listen(TransactionBeginning::class, ...)`: the function runs in the transaction, as in PHP. laravel-rust lets
+/// nobody else use one until its first statement, so it runs right before that one.
+fn hear_transactions(event: &str, listener: &Value) -> Result<bool> {
+    let Some(event) = [BEGINNING, COMMITTED, ROLLED_BACK].into_iter().find(|known| *known == event.trim_start_matches('\\')) else { return Ok(false) };
+    if cfg!(php_application) {
+        return Err("needs PHP (the transactions of the application in PHP)".into());
+    }
+    let (transactions, heard) = TRANSACTIONS.with_borrow_mut(|(transactions, listeners)| {
+        listeners.push((event, listener.clone()));
+        (transactions.clone(), transactions.has_listeners.swap(true, std::sync::atomic::Ordering::SeqCst))
+    });
+    if !heard {
+        let home = asks::Home::here();
+        laravel::db::default_connection().map_err(|error| error.to_string())?.before_executing(move |query| {
+            for _ in 0..transactions.begun.swap(0, std::sync::atomic::Ordering::SeqCst) {
+                tell_transaction(&home, BEGINNING, &query.connection);
+            }
+            Ok(())
+        });
+    }
+    Ok(true)
+}
+
+thread_local! {
+    /// The process of PostgreSQL whose commits a double of this case is asked for.
+    static ASKED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DB::shouldReceive('commit')`: the double is asked when the outermost transaction of the application is about to
+/// commit, which fails with what it throws. Null: the connection commits by itself again.
+pub fn commits_with(double: &Value) -> Result<()> {
+    if cfg!(php_application) {
+        return Err("needs PHP (the transactions of the application in PHP)".into());
+    }
+    if let Some(process) = ASKED.take() {
+        super::relay::wire::ask_before(process, None);
+    }
+    if *double == Null {
+        return Ok(());
+    }
+    let process = steps::server_process().ok_or("needs PHP (a double of the connection, without the relay of the database)")?;
+    let (transactions, double) = (TRANSACTIONS.with_borrow(|(transactions, _)| transactions.clone()), super::doubles::Double::new(double));
+    let asked = move |sql: &str| {
+        let is_outermost = transactions.open.load(std::sync::atomic::Ordering::SeqCst) == 1;
+        if !is_outermost || !matches!(transaction_event(sql), Some((_, COMMITTED))) {
+            return None;
+        }
+        match double.call("commit", Vec::new()) {
+            Err(error) => Some(error.to_string()),
+            Ok(None) => None,
+            Ok(Some(_)) => {
+                double.fail("needs PHP (a commit that a double answers for, and that the database then doesn't have)");
+                None
+            }
+        }
+    };
+    super::relay::wire::ask_before(process, Some(std::sync::Arc::new(asked)));
+    ASKED.set(Some(process));
+    Ok(())
+}
+
+/// `DB::transactionLevel()`: the transactions of the application and of the test, in the one that the rows of a case
+/// are in, as with RefreshDatabase.
+fn transaction_level() -> Result<Value> {
+    if cfg!(php_application) {
+        return Err("needs PHP (the transactions of the application in PHP)".into());
+    }
+    Ok(Int(1 + mailer::open_when_sent().unwrap_or_else(open_transactions)))
+}
+
+pub fn open_transactions() -> i64 {
+    TRANSACTIONS.with_borrow(|(transactions, _)| transactions.open.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// From now on, `mailer::sent_until_now` knows of each transaction that begins or ends.
+pub fn tell_mailer() {
+    TRANSACTIONS.with_borrow(|(transactions, _)| transactions.has_emails_told.store(true, std::sync::atomic::Ordering::SeqCst));
+}
+
+/// How many transactions of the application and of the test are open, for a listener that runs in another thread.
+pub fn transaction_counter() -> impl Fn() -> i64 + Send + Sync {
+    let transactions = TRANSACTIONS.with_borrow(|(transactions, _)| transactions.clone());
+    move || transactions.open.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// `BEGIN`, `COMMIT` and those of the savepoints.
+pub fn is_of_transaction(sql: &str) -> bool {
+    transaction_event(sql).is_some()
 }
 
 pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (name, args) {
         ("session", []) => object(SESSION, Vec::new()),
+        // With a fake it is the fake.
+        ("resolve" | "app", [Text(name)]) if name == b"events" && !fakes_events() => object(DISPATCHER, Vec::new()),
         ("session", [key @ Text(_), rest @ ..]) if rest.len() <= 1 => session("get", &[std::slice::from_ref(key), rest].concat())?,
         ("sha1", [value]) => text(&hex(&sha1(&bytes_of(value)?))),
+        ("serialize", [value]) => Text(serialize(value)?),
+        ("unserialize", [Text(data)]) => unserialize(data).ok_or("needs PHP (unserialize() of an object)")?,
+        ("unserialize", [job]) if super::jobs::is_job(job) => job.clone(),
+        ("encrypt", [value]) => {
+            let plain = String::from_utf8(serialize(value)?).map_err(|_| "needs PHP (encrypt() of bytes that are not UTF-8)")?;
+            text(&encrypt_string(&plain)?)
+        }
+        ("encrypt", [value, Bool(false)]) => text(&encrypt_string(&string(value)?)?),
+        ("decrypt", [value]) => unserialize(decrypt_string(&string(value)?)?.as_bytes()).ok_or("needs PHP (decrypt() of an object)")?,
+        ("decrypt", [value, Bool(false)]) => text(&decrypt_string(&string(value)?)?),
         _ => return Ok(None),
     }))
 }
 
 pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
-    Ok(Some(match (short(class), name, args) {
+    Ok(Some(match (facade(class), name, args) {
         ("Embeddings", ..) => embeddings(name, args)?,
         // A class of the tests may have this name too.
         ("Exceptions", "fake" | "assertReported" | "assertNotReported" | "assertNothingReported" | "assertReportedCount", _) => reported(name, args)?,
         ("Event", "fake" | "fakeExcept", _) => {
             keep_broadcasts()?;
+            fake_events(name == "fakeExcept", args.first())?;
             return Ok(None);
         }
+        ("Event", "dispatched", [class, rest @ ..]) if rest.len() <= 1 && !cfg!(php_application) => dispatched(class, rest.first())?,
+        ("Event", "getFacadeRoot", []) if EVENTS.with_borrow(Option::is_some) => object(EVENT_FAKE, Vec::new()),
         // The client had a fake for its own requests only: from here on it answers the others too.
         ("Http", "fake", []) if held(|held| std::mem::take(&mut held.strays)) => {
             http_fake(|fake| fake.with("*", 200))?;
             Null
         }
         ("Http", "preventStrayRequests", _) if held(|held| held.strays) => return Err("needs PHP (Http::preventStrayRequests() after Embeddings::fake() or Event::fake())".into()),
+        ("Notification", "swap", [manager]) if cfg!(not(php_application)) && plain_object(manager).is_some_and(|(class, _)| class == jobs::CHANNELS) => {
+            #[cfg(not(php_application))]
+            forms::send_notices();
+            Null
+        }
+        // A client as it was made: without fakes nor the requests that it recorded.
+        ("Http", "swap", [factory]) if cfg!(not(php_application)) && plain_object(factory).is_some_and(|(class, _)| class == HTTP_FACTORY) => {
+            if held(|held| held.embeds || held.broadcasts) {
+                return Err("needs PHP (Http::swap() after Embeddings::fake() or Event::fake())".into());
+            }
+            super::forget_http();
+            held(|held| held.strays = false);
+            STATE.with_borrow_mut(|state| state.http_patterns = false);
+            Null
+        }
+        // What `$mail->send($mailer)` gets, which the application's helper of that mail answers.
+        ("Mail", "mailer", [] | [Text(_)]) if cfg!(not(php_application)) => {
+            object(MAILER, vec![("name".into(), args.first().cloned().unwrap_or(Null))])
+        }
         ("URL", "temporarySignedRoute", [route, expiration, rest @ ..]) if rest.len() <= 2 => signed_route(route, rest.first(), Some(expiration), rest.get(1))?,
         ("URL", "signedRoute", [route, rest @ ..]) if rest.len() <= 3 => signed_route(route, rest.first(), rest.get(1).filter(|expiration| **expiration != Null), rest.get(2))?,
+        ("URL", "forceRootUrl", [root]) if cfg!(not(php_application)) && !crate::browser_data::PAGE => {
+            super::rust_backend::force_root(if *root == Null { None } else { Some(string(root)?) }.as_deref());
+            Null
+        }
         ("Session", ..) => session(name, args)?,
+        ("Config", "set", [values @ Array(_)]) => super::rust_backend::function("config", vec![values.clone()])?,
+        ("Config", "set", [key, value]) => super::rust_backend::function("config", vec![array![string(key)?.as_str() => value.clone()]])?,
+        ("Config", "get" | "string" | "integer" | "boolean" | "float" | "array", [key @ Text(_), rest @ ..]) if rest.len() <= 1 => read_config(&string(key)?, rest.first())?,
         ("Crypt", "encryptString", [value]) => text(&encrypt_string(&string(value)?)?),
         ("Crypt", "decryptString", [value]) => text(&decrypt_string(&string(value)?)?),
         ("Password", "broker", []) => object(BROKER, Vec::new()),
         ("Password", "createToken", [user]) => reset_token(user)?,
+        // The lines of a package have a name before theirs.
+        ("Lang", "hasForLocale" | "has", [key, rest @ ..]) if !string(key)?.contains("::") => {
+            let locale = rest.first().filter(|locale| **locale != Null).map(string).transpose()?;
+            Bool(super::rust_backend::has_line(&string(key)?, locale.as_deref(), name == "has" && rest.get(1).is_none_or(Value::truthy)))
+        }
         ("Lang", "get" | "trans", _) => super::rust_backend::function("__", args.to_vec())?,
-        ("Http", "failedConnection", []) => object(FAILED_CONNECTION, Vec::new()),
-        // Its bindings have the types that PHP gives them: a statement with some needs PHP.
+        ("Lang", "choice" | "transChoice", _) => super::rust_backend::function("trans_choice", args.to_vec())?,
+        ("Http", "failedConnection", [] | [Null | Text(_)]) => object(FAILED_CONNECTION, vec![("message".into(), args.first().cloned().unwrap_or(Null))]),
+        // With values it is of the connections.
         ("DB", "statement", [sql]) if cfg!(not(php_application)) => {
-            let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
-            wait(connection.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(|error| format!("needs PHP (DB::statement(): {error:#})"))?;
+            let connection = super::data::connection()?;
+            wait(connection.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(super::data::refused_statement)?;
             Bool(true)
         }
-        ("DB", "connection", []) => object(CONNECTION, Vec::new()),
+        ("Schema", "drop" | "dropIfExists", [table]) if cfg!(not(php_application)) => {
+            let known = if name == "drop" { "" } else { "if exists " };
+            static_call("DB", "statement", &[text(&format!("drop table {known}\"{}\"", string(table)?.replace('"', "\"\"").replace('.', "\".\"")))])?;
+            Null
+        }
+        ("DB", "connection", []) | ("Schema", "getConnection", []) => object(CONNECTION, Vec::new()),
+        // The fake itself, whose methods are those of the facade.
+        ("Queue", "getFacadeRoot", []) if FAKES.with_borrow(|fakes| fakes.queue.is_some()) => object(QUEUE_FAKE, Vec::new()),
+        ("DB", "transactionLevel", []) => transaction_level()?,
+        ("DB", "getEventDispatcher", []) => object(DISPATCHER, Vec::new()),
+        // The one that it has: the application may have taken it from its own connection, never from this one.
+        ("DB", "setEventDispatcher", [events]) if !fakes_events() && plain_object(events).is_some_and(|(class, _)| class == DISPATCHER) => object(CONNECTION, Vec::new()),
+        ("Event", "listen", [Text(event), listener @ Callback(_)]) if hear_transactions(&String::from_utf8_lossy(event), listener)? => Null,
         ("DB", "beforeExecuting", [function]) => {
             before_executing(function)?;
             Null
@@ -853,7 +1281,11 @@ fn signed_route(route: &Value, parameters: Option<&Value>, expiration: Option<&V
 }
 
 pub fn is_failed_connection(answer: &Value) -> bool {
-    plain_object(answer).is_some_and(|(class, _)| class == FAILED_CONNECTION)
+    let Some((_, properties)) = plain_object(answer).filter(|(class, _)| class == FAILED_CONNECTION) else { return false };
+    if let Some((_, Text(message))) = properties.into_iter().next() {
+        CONNECTION_FAILURE.set(Some(message));
+    }
+    true
 }
 
 /// `Password::createToken()`: the link of the user in the table of the resets, where it replaces the one before.
@@ -883,6 +1315,11 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     Ok(Some(match (class.as_str(), name, args) {
         (SESSION, ..) => session(name, args)?,
         (BROKER, "createToken", [user]) => reset_token(user)?,
+        (QUEUE_FAKE, ..) => fake_call("Queue", name, args)?,
+        (CONNECTION, "getDriverName", []) => text("pgsql"),
+        (CONNECTION, "transactionLevel", []) => transaction_level()?,
+        // The one of the facade, as each connection has it.
+        (DISPATCHER, "listen", args) => super::static_call("Illuminate\\Support\\Facades\\Event", "listen", args.to_vec())?,
         (CONNECTION, "beforeExecuting", [function]) => {
             before_executing(function)?;
             Null
@@ -893,7 +1330,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             target.clone()
         }
         (PROMPT, "contains", [part]) => {
-            let (part, inputs) = (string(part)?, properties.iter().find(|(name, _)| name == "inputs").map_or(Null, |(_, inputs)| inputs.clone()));
+            let (part, inputs) = (string(part)?, property(&properties, "inputs").clone());
             Bool(!part.is_empty() && array_items(inputs).iter().any(|(_, input)| matches!(input, Text(_)) && string(input).is_ok_and(|input| input.contains(&part))))
         }
         _ => return Ok(None),
@@ -907,8 +1344,8 @@ pub fn signature(callee: &str) -> Option<&'static [(&'static str, &'static str)]
         "URL::signedRoute" => &[("name", ""), ("parameters", "[]"), ("expiration", "null"), ("absolute", "true")],
         "RateLimiter::increment" => &[("key", ""), ("decaySeconds", "60"), ("amount", "1")],
         "RateLimiter::hit" => &[("key", ""), ("decaySeconds", "60")],
+        "Process::result" => &[("output", "''"), ("errorOutput", "''"), ("exitCode", "0")],
         "Http::response" => &[("body", "null"), ("status", "200"), ("headers", "[]")],
         _ => return None,
     })
 }
-

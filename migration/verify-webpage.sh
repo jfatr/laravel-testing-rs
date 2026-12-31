@@ -88,7 +88,8 @@ ln -s "$PWD/baseline/node_modules/playwright-core" "$dest/driver/package"
 export PLAYWRIGHT_DRIVER_PATH="$dest/driver" PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD=1
 export CARGO_INCREMENTAL=0
 php migration/migrate.php "$dest/WebpageTest.php" "$out"
-UNIT_REPORT_CHECKS=1 cargo test --locked --test "$target" -- --nocapture 2>&1 | tee "$dest/checks"
+# The counts go to stderr: a line that cargo prints to stdout at the same time would cut one of them in two.
+UNIT_REPORT_CHECKS=1 cargo test --locked --test "$target" -- --nocapture 2>"$dest/checks" || { cat "$dest/checks"; exit 1; }
 python3 - "$dest" "$out.json" <<'PYTHON'
 import json
 from pathlib import Path

@@ -39,9 +39,10 @@ trait UnitLoadedNames
         $test = $this->caseLabel($case,$this->caseParents,null);
         if (!$rows=$this->knownRows[$test] ?? null) return null;
         $found = [];
-        foreach ($rows as [$label,$arguments]) {
+        foreach ($rows as $row) {
+            [$label] = $row;
             $node = clone $case;
-            $node->setAttribute('pestRow',[$test,$label,count($rows)]);
+            $node->setAttribute('pestRow',[$test,$label,count($rows),$row[2] ?? null]);
             $found[] = [$node,$case->getAttribute('phpunit') ? 'dataset '.($label[0]==='#' ? '"'.$label.'"' : $label) : $label,[],$exception];
         }
         return $found;

@@ -1017,6 +1017,14 @@ are fixed. Composer resolves Laravel, Pest and Octane within version ranges. `SE
 - `migration/fuzz/reduce.php PROJECT FILE CASE` leaves the least of a program that still differs.
 - `migration/fuzz/KnownTest.php` has what was translated wrong once. Add the reduced program there.
 
+### Recorded answers of PHP
+
+`php migration/record.php` runs random expressions (PHP functions, `Str`, `Arr`, collections and
+Carbon) in PHP and in the evaluator of `migration/unit/`, and prints each one with another answer.
+"Needs PHP" is no difference. The first line has the seed: `php migration/record.php SEED COUNT`
+repeats a run. Add the expression of a difference to `RECORDED` in `tests/php_functions.rs`. A
+workflow runs it each night with a new seed.
+
 ### Public unit fixtures
 
 With the tenancy and baseline Composer dependencies installed, run

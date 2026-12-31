@@ -16,6 +16,7 @@ use App\Notifications\AccountOpened;
 use App\Notifications\Archive\AccountClosed;
 use Illuminate\Bus\ChainedBatch;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Queue;
@@ -154,4 +155,25 @@ it('sends the other notification of one short name', function () {
     $user = User::factory()->create();
     $this->postJson('/api/accounts/'.$user->id.'/close')->assertOk();
     Notification::assertNotSentTo($user, AccountClosed::class);
+});
+
+it('runs a command that the application in Rust does not have', function () {
+    $this->artisan('inspire')->assertSuccessful();
+});
+
+it('reads the date that a logged query was given', function () {
+    DB::enableQueryLog();
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    $log = DB::getQueryLog();
+    $insert = collect($log)->first(fn ($query) => str_starts_with($query['query'], 'insert into "users"'));
+
+    expect($insert['bindings'])->not->toBeEmpty();
+});
+
+it('compares a whole log', function () {
+    DB::enableQueryLog();
+    $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
+    $log = DB::getQueryLog();
+
+    expect($log)->not->toBe([1]);
 });

@@ -100,11 +100,6 @@ fn check(holds: bool, message: impl FnOnce() -> String) -> Answer<()> {
     if holds { Ok(()) } else { failed(message()) }
 }
 
-/// The text of a check that PHP would refuse if it were empty.
-fn part(wanted: &Js) -> Answer<&str> {
-    text(wanted)
-}
-
 impl Visit {
     pub(super) async fn check(&mut self, method: &str, a: &Js, b: &Js, c: &Js) -> Answer<()> {
         let none = Js::Undefined;
@@ -128,7 +123,7 @@ impl Visit {
             }
             "assertPathBeginsWith" | "assertPathEndsWith" | "assertPathContains" => {
                 let at = Address::read(&url)?;
-                let wanted = part(a)?;
+                let wanted = text(a)?;
                 let (holds, what) = match method {
                     "assertPathBeginsWith" => (
                         !wanted.is_empty() && at.path().starts_with(wanted),
@@ -146,7 +141,7 @@ impl Visit {
             }
             "assertUrlIs" => {
                 let at = Address::read(&url)?;
-                let actual = if part(a)?.starts_with('/') {
+                let actual = if text(a)?.starts_with('/') {
                     at.path().to_owned()
                 } else {
                     format!("{}{}", at.origin(), at.path())
@@ -207,7 +202,7 @@ impl Visit {
                         )
                     }),
                     "assertFragmentBeginsWith" => {
-                        let wanted = part(a)?;
+                        let wanted = text(a)?;
                         check(!wanted.is_empty() && actual.starts_with(wanted), || {
                             format!(
                                 "Actual fragment [{sign}{actual}] does not begin with [{shown}]."

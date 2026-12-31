@@ -141,7 +141,7 @@ final class Suite
             $build();
             return true;
         }
-        $quoted = '"'.str_replace('"','""',$database).'"';
+        $quoted = self::quoted($database);
         // SQLite has no comments: the mark is a file beside the database.
         $file = $sqlite ? self::sqliteFile($database).'.template' : null;
         $current = $sqlite ? (string)@file_get_contents($file) :
@@ -309,7 +309,7 @@ final class Suite
         if ($mysql) {
             require_once __DIR__.'/mysql.php';
             $server = self::databaseServer($app);
-            foreach (array_keys($app['db']->getConnections()) as $name) $app['db']->purge($name);
+            self::purgeConnections($app);
             MysqlTemplate::guard(static fn()=>self::session($app,'information_schema'),self::config()['database']);
             $connection = $app['db']->connection();
         }
@@ -350,23 +350,17 @@ final class Suite
             };
         } else {
             $pdo = self::maintenance($app);
-            $exists = $pdo->prepare('select 1 from pg_database where datname = ?');
-            $quote = static fn(string $name): string => '"'.str_replace('"','""',$name).'"';
-            $missing = [];
-            foreach ([$main,...$others] as $database) {
-                $exists->execute([$database]);
-                if (!$exists->fetchColumn()) $missing[] = $database;
-            }
-            if (in_array($main,$missing,true)) $pdo->exec('create database '.$quote($main));
+            $missing = array_filter([$main,...$others],static fn(string $name): bool => !self::hasDatabase($pdo,$name));
+            if (in_array($main,$missing,true)) $pdo->exec('create database '.self::quoted($main));
             // The mark is on the main database: without the others, it no longer tells what they hold.
-            elseif ($missing) $pdo->exec('comment on database '.$quote($main).' is null');
+            elseif ($missing) $pdo->exec('comment on database '.self::quoted($main).' is null');
             // The role owns what it builds, wherever its name comes from.
             $role = $connection->scalar('select current_user',[],false);
-            unset($exists,$pdo);
-            $renew = static function (string $database) use ($app,$quote): void {
+            unset($pdo);
+            $renew = static function (string $database) use ($app): void {
                 $pdo = self::maintenance($app);
-                $pdo->exec('drop database if exists '.$quote($database));
-                $pdo->exec('create database '.$quote($database));
+                $pdo->exec('drop database if exists '.self::quoted($database));
+                $pdo->exec('create database '.self::quoted($database));
             };
         }
         $inputs = self::migrationInputs($app);
@@ -394,7 +388,7 @@ final class Suite
                     if ($mark===self::templateMark($known,$key.$inputs.hash('sha256',serialize($state)),true,false)) {
                         self::saveStates('mysql-state',$state+['migrationNs'=>$migrationNs]);
                         file_put_contents(getenv('UNIT_SUITE_QUEUE').'/template-inputs',$inputs);
-                        foreach (array_keys($app['db']->getConnections()) as $name) $app['db']->purge($name);
+                        self::purgeConnections($app);
                         return;
                     }
                 } catch (\Exception $error) {
@@ -423,7 +417,7 @@ final class Suite
             } else {
                 // Both children start with the controller's state. Neither can leave a seeder counter,
                 // Eloquent resolver or open session in the controller or the other child.
-                foreach (array_keys($app['db']->getConnections()) as $name) $app['db']->purge($name);
+                self::purgeConnections($app);
                 foreach ([false,true] as $again) {
                     [$inputs,$files,$elapsed] = self::buildInChild($app,$migrate,$again ? $inputs : null);
                     if ($elapsed!==null) $migrationNs = $elapsed;
@@ -463,7 +457,7 @@ final class Suite
             }
         } elseif (self::hook('prepare')===null && !$sqlite) file_put_contents(getenv('UNIT_SUITE_QUEUE').'/template-state',serialize(self::templateStates($app)));
         // PostgreSQL copies a database only while nobody is connected to it.
-        foreach (array_keys($app['db']->getConnections()) as $name) $app['db']->purge($name);
+        self::purgeConnections($app);
         if ($sqlite) {
             // Compare against the snapshot, never against a file a hook or case could have changed since.
             $hashes = [];
@@ -510,7 +504,7 @@ final class Suite
                 }
                 $inputs = self::migrationInputs($app);
                 $elapsed = $previous!==$inputs ? $migrate($app) : null;
-                foreach (array_keys($app['db']->getConnections()) as $name) $app['db']->purge($name);
+                self::purgeConnections($app);
                 file_put_contents($result,json_encode([$inputs,self::loadedFiles($app),$elapsed],JSON_THROW_ON_ERROR));
             } catch (\Throwable $error) {
                 fwrite(STDERR,"Building the template: $error\n");
@@ -601,9 +595,7 @@ final class Suite
             foreach (self::config()['databases'] as $name) {
                 $copy = self::workerDatabase($name,$token);
                 if ($driver==='pgsql') {
-                    $exists = $pdo->prepare('select 1 from pg_database where datname = ?');
-                    $exists->execute([$copy]);
-                    if (!$exists->fetchColumn()) $pdo->exec('create database "'.str_replace('"','""',$copy).'"');
+                    if (!self::hasDatabase($pdo,$copy)) $pdo->exec('create database '.self::quoted($copy));
                 } else {
                     $pdo->exec('create database if not exists `'.str_replace('`','``',$copy).'`');
                 }
@@ -654,7 +646,7 @@ final class Suite
             throw new ReplacementLockTimeout("Timed out waiting for the replacement lock for $copy. Check for another worker or a retained session lock. Use a direct PostgreSQL connection or PgBouncer session pooling instead of transaction pooling.",0,$error);
         }
         foreach (['_new','_was'] as $suffix) {
-            $pdo->exec('drop database if exists "'.str_replace('"','""',$copy.$suffix).'"');
+            $pdo->exec('drop database if exists '.self::quoted($copy.$suffix));
         }
     }
 
@@ -908,7 +900,6 @@ final class Suite
             }
             // Until the copies are complete, nobody has compared them.
             @unlink(getenv('UNIT_SUITE_QUEUE')."/checked-$token");
-            $quote = static fn(string $name): string => '"'.str_replace('"','""',$name).'"';
             $checked = [];
             $pending = getenv('UNIT_SUITE_QUEUE')."/replacing-$token";
             if (!touch($pending)) return false;
@@ -922,10 +913,10 @@ final class Suite
                 self::createCopy($pdo,$database,$next,$small ? 'wal_log' : 'file_copy');
                 // Even if this worker dies between the renames, the next case has a database.
                 $pdo->beginTransaction();
-                $pdo->exec('alter database '.$quote($copies[$i]).' rename to '.$quote($changed));
-                $pdo->exec('alter database '.$quote($next).' rename to '.$quote($copies[$i]));
+                $pdo->exec('alter database '.self::quoted($copies[$i]).' rename to '.self::quoted($changed));
+                $pdo->exec('alter database '.self::quoted($next).' rename to '.self::quoted($copies[$i]));
                 $pdo->commit();
-                $pdo->exec('drop database '.$quote($changed));
+                $pdo->exec('drop database '.self::quoted($changed));
                 $checked[$database] = $pdo->query('select pg_snapshot_xmin(pg_current_snapshot())::text')->fetchColumn();
             }
             unlink($pending);
@@ -1105,18 +1096,33 @@ final class Suite
         return $pdo;
     }
 
+    // A name of PostgreSQL in a statement.
+    private static function quoted(string $name): string
+    {
+        return '"'.str_replace('"','""',$name).'"';
+    }
+
+    private static function hasDatabase(\PDO $pdo, string $name): bool
+    {
+        $found = $pdo->prepare('select 1 from pg_database where datname = ?');
+        $found->execute([$name]);
+        return (bool)$found->fetchColumn();
+    }
+
+    private static function purgeConnections(Application $app): void
+    {
+        foreach (array_keys($app['db']->getConnections()) as $name) $app['db']->purge($name);
+    }
+
     // For a prepare hook: copy a PostgreSQL template into a worker database. The previous copy is only
     // renamed here; run.php drops it once the pools run, off the path to the first case.
     public static function copyDatabase(\PDO $pdo, string $template, string $copy): void
     {
-        $quote = static fn(string $name): string => '"'.str_replace('"','""',$name).'"';
         $old = $copy.'_old';
         if (strlen($old)>63) throw new \RuntimeException("The database name $copy is too long");
-        $exists = $pdo->prepare('select 1 from pg_database where datname = ?');
-        $exists->execute([$copy]);
-        if ($exists->fetchColumn()) {
-            $pdo->exec('drop database if exists '.$quote($old));
-            $pdo->exec('alter database '.$quote($copy).' rename to '.$quote($old));
+        if (self::hasDatabase($pdo,$copy)) {
+            $pdo->exec('drop database if exists '.self::quoted($old));
+            $pdo->exec('alter database '.self::quoted($copy).' rename to '.self::quoted($old));
             file_put_contents(self::temporaryDirectory().'/old-databases',$old."\n",FILE_APPEND|LOCK_EX);
         }
         self::createCopy($pdo,$template,$copy);
@@ -1124,8 +1130,7 @@ final class Suite
 
     private static function createCopy(\PDO $pdo, string $template, string $copy, string $strategy = 'file_copy'): void
     {
-        $quote = static fn(string $name): string => '"'.str_replace('"','""',$name).'"';
-        $create = 'create database '.$quote($copy).' template '.$quote($template).' strategy '.$strategy;
+        $create = 'create database '.self::quoted($copy).' template '.self::quoted($template).' strategy '.$strategy;
         // PostgreSQL 18 can clone the template's files (APFS, Btrfs, XFS) instead of writing and
         // syncing each of them again: about half the time for a large template. Older servers do
         // not know the setting, and a file system that cannot clone refuses it: both copy as before.
@@ -1139,9 +1144,7 @@ final class Suite
             $pdo->exec($create);
         } catch (\PDOException $cloning) {
             $pdo->exec("reset file_copy_method");
-            $exists = $pdo->prepare('select 1 from pg_database where datname = ?');
-            $exists->execute([$copy]);
-            if ($exists->fetchColumn()) throw $cloning;
+            if (self::hasDatabase($pdo,$copy)) throw $cloning;
             $pdo->exec($create);
             return;
         }
@@ -1155,7 +1158,7 @@ final class Suite
         if (!is_file($list)) return;
         $connection = $app['db']->connection();
         foreach (array_unique(array_filter(explode("\n",(string)file_get_contents($list)))) as $old) {
-            $connection->statement('drop database if exists "'.str_replace('"','""',$old).'"');
+            $connection->statement('drop database if exists '.self::quoted($old));
         }
         unlink($list);
         $connection->disconnect();

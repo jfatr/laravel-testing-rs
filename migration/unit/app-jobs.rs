@@ -2,7 +2,7 @@
 // compile them again. `suite rust` writes its `JOBS`, below.
 
 use laravel::queue::__queueable::ModelRows;
-use laravel::queue::{Attempt, Job, JobOptions, QueueFake};
+use laravel::queue::{Attempt, Job, JobList, JobOptions, QueueFake};
 use laravel_queue::queue::{EncodedJob, Outcome, Payload, Place};
 use std::future::Future;
 use std::pin::Pin;
@@ -28,6 +28,10 @@ pub struct AppJob {
     pub send: fn(Json, bool) -> Work<'static, ()>,
     /// The fields, the queue and the seconds of delay of each one.
     pub recorded: fn(&QueueFake) -> laravel::Result<Vec<(Json, String, u64)>>,
+    /// The jobs that wait for each one of `recorded`, in its order.
+    pub chains: fn(&QueueFake) -> Vec<JobList>,
+    /// The fields of the job at this place of a chain, when it is one of these.
+    pub chained: fn(&JobList, usize) -> laravel::Result<Option<Json>>,
     pub only: fn(QueueFake) -> QueueFake,
     pub except: fn(QueueFake) -> QueueFake,
 }
@@ -64,6 +68,8 @@ pub const fn job<J: Job>(name: &'static str, says: &'static [&'static str], fiel
             let batched = fake.batched_jobs::<J>().into_iter().map(|job| Ok((job.__store(&mut ModelRows::new())?, "default".to_owned(), 0)));
             pushed.chain(batched).collect()
         },
+        chains: |fake| fake.pushed::<J>().iter().map(|job| job.chain().clone()).collect(),
+        chained: |chain, index| chain.get::<J>(index).map(|job| job.__store(&mut ModelRows::new())).transpose(),
         only: |fake| fake.only::<J>(),
         except: |fake| fake.except::<J>(),
     }
@@ -99,6 +105,21 @@ pub enum Ended {
     /// `$this->fail($error)`, or an error that says that it is over.
     Failed(laravel::Error),
     Threw(laravel::Error),
+}
+
+/// Runs a job of the queue as `sync` does, given what the queue has of it. An error for what only a worker does after it.
+pub async fn run_queued(payload: &str) -> laravel::Result<()> {
+    let queued: Json = serde_json::from_str(payload)?;
+    let has = |name: &str| queued.get(name).is_some_and(|part| !part.is_null());
+    if let Some(part) = ["chain", "batch", "unique"].into_iter().find(|part| has(part)) {
+        return Err(laravel::Error::msg(format!("needs PHP (Event::listen(JobProcessing) of a job with its {part})")));
+    }
+    let payload: Payload = serde_json::from_str(payload)?;
+    match payload.run(Place { connection: "sync", queue: "default", number: 1 }).await.outcome {
+        Outcome::Failed { error, .. } => Err(laravel::Error::msg(format!("needs PHP (Event::listen(JobProcessing) of a job that fails: {error:#})"))),
+        Outcome::Released(_) | Outcome::Settled(_) => Err(laravel::Error::msg("needs PHP (Event::listen(JobProcessing) of a job that doesn't end)")),
+        _ => Ok(()),
+    }
 }
 
 /// Calls the body as PHP does: with no connection of a queue, since a job that knows it runs on `sync` may do otherwise.

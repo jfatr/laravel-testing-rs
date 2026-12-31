@@ -44,6 +44,16 @@ try {
     require_once __DIR__.'/junit.php';
     require_once __DIR__.'/rows.php';
     require_once __DIR__.'/outline.php';
+    require_once __DIR__.'/source.php';
+    $name = static fn(string $name): string => $name;
+    $steps = new RustSteps($name,$name);
+    $lowered = $steps->apply('let ok = php!(app, "$args[0]->assertOk()", response)?;'
+        .'let created = php!(app, "$args[0]->assertCreated()", response)?;');
+    [$body,$declarations] = $steps->finish($lowered,$name,$name);
+    check(str_contains($body,'response.as_php().assert_ok().now()') &&
+        str_contains($body,'response.as_php().assert_created().now()') &&
+        str_contains($declarations,'assert_ok();') && str_contains($declarations,'assert_created();'),
+        'PHP status methods must use the bridge when they return a value');
     mkdir("$dir/tests");
     mkdir("$dir/src");
     $sample = '<?php it("same",function(){visit("/")->assertSee("A");});';
@@ -378,6 +388,17 @@ SOURCE;
         [$report,$rust] = translatePest($invalid);
         check($report['review']===1 && $rust==='', 'partial dataset or unrecognized lifecycle');
     }
+    // PHP told the rows of the two tests, for the table that it computes; the one written whole says its own.
+    $compiler = new UnitCompiler();
+    $rows = [['dataset "one"',[]],['dataset "two"',[]]];
+    $compiler->knownRows = ['written'=>$rows,'computed'=>$rows];
+    [$report,$code] = $compiler->compile(<<<'SOURCE'
+<?php
+test('written',function(string $color){ expect($color)->toBe($color); })->with(['one'=>['red'],'two'=>['blue']]);
+test('computed',function(string $color){ expect($color)->toBe($color); })->with(['one'=>[strtolower('RED')],'two'=>['blue']]);
+SOURCE);
+    check(array_map(static fn($case)=>$case['calls']>0,$report['cases'])===[false,false,true,true] &&
+        str_contains($code,'let color = text("red")'),'a data set written whole says its own rows');
     echo "Verified shared Pest registration, datasets, hook counts and atomic rejection\n";
     $report = auditTree("$dir/src");
     check($report['total'] === 3 && $report['generated'] === 2, 'audit generated count');
@@ -420,6 +441,7 @@ if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
     check(proc_close(proc_open([PHP_BINARY,__DIR__.'/test-lifecycle.php'],[], $pipes))===0,'PHPUnit lifecycle');
     $phpunit = __DIR__.'/../baseline/vendor/autoload.php';
     $laravel = getenv('FIXTURE_LARAVEL') ?: __DIR__.'/../tenancy/vendor/autoload.php';
+    check(proc_close(proc_open([PHP_BINARY,__DIR__.'/runner/factories-kept-test.php',$laravel],[], $pipes))===0,'what factories.php keeps');
     foreach ([
         ['verify-plan.sh'],
         ['verify-browser.sh'],

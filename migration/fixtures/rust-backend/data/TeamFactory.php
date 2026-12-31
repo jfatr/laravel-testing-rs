@@ -10,7 +10,8 @@ class TeamFactory extends Factory
 {
     public function definition(): array
     {
-        return ['name' => fake()->unique()->word()];
+        // PHP and Rust don't know what the other made, and there are few words.
+        return ['name' => fake()->unique()->numerify('Team ########')];
     }
 
     // It makes a row before it says what the rows of the team are.

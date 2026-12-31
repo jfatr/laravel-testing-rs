@@ -1077,6 +1077,8 @@ function expectsTarget(\Mockery\MockInterface|\LaravelJsonApi\Testing\TestBuilde
 // Datasets may name the class under test, such as a seeder.
 function applicationClass(mixed $class): string
 {
+    // PHP accepts an object as the operand of new, including an anonymous model.
+    if (is_object($class)) $class = $class::class;
     // A JSON:API schema may name a package model, such as a permission role.
     if (is_string($class) && is_subclass_of($class,\Illuminate\Database\Eloquent\Model::class)) return $class;
     if (!is_string($class) || !class_exists($class) ||

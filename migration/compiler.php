@@ -53,7 +53,7 @@ final class PestCompiler
         'T_MATCH','T_NULLSAFE_OBJECT_OPERATOR','T_OPEN_TAG','T_PRIVATE','T_PROTECTED','T_PUBLIC','T_RETURN',
         'T_START_HEREDOC','T_STATIC','T_SWITCH','T_THROW','T_USE','T_VARIABLE',
         'OPENSSL_KEYTYPE_RSA','OPENSSL_KEYTYPE_EC','OPENSSL_ALGO_SHA256','OPENSSL_ALGO_SHA1','OPENSSL_CMS_DETACHED','OPENSSL_CMS_BINARY','OPENSSL_ENCODING_DER',
-        'IMAGETYPE_JPEG','FILTER_VALIDATE_BOOL','PHP_BINARY','GLOB_ONLYDIR','GLOB_BRACE','T_COMMENT','T_WHITESPACE','T_STRING','T_OBJECT_OPERATOR',
+        'IMAGETYPE_JPEG','FILTER_VALIDATE_BOOL','FILTER_VALIDATE_IP','FILTER_FLAG_IPV4','FILTER_FLAG_IPV6','FILTER_FLAG_NO_PRIV_RANGE','FILTER_FLAG_NO_RES_RANGE','PHP_BINARY','GLOB_ONLYDIR','GLOB_BRACE','T_COMMENT','T_WHITESPACE','T_STRING','T_OBJECT_OPERATOR',
         'T_CLASS','T_NEW','T_DOC_COMMENT','T_NAME_QUALIFIED','T_NAME_FULLY_QUALIFIED',
         'PREG_SET_ORDER','PREG_PATTERN_ORDER','PREG_OFFSET_CAPTURE','PREG_UNMATCHED_AS_NULL','SORT_NATURAL',
         'SORT_FLAG_CASE','SORT_LOCALE_STRING','PATHINFO_EXTENSION','PATHINFO_FILENAME','PATHINFO_BASENAME',
@@ -566,12 +566,26 @@ final class PestCompiler
         $static=$base instanceof E\StaticCall && $base->class instanceof Name && $base->name instanceof Identifier;
         // The dispatch() of a component under test sends it an event.
         if ($this->isComponent($x)) return false;
-        if ((!$static && !called($base,['dispatch'])) || $base->isFirstClassCallable()) return false;
+        $dispatches=['dispatch','dispatchIf','dispatchUnless'];
+        $receiver=null;
+        if (!$static && !called($base,['dispatch'])) {
+            // An application object can also return PendingDispatch. Evaluate its
+            // receiver once, then discard the method's result in PHP.
+            if (!$x instanceof E\MethodCall || !in_array((string)$x->name,$dispatches,true)) return false;
+            $base=$x;
+            $receiver=$x->var;
+            $links=$names=[];
+        }
+        if ($base->isFirstClassCallable()) return false;
         $names[]=(string)$base->name;
-        if (!array_intersect($names,['dispatch','dispatchIf','dispatchUnless'])) return false;
+        if (!array_intersect($names,$dispatches)) return false;
         foreach ($names as $name) must(!preg_match('/^(assert|expect|test|mock|should)/i',$name),$x,'test helper');
-        $values=[];
-        $target=$static ? $this->name($base->class).'::'.$base->name : '\\dispatch';
+        $values=$receiver===null ? [] : [$this->value($receiver)];
+        $target=match (true) {
+            $receiver!==null => '$args[0]->'.$base->name,
+            $static => $this->name($base->class).'::'.$base->name,
+            default => '\\dispatch',
+        };
         $expression=$target.'('.$this->arguments($base,$values).')';
         foreach (array_reverse($links) as $link) {
             $expression.='->'.$link->name.'('.$this->arguments($link,$values).')';
@@ -2136,7 +2150,9 @@ final class PestCompiler
             // What a callback of the application calls to fail the test.
             if ($x instanceof E\MethodCall && $member==='fail' && $x->var instanceof E\Variable && $x->var->name==='this' && count($x->args)<=1)
                 return $this->invoke('testFailure('.($x->args ? '$args[0]' : '""').')',$x->args ? [$this->value(argsOf($x,1)[0])] : []);
-            must($x instanceof E\PropertyFetch || in_array($member,['shouldSend','__serialize','__unserialize'],true) || !preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation: '.$member);
+            // $service->expectedTotal() is of the application: what checks is expect(), expects() or expectException().
+            must($x instanceof E\PropertyFetch || in_array($member,['shouldSend','__serialize','__unserialize'],true) ||
+                !preg_match('/^(?:(?:assert|expects?|mock|should|markTest)(?![a-z])|(?i:fail$|__|toHave|toBe|toContain|toMatch))/',$member),$x,'test operation: '.$member);
             if ($this->browserPage && $x instanceof E\MethodCall && $x->var instanceof E\Variable &&
                 $x->var->name==='this' && !$x->isFirstClassCallable()) {
                 return $this->pageHelper($x);
@@ -2155,12 +2171,15 @@ final class PestCompiler
                 return $this->call('fakeMethod($args[0],'.var_export($member,true).')',$x,[$object]);
             }
             if ($x instanceof E\MethodCall && $x->isFirstClassCallable()) {
-                $owner=$this->fixtureReceivers[$this->callbackKey($x->var)] ?? $this->factoryOwner($x->var);
-                if (!$owner || str_starts_with($owner,'App\\'))
+                $owner=$this->fixtureReceivers[$this->callbackKey($x->var) ?? ''] ?? $this->factoryOwner($x->var);
+                if (!$x->getAttribute('containerCalls') && (!$owner || str_starts_with($owner,'App\\')))
                     must(!isset($this->referenceMethods()[strtolower($member)]),$x,'method callable with possible reference parameters');
                 return $this->invoke('$args[0]->'.$member.'(...)',[$object]);
             }
             if ($x instanceof E\PropertyFetch) return $this->invoke('$args[0]->'.$member,[$object]);
+            // app()->call($job->handle(...)): the container finds the arguments, so the method has no variable of the test to write.
+            if ($member==='call' && called($x->var,['app']) && !$x->var->args && ($x->args[0]->value ?? null) instanceof E\MethodCall)
+                $x->args[0]->value->setAttribute('containerCalls',true);
             return $this->call('$args[0]->'.$member,$x,[$object]);
         }
         if ($x instanceof E\StaticPropertyFetch && $x->class instanceof Name &&
@@ -2877,6 +2896,12 @@ final class PestCompiler
                 in_array((string)$x->name,projectNames('static_methods'),true)) {
                 return $this->call('fixtureStaticMethod($args[0],'.var_export((string)$x->name,true).')',$x,[$this->value($x->class)]);
             }
+            // $seeder::definitions(): the class that the variable is of, or names. What takes an argument by reference
+            // isn't known without the class.
+            if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier && !$x->isFirstClassCallable() &&
+                (!$x->args || !isset($this->referenceMethods()[strtolower((string)$x->name)])) &&
+                !preg_match('/^(assert|expect|test|mock|should)/i',(string)$x->name))
+                return $this->call('$args[0]::'.$x->name,$x,[$this->value($x->class)]);
             must($x->class instanceof Name && $x->name instanceof Identifier,$x,'dynamic service');
             if ($x instanceof E\ClassConstFetch && (string)$x->name==='class') {
                 // PHP resolves the name without loading the class.
@@ -3729,35 +3754,6 @@ final class PestCompiler
             $this->lines[] = 'std::thread::sleep(std::time::Duration::from_micros('.$micros->value.'));';
             return;
         }
-        if ($this->preserveInactive && $x instanceof E\MethodCall && $x->name instanceof Identifier &&
-            (string)$x->name==='markTestSkipped' && (($x->var instanceof E\Variable && $x->var->name==='this') ||
-            (called($x->var,['test']) && !$x->var->args))) {
-            $this->skipCase($x->args ? argsOf($x,1)[0] : null);
-            return;
-        }
-        if ($this->preserveInactive && called($x,['exec']) && count($x->args)===3) {
-            [$cmd,$output,$status] = argsOf($x,3);
-            $probe = $cmd instanceof S\String_ ? match ($cmd->value) {
-                'command -v gs 2>/dev/null' => 'pdfToolStatus("gs")',
-                'command -v pdftk 2>/dev/null' => 'pdfToolStatus("pdftk")',
-                'command -v pdftk 2>/dev/null && command -v gs 2>/dev/null' =>
-                    '(pdfToolStatus("pdftk") ?: pdfToolStatus("gs"))',
-                default => null,
-            } : null;
-            must($probe!==null &&
-                $output instanceof E\Variable && $status instanceof E\Variable && is_string($output->name) &&
-                is_string($status->name) && !isset($this->variables[$output->name]) &&
-                !isset($this->references[$output->name]) && $status->name!==$output->name,$x,'unsupported command');
-            // No shell command. Only the probe status is available to the helper.
-            $this->assignLocal($status->name,$this->invoke($probe,[]));
-            return;
-        }
-        if (called($x,['usleep'])) {
-            [$micros] = argsOf($x,1);
-            must($micros instanceof S\Int_ && $micros->value>=0 && $micros->value<=2_000_000,$x,'bounded delay required');
-            $this->lines[] = 'std::thread::sleep(std::time::Duration::from_micros('.$micros->value.'));';
-            return;
-        }
         if ($x instanceof E\Ternary && $x->if) {
             $arm = static fn(E $value) => $value instanceof E\ConstFetch && strtolower((string)$value->name)==='null'
                 ? [] : [new T\Expression($value)];
@@ -4548,7 +4544,7 @@ final class PestCompiler
                 $args = argsOf($call,count($call->args)===2 ? 2 : 1);
                 $keys = $args[0];
                 $detail = $this->assertionDetail($call,$method,$args[1] ?? null);
-                if ($keys instanceof E\Variable || $keys instanceof E\PropertyFetch) {
+                if (!$keys instanceof E\Array_) {
                     $list=$this->value($keys);
                     $this->lines[]='let Array(_keys) = '.$list.' else { return Err("expected key list".into()) };';
                     $this->lines[]='for (_, _key) in _keys {';
@@ -4559,7 +4555,7 @@ final class PestCompiler
                     $negated=false;
                     continue;
                 }
-                must($keys instanceof E\Array_ && $keys->items,$call,'literal key list');
+                must((bool)$keys->items,$call,'literal key list');
                 foreach ($keys->items as $item) {
                     must($item && !$item->byRef && !$item->unpack && !$item->key &&
                         ($this->simpleKey($item->value) || $item->value instanceof E\ClassConstFetch || $item->value instanceof S\String_ || $item->value instanceof E\Variable ||
@@ -4625,7 +4621,7 @@ final class PestCompiler
                 };
                 if ($matches instanceof E\PropertyFetch || $matches instanceof E\Variable || $matches instanceof E\FuncCall ||
                     $matches instanceof E\ArrayDimFetch || $matches instanceof E\MethodCall || $matches instanceof E\StaticCall || ($matches instanceof E\Array_ &&
-                    array_filter($matches->items,static fn($item)=>$item?->unpack || $item?->key instanceof E\PropertyFetch))) {
+                    array_filter($matches->items,static fn($item)=>$item && ($item->unpack || !$item->key || $item->key instanceof E\PropertyFetch)))) {
                     $expected = $this->value($matches);
                     $this->lines[] = 'let Array(_subset) = '.$expected.' else { return Err("expected array subset".into()) };';
                     $array=$project();
@@ -5056,8 +5052,6 @@ final class PestCompiler
             $prefix instanceof S\String_ && str_starts_with($prefix->value,'tmp-') ? $dir : null;
     }
 
-    // Keep one inventoried declaration per test in a group loop. Expand
-    // all tuple rows transactionally when the test itself is compiled.
     // Capture whitelisted environment snapshots at case startup, outside
     // catch_unwind, so the cleanup can still read them after a failed check.
     private function environmentCleanup(array $tree): array
@@ -5137,6 +5131,8 @@ final class PestCompiler
         return [...array_slice($tree,0,-2),$empty,$entry];
     }
 
+    // Keep one inventoried declaration per test in a group loop. Expand
+    // all tuple rows transactionally when the test itself is compiled.
     private function registrationGroups(array $tree): array
     {
         // A helper returning a generated CSV path must keep all writes private.
@@ -5685,7 +5681,9 @@ final class PestCompiler
         $providerRows = [];
         if ($known = $x->getAttribute('pestRow')) {
             $this->context = true;
-            $known = $this->invoke('\\PestRustUnit\\Suite::row('.implode(',',array_map(static fn($v)=>var_export($v,true),$known)).')',[]);
+            [$rowTest,$rowLabel,$rowCount,$rowBytes] = $known;
+            $argument = $rowBytes===null ? var_export($rowLabel,true) : 'hex2bin('.var_export($rowBytes,true).')';
+            $known = $this->invoke('\\PestRustUnit\\Suite::row('.var_export($rowTest,true).','.$argument.','.$rowCount.')',[]);
         }
         foreach ($body->params as $j=>$param) {
             $type = $param->type;
@@ -6011,13 +6009,8 @@ final class PestCompiler
             array_unshift($this->lines,'let mut app = MappedFixture::start()?;');
         }
         if ($this->fakeDisk || $this->testingLinks) {
-            // Laravel suffixes Storage::fake roots with the parallel token. Explicit
-            // testing paths and symlinks may still be shared, so always lock those.
-            $lock = 'FAKE_DISK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)';
-            if (!$this->testingLinks) {
-                $lock = '(std::env::var("UNIT_OCTANE_DISKS").as_deref() != Ok("token") || '.
-                    'std::env::var_os("UNIT_OCTANE_DIR").is_none()).then(|| '.$lock.')';
-            }
+            // Explicit testing paths and symlinks may be shared where the fakes are not.
+            $lock = $this->testingLinks ? 'FAKE_DISK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)' : 'fake_disk_guard()';
             array_unshift($this->lines,'let _disk_guard = '.$lock.';');
         }
         if ($preflight) array_unshift($this->lines,...$preflight);

@@ -17,6 +17,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "jobs.php",
     "project-module.php",
     "tenant-tables.php",
+    "relation-type.php",
     "browser-accessibility.rs",
     "browser-compiler.php",
     "browser-data.php",
@@ -89,6 +90,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit.php",
     "runner/browser-app.php",
     "runner/browser-schema.php",
+    "runner/databases.php",
     "runner/browser-server.php",
     "runner/classes.php",
     "runner/clock.php",
@@ -136,12 +138,19 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/data.rs",
     "unit/datasets.php",
     "unit/events.rs",
+    "unit/tenancy.rs",
+    "unit/packages.rs",
+    "unit/media.rs",
+    "unit/translations.rs",
+    "unit/seeders.rs",
+    "unit/shared.rs",
     "unit/fakes.php",
     "unit/helpers.php",
     "unit/inactive.php",
     "unit/json-datasets.php",
     "unit/loaded.php",
     "unit/inputs.rs",
+    "unit/no-sleep.rs",
     "unit/manual.php",
     "unit/models.rs",
     "unit/objects.php",
@@ -161,7 +170,26 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/app-jobs.rs",
     "unit/answers.rs",
     "unit/facades.rs",
+    "unit/forms.rs",
+    "unit/logs.rs",
+    "unit/environment.rs",
+    "unit/mailer.rs",
+    "unit/disks.rs",
+    "unit/connections.rs",
+    "unit/bindings.rs",
+    "unit/relay.rs",
+    "unit/wire.rs",
+    "unit/checkout.rs",
+    "unit/fixtures.rs",
     "unit/language.rs",
+    "unit/spreadsheets.rs",
+    "unit/word.rs",
+    "unit/xml.rs",
+    "unit/openssl.rs",
+    "unit/processes.rs",
+    "unit/laravel_data.rs",
+    "unit/doubles.rs",
+    "unit/doubled_disks.rs",
     "unit/packages.php",
     "unit/page-rules.php",
     "unit/project-methods.php",
@@ -195,10 +223,7 @@ fn translator_digest() -> String {
         hash.update((body.len() as u64).to_le_bytes());
         hash.update(body);
     }
-    hash.finalize()[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::suite::hex(&hash.finalize()[..8])
 }
 
 pub fn extract(root: &Path) -> Result<()> {
@@ -215,10 +240,7 @@ pub fn extract(root: &Path) -> Result<()> {
 /// weeks goes.
 pub fn keep(folder: &Path, vendor: &[u8]) -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
-    let packages: String = Sha256::digest(vendor)[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let packages = crate::suite::hex(&Sha256::digest(vendor)[..8]);
     let root = folder.join(format!("{}-{packages}", translator()));
     let compiled = root.join("opcache");
     fs::create_dir_all(&compiled)?;

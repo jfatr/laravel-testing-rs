@@ -72,6 +72,24 @@ fn the_assertions_of_a_response_use_these_rules() {
 }
 
 #[test]
+fn a_body_that_is_one_value_and_keys_in_another_order() {
+    // As the TestResponse of Laravel 13 does with each of these bodies.
+    response_with("0").assert_exact_json(json("[0]"));
+    response_with("[-1,1]").assert_exact_json(json(r#"{"1":1,"0":-1}"#));
+    assert!(fails(|| {
+        response_with("[-1,1]").assert_exact_json(json(r#"{"1":1,"2":-1}"#));
+    }));
+    assert!(fails(|| {
+        response_with("true").assert_json(json("[1]"));
+    }));
+    response_with("[10]").assert_json_structure(json(r#"["0"]"#));
+    response_with(r#"{"a":null,"b":1}"#).assert_json_structure(json(r#"{"a":["b"]}"#));
+    assert!(fails(|| {
+        response_with("[10]").assert_json_structure(json(r#"["1"]"#));
+    }));
+}
+
+#[test]
 fn an_empty_prefix_or_suffix_is_an_error() {
     for matcher in ["toStartWith", "toEndWith"] {
         assert!(text("abc").check(matcher, &text("")).is_err());
@@ -155,6 +173,45 @@ fn php_agrees() {
         .unwrap();
     assert!(output.status.success());
     assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+}
+
+#[test]
+fn the_runner_writes_a_value_of_php_as_the_same_one() {
+    let code = r#"
+        $file = file_get_contents('migration/runner/factories.php');
+        preg_match('/^const PLAIN_JSON = .*?;\n/ms', $file, $constant);
+        eval($constant[0]);
+        foreach (['rustString', 'rustValue', 'plainValue'] as $name) {
+            preg_match("/^function $name\(.*?^}\n/ms", $file, $function);
+            eval($function[0]);
+        }
+        foreach ([['ratio' => 1.0, 'none' => -0.0], "\xff", ["\xff"], INF, "\u{202e}a\u{2069}", "\"\\\n"] as $value) {
+            try { echo rustValue($value) ?? 'needs PHP', "\n"; } catch (JsonException) { echo "needs PHP\n"; }
+        }
+        // What isn't plain here is left out before json_encode() throws for it.
+        foreach ([[1, 'é', null, 1.5], "\xff", [["\xff" => 1]], [INF]] as $value) echo json_encode(plainValue($value)), "\n";
+    "#;
+    let output = std::process::Command::new("php")
+        .args(["-d", "serialize_precision=-1", "-r", code])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            r#"parse_json("{\"ratio\":1.0,\"none\":-0.0}".as_bytes()).unwrap_or(Null)"#,
+            "needs PHP",
+            "needs PHP",
+            "needs PHP",
+            r#"text("\u{202e}a\u{2069}")"#,
+            r#"text("\"\\\n")"#,
+            "true",
+            "false",
+            "false",
+            "false",
+        ]
+    );
 }
 
 #[test]

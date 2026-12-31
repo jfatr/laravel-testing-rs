@@ -1266,6 +1266,11 @@ final class RustSteps
         // The matchers of a document are methods of Value, which a macro writes.
         preg_match_all('~^        (assert_\w+) "~m',$code,$names);
         array_push($taken['Value'],...$names[1]);
+        // The HTTP status assertions are also inherent methods of Value.
+        if (preg_match('~\bassert_statuses!\s*\{([^}]*)\}~',$mask,$statuses)) {
+            preg_match_all('~\b(assert_\w+)\s*=>~',$statuses[1],$names);
+            array_push($taken['Value'],...$names[1]);
+        }
         preg_match_all('~^(?:pub(?:\(crate\))? )?(?:const )?fn (\w+)~m',$mask,$names);
         $taken['items'] = $names[1];
         return $taken;

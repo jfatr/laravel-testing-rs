@@ -117,6 +117,36 @@ sed "s/Base::class;/'stdClass';/" "$dest/good.php" > "$dest/bad.php"
 compile_suite bad
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
 grep -q 'Unlisted constructor' "$dest/log"
+cat > "$dest/model-context.php" <<'PHP'
+<?php
+namespace Illuminate\Database\Eloquent;
+abstract class Model {}
+namespace App;
+class ModelItem extends \Illuminate\Database\Eloquent\Model {}
+PHP
+cat > "$dest/model.php" <<'PHP'
+<?php
+use App\ModelItem;
+test('constructs a fresh object of the same anonymous model class', function () {
+    $type = new class extends ModelItem {
+        public int $calls = 0;
+        public function hit(): void { $this->calls++; }
+    };
+    $type->hit();
+    $model = new $type;
+    expect($model === $type)->toBeFalse();
+    expect($model::class)->toBe($type::class);
+    expect($model->calls)->toBe(0);
+    expect($type->calls)->toBe(1);
+});
+PHP
+compile_suite model
+UNIT_REPORT_CHECKS=1 UNIT_BOOTSTRAP="$dest/model-context.php" "$dest/model/run" --nocapture 2> "$dest/log"
+grep -q 'case_0: 4 checks' "$dest/log"
+sed 's/new class extends ModelItem/new class/' "$dest/model.php" > "$dest/unlisted-object.php"
+compile_suite unlisted-object
+if UNIT_BOOTSTRAP="$dest/model-context.php" "$dest/unlisted-object/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q 'Unlisted constructor' "$dest/log"
 cat > "$dest/review.php" <<'PHP'
 <?php
 test('nested assertions',function () {

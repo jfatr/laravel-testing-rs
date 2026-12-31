@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::{
     collections::BTreeMap,
     env,
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Command,
     time::Instant,
@@ -75,31 +76,31 @@ struct Args {
     #[arg(long, conflicts_with = "tia")]
     pest: Option<PathBuf>,
 }
+
+/// The median.
+fn middle(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.
+}
+
 fn main() -> Result<()> {
     let mut args = env::args_os().collect::<Vec<_>>();
-    let strings: Vec<String> = args[1..]
-        .iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    if let Some(code) = parts::rustc_wrapper(&strings).or_else(|| tia::rustc_wrapper(&strings)) {
+    let strings = |args: &[OsString]| -> Vec<String> {
+        let texts = args.iter().map(|a| a.to_string_lossy().into_owned());
+        texts.collect()
+    };
+    let given = strings(&args[1..]);
+    if let Some(code) = parts::rustc_wrapper(&given).or_else(|| tia::rustc_wrapper(&given)) {
         std::process::exit(code);
     }
     if args.get(1).is_some_and(|s| s == "laravel-test") {
         args.remove(1);
     }
     if args.get(1).is_some_and(|s| s == "tia") {
-        let rest: Vec<String> = args[2..]
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        std::process::exit(tia::main(&rest));
+        std::process::exit(tia::main(&strings(&args[2..])));
     }
     if args.get(1).is_some_and(|s| s == "suite") {
-        let rest: Vec<String> = args[2..]
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        return suite::main(&rest);
+        return suite::main(&strings(&args[2..]));
     }
     if let Some(mode) = args
         .get(1)
@@ -498,18 +499,14 @@ fn main() -> Result<()> {
         }
     }
     let mut median = BTreeMap::new();
-    for (runner, v) in &mut times {
-        v.sort_by(f64::total_cmp);
-        let m = (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.;
+    for (runner, seconds) in times {
+        let m = middle(seconds);
         median.insert(runner, m);
         eprintln!("{runner} median {m:.3}s");
     }
     let case_seconds: BTreeMap<_, _> = case_times
         .into_iter()
-        .map(|(name, mut v)| {
-            v.sort_by(f64::total_cmp);
-            (name, (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.)
-        })
+        .map(|(name, seconds)| (name, middle(seconds)))
         .collect();
     if let Some(path) = a.report {
         std::fs::write(

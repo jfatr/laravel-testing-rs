@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::tia::cargo::Workspace;
 use crate::tia::git::{ChangeKind, FileChange, Hunk};
-use crate::tia::map::{Index, OPAQUE_BINARY_TEST};
+use crate::tia::map::{Index, Map, OPAQUE_BINARY_TEST, Test};
 
 const FULL_RUN_FILES: &[&str] = &[
     "Cargo.lock",
@@ -102,6 +102,10 @@ impl Selection {
         }
     }
 
+    fn add_recorded(&mut self, map: &Map, test: &Test, reason: impl FnOnce() -> String) {
+        self.add_test(&map.binaries[test.binary as usize].id, &test.name, reason);
+    }
+
     fn add_binary(&mut self, binary: &str, reason: String) {
         let reasons = self.binaries.entry(binary.to_string()).or_default();
         if reasons.len() < MAX_REASONS_PER_TEST {
@@ -155,15 +159,10 @@ fn workspace_relative<'p>(context: &Context, path: &'p str) -> std::borrow::Cow<
 }
 
 fn full_run_reason(context: &Context, path: &str) -> Option<String> {
-    let relative = workspace_relative(context, path);
-    if context
-        .config
-        .ignore
-        .as_ref()
-        .is_some_and(|set| set.is_match(relative.as_ref()))
-    {
+    if is_ignored(context, path) {
         return None;
     }
+    let relative = workspace_relative(context, path);
     let file_name = Path::new(path).file_name()?.to_string_lossy();
     if FULL_RUN_FILES.contains(&file_name.as_ref()) {
         return Some(format!("{path} changed: it can affect every crate's build"));
@@ -196,7 +195,7 @@ fn is_ignored(context: &Context, path: &str) -> bool {
 fn add_incomplete_js(context: &Context, path: &str, selection: &mut Selection) {
     let map = context.index.map;
     for test in map.tests.iter().filter(|t| !t.js_gaps.is_empty()) {
-        selection.add_test(&map.binaries[test.binary as usize].id, &test.name, || {
+        selection.add_recorded(map, test, || {
             format!("{path} changed and its JavaScript coverage is incomplete")
         });
     }
@@ -335,8 +334,7 @@ fn select_by_lines(context: &Context, file: u32, change: &FileChange, selection:
             .or_else(|| functions.values().next().copied())
             .unwrap_or(1);
         for &test in &index.tests_by_file[file as usize] {
-            let t = &map.tests[test as usize];
-            selection.add_test(&map.binaries[t.binary as usize].id, &t.name, || {
+            selection.add_recorded(map, &map.tests[test as usize], || {
                 format!("{path}:{line} changed in a file it covered")
             });
         }
@@ -344,8 +342,7 @@ fn select_by_lines(context: &Context, file: u32, change: &FileChange, selection:
     }
     for (function, line) in &functions {
         for &test in &index.tests_by_function[*function as usize] {
-            let t = &map.tests[test as usize];
-            selection.add_test(&map.binaries[t.binary as usize].id, &t.name, || {
+            selection.add_recorded(map, &map.tests[test as usize], || {
                 format!(
                     "{path}:{line} changed inside `{}`, which it executed",
                     map.functions[*function as usize].name
@@ -355,8 +352,7 @@ fn select_by_lines(context: &Context, file: u32, change: &FileChange, selection:
     }
     if let Some(line) = outside.filter(|_| !rust_outside) {
         for &test in &index.tests_by_file[file as usize] {
-            let t = &map.tests[test as usize];
-            selection.add_test(&map.binaries[t.binary as usize].id, &t.name, || {
+            selection.add_recorded(map, &map.tests[test as usize], || {
                 format!("{path}:{line} changed outside any function, in a file it covered")
             });
         }
@@ -524,15 +520,11 @@ fn add_unmapped_and_failed(context: &Context, selection: &mut Selection) {
     let map = context.index.map;
     for test in map.tests.iter().filter(|t| !t.passed) {
         let binary = &map.binaries[test.binary as usize];
+        let reason = "it failed when the map was recorded".to_string();
         if binary.opaque {
-            selection.add_binary(
-                &binary.id,
-                "it failed when the map was recorded".to_string(),
-            );
+            selection.add_binary(&binary.id, reason);
         } else {
-            selection.add_test(&binary.id, &test.name, || {
-                "it failed when the map was recorded".to_string()
-            });
+            selection.add_test(&binary.id, &test.name, || reason);
         }
     }
     let Some(current) = context.current else {
@@ -573,7 +565,7 @@ mod tests {
     use super::*;
 
     use crate::tia::cargo::Package;
-    use crate::tia::map::{Binary, Function, Map, Span, Test, Unit};
+    use crate::tia::map::{Binary, Function, Span, Unit};
     use std::path::PathBuf;
 
     fn hunk(old_start: u32, old_count: u32) -> Hunk {

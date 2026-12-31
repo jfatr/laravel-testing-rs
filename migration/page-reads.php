@@ -21,18 +21,8 @@ trait BrowserPageReads
             }
             return [$param->var->name=>new E\Array_($items)];
         }
-        $args=[];
         $names=array_map(static fn($p)=>$p->var->name,$method->params);
-        $named=false;
-        foreach ($call->args as $i=>$arg) {
-            must($arg instanceof PhpParser\Node\Arg && !$arg->byRef && !$arg->unpack,$call,'unsupported page argument');
-            if ($arg->name) {
-                $named=true;
-                $i=array_search((string)$arg->name,$names,true);
-            } else must(!$named,$call,'positional after named argument');
-            must($i!==false && isset($names[$i]) && !isset($args[$i]),$call,'unknown or duplicate page parameter');
-            $args[$i]=$arg->value;
-        }
+        $args=placedArguments($call,$names,'unsupported page argument','unknown or duplicate page parameter');
         // Fixture constants live in the application, not the Page Object
         // directory. Resolve a missing typed default once at its action.
         if ($call->getAttribute('pageAction')) {
@@ -136,7 +126,7 @@ trait BrowserPageReads
             if ($method->returnType instanceof Identifier &&
                 in_array((string)$method->returnType,['array','string','bool','int','float'],true)) return true;
             if ($typedOnly) return false;
-            $last=$method->stmts[array_key_last($method->stmts ?? [])] ?? null;
+            $last=$method->stmts[array_key_last($method->stmts ?? []) ?? 0] ?? null;
             return $last instanceof T\Return_ && $last->expr && !($last->expr instanceof E\Variable && $last->expr->name==='this');
         }
         return false;
@@ -152,11 +142,7 @@ trait BrowserPageReads
         $guard=$loop->stmts[0] ?? null;
         $wait=$loop->stmts[1] ?? null;
         $success=$guard->stmts[0] ?? null;
-        must($init instanceof T\Expression && $set instanceof E\Assign && $set->var instanceof E\Variable &&
-            is_string($set->var->name) && !isset($params[$set->var->name]) &&
-            $set->expr instanceof E\BinaryOp\Plus && $this->clock($set->expr->left) &&
-            $limit instanceof E\BinaryOp\Smaller && $this->clock($limit->left) &&
-            $limit->right instanceof E\Variable && $limit->right->name===$set->var->name &&
+        must($init instanceof T\Expression && $this->deadline($set,$limit,$params) &&
             count($loop->stmts)===2 && $guard instanceof T\If_ && !$guard->else && !$guard->elseifs &&
             count($guard->stmts)===1 && $guard->cond instanceof E\MethodCall &&
             $success instanceof T\Return_ && $success->expr instanceof E\ConstFetch &&
@@ -169,13 +155,9 @@ trait BrowserPageReads
         [$target]=argsOf($guard->cond,1);
         [$delay]=argsOf($wait->expr,1);
         $timeout=$this->literal($set->expr->right,$class,$params);
-        foreach ([$timeout,$delay] as $duration) {
-            must(($duration instanceof S\Int_ || $duration instanceof S\Float_) &&
-                $duration->value>=0.001 && $duration->value<=3600,$loop,'unsupported visibility duration');
-        }
+        [$timeout,$delay]=$this->milliseconds($timeout,$delay,$loop,'unsupported visibility duration');
         $test=clone $guard->cond;
-        $test->setAttribute('optionalVisibility',[$this->literal($target,$class,$params),
-            (int)round($timeout->value*1000),(int)round($delay->value*1000)]);
+        $test->setAttribute('optionalVisibility',[$this->literal($target,$class,$params),$timeout,$delay]);
         return $test;
     }
 
