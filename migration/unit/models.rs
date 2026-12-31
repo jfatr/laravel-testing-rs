@@ -4260,17 +4260,6 @@ pub mod objects {
     /// What `$date->endOfDay()` has after the second, which its text here leaves out.
     const LAST_MOMENT: &str = ".999999";
 
-    /// The end of a unit of time, as the test holds it.
-    pub fn ended(value: Value) -> Value {
-        if let Object(id) = value {
-            HELD.with_borrow_mut(|held| match held.get_mut(id.wrapping_sub(HANDLES) as usize) {
-                Some(Held::Date(date)) if date.len() == 19 => date.push_str(LAST_MOMENT),
-                _ => {}
-            });
-        }
-        value
-    }
-
     /// Which object the test gave for this text or array.
     pub(in crate::rust_backend) fn made(value: &Value) -> Option<super::super::Made> {
         use super::super::Made;
@@ -4402,9 +4391,8 @@ pub mod objects {
             Expr::Variable(_) => made(value),
             _ => Scope { locals: Vec::new() }.made(expression),
         };
-        if let (Some(kind @ (Made::Date | Made::End)), Text(date)) = (known, &*value) {
-            let date = hold(Held::Date(String::from_utf8_lossy(date).into_owned()));
-            *value = if kind == Made::End { ended(date) } else { date };
+        if let (Some(Made::Date | Made::End), Text(date)) = (known, &*value) {
+            *value = hold(Held::Date(String::from_utf8_lossy(date).into_owned()));
         }
     }
 

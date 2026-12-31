@@ -1749,6 +1749,10 @@ pub mod rust_backend {
         pub cells: Vec<Value>,
         /// The `static` variables that ran: the place of each, and its variable.
         pub statics: Vec<(usize, Value)>,
+        /// Whether the function that runs gets the items of a collection of collections.
+        pub of_collections: bool,
+        /// What the last function returned, and the same with the microseconds of its dates.
+        pub returned: Option<(Value, Value)>,
         /// The plain objects of the tests' classes, by their id: class and properties.
         pub objects: Vec<(String, Vec<(String, Value)>)>,
         /// The PHP of the application the evaluator passed over (listeners, global scopes): a
@@ -5120,9 +5124,8 @@ pub mod rust_backend {
             };
             let changes = scope.changes(&expression);
             let places = if let Array(_) = &value { scope.dates_in(&expression, &value) } else { Vec::new() };
-            let is_end = scope.made(&expression) == Some(Made::End);
+            let value = scope.whole(&expression, value);
             let sealed = data::objects::sealed(&expression, value).map_err(|error| format!("{error}: {}", code.split('\0').next().unwrap_or_default()))?;
-            let sealed = if is_end { data::objects::ended(sealed) } else { sealed };
             let places = match (&sealed, same) {
                 (Array(_), _) => places,
                 (_, Some(id)) => vec![(Vec::new(), id)],
@@ -5133,6 +5136,8 @@ pub mod rust_backend {
             };
             Scope::hand(sealed, places)
         };
+        #[cfg(not(rust_data))]
+        let value = scope.whole(&expression, value);
         #[cfg(not(rust_data))]
         let _ = (expression, &mut scope);
         Ok(value)
@@ -6906,7 +6911,14 @@ pub mod rust_backend {
                         #[cfg(not(rust_data))]
                         let _ = value;
                     }
-                    Stmt::Return(value) => return Ok(Flow::Return(value.as_ref().map(|value| self.signed(value)).transpose()?.unwrap_or(Null))),
+                    Stmt::Return(None) => return Ok(Flow::Return(Null)),
+                    Stmt::Return(Some(expression)) => {
+                        let value = self.signed(expression)?;
+                        let has_dates = matches!(self.made(expression), Some(Made::End | Made::Dates));
+                        let returned = has_dates.then(|| (value.clone(), self.whole(expression, value.clone())));
+                        STATE.with_borrow_mut(|state| state.returned = returned);
+                        return Ok(Flow::Return(value));
+                    }
                     Stmt::Foreach(items, key, target, body) => {
                         let listed = items;
                         let items = self.eval(items)?;
@@ -7156,11 +7168,15 @@ pub mod rust_backend {
                 Expr::Static(class, name, _) if is_date(class) && matches!(name.as_str(), "parse" | "now" | "today" | "tomorrow" | "yesterday" | "createFromDate" | "createFromTimestamp") => Made::Date,
                 Expr::Static(class, name, _) if short(class) == "Collection" && matches!(name.as_str(), "make" | "times" | "range" | "wrap" | "empty") => Made::Collection,
                 Expr::Array(items) if items.iter().any(|(_, item, _)| matches!(self.made(item), Some(Made::Date | Made::End | Made::Dates))) => Made::Dates,
-                Expr::Method(object, name, ..) => match self.made(object)? {
+                Expr::Method(object, name, args, _) => match self.made(object)? {
                     Made::Collection if !ANOTHER.contains(&name.as_str()) && !MORE.contains(&name.as_str()) => Made::Collection,
                     Made::Date | Made::End if name.starts_with("endOf") => Made::End,
                     Made::Date | Made::End if name.starts_with("startOf") || name.starts_with("setTime") && name != "setTimezone" => Made::Date,
-                    date @ (Made::Date | Made::End) if ["add", "sub", "set"].iter().any(|start| name.starts_with(start)) || matches!(name.as_str(), "copy" | "clone" | "toImmutable" | "toMutable") => date,
+                    // `modify('+1 day')`: other words set the time too.
+                    date @ (Made::Date | Made::End) if name == "modify" && matches!(args.as_slice(), [Expr::Literal(Text(change))] if change.starts_with(b"+") || change.starts_with(b"-")) => date,
+                    // The one of the two has its microseconds.
+                    Made::Date | Made::End if matches!(name.as_str(), "min" | "max" | "minimum" | "maximum") => Made::Date,
+                    date @ (Made::Date | Made::End) if ["add", "sub", "set"].iter().any(|start| name.starts_with(start)) || matches!(name.as_str(), "copy" | "clone" | "toImmutable" | "toMutable" | "utc") => date,
                     _ => return None,
                 },
                 _ => return None,
@@ -7192,6 +7208,21 @@ pub mod rust_backend {
             match value {
                 Text(date) if date.len() == 19 && (self.made(expression) == Some(Made::End) || is_now()) => Text([&date[..], b".999999"].concat()),
                 value => value,
+            }
+        }
+
+        /// What an expression gives to the test, which has the dates with their microseconds.
+        fn whole(&self, expression: &Expr, value: Value) -> Value {
+            match (expression, value) {
+                (Expr::Array(written), Array(items)) if written.len() == items.len() && written.iter().all(|(_, _, spread)| !spread) => {
+                    Array(written.iter().zip(items).map(|((_, item, _), (key, value))| (key, self.whole(item, value))).collect())
+                }
+                (Expr::Invoke(..), value) => match STATE.with_borrow_mut(|state| state.returned.take()) {
+                    Some((short, whole)) if short == value => whole,
+                    _ => value,
+                },
+                (Expr::Assign(_, given), value) => self.whole(given, value),
+                (_, value) => self.to_the_end(expression, value),
             }
         }
 
@@ -8283,7 +8314,7 @@ pub mod rust_backend {
                         self.is_now(object, &mut target);
                     }
                     // The microseconds of the last moment of a day, for the methods that read them.
-                    let reads = ["diff", "eq", "ne", "is", "gt", "lt", "greater", "less", "between", "to", "format", "rawFormat", "getPrecise", "getTimestampMs", "min", "max", "travelTo"];
+                    let reads = ["diff", "eq", "ne", "is", "gt", "lt", "greater", "less", "between", "to", "format", "rawFormat", "getPrecise", "getTimestampMs", "min", "max", "travelTo", "jsonSerialize"];
                     let (read, args) = if reads.iter().any(|start| name.starts_with(start)) && !matches!(name.as_str(), "toImmutable" | "toMutable") {
                         let sources = if sources.len() == args.len() { sources.as_slice() } else { &[] };
                         let args = args.into_iter().enumerate().map(|(at, arg)| if let Some(source) = sources.get(at) { self.to_the_end(source, arg) } else { arg }).collect();

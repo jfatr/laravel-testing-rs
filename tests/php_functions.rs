@@ -1571,6 +1571,23 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ),
     // From PHP 8.4 on it rounds beyond 15 digits too.
     ("round(508052625829.39606, 4)", None),
+    // The end of a unit has its microseconds in a list, in what a function returns and after other methods.
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31')->endOfDay()->jsonSerialize()",
+        Some(r#""2026-01-31T23:59:59.999999Z""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31')->max(\\Carbon\\Carbon::parse('2024-02-29'))",
+        Some(r#""2026-01-31T00:00:00.000000Z""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31')->max(\\Carbon\\Carbon::parse('2024-02-29')) instanceof \\Carbon\\CarbonInterface",
+        Some(r#"true"#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31')->addYears(30000)->year",
+        None,
+    ),
     // What PHP warns of, Laravel throws.
     ("['a' => 1]['b']", None),
     ("is_null(collect(['a' => 1])['b'])", None),
@@ -2430,6 +2447,38 @@ fn the_size_of_what_strcmp_gives_needs_php() {
         assert!(says("toBe", -1).is_err());
         Ok(())
     });
+}
+
+/// The dates that a step gives to the test, which has them whole.
+#[test]
+fn the_end_of_a_unit_keeps_its_microseconds() {
+    let parsed = "\\Carbon\\Carbon::parse('2026-01-31')";
+    for (code, expected) in [
+        (
+            "['at' => DATE->endOfDay()]",
+            "['at' => '2026-01-31 23:59:59.999999']",
+        ),
+        (
+            "(function () { $d = DATE; $e = $d->copy()->endOfMonth(); return [$d, $e]; })()",
+            "[0 => '2026-01-31 00:00:00', 1 => '2026-01-31 23:59:59.999999']",
+        ),
+        (
+            "DATE->endOfYear()->copy()->addDay()",
+            "'2027-01-01 23:59:59.999999'",
+        ),
+        ("DATE->endOfYear()->utc()", "'2026-12-31 23:59:59.999999'"),
+        (
+            "DATE->endOfDay()->modify('+1 day')",
+            "'2026-02-01 23:59:59.999999'",
+        ),
+        ("DATE->endOfDay()->startOfDay()", "'2026-01-31 00:00:00'"),
+    ] {
+        let given = rust_backend::evaluated(&code.replace("DATE", parsed), vec![]).unwrap();
+        assert_eq!(written_value(&given), expected, "{code}");
+    }
+    // The same date, which has changed though its text here has not.
+    let changed = "(function () { $d = DATE->setTime(23, 59, 59); $e = $d->endOfDay(); return $e->diffInDays($d); })()";
+    assert!(rust_backend::evaluated(&changed.replace("DATE", parsed), vec![]).is_err());
 }
 
 /// What PHPUnit 13 says of `expect($a)->toEqualCanonicalizing($b)`; None where another version says something else.

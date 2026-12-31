@@ -226,7 +226,7 @@ pub(super) fn parents_of(class: &str) -> Value {
 pub(super) fn exception(class: &str, args: &[Value]) -> Option<Result<Value>> {
     let class = class.trim_start_matches('\\');
     if class == "Illuminate\\Database\\QueryException" {
-        return failed_query(class, args);
+        return failed_query(class, args).map(Ok);
     }
     let plain = EXCEPTIONS.iter().any(|(name, _)| *name == class && *name != "ErrorException") || crate::factories::EXCEPTIONS.iter().any(|(name, _, plain)| *name == class && *plain);
     // PHP makes a text and a number of others, or throws, as the file declares strict types or not.
@@ -271,7 +271,7 @@ pub(super) fn of_flysystem(class: &str, name: &str, args: &[Value]) -> Result<Op
         }
         _ => return Ok(None),
     };
-    Ok(exception(class, &[text(&message), Int(0), previous]))
+    exception(class, &[text(&message), Int(0), previous]).transpose()
 }
 
 pub(super) fn thrown(value: &Value) -> Result<Box<dyn std::error::Error>> {
