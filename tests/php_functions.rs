@@ -201,6 +201,8 @@ mod factories {
                 ),
             ],
             "",
+            &[],
+            &[],
         ),
         (
             "App\\Data\\Inner",
@@ -209,6 +211,8 @@ mod factories {
             "function ($__case) { if (is_string($__case->city)) { $__case->city = strtoupper($__case->city); } }",
             &[("city", &["string"], false, false, None, ["", "", ""])],
             "",
+            &[],
+            &[],
         ),
         (
             "App\\Data\\Told",
@@ -224,6 +228,60 @@ mod factories {
                 ["", "", ""],
             )],
             "",
+            &[],
+            &[],
+        ),
+        (
+            "App\\Data\\Place",
+            "",
+            "",
+            "",
+            &[(
+                "limits",
+                &["App\\Data\\Limits"],
+                false,
+                false,
+                Some("new App\\Data\\Limits {\"status\":\"done\",\"most\":4,\"inner\":null}"),
+                ["", "", ""],
+            )],
+            "",
+            &[],
+            &[],
+        ),
+        (
+            "App\\Data\\Options",
+            "",
+            "",
+            "function ($case, $rates, $state = null) { if (is_array($rates)) { $case->set($rates); } }",
+            &[
+                (
+                    "rates",
+                    &["array"],
+                    true,
+                    false,
+                    Some("optional"),
+                    ["", "", ""],
+                ),
+                (
+                    "state",
+                    &["?App\\Enums\\Status"],
+                    true,
+                    true,
+                    Some("optional"),
+                    ["", "", ""],
+                ),
+            ],
+            "",
+            &[
+                "function (array $properties) { return array_filter($properties, static fn (mixed $value): bool => $value !== null); }",
+                "function (array $properties, $class) { \
+                 $known = $class->properties->flatMap(fn ($property): array => [$property->name, $property->inputMappedName])->filter()->values()->all(); $unknown = array_filter(array_keys($properties), fn ($name) => !in_array($name, $known, true)); \
+                 return $unknown === [] ? $properties : ['rates' => [$class->name]]; }",
+            ],
+            &[(
+                "set",
+                "function ($case, array $rates) { foreach ($rates as $key => $rate) { $case->rates[$key] = \\App\\Data\\Inner::from($rate); } }",
+            )],
         ),
         (
             "App\\Data\\Strange",
@@ -232,6 +290,8 @@ mod factories {
             "",
             &[],
             "a parameter that is no property",
+            &[],
+            &[],
         ),
     ];
     pub static TOKEN_MODEL: &str = "";
@@ -1642,6 +1702,36 @@ fn laravel_answers_as_recorded() {
 }
 
 const RECORDED: &[(&str, Option<&str>)] = &[
+    // A property whose name is in a variable.
+    (
+        "(function () { $o = (object) ['a' => 0, 'b' => 0]; foreach (['a' => 1, 'b' => [2]] as $k => $v) { $o->{$k} = $v; } $n = 'b'; $o->{$n}[] = 3; return [$o->a, $o->b]; })()",
+        Some(r#"[1,[2,3]]"#),
+    ),
+    // What array_walk() leaves in the array, by a function that takes the item by reference or by its value.
+    (
+        "(function ($a) { $r = array_walk($a, function (&$v, $k, $by) { $v = $v.$k.$by; }, '!'); return [$r, $a]; })(['x' => 'a', 'y' => 'b'])",
+        Some(r#"[true,{"x":"ax!","y":"by!"}]"#),
+    ),
+    (
+        "(function ($a) { array_walk($a, function ($v) { $v = 0; }); return $a; })([1, 2])",
+        Some(r#"[1,2]"#),
+    ),
+    (
+        "(function ($a) { array_walk($a, fn (&$v) => $v++); return $a; })([[1], 2][0])",
+        Some(r#"[2]"#),
+    ),
+    (
+        "(function ($a) { $map = ['@o' => 7]; array_walk_recursive($a, function (mixed &$v) use ($map): void { if (is_string($v) && array_key_exists($v, $map)) { $v = $map[$v]; } }); return $a; })(['id' => '@o', 'in' => ['ids' => ['@o', '@n', []]]])",
+        Some(r#"{"id":7,"in":{"ids":[7,"@n",[]]}}"#),
+    ),
+    (
+        "(function ($a) { $seen = []; array_walk_recursive($a, function ($v, $k) use (&$seen) { $seen[] = $k.$v; }); return $seen; })(['a' => 1, 'b' => ['c' => 2, 'd' => [3]]])",
+        Some(r#"["a1","c2","03"]"#),
+    ),
+    (
+        "(function ($a) { array_walk($a, function (array &$v) { $v['n'] = count($v); }); return $a; })([['p' => 1], []])",
+        Some(r#"[{"p":1,"n":1},{"n":0}]"#),
+    ),
     (
         "[collect(['10', '9.5', 2])->sum(), collect([['total' => '1.10'], ['total' => null]])->sum('total'), array_sum(['10', '9']), collect(['1', '2'])->avg()]",
         Some(r#"[21.5,1.1,19,1.5]"#),
@@ -4407,6 +4497,37 @@ fn a_data_class_takes_and_gives_what_the_package_does() {
         of("['inner' => ['city' => 'Lugo']]").unwrap(),
         r#"{"status":"open","most":null,"inner":{"city":"LUGO"}}"#
     );
+    // What the application does with the array first, a cast that has no case for some values, and a constructor that
+    // makes other objects of what it was given.
+    for (given, made) in [
+        (
+            "['rates' => null, 'state' => 'done']",
+            r#"{"state":"done"}"#,
+        ),
+        ("['state' => 'gone']", r#"{"state":null}"#),
+        (
+            "['rates' => ['a' => ['city' => 'Vigo']]]",
+            r#"{"rates":{"a":{"city":"VIGO"}}}"#,
+        ),
+        (
+            "['rates' => ['a' => ['city' => 'Vigo']], 'more' => 1]",
+            r#"fails"#,
+        ),
+    ] {
+        let found = evaluated_json(&format!("\\App\\Data\\Options::from({given})->toArray()"));
+        assert_eq!(
+            found.as_deref().unwrap_or("fails"),
+            made,
+            "{given}: {found:?}"
+        );
+    }
+    // A default that is another data object.
+    for made in ["\\App\\Data\\Place::from([])", "(new \\App\\Data\\Place())"] {
+        assert_eq!(
+            evaluated_json(&format!("{made}->toArray()")).unwrap(),
+            r#"{"limits":{"status":"done","most":4,"inner":null}}"#
+        );
+    }
     // Its name outside goes before its own, and each item of a list is an object of its class.
     let mapped =
         of("['roomSize' => 1, 'room_size' => 2, 'places' => ['a' => ['city' => 'Vigo']]]").unwrap();
@@ -5702,5 +5823,36 @@ fn a_test_makes_its_keys_and_certificates() {
             other => panic!("{other:?}"),
         };
         assert_eq!(given, want, "{code}");
+    }
+}
+
+/// A search by the name of one row finds others too when two rows have the same one. Faker gives two
+/// equal companies one time in 25,000, and never one name within another of its kind.
+#[test]
+fn fake_values_are_as_many_as_those_of_faker() {
+    let drawn = |formatter: &str, at_least: usize| {
+        let values: std::collections::HashSet<String> = (0..300)
+            .map(|_| {
+                let value = rust_backend::php(&format!("fake()->{formatter}()"), vec![]).unwrap();
+                rust_backend::string(&value).unwrap().to_lowercase()
+            })
+            .collect();
+        assert!(
+            values.len() >= at_least,
+            "{formatter}: {} of 300",
+            values.len()
+        );
+        values
+    };
+    for formatter in ["company", "name", "city", "streetName", "jobTitle"] {
+        drawn(formatter, 285);
+    }
+    drawn("firstName", 270);
+    drawn("country", 100);
+    for names in [drawn("lastName", 180), drawn("word", 80)] {
+        for name in &names {
+            let within = names.iter().filter(|other| other.contains(name.as_str()));
+            assert_eq!(within.count(), 1, "{name} is within another");
+        }
     }
 }

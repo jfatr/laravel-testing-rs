@@ -3,14 +3,15 @@
 
 const OPTIONAL: &str = "Spatie\\LaravelData\\Optional";
 
-/// A property: its name, the types that it takes, whether it is Optional or null when nobody gives it, and its default
-/// as JSON (`optional` for `new Optional`). Then its other name in what makes the object, the one in what the object gives,
+/// A property: its name, the types that it takes (`?` before an enum whose cast gives null for what is no case), whether it is Optional or null when nobody gives it, and its default
+/// as JSON (`optional` for `new Optional`, and `new SomeData {...}` for another data object). Then its other name in what makes the object, the one in what the object gives,
 /// and the data class of its items: empty without them.
 pub type Property = (&'static str, &'static [&'static str], bool, bool, Option<&'static str>, [&'static str; 3]);
 
 /// A data class: its name, what of it has no Rust form, the same of its toArray(), what its constructor does with the
-/// object, in PHP, its properties in order, and why `new` of it has no Rust form.
-pub type DataClass = (&'static str, &'static str, &'static str, &'static str, &'static [Property], &'static str);
+/// object, in PHP, its properties in order, and why `new` of it has no Rust form. Then what the application does with
+/// the array before the package, as functions of the array and of the class, and the methods that its constructor calls.
+pub type DataClass = (&'static str, &'static str, &'static str, &'static str, &'static [Property], &'static str, &'static [&'static str], &'static [(&'static str, &'static str)]);
 
 pub fn class_of(name: &str) -> Option<&'static DataClass> {
     let name = name.trim_start_matches('\\');
@@ -34,6 +35,13 @@ fn taken(class: &str, (name, types, optional, nullable, _, [.., items]): &Proper
     }
     if is_optional(value) {
         return if *optional { Ok(value.clone()) } else { Err(refused(class, name, value)) };
+    }
+    if let Some(kind) = types.iter().find_map(|kind| kind.strip_prefix('?')) {
+        let cases: Vec<Value> = crate::factories::ENUMS.iter().filter(|(owner, ..)| *owner == kind).filter_map(|(.., case)| parse_json(case.as_bytes())).collect();
+        return match (value, cases.first()) {
+            (Int(_), Some(Text(_))) | (Text(_), Some(Int(_))) => Err(refused(class, name, value)),
+            _ => Ok(if cases.contains(value) { value.clone() } else { Null }),
+        };
     }
     if let (Array(entries), false) = (value, items.is_empty()) {
         return Ok(Array(entries.iter().map(|(key, item)| Ok((key.clone(), from(items, item)?))).collect::<Result<_>>()?));
@@ -87,15 +95,26 @@ fn taken(class: &str, (name, types, optional, nullable, _, [.., items]): &Proper
     turned.ok_or_else(|| refused(class, name, value))
 }
 
+fn value_of_default(default: &str) -> Result<Value> {
+    if default == "optional" {
+        return Ok(object(OPTIONAL, Vec::new()));
+    }
+    let read = |json: &str| parse_json(json.as_bytes()).ok_or("a default of a data class");
+    match default.strip_prefix("new ").and_then(|made| made.split_once(' ')) {
+        Some((class, json)) => from(class, &read(json)?),
+        None => Ok(read(default)?),
+    }
+}
+
 /// `SomeData::from([...])`.
 pub fn from(class: &str, value: &Value) -> Result<Value> {
-    let (class, gap, _, constructor, properties, _) = class_of(class).ok_or_else(|| format!("needs PHP ({}: no data class of the application)", short(class)))?;
+    let (class, gap, _, constructor, properties, _, before, _) = class_of(class).ok_or_else(|| format!("needs PHP ({}: no data class of the application)", short(class)))?;
     // The package hands an array to the fromArray() of the class. Any other thing that the class has stays with PHP.
     let own = *gap == "a fromArray() of its own" && matches!(value, Array(_) | Text(_));
     if !gap.is_empty() && !own {
         return Err(format!("needs PHP (the data class {} has {gap})", short(class)).into());
     }
-    let items = match value {
+    let mut items = match value {
         Array(items) => items.clone(),
         Text(json) => match parse_json(json) {
             Some(Array(items)) => items,
@@ -111,6 +130,14 @@ pub fn from(class: &str, value: &Value) -> Result<Value> {
         let made = super::language::static_method(class, "fromArray", &[Array(items)])?;
         return made.ok_or_else(|| format!("needs PHP (the data class {} has {gap})", short(class)).into());
     }
+    for first in *before {
+        let named = |property: &Property| object("stdClass", vec![("name".into(), text(property.0)), ("inputMappedName".into(), if property.5[0].is_empty() { Null } else { text(property.5[0]) })]);
+        let of = object("stdClass", vec![("name".into(), text(class)), ("properties".into(), make_list(properties.iter().map(named).collect()))]);
+        match invoke(&php(first, Vec::new())?, vec![Array(items), of])? {
+            Array(left) => items = left,
+            other => return Err(format!("needs PHP (what {} makes of its array: {})", short(class), shown(&other)).into()),
+        }
+    }
     let mut made = Vec::new();
     for property in *properties {
         let (name, _, optional, nullable, default, [other, ..]) = property;
@@ -118,8 +145,7 @@ pub fn from(class: &str, value: &Value) -> Result<Value> {
         let named = |name: &str| items.iter().find(|(key, _)| !name.is_empty() && *key == text(name));
         let value = match (named(other).or_else(|| named(name)), default) {
             (Some((_, given)), _) => taken(class, property, given)?,
-            (None, Some("optional")) => object(OPTIONAL, Vec::new()),
-            (None, Some(json)) => parse_json(json.as_bytes()).ok_or("a default of a data class")?,
+            (None, Some(default)) => value_of_default(default)?,
             (None, None) if *optional => object(OPTIONAL, Vec::new()),
             (None, None) if *nullable => Null,
             (None, None) => return Err(Box::new(Failed(format!("Could not create `{class}`: the constructor requires {name}, which was not given")))),
@@ -131,7 +157,8 @@ pub fn from(class: &str, value: &Value) -> Result<Value> {
 
 fn constructed(class: &str, constructor: &str, made: Value) -> Result<Value> {
     if !constructor.is_empty() {
-        let own = php(constructor, Vec::new()).and_then(|function| invoke(&function, vec![made.clone()]));
+        let given = plain_object(&made).map(|(_, properties)| properties.into_iter().map(|(_, value)| value)).into_iter().flatten();
+        let own = php(constructor, Vec::new()).and_then(|function| invoke(&function, std::iter::once(made.clone()).chain(given).collect()));
         own.map_err(|error| if error.to_string().contains("needs PHP") || error.is::<ServiceException>() { error } else { format!("needs PHP (the constructor of {}: {error})", short(class)).into() })?;
     }
     Ok(made)
@@ -139,7 +166,7 @@ fn constructed(class: &str, constructor: &str, made: Value) -> Result<Value> {
 
 /// `new SomeData($first, other: $second)`: PHP's own constructor, that turns no array into data and no text into a case.
 pub fn new(class: &str, given: Vec<(Option<String>, Value)>) -> Result<Value> {
-    let (class, _, _, constructor, properties, gap) = class_of(class).ok_or("a data class")?;
+    let (class, _, _, constructor, properties, gap, ..) = class_of(class).ok_or("a data class")?;
     if !gap.is_empty() {
         return Err(format!("needs PHP (new {}: its constructor has {gap})", short(class)).into());
     }
@@ -163,8 +190,7 @@ pub fn new(class: &str, given: Vec<(Option<String>, Value)>) -> Result<Value> {
             (Some(value @ Array(_)), _) if types.contains(&"array") && !items.is_empty() => value,
             (Some(value @ Array(_)), _) if !types.contains(&"array") && !types.contains(&"mixed") => return Err(refused(class, name, &value)),
             (Some(value), _) => taken(class, property, &value)?,
-            (None, Some("optional")) => object(OPTIONAL, Vec::new()),
-            (None, Some(json)) => parse_json(json.as_bytes()).ok_or("a default of a data class")?,
+            (None, Some(default)) => value_of_default(default)?,
             (None, None) => return Err(Box::new(Failed(format!("Too few arguments to function {class}::__construct(): ${name}")))),
         };
         made.push(((*name).to_owned(), value));
@@ -243,7 +269,10 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
 
 pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let Some((class, properties)) = plain_object(target) else { return Ok(None) };
-    let Some((class, _, own_array, ..)) = class_of(&class) else { return Ok(None) };
+    let Some((class, _, own_array, .., methods)) = class_of(&class) else { return Ok(None) };
+    if let Some((_, function)) = methods.iter().find(|(own, _)| *own == name) {
+        return invoke(&php(function, Vec::new())?, std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some);
+    }
     Ok(Some(match (name, args) {
         ("toArray", []) if own_array.is_empty() => to_array(target)?,
         ("transform" | "jsonSerialize", []) => to_array(target)?,

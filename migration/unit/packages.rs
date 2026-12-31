@@ -127,6 +127,13 @@ fn put_texts(target: &Value, column: &Value, texts: Value) -> Result<Value> {
 /// What `app(PermissionRegistrar::class)` gives.
 pub const REGISTRAR: &str = "Spatie\\Permission\\PermissionRegistrar";
 
+/// The registrar, with the names of the columns that its tables of many to many have for a permission and for a role.
+pub fn registrar() -> Value {
+    // A key that the configuration doesn't have is one without a name of its own.
+    let named = |key: &str, default: &str| super::read_config(&format!("permission.column_names.{key}"), Some(&Null)).ok().filter(Value::truthy).unwrap_or_else(|| text(default));
+    object(REGISTRAR, vec![("pivotPermission".into(), named("permission_pivot_key", "permission_id")), ("pivotRole".into(), named("role_pivot_key", "role_id"))])
+}
+
 pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     if let Some((class, properties)) = plain_object(target) {
         return match (class.as_str(), name) {

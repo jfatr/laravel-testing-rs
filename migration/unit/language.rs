@@ -602,7 +602,7 @@ fn class_of(name: &str) -> Result<Option<Arc<Class>>> {
         source => source,
     };
     let Some(source) = source else { return Ok(None) };
-    let mut parser = Parser { tokens: tokens(&source)?, at: 0, depth: 0 };
+    let mut parser = Parser { tokens: tokens(&source)?, at: 0, depth: 0, returns: String::new() };
     let before = classes();
     let class = Arc::new(parser.class_body(name).map_err(|error| format!("needs PHP (the class {}: {error})", short(name)))?);
     if classes() == before {
@@ -836,6 +836,10 @@ fn of_container(kind: &str) -> Result<Option<Value>> {
     if !kind.contains('\\') {
         return Ok(None);
     }
+    #[cfg(rust_data)]
+    if kind == super::packages::REGISTRAR {
+        return Ok(Some(super::packages::registrar()));
+    }
     Ok(Some(match injected(kind, &[])? {
         Some(made) => made,
         None => of_application(kind, &[])?.unwrap_or_else(|| object(kind, Vec::new())),
@@ -929,7 +933,13 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
     let lineage = lineage(&class)?;
     for class in &lineage {
         if let Some((shared, function)) = class.method(name) {
-            return if shared { static_method(&class.name, name, args) } else { bound(function.clone(), target, args.to_vec()).map(Some) };
+            if shared {
+                return static_method(&class.name, name, args);
+            }
+            let value = bound(function.clone(), target, args.to_vec())?;
+            #[cfg(rust_data)]
+            super::data::objects::declares(name, &function.returns, &value);
+            return Ok(Some(value));
         }
         if let Some(helper) = class.traits.iter().find_map(|used| helper(&format!("{}->{name}", short(used)))) {
             return helper(std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some);
@@ -969,7 +979,10 @@ pub(super) fn static_method(class: &str, name: &str, args: &[Value]) -> Result<O
         return Ok(None);
     };
     if let Some((_, function)) = lineage(&found)?.iter().find_map(|class| class.method(name).filter(|(shared, _)| *shared)) {
-        return invoke(&kept(function.clone()), args.to_vec()).map(Some);
+        let value = invoke(&kept(function.clone()), args.to_vec())?;
+        #[cfg(rust_data)]
+        super::data::objects::declares(name, &function.returns, &value);
+        return Ok(Some(value));
     }
     if name == "new" && makes_requests(&found) && args.len() <= 1 {
         let made = instance(&found, Vec::new(), &[])?;
@@ -1165,11 +1178,24 @@ pub(super) fn call(callable: &Value, args: Vec<Value>) -> Result<Value> {
     }
 }
 
+/// The array after array_walk(): a function that takes the item by reference changes it.
+fn walk(value: &Value, callable: &Value, given: &[Value], within: bool) -> Result<Value> {
+    let Array(items) = value else { return Ok(value.clone()) };
+    let after = items.iter().map(|(key, item)| {
+        if within && matches!(item, Array(_)) {
+            return Ok((key.clone(), walk(item, callable, given, within)?));
+        }
+        let args = [item.clone(), key.clone()].into_iter().chain(given.iter().cloned()).collect();
+        Ok((key.clone(), if matches!(callable, Callback(_)) { super::left_in_first(callable, args)? } else { call(callable, args).map(|_| item.clone())? }))
+    });
+    Ok(Array(after.collect::<Result<_>>()?))
+}
+
 /// The functions that change the variable of their first argument.
 pub(super) fn changes_first(name: &str) -> bool {
     matches!(
         name.trim_start_matches('\\'),
-        "sort" | "rsort" | "usort" | "uasort" | "uksort" | "asort" | "arsort" | "ksort" | "krsort" | "natsort" | "natcasesort" | "shuffle" | "array_push" | "array_pop" | "array_shift" | "array_unshift" | "array_splice" | "data_set" | "data_fill" | "data_forget"
+        "sort" | "rsort" | "usort" | "uasort" | "uksort" | "asort" | "arsort" | "ksort" | "krsort" | "natsort" | "natcasesort" | "shuffle" | "array_push" | "array_pop" | "array_shift" | "array_unshift" | "array_splice" | "data_set" | "data_fill" | "data_forget" | "array_walk" | "array_walk_recursive"
     )
 }
 
@@ -1210,6 +1236,7 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
             }
             relist(items)
         }
+        ("array_walk" | "array_walk_recursive", [callable, rest @ ..]) if rest.len() <= 1 => (Bool(true), walk(before, callable, rest, name == "array_walk_recursive")?),
         ("array_push", added) => {
             let mut after = before.clone();
             for item in added {

@@ -2,7 +2,24 @@
 use super::*;
 
 pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)> {
-    vec![("closeConnection", close_connection)]
+    vec![
+        ("closeConnection", close_connection),
+        ("config", |args| {
+            let key = rust_backend::string(&args[0])?;
+            match key.as_str() {
+                "session.cookie" => cookie(Vec::new()),
+                _ => Err(format!("needs PHP (config('{key}'))").into()),
+            }
+        }),
+        ("config.session.cookie", cookie),
+    ]
+}
+
+/// The name of the session's cookie in the application of now.
+fn cookie(_: Vec<Value>) -> Result<Value> {
+    Ok(text(&rust_backend::here(|| {
+        laravel::config().session.cookie.clone()
+    })))
 }
 
 /// Ends the case's session while a query runs, as an administrator or a restart does.

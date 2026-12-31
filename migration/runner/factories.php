@@ -1002,10 +1002,14 @@ foreach ($models as $class => $info) {
 $translator->factory = null;
 $rust .= "pub static MODELS: &[ModelInfo] = &[\n$entries];\n\n";
 preg_match_all('/^use ([\\\\\w]+);/m', $testSources.$factorySources, $imported);
+$makers = dataMakers($root, $parser, $kept);
+$seeders = seeders($root, $testSources, array_keys($makers), $parser, $translator);
+// The seeders and the operations have whole names.
+preg_match_all('/\\\\((?:\w+\\\\)+\w+)/', implode("\n", $seeders), $seeded);
 $dataCasts = array_merge(...array_values(array_map(static fn (array $info) => array_map(static fn (string $cast) => explode(':', $cast)[0], array_values($info['php_casts'])), $models)));
 $rust .= "/// The data classes of spatie/laravel-data: see laravel_data.rs.\npub static DATA_CLASSES: &[laravel_data::DataClass] = &[\n";
-foreach (dataClasses(array_values(array_unique([...$dataCasts, ...$imported[1]])), $parser, $translator) as $class => [$gap, $array, $constructor, $properties, $new]) {
-    $rust .= '    ('.rustString($class).', '.rustString($gap).', '.rustString($array).', '.rustString($constructor).", &[\n        ".implode(",\n        ", $properties)."\n    ], ".rustString($new)."),\n";
+foreach (dataClasses(array_values(array_unique([...$dataCasts, ...$imported[1], ...array_unique($seeded[1])])), $parser, $translator) as $class => [$gap, $array, $constructor, $properties, $new, $before, $methods]) {
+    $rust .= '    ('.rustString($class).', '.rustString($gap).', '.rustString($array).', '.rustString($constructor).", &[\n        ".implode(",\n        ", $properties)."\n    ], ".rustString($new).', &['.implode(', ', array_map(rustString(...), $before)).'], &['.implode(', ', array_map(fn ($method, $source) => rustTuple($method, $source), array_keys($methods), $methods))."]),\n";
 }
 $rust .= "];\n\n";
 $tokens = class_exists(Laravel\Sanctum\Sanctum::class) ? ltrim(Laravel\Sanctum\Sanctum::$personalAccessTokenModel, '\\') : 'Laravel\\Sanctum\\PersonalAccessToken';
@@ -1051,7 +1055,6 @@ $rust .= "];\n\n/// What a method of an enum, of a model or of the tests declare
 foreach (listTypes([...array_filter($classes, static fn ($class) => isset($models[$class]) || enum_exists($class)), ...array_keys($testClasses)]) as $method => $type) $rust .= '    '.rustTuple((string) $method, $type).",\n";
 $rust .= "];\n\n/// The same of the other classes of the application, and the enum that a method of theirs gives.\npub static CLASS_TYPES: &[(&str, &str)] = &[\n";
 foreach (classTypes(array_filter($classes, static fn ($class) => !isset($models[$class]) && !enum_exists($class))) as $method => $type) $rust .= '    '.rustTuple((string) $method, $type).",\n";
-$makers = dataMakers($root, $parser, $kept);
 $used = testUses($root, $testClasses, $makers, $parser, $translator, array_keys($models), $kept);
 $rust .= "];\n\n/// The constants that the tests use, of PHP, of their own files and of classes that ENUMS doesn't have: name and value as JSON.\npub static PHP_CONSTANTS: &[(&str, &str)] = &[\n";
 foreach ($used['constants'] as $name => $value) $rust .= '    '.rustTuple((string) $name, $value).",\n";
@@ -1069,7 +1072,7 @@ $rust .= "];\n\n/// The seeders that the tests run and those that they call, and
 $folder = dirname($output).'/seeders';
 if (!is_dir($folder)) mkdir($folder, 0o777, true);
 foreach (glob("$folder/*.php") as $old) unlink($old);
-foreach (seeders($root, $testSources, array_keys($makers), $parser, $translator) as $class => $source) {
+foreach ($seeders as $class => $source) {
     file_put_contents($file = $folder.'/'.str_replace('\\', '.', $class).'.php', $source);
     $rust .= '    '.rustTuple($class, (string) realpath($file)).",\n";
 }
@@ -1173,7 +1176,9 @@ function seeders(string $root, string $tests, array $makers, PhpParser\Parser $p
     $wanted = [...array_unique($named[1]), ...$makers, 'Database\Seeders\DatabaseSeeder'];
     $found = [];
     preg_match_all('~operations/([\w-]+)\.php~', $tests, $files);
-    foreach (array_unique($files[1]) as $name) {
+    // `require database_path("operations/{$name}.php")`: the name is in another place of the test.
+    preg_match_all('~\b\d{4}_\d\d_\d\d_\d{6}_\w+~', $tests, $dated);
+    foreach (array_unique([...$files[1], ...$dated[0]]) as $name) {
         if (!is_file($file = "$root/database/operations/$name.php")) continue;
         try {
             $tree = tree($file, $parser);
@@ -1213,11 +1218,12 @@ function seeders(string $root, string $tests, array $makers, PhpParser\Parser $p
 }
 
 /**
- * The data classes of spatie/laravel-data that a model casts to or that the tests name, as the package itself reads them:
- * what of each has no Rust form, the same of its toArray(), its constructor, its properties, and why `new` of it has none.
+ * The data classes of spatie/laravel-data that a model casts to or that the tests or the seeders name, as the package itself reads them:
+ * what of each has no Rust form, the same of its toArray(), its constructor, its properties, why `new` of it has none,
+ * what the application does with the given array before the package, and the methods that the constructor calls.
  *
  * @param list<string> $names
- * @return array<string, array{string, string, string, list<string>, string}>
+ * @return array<string, array{string, string, string, list<string>, string, list<string>, array<string, string>}>
  */
 function dataClasses(array $names, PhpParser\Parser $parser, FactoryTranslator $translator): array
 {
@@ -1234,9 +1240,10 @@ function dataClasses(array $names, PhpParser\Parser $parser, FactoryTranslator $
         } catch (Throwable) {
             continue;
         }
-        $gaps = $properties = [];
+        $gaps = $properties = $methods = [];
+        if (($before = beforeData($name, $package, $parser, $translator)) === null) $gaps[] = 'an array that it reads in its own way';
         if ($type->isAbstract()) $gaps[] = 'no objects of its own';
-        foreach (['pipeline', 'prepareForPipeline', 'normalizers', 'transform', 'toJson', 'jsonSerialize', 'with', 'from', 'getDataContext', 'defaultWrap', 'rules', 'includeProperties', 'excludeProperties', 'onlyProperties', 'exceptProperties'] as $method) {
+        foreach (['normalizers', 'transform', 'toJson', 'jsonSerialize', 'with', 'from', 'getDataContext', 'defaultWrap', 'rules', 'includeProperties', 'excludeProperties', 'onlyProperties', 'exceptProperties'] as $method) {
             if ($method !== 'rules' && $type->hasMethod($method) && !str_starts_with((string) $type->getMethod($method)->getFileName(), $package.'/')) $gaps[] = "a $method() of its own";
         }
         foreach ($class->methods as $method) if (str_starts_with($method->name, 'from')) $gaps[] = "a $method->name() of its own";
@@ -1253,7 +1260,8 @@ function dataClasses(array $names, PhpParser\Parser $parser, FactoryTranslator $
                 if (is_subclass_of($one, Spatie\LaravelData\Contracts\BaseData::class)) $names[] = $one;
                 elseif (!is_subclass_of($one, BackedEnum::class) && !in_array($one, ['int', 'float', 'string', 'bool', 'array', 'mixed'], true)) $gaps[] = "a $one in $property->name";
             }
-            if ($cast && get_class($cast) !== Spatie\LaravelData\Casts\EnumCast::class || $property->transformer) $gaps[] = "a cast in $property->name";
+            if ($cast && get_class($cast) !== Spatie\LaravelData\Casts\EnumCast::class && triesEnum($cast, $property, $types)) $types = ["?$types[0]"];
+            elseif ($cast && get_class($cast) !== Spatie\LaravelData\Casts\EnumCast::class || $property->transformer) $gaps[] = "a cast in $property->name";
             if (is_int($property->inputMappedName) || is_int($property->outputMappedName) || str_contains($property->inputMappedName ?? '', '.') || str_contains($property->outputMappedName ?? '', '.') ||
                 $property->computed || $property->hidden || $property->autoLazy !== null || $property->type->kind->isDataCollectable() && $types !== ['array']) $gaps[] = "a rule for $property->name";
             $items = $property->type->kind->isDataCollectable() ? (string) $property->type->dataClass : '';
@@ -1263,6 +1271,8 @@ function dataClasses(array $names, PhpParser\Parser $parser, FactoryTranslator $
             if ($property->hasDefaultValue) {
                 $value = $property->defaultValue instanceof BackedEnum ? $property->defaultValue->value : $property->defaultValue;
                 if ($value instanceof Spatie\LaravelData\Optional) $default = 'Some("optional")';
+                // `new Options` of another data class, which its own values make again.
+                elseif ($value instanceof Spatie\LaravelData\Data && $value::from($value->toArray()) == $value) $default = 'Some('.rustString('new '.$value::class.' '.json_encode($value->toArray(), PLAIN_JSON | JSON_THROW_ON_ERROR)).')';
                 elseif (plainValue($value)) $default = 'Some('.rustString(json_encode($value, PLAIN_JSON | JSON_THROW_ON_ERROR)).')';
                 else $gaps[] = "the default of $property->name";
             }
@@ -1281,10 +1291,21 @@ function dataClasses(array $names, PhpParser\Parser $parser, FactoryTranslator $
             $node = methodNode($method, $parser);
             foreach ($node?->params ?? [] as $param) if (!$param->isPromoted()) $gaps[] = 'a parameter that is no property';
             if ($node?->stmts) {
-                $constructor = $translator->portable('case', [], $node->stmts, $name) ?? '';
-                if ($constructor === '') $gaps[] = $new[] = 'a constructor that does more';
+                // It gets the object that has its properties already, and then what each one was given.
+                $constructor = $translator->portable('case', $node->params, $node->stmts, $name) ?? '';
+                if ($constructor === '' || array_map(static fn (Node\Param $param) => $param->var->name, $node->params) !== $class->properties->keys()->all()) $gaps[] = $new[] = 'a constructor that does more';
+                for ($code = [$constructor]; ($one = array_pop($code)) !== null;) {
+                    preg_match_all('/\$case->(\w+)\(/', $one, $called);
+                    foreach (array_unique($called[1]) as $own) {
+                        if (isset($methods[$own]) || !$type->hasMethod($own) || $type->getMethod($own)->isPublic() || !($body = methodNode($type->getMethod($own), $parser))) continue;
+                        if (($source = $translator->portable('case', $body->params, $body->stmts ?? [], $name)) !== null) $code[] = $methods[$own] = $source;
+                    }
+                }
             }
         }
+        // The data that they make in turn.
+        preg_match_all('/\\\\((?:\w+\\\\)+\w+)/', implode("\n", [$constructor, ...$before ?? [], ...$methods]), $made);
+        array_push($names, ...$made[1]);
         // A toArray() of the class that keeps the answer or writes it another way: PHP says whether it is the package's.
         $array = '';
         if (!str_starts_with((string) $type->getMethod('toArray')->getFileName(), $package.'/')) {
@@ -1309,10 +1330,67 @@ function dataClasses(array $names, PhpParser\Parser $parser, FactoryTranslator $
                 $array = 'its own toArray()';
             }
         }
-        $found[$name] = [implode(', ', array_unique($gaps)), $array, $constructor, $properties, implode(', ', $new)];
+        $found[$name] = [implode(', ', array_unique($gaps)), $array, $constructor, $properties, implode(', ', $new), $before ?? [], $methods];
     }
     ksort($found);
     return $found;
+}
+
+/**
+ * What a data class does with the array that it is made from before the package does: its prepareForPipeline(), and the
+ * pipes that it puts in front of those of the package, as functions of the array and of the class. Null for another pipeline.
+ *
+ * @return list<string>|null
+ */
+function beforeData(string $name, string $package, PhpParser\Parser $parser, FactoryTranslator $translator): ?array
+{
+    $own = static fn (ReflectionMethod $method): bool => !str_starts_with((string) $method->getFileName(), $package.'/');
+    $before = [];
+    try {
+        $prepare = new ReflectionMethod($name, 'prepareForPipeline');
+        if ($own($prepare)) {
+            if (!($node = methodNode($prepare, $parser)) || count($node->params) !== 1) return null;
+            $before[] = $translator->portable('case', $node->params, $node->stmts ?? [], $name, true);
+        }
+        if ($own(new ReflectionMethod($name, 'pipeline'))) {
+            $read = static fn (Spatie\LaravelData\DataPipeline $pipeline, string $what): array => (new ReflectionProperty(Spatie\LaravelData\DataPipeline::class, $what))->getValue($pipeline);
+            [$pipeline, $usual] = [$name::pipeline(), (new class extends Spatie\LaravelData\Data {})::pipeline()];
+            $pipes = $read($pipeline, 'pipes');
+            $first = count($pipes) - count($read($usual, 'pipes'));
+            if ($first < 0 || array_slice($pipes, $first) !== $read($usual, 'pipes') || $read($pipeline, 'normalizers') !== $read($usual, 'normalizers')) return null;
+            foreach (array_slice($pipes, 0, $first) as $pipe) {
+                if (!is_string($pipe) || !($node = methodNode(new ReflectionMethod($pipe, 'handle'), $parser)) || count($node->params) !== 4) return null;
+                [$payload, $class, $properties, $context] = $node->params;
+                // What was given and the context say more than an array does.
+                foreach ((new PhpParser\NodeFinder)->findInstanceOf($node->stmts ?? [], E\Variable::class) as $variable) if (in_array($variable->name, [$payload->var->name, $context->var->name, 'this'], true)) return null;
+                $before[] = $translator->portable('case', [$properties, $class], $node->stmts ?? [], $pipe, true);
+            }
+        }
+    } catch (Throwable) {
+        return null;
+    }
+    return in_array(null, $before, true) ? null : $before;
+}
+
+/**
+ * Whether a cast of the application gives the case of a value and null for any other value, as tryFrom() of the enum.
+ *
+ * @param list<string> $types
+ */
+function triesEnum(object $cast, Spatie\LaravelData\Support\DataProperty $property, array $types): bool
+{
+    if (count($types) !== 1 || !is_subclass_of($types[0], BackedEnum::class) || !$property->type->isNullable) return false;
+    try {
+        $context = Spatie\LaravelData\Support\Creation\CreationContextFactory::createFromConfig(Spatie\LaravelData\Data::class)->get();
+        $given = static fn (mixed $value) => $cast->cast($property, $value, [], $context);
+        foreach ($types[0]::cases() as $case) if ($given($case->value) !== $case || $given($case) !== $case) return false;
+        // A number for an enum of texts, or the other way round, is an error of PHP.
+        $others = (string) (new ReflectionEnum($types[0]))->getBackingType() === 'string' ? ['', ' no case '] : [-987654321];
+        foreach ([...$others, 1.5, true, false, [], ['a' => 1]] as $other) if ($given($other) !== null) return false;
+        return true;
+    } catch (Throwable) {
+        return false;
+    }
 }
 
 /** The code of a file, with whole names. */
@@ -1925,7 +2003,7 @@ function scope(E\Closure|E\ArrowFunction|T\ClassMethod $node, FactoryTranslator 
     // The query is the function's first argument: `$this`, the model, is another thing.
     $reads = (new PhpParser\NodeFinder)->findFirst($stmts, static fn (Node $node) => $node instanceof E\Variable && $node->name === 'this' || $node instanceof E\StaticCall && $node->class instanceof Node\Name && in_array(strtolower($node->class->toString()), ['self', 'static', 'parent'], true));
     if ($reads) return null;
-    return $translator->portable($query, array_map(static function (Node\Param $param): Node\Param { $param = clone $param; $param->default ??= new E\ConstFetch(new Node\Name('null')); return $param; }, $rest), $stmts);
+    return $translator->portable($query, array_map(static function (Node\Param $param): Node\Param { $param = clone $param; $param->default ??= new E\ConstFetch(new Node\Name('null')); return $param; }, $rest), $stmts, $class);
 }
 
 /**

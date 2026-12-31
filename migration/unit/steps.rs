@@ -52,6 +52,11 @@ pub fn constant(name: &str) -> Option<Value> {
     })
 }
 
+/// Whether a function of PHP comes with an extension that an installation may lack.
+fn is_of_extension(name: &[u8]) -> bool {
+    [&b"exif_"[..], b"image", b"getimagesize", b"mb_", b"iconv", b"openssl_", b"sodium_", b"curl_", b"gz", b"ctype_", b"bc", b"intl", b"grapheme_"].iter().any(|start| name.starts_with(start))
+}
+
 /// `valuePredicate()`: whether a matcher of Pest that makes several checks holds, and how many it made until one failed.
 fn value_predicate(matcher: &str, actual: &Value, wanted: &[Value]) -> Result<Option<Value>> {
     let answer = |holds: bool, checks: i64| Ok(Some(list![Bool(holds), Int(checks)]));
@@ -60,7 +65,10 @@ fn value_predicate(matcher: &str, actual: &Value, wanted: &[Value]) -> Result<Op
         other => data::objects::collection(other).map(array_items),
     };
     match (matcher, wanted) {
-        ("toBeCallable", []) if matches!(actual, Callback(_)) => answer(true, 1),
+        ("toBeCallable", []) => match function("is_callable", std::slice::from_ref(actual))? {
+            Some(is) => answer(is.truthy(), 1),
+            None => Ok(None),
+        },
         ("toBeList", []) if matches!(actual, Array(_)) => {
             answer(array_items(actual.clone()).iter().enumerate().all(|(at, (key, _))| *key == Int(at as i64)), 1)
         }
@@ -218,6 +226,9 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("databaseHas", [_, Array(_), _]) => super::rust_backend::step(2, args.to_vec())?,
         ("ob_get_level", []) => Int(STATE.with_borrow(|state| state.buffers.len()) as i64),
         ("is_callable", [Callback(_)]) => Bool(true),
+        // A test asks for one of an extension of PHP to skip itself where the application can't work. That in Rust needs no
+        // extension.
+        ("function_exists", [Text(name)]) if is_of_extension(name) => Bool(true),
         // What every model of Eloquent has; about any other method PHP answers.
         ("method_exists", [object, method]) if is_model(object) && ["getKey", "getKeyName", "getAttribute", "getTable", "save"].contains(&string(method)?.as_str()) => Bool(true),
         ("method_exists", [object, method]) if model(object).is_some_and(|found| data::class_has_method(&found.class, &string(method).unwrap_or_default())) => Bool(true),
@@ -281,6 +292,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("substr_count", [whole, part]) if *part != self::text("") => Int(string(whole)?.matches(&string(part)?).count() as i64),
         ("offsetValue", [target, key]) if response_of(target).is_some() => descend(response_of(target).ok_or("a response")?.json(), &string(key)?),
+        ("offsetValue", [target @ Object(_), key]) if super::environment::is_file(target) => super::environment::element(target, key)?.unwrap_or(Null),
         ("offsetValue", [target, key]) if array_object(target).is_some() => entry(&array_object(target).unwrap_or(Null), key)?.cloned().unwrap_or(Null),
         // `$seen[] = $value` of an ArrayObject changes the object that all have.
         ("withItem", [target, Array(keys), value]) if array_object(target).is_some() && keys.len() <= 1 => {

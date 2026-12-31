@@ -997,9 +997,17 @@ thread_local! {
     static TRANSACTIONS: RefCell<(std::sync::Arc<Transactions>, Vec<(&'static str, Value)>)> = RefCell::default();
 }
 
-/// What a statement of laravel-rust does to the transactions: how many it opens, and the event of Laravel.
+/// How the savepoint of a transaction that the test begins starts its name.
+pub const SAVEPOINT: &str = "laravel_test_step_";
+
+/// What a statement of laravel-rust, or of a test that begins a transaction, does to them: how many it opens, and the
+/// event of Laravel.
 fn transaction_event(sql: &str) -> Option<(i64, &'static str)> {
-    let saved = |start: &str| sql.strip_prefix(start).is_some_and(|rest| rest.starts_with("SAVEPOINT laravel_savepoint_"));
+    let sql = sql.strip_prefix("RELEASE SAVEPOINT laravel_checkout; ").unwrap_or(sql);
+    let saved = |start: &str| {
+        let name = sql.strip_prefix(start).and_then(|rest| rest.strip_prefix("SAVEPOINT "));
+        name.is_some_and(|name| name.starts_with("laravel_savepoint_") || name.starts_with(SAVEPOINT))
+    };
     match sql {
         "BEGIN" | "BEGIN IMMEDIATE" => Some((1, BEGINNING)),
         "COMMIT" => Some((-1, COMMITTED)),

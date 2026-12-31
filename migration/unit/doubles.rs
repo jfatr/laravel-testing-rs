@@ -64,6 +64,10 @@ fn bind(class: &Value, double: &Value) -> Result<()> {
             set_property(double, "taken", Bool(true));
         }
         let placed = place(vec![double.clone()]).map(|_| ());
+        // The case starts again.
+        if placed.as_ref().is_err_and(|error| error.is::<Restart>()) {
+            return placed;
+        }
         #[cfg(rust_data)]
         if placed.is_err() && queue::CLASSES.contains(&name.trim_start_matches('\\')) && is_double(double) {
             // With a fake in the application the case stays in it, which has no place for this double.
@@ -269,6 +273,11 @@ pub fn bound(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>
         ("bind" | "singleton" | "scoped", [class @ Text(_), make @ Callback(_)]) if !test => {
             let value = invoke(make, vec![target.clone()])?;
             bind(class, &value)?;
+            Null
+        }
+        #[cfg(all(rust_data, not(php_application)))]
+        ("afterResolving", [class @ Text(_), function @ Callback(_)]) => {
+            events::after_resolving(&string(class)?, function)?;
             Null
         }
         // The place gets nothing, and puts back who the application has.
@@ -869,7 +878,13 @@ pub mod queue {
         if *double != Null {
             settings.push((SETTING.to_owned(), Bool(true)));
         }
-        settings::change(settings)?;
+        let had = STATE.with_borrow(|state| state.config.iter().any(|(key, _)| key == SETTING));
+        if let Err(error) = settings::change(settings) {
+            // A fake keeps the case in its application: it starts again in one that has the place, where `sync` runs the
+            // jobs until the double comes.
+            let is_sync = here(|| laravel::queue::manager().default_connection() == "sync");
+            return Err(if *double != Null && !had && is_sync { again_with(SETTING, Bool(true)) } else { error });
+        }
         if *double != Null {
             app()?.swap_as(Arc::new(Given(Double::of(double))) as Arc<dyn Bus>);
         }
@@ -906,9 +921,17 @@ pub mod queue {
         type Job = Never;
 
         async fn push(&self, _: &str, payload: String, _: Duration) -> laravel::Result<()> {
-            let bus = laravel::resolve::<dyn Bus>().await?;
+            // Before the test binds its double.
+            let Ok(bus) = laravel::resolve::<dyn Bus>().await else {
+                return Box::pin(crate::app_jobs::run_queued(&payload)).await;
+            };
             let double = bus.double();
-            let payload = parse_json(payload.as_bytes()).unwrap_or(Null);
+            let sent = payload;
+            let payload = parse_json(sent.as_bytes()).unwrap_or(Null);
+            // PHP's broadcaster gives its events to the queue itself, without the bus.
+            if payload.plain_entry(&text("job")).and_then(|job| string(job).ok()).is_some_and(|job| job.to_ascii_lowercase().contains("broadcast")) {
+                return Box::pin(crate::app_jobs::run_queued(&sent)).await;
+            }
             // What is left of a chain after its first job, which a chain of one doesn't have.
             let is_chain = payload.plain_entry(&text("chain")).is_some();
             let told = double.of_case(|double| (expects(double, "dispatch"), expects(double, "chain")))?;

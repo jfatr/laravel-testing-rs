@@ -37,6 +37,8 @@ pub struct Memory {
     /// The functions that wait for the end of DB::transaction(), and how many are open.
     waiting: Vec<Value>,
     transactions: usize,
+    /// Those that the test began itself: the connection, and how many functions waited then.
+    begun: Vec<(String, usize)>,
     /// What the listeners of the application, and the test through the same functions, keep in Laravel's context.
     context: Vec<(Value, Value)>,
 }
@@ -255,6 +257,33 @@ pub fn transaction<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
         committed(&function)?;
     }
     done
+}
+
+/// `DB::beginTransaction()` of a connection: which one it is of those open.
+pub fn begin(connection: String) -> usize {
+    memory(|memory| {
+        memory.transactions += 1;
+        memory.begun.push((connection, memory.waiting.len()));
+        memory.begun.len()
+    })
+}
+
+/// The last transaction that the test began, when it is of this connection.
+pub fn level(connection: &str) -> Option<usize> {
+    memory(|memory| memory.begun.last().filter(|(name, _)| name == connection).map(|_| memory.begun.len()))
+}
+
+/// `DB::commit()` or `DB::rollBack()` of the last one. What waited for it runs or goes with it.
+pub fn end(commits: bool) -> Result<()> {
+    let ready = memory(|memory| {
+        let Some((_, before)) = memory.begun.pop() else { return Vec::new() };
+        memory.transactions -= 1;
+        if !commits {
+            memory.waiting.truncate(before);
+        }
+        if memory.transactions == 0 { std::mem::take(&mut memory.waiting) } else { Vec::new() }
+    });
+    ready.iter().try_for_each(committed)
 }
 
 // --- The writes made here -----------------------------------------------------------------
@@ -664,16 +693,7 @@ fn writes(class: &str) -> Result<()> {
     let write = Write::default();
     memory(|memory| memory.writes.push((class.to_owned(), write.clone())));
     let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
-    let (case, asked) = (std::thread::current().id(), super::asks::sender());
-    let on_case = move |work: Box<dyn FnOnce() -> laravel::Result<()> + Send>| {
-        if std::thread::current().id() == case {
-            return work();
-        }
-        super::asks::on_case(&asked, "a listener of a model", move || Ok(work())).unwrap_or_else(|why| {
-            locked(&HANDLER_ERRORS).push((case, why.clone()));
-            Err(laravel::Error::msg(why))
-        })
-    };
+    let (case, on_case) = (std::thread::current().id(), on_case());
     let (note, ask) = (write.clone(), on_case.clone());
     connection.before_executing(move |query| {
         if steps::own_query(query.location) {
@@ -712,6 +732,60 @@ fn writes(class: &str) -> Result<()> {
         }
     });
     Ok(())
+}
+
+/// Runs a listener on the thread of the case, whichever one the application asks from.
+#[cfg(all(rust_data, not(php_application)))]
+fn on_case() -> impl Fn(Box<dyn FnOnce() -> laravel::Result<()> + Send>) -> laravel::Result<()> + Clone + Send + Sync + 'static {
+    let (case, asked) = (std::thread::current().id(), super::asks::sender());
+    move |work| {
+        if std::thread::current().id() == case {
+            return work();
+        }
+        super::asks::on_case(&asked, "a listener of a model", move || Ok(work())).unwrap_or_else(|why| {
+            locked(&HANDLER_ERRORS).push((case, why.clone()));
+            Err(laravel::Error::msg(why))
+        })
+    }
+}
+
+/// `app()->afterResolving(StoreRequest::class, fn)`: Laravel resolves a form request once it is valid, and the
+/// application in Rust makes none. What it does then is what no validation does: it locks or writes in a transaction. The function runs
+/// right before that, so what it leaves is there after the validation as in PHP.
+#[cfg(all(rust_data, not(php_application)))]
+pub fn after_resolving(class: &str, function: &Value) -> Result<()> {
+    if !class.ends_with("Request") {
+        return Err(format!("needs PHP (app()->afterResolving() of {}, which is no form request)", short(class)).into());
+    }
+    if looks_at_its_model(function) {
+        return Err(format!("needs PHP (app()->afterResolving() that reads the {})", short(class)).into());
+    }
+    let (function, on_case, ran) = (function.clone(), on_case(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    STATE.with_borrow_mut(|state| state.after_resolving.push((short(class).to_owned(), ran.clone())));
+    let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
+    // What comes before may write too, as whoever signs in does, but outside of the transaction of the action.
+    let open = super::facades::transaction_counter();
+    connection.before_executing(move |query| {
+        if steps::own_query(query.location) || open() == 0 || !locks_or_writes(&query.sql) || ran.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        let function = function.clone();
+        on_case(Box::new(move || super::doubles::for_application(|| invoke(&function, Vec::new()).map(|_| ()))))
+    });
+    Ok(())
+}
+
+#[cfg(all(rust_data, not(php_application)))]
+fn locks_or_writes(sql: &str) -> bool {
+    let sql = sql.trim_start().to_ascii_lowercase();
+    ["insert ", "update ", "delete "].iter().any(|word| sql.starts_with(word)) || sql.contains("pg_advisory") || sql.contains(" for update") || sql.contains(" for no key update")
+}
+
+/// The case ended: each function of `afterResolving()` had to run.
+#[cfg(rust_data)]
+pub fn all_resolved() -> Result<()> {
+    let waits = STATE.with_borrow(|state| state.after_resolving.iter().find(|(_, ran)| !ran.load(std::sync::atomic::Ordering::SeqCst)).map(|(class, _)| class.clone()));
+    waits.map_or(Ok(()), |class| Err(format!("needs PHP (app()->afterResolving() of {class}: the application in Rust locked and wrote nothing)").into()))
 }
 
 /// A query that writes one model, as laravel-rust makes it.

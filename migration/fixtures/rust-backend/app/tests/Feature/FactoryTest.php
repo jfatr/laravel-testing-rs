@@ -73,6 +73,12 @@ it('writes rows that may be there already, and takes the columns of a factory', 
     $this->assertDatabaseCount('users', 2);
 });
 
+it('knows the name of a case that a variable has', function () {
+    $plan = Plan::from('team');
+
+    expect(strtolower($plan->name))->toBe('team');
+});
+
 it('knows the name of a case that a data set gives', function (Plan $plan, string $name) {
     expect(strtolower($plan->name))->toBe($name);
 })->with([[Plan::Free, 'free'], [Plan::Team, 'team']]);

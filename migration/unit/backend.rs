@@ -71,6 +71,13 @@ pub mod rust_backend {
         include!("connections.rs");
     }
 
+    /// The variables that a test gives to the applications made after it.
+    #[cfg(rust_data)]
+    pub mod environment {
+        use super::*;
+        include!("environment.rs");
+    }
+
     /// The bindings of the queries that a test listens to.
     #[cfg(rust_data)]
     pub mod bindings {
@@ -706,6 +713,8 @@ pub mod rust_backend {
                         case()?;
                         #[cfg(rust_data)]
                         steps::counted_queries()?;
+                        #[cfg(rust_data)]
+                        events::all_resolved()?;
                         doubles::verify()
                     };
                     // A raised error (`.or_raise()`) unwinds; it becomes the case's error again.
@@ -1544,7 +1553,7 @@ pub mod rust_backend {
     pub fn configure(config: &mut laravel::config::Config, overrides: &[(String, Value)], configure: Option<Configure>) {
         for (key, value) in overrides {
             #[cfg(rust_data)]
-            if key == facades::RECORDS_EVENTS || doubles::queue::configure(config, key) {
+            if key == facades::RECORDS_EVENTS || environment::is_setting(key) || doubles::queue::configure(config, key) {
                 continue;
             }
             #[cfg(all(rust_data, not(php_application)))]
@@ -1715,7 +1724,7 @@ pub mod rust_backend {
         }
 
         /// What the first application holds for the test and the second would not have.
-        fn held() -> Option<&'static str> {
+        pub(super) fn held() -> Option<&'static str> {
             let fakes = FAKES.with_borrow(|fakes| !fakes.can_follow());
             [
                 (SLEEPS.with_borrow(Option::is_some), "Sleep::fake()"),
@@ -1728,7 +1737,12 @@ pub mod rust_backend {
 
         /// Goes on with these settings.
         pub(super) fn change(settings: Vec<(String, Value)>) -> Result<()> {
-            let changed: Vec<String> = STATE.with_borrow(|state| settings.iter().filter(|entry| !state.config.contains(entry)).map(|(key, _)| key.clone()).collect());
+            let changed: Vec<String> = STATE.with_borrow(|state| {
+                let new = settings.iter().filter(|entry| !state.config.contains(entry));
+                // A variable that goes back to what it was.
+                let gone = state.config.iter().filter(|(key, _)| environment::is_setting(key) && !settings.iter().any(|(other, _)| other == key));
+                new.chain(gone).map(|(key, _)| key.clone()).collect()
+            });
             let Some(key) = changed.first() else { return Ok(()) };
             let refused = |why: &str| -> Box<dyn std::error::Error> { format!("needs PHP (config('{key}') changes after a request{why})").into() };
             let Some(makes) = MAKES.get() else { return Err(refused("")) };
@@ -1769,6 +1783,14 @@ pub mod rust_backend {
                 };
             }
             hand!(laravel::db::DatabaseManager, laravel::cache::CacheManager, laravel::storage::StorageManager);
+        }
+
+        /// Does the work in the application just made, though the step that asks began in the one before.
+        pub(super) fn within_the_new<T>(work: impl FnOnce() -> T) -> T {
+            let inside = INSIDE.replace(false);
+            let done = within(work);
+            INSIDE.set(inside);
+            done
         }
 
         /// Does the work in the application that the case is in now.
@@ -1826,6 +1848,17 @@ pub mod rust_backend {
 
     /// Wait for a future of the application, inside its case.
     pub fn wait<F: Future>(future: F) -> F::Output {
+        // What runs while the test has a transaction open on another connection is in it.
+        #[cfg(all(rust_data, not(php_application)))]
+        if let Some(transaction) = open(|open| open.as_mut().and_then(|(_, transaction)| transaction.take())) {
+            let mut done = None;
+            connections::inside(transaction, Box::pin(async { done = Some(future.await) }));
+            return done.expect("the work in a transaction ended");
+        }
+        wait_alone(future)
+    }
+
+    fn wait_alone<F: Future>(future: F) -> F::Output {
         // A step of a browser test runs while the test itself is polled.
         #[cfg(rust_data)]
         return settings::within(|| tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(asks::meanwhile(asks::joined(future)))));
@@ -1913,6 +1946,9 @@ pub mod rust_backend {
         pub read: bool,
         /// Whether the body of the case ended: its afterEach() is what runs.
         pub ended: bool,
+        /// The transaction that the test began on a connection besides the default one. What runs in it holds it.
+        #[cfg(all(rust_data, not(php_application)))]
+        open: Option<(String, Option<laravel::db::Transaction<'static>>)>,
         /// The key that afterEach() gave another value: the application doesn't have it, so nothing asks it more.
         pub config_late: Option<String>,
         /// The texts that the method of a factory got, and whether each one is a date: its state may ask it later.
@@ -1963,6 +1999,11 @@ pub mod rust_backend {
         pub query_listeners: Vec<Value>,
         #[cfg(rust_data)]
         pub logs: logs::Logs,
+        #[cfg(rust_data)]
+        pub environment: environment::Bags,
+        /// The functions of `app()->afterResolving()`, and whether each one ran.
+        #[cfg(rust_data)]
+        pub after_resolving: Vec<(String, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
         pub query_log: Option<Vec<Value>>,
         /// `$this->expectsDatabaseQueryCount()`: how many, and those that there were.
         pub query_counts: Vec<(i64, i64)>,
@@ -3828,7 +3869,12 @@ pub mod rust_backend {
                 let (selected, rows): (Vec<Value>, Vec<Value>) =
                     rows.into_iter().partition(|condition| matches!(condition, Array(parts) if matches!(parts.as_slice(), [_, (_, kind), _] if *kind == text("reads the column"))));
                 let [Array(selected)] = selected.as_slice() else { return Err(format!("needs PHP ({name}() of a query that doesn't select one column)").into()) };
-                let values = query_method(&query_with(of, &from, rows, order, most), "pluck", &[selected[0].1.clone()])?;
+                let rows = query_with(of, &from, rows, order, most);
+                let column_of = [selected[0].1.clone()];
+                #[cfg(rust_data)]
+                let values = data::query_method(&rows, "pluck", &column_of)?;
+                #[cfg(not(rust_data))]
+                let values = query_method(&rows, "pluck", &column_of)?;
                 let values = Array(array_items(values));
                 conditions.push(condition(column, if name == "whereIn" { "in" } else { "not in" }, values));
             }
@@ -4891,16 +4937,21 @@ pub mod rust_backend {
         }
         let months = year * 12 + month - 1;
         let (year, month) = (months.div_euclid(12), months.rem_euclid(12) + 1);
-        // The text of the other years has no place for them, and the clocks of that time were not told by whole minutes.
-        let first_year = if zone() == laravel::time::tz::TimeZone::UTC { 1 } else { 1000 };
-        if !(first_year..=9990).contains(&year) {
+        // The text of the other years has no place for them.
+        if !(1..=9990).contains(&year) {
             return Err("needs PHP (Carbon::create() with a year of other than four digits)".into());
         }
         let first = laravel::time::civil::Date::new(i16::try_from(year)?, i8::try_from(month)?, 1)?.at(0, 0, 0, 0);
         let seconds = (day - 1) * 86_400 + hour * 3600 + minute * 60 + second;
         let local = laravel::time::Timestamp::from_second(laravel::time::tz::TimeZone::UTC.to_ambiguous_timestamp(first).compatible()?.as_second() + seconds)?.to_zoned_datetime(laravel::time::tz::TimeZone::UTC);
         // An hour that the change of the clocks skips is the one after it.
-        Ok(format_time(parse_time(&local.strftime("%04Y-%m-%d %H:%M:%S").to_string())?))
+        let written = local.strftime("%04Y-%m-%d %H:%M:%S").to_string();
+        let made = format_time(parse_time(&written)?);
+        // The clocks of old were not told by whole minutes.
+        if year < 1000 && made != written {
+            return Err("needs PHP (Carbon::create() with a year of other than four digits)".into());
+        }
+        Ok(made)
     }
 
     /// PHP's crc32(): the IEEE CRC-32 of the bytes.
@@ -5037,15 +5088,32 @@ pub mod rust_backend {
         pub factory: Value,
     }
 
-    const FIRST: &[&str] = &["Ana", "Clara", "David", "Elena", "Hugo", "Irene", "Laura", "Marta", "Mario", "Nora", "Oscar", "Pablo"];
-    const LAST: &[&str] = &["Alba", "Bravo", "Campos", "Duran", "Ferrer", "Herrero", "Lozano", "Moreno", "Navarro", "Romero", "Ruiz", "Serrano"];
-    const WORDS: &[&str] = &["alpha", "beta", "gamma", "delta", "ocean", "river", "stone", "light", "cloud", "field", "north", "amber"];
-    const CITIES: &[&str] = &["Madrid", "Valencia", "Sevilla", "Bilbao", "Málaga", "Zaragoza", "Murcia", "Granada"];
-    const COUNTRIES: &[&str] = &["España", "Portugal", "Francia", "Italia", "Alemania", "México", "Chile", "Perú"];
+    // fake() gives as many values as Faker has: with fewer, two rows of a test have the same name now and then, and a
+    // search by it finds one too many. The parts of a name have one length, so that none is within another.
+    const FIRST: [&[&str]; 3] = [
+        &["Al", "An", "Be", "Bi", "Ca", "Co", "Da", "De", "El", "Em", "Fa", "Fe", "Ga", "Gi", "He", "In", "Ja", "Jo", "Ka", "La", "Le", "Lu", "Ma", "Mi", "Na", "No", "Pa", "Re", "Sa", "Te"],
+        &["bi", "da", "la", "li", "ma", "mi", "na", "ni", "ri", "vi"],
+        &["an", "da", "el", "la", "na", "no", "ra", "ro", "ta", "to"],
+    ];
+    const LAST: [&[&str]; 2] = [
+        &["Alc", "Bal", "Bar", "Bel", "Cam", "Car", "Cas", "Cor", "Dal", "Fal", "Fer", "Gal", "Gar", "Lam", "Lor", "Mar", "Mon", "Nav", "Pal", "Per", "Ros", "Sal", "Tor", "Val"],
+        &["ales", "ando", "ares", "aria", "bera", "cano", "dano", "dero", "cedo", "ella", "enas", "eros", "ines", "iras", "mora", "ollo", "onte", "osta", "tera", "uela"],
+    ];
+    const WORDS: &[&str] = &["consequatur", "perferendis", "voluptatem", "accusantium", "doloremque", "aperiam", "eaque", "inventore", "veritatis", "quasi", "architecto", "beatae", "vitae", "dicta", "explicabo", "aspernatur", "fugit", "consequuntur", "magni", "dolores", "ratione", "sequi", "nesciunt", "neque", "ipsum", "consectetur", "adipisci", "velit", "numquam", "tempora", "incidunt", "labore", "magnam", "aliquam", "quaerat", "minima", "veniam", "nostrum", "exercitationem", "ullam", "corporis", "suscipit", "laboriosam", "aliquid", "commodi", "autem", "reprehenderit", "nihil", "molestiae", "iusto", "dignissimos", "ducimus", "blanditiis", "praesentium", "laudantium", "totam", "deleniti", "atque", "corrupti", "molestias", "excepturi", "occaecati", "cupiditate", "provident", "perspiciatis", "omnis", "natus", "error", "similique", "culpa", "officia", "deserunt", "mollitia", "laborum", "harum", "quidem", "rerum", "facilis", "expedita", "distinctio", "libero", "tempore", "soluta", "nobis", "eligendi", "optio", "cumque", "impedit", "porro", "quisquam", "minus", "maxime", "placeat", "facere", "possimus", "assumenda", "repellendus", "temporibus", "quibusdam", "fugiat", "nulla", "pariatur", "accusamus", "debitis", "necessitatibus", "saepe", "eveniet", "repudiandae", "recusandae", "itaque", "earum", "tenetur", "sapiente", "delectus", "reiciendis", "maiores", "doloribus", "asperiores", "repellat"];
+    const PLACES: &[&str] = &["Aldea", "Alto", "Bahía", "Campo", "Costa", "Llano", "Monte", "Puerto", "Punta", "Torre", "Valle", "Villa"];
+    const COUNTRIES: &[&str] = &["Afghanistan", "Albania", "Algeria", "Andorra", "Angola", "Argentina", "Armenia", "Aruba", "Australia", "Austria", "Azerbaijan", "Bahamas", "Bahrain", "Bangladesh", "Barbados", "Belarus", "Belgium", "Belize", "Benin", "Bermuda", "Bhutan", "Bolivia", "Botswana", "Brazil", "Bulgaria", "Burundi", "Cambodia", "Cameroon", "Canada", "Chad", "Chile", "China", "Colombia", "Comoros", "Congo", "Croatia", "Cuba", "Cyprus", "Denmark", "Djibouti", "Ecuador", "Egypt", "Eritrea", "Estonia", "Ethiopia", "Fiji", "Finland", "France", "Gabon", "Gambia", "Georgia", "Germany", "Ghana", "Gibraltar", "Greece", "Greenland", "Grenada", "Guadeloupe", "Guam", "Guatemala", "Guernsey", "Guyana", "Haiti", "Honduras", "Hungary", "Iceland", "India", "Indonesia", "Iran", "Iraq", "Ireland", "Israel", "Italy", "Jamaica", "Japan", "Jordan", "Kazakhstan", "Kenya", "Kiribati", "Korea", "Kuwait", "Latvia", "Lebanon", "Lesotho", "Liberia", "Liechtenstein", "Lithuania", "Luxembourg", "Macao", "Macedonia", "Madagascar", "Malawi", "Malaysia", "Maldives", "Malta", "Martinique", "Mauritania", "Mauritius", "Mexico", "Micronesia", "Moldova", "Monaco", "Mongolia", "Montenegro", "Morocco", "Mozambique", "Myanmar", "Namibia", "Nauru", "Nepal", "Netherlands", "Nicaragua", "Nigeria", "Norway", "Pakistan", "Palau", "Panama", "Paraguay", "Peru", "Philippines", "Poland", "Portugal", "Qatar", "Romania", "Rwanda", "Samoa", "Senegal", "Serbia", "Seychelles", "Singapore", "Slovenia", "Somalia", "Spain", "Sudan", "Suriname", "Sweden", "Switzerland", "Taiwan", "Tajikistan", "Tanzania", "Thailand", "Togo", "Tonga", "Tunisia", "Turkey", "Turkmenistan", "Tuvalu", "Uganda", "Ukraine", "Uruguay", "Uzbekistan", "Vanuatu", "Venezuela", "Vietnam", "Yemen", "Zambia", "Zimbabwe"];
 
     impl Faker {
         fn pick(&self, items: &[&str]) -> String {
             items[(next_random() % items.len() as u64) as usize].to_owned()
+        }
+
+        fn first_name(&self) -> String {
+            FIRST.iter().map(|part| self.pick(part)).collect()
+        }
+
+        fn last_name(&self) -> String {
+            LAST.iter().map(|part| self.pick(part)).collect()
         }
 
         fn number(&self, min: i64, max: i64) -> i64 {
@@ -5198,15 +5266,19 @@ pub mod rust_backend {
                 Some(Int(n)) => *n,
                 _ => default,
             };
-            let user = || format!("{}.{}{}", self.pick(FIRST), self.pick(LAST), next_random() % 1000).to_lowercase();
+            let user = || format!("{}.{}{}", self.first_name(), self.last_name(), next_random() % 1000).to_lowercase();
             Ok(text(&match formatter {
-                "name" => format!("{} {}", self.pick(FIRST), self.pick(LAST)),
-                "firstName" | "firstNameMale" | "firstNameFemale" => self.pick(FIRST),
-                "lastName" => self.pick(LAST),
+                "name" => format!("{} {}", self.first_name(), self.last_name()),
+                "firstName" | "firstNameMale" | "firstNameFemale" => self.first_name(),
+                "lastName" => self.last_name(),
                 "userName" => user(),
                 "safeEmail" | "email" | "freeEmail" | "companyEmail" => format!("{}@example.{}", user(), if formatter == "companyEmail" { "com" } else { "org" }),
                 "phoneNumber" | "e164PhoneNumber" | "phone" => format!("+346{:08}", next_random() % 100_000_000),
-                "company" => format!("{} {}", self.pick(LAST), self.pick(&["S.L.", "S.A.", "y Asociados", "Group"])),
+                "company" => match next_random() % 3 {
+                    0 => format!("{} {}", self.last_name(), self.pick(&["and Sons", "Group", "Inc", "LLC", "Ltd", "PLC"])),
+                    1 => format!("{}-{}", self.last_name(), self.last_name()),
+                    _ => format!("{}, {} and {}", self.last_name(), self.last_name(), self.last_name()),
+                },
                 "catchPhrase" | "bs" | "jobTitle" => self.words(3),
                 "word" => self.pick(WORDS),
                 // Lists, unless the second argument asks for one text.
@@ -5266,7 +5338,7 @@ pub mod rust_backend {
                     _ => return Ok(Null),
                 },
                 "secondaryAddress" => format!("Piso {}", self.number(1, 9)),
-                "streetName" => format!("Calle {}", self.pick(LAST)),
+                "streetName" => format!("Calle {} {}", self.first_name(), self.last_name()),
                 "monthName" => self.pick(&["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]),
                 "dayOfMonth" => format!("{:02}", self.number(1, 28)),
                 "year" => self.number(1970, 2025).to_string(),
@@ -5275,9 +5347,9 @@ pub mod rust_backend {
                 "swiftBicNumber" => format!("{}ESMM", self.pick(&["BSCH", "CAIX", "BBVA", "SABA"])),
                 "bankAccountNumber" => format!("{:012}", next_random() % 1_000_000_000_000),
                 "title" => self.pick(&["Mr.", "Mrs.", "Ms.", "Dr."]),
-                "address" | "streetAddress" => format!("Calle {} {}", self.pick(LAST), self.number(1, 200)),
-                "city" => self.pick(CITIES),
-                "state" | "region" => self.pick(CITIES),
+                "address" | "streetAddress" => format!("Calle {} {} {}", self.first_name(), self.last_name(), self.number(1, 200)),
+                "city" => format!("{} {} de {}", self.pick(PLACES), self.first_name(), self.last_name()),
+                "state" | "region" => self.last_name(),
                 "country" => self.pick(COUNTRIES),
                 "countryCode" => self.pick(&["ES", "PT", "FR", "IT", "DE", "MX"]),
                 "postcode" | "postalCode" => format!("{:05}", next_random() % 100_000),
@@ -5504,7 +5576,7 @@ pub mod rust_backend {
         let mut parts = code.split('\0');
         let code = parts.next().unwrap_or_default();
         let given: Vec<&str> = parts.collect();
-        let mut parser = Parser { tokens: tokens(code).map_err(|error| needs_php(code, &error.to_string()))?, at: 0, depth: 0 };
+        let mut parser = Parser { tokens: tokens(code).map_err(|error| needs_php(code, &error.to_string()))?, at: 0, depth: 0, returns: String::new() };
         let expression = parser.statement().map_err(|error| needs_php(code, &error))?;
         if parser.at != parser.tokens.len() {
             return Err(needs_php(code, "a statement this evaluator doesn't read").into());
@@ -5901,9 +5973,9 @@ pub mod rust_backend {
             if entry.is_none() {
                 let source = crate::PHP_FUNCTIONS.iter().find(|source| source.strip_prefix("function ").is_some_and(|rest| rest.starts_with(name) && rest[name.len()..].trim_start().starts_with('('))).ok_or("a PHP function")?;
                 let after_name = &source["function ".len() + name.len()..];
-                let mut parser = Parser { tokens: tokens(after_name).map_err(|error| format!("needs PHP ({name}(): {error})"))?, at: 0, depth: 1 };
+                let mut parser = Parser { tokens: tokens(after_name).map_err(|error| format!("needs PHP ({name}(): {error})"))?, at: 0, depth: 1, returns: String::new() };
                 let Expr::Lambda(params, body) = parser.function().map_err(|error| format!("needs PHP ({name}(): {error})"))? else { return Err("a PHP function".into()) };
-                *entry = Some(Closure { params, body: *body, captured: Vec::new() });
+                *entry = Some(Closure { params, body: *body, captured: Vec::new(), returns: String::new() });
             }
             Ok(entry.clone())
         })
@@ -5957,8 +6029,8 @@ pub mod rust_backend {
             if let Some(closure) = read.get(source) {
                 return Ok(closure.clone());
             }
-            let Expr::Lambda(params, body) = (Parser { tokens: tokens(source)?, at: 0, depth: 0 }).statement()? else { return Err("a function in PHP".into()) };
-            let closure = Closure { params, body: *body, captured: Vec::new() };
+            let Expr::Lambda(params, body) = (Parser { tokens: tokens(source)?, at: 0, depth: 0, returns: String::new() }).statement()? else { return Err("a function in PHP".into()) };
+            let closure = Closure { params, body: *body, captured: Vec::new(), returns: String::new() };
             read.insert(source, closure.clone());
             Ok(closure)
         })?;
@@ -5979,6 +6051,8 @@ pub mod rust_backend {
         params: Vec<Param>,
         body: Expr,
         captured: Vec<(String, Value)>,
+        /// The class that a method declares to give, which its value alone doesn't tell.
+        returns: String,
     }
 
     struct Parser {
@@ -5986,6 +6060,8 @@ pub mod rust_backend {
         at: usize,
         /// 1 before the body of a function that the tests declare, 2 in it, and 0 in a closure or a step.
         depth: usize,
+        /// The type that the function read last declares, when it is one class.
+        returns: String,
     }
 
     impl Parser {
@@ -6480,17 +6556,24 @@ pub mod rust_backend {
                     }
                 }
             }
+            let mut returns = Vec::new();
             while !matches!(self.peek(), Some(Token::Symbol("{"))) {
                 match self.peek() {
-                    Some(Token::Name(_)) | Some(Token::Symbol(":" | "?" | "|" | "&")) => self.at += 1,
+                    Some(Token::Name(name)) => {
+                        returns.push(name.trim_start_matches('\\').to_owned());
+                        self.at += 1;
+                    }
+                    Some(Token::Symbol(":" | "?" | "|" | "&")) => self.at += 1,
                     _ => return Err("a function without a body".into()),
                 }
             }
+            returns.retain(|name| !name.eq_ignore_ascii_case("null"));
             let outside = self.depth;
             self.depth = if outside == 1 { 2 } else { 0 };
             let body = self.block();
             self.depth = outside;
             let body = Expr::Block(body?);
+            self.returns = if returns.len() == 1 { returns.remove(0) } else { String::new() };
             Ok(Expr::Lambda(params, Box::new(if kept.is_empty() { body } else { Expr::Keeping(kept, Box::new(body)) })))
         }
 
@@ -7055,7 +7138,7 @@ pub mod rust_backend {
                                     let promoted = if method.eq_ignore_ascii_case("__construct") { self.promoted() } else { Vec::new() };
                                     let Expr::Lambda(params, body) = self.function()? else { unreachable!() };
                                     class.promoted.extend(promoted);
-                                    class.methods.push((method, shared, Closure { params, body: *body, captured: Vec::new() }));
+                                    class.methods.push((method, shared, Closure { params, body: *body, captured: Vec::new(), returns: std::mem::take(&mut self.returns) }));
                                     break;
                                 }
                                 _ => kind = word,
@@ -7283,6 +7366,7 @@ pub mod rust_backend {
     const ENUM_OF: &str = "\0enum";
     /// After the name of a parameter: it is a text, and not an object that reads as one.
     const TEXT: &str = "\0text";
+    const SHARED: &str = "\0shared";
     const NEXT_KEY: &str = " next key";
     /// Kept in the same way, of a variable or of a property of the test: the dates that it has, by their numbers.
     const DATED: &str = " dated";
@@ -8431,6 +8515,11 @@ pub mod rust_backend {
                     }
                     Err(format!("->{name} = of {}", shown(&object)).into())
                 }
+                // `$model->{$column} = $value`.
+                Expr::DynamicProperty(object, member, nullsafe) => {
+                    let name = string(&self.eval(member)?)?;
+                    self.assign(&Expr::Property(object.clone(), name, *nullsafe), value)
+                }
                 Expr::Append(array) => {
                     // An array that isn't there yet starts here.
                     let mut current = match self.set_or_null(array)? {
@@ -9314,6 +9403,13 @@ pub mod rust_backend {
                     }
                     answer
                 }
+                // The parameter that a closure of the test in Rust changes, which sees its value in an object.
+                Expr::Call(name, args) if name == "sharedValue" && matches!(args.as_slice(), [Expr::Variable(_)]) => {
+                    let [Expr::Variable(variable)] = args.as_slice() else { return Err("sharedValue()".into()) };
+                    let slot = object("stdClass", vec![("value".into(), self.eval(&args[0])?)]);
+                    self.locals.push((format!("{variable}{SHARED}"), slot.clone()));
+                    slot
+                }
                 // The evaluator has a case as its value: only the enum tells the names.
                 Expr::Call(name, args) if name == "array_column" && matches!(args.as_slice(), [Expr::Static(_, cases, given), _] if cases == "cases" && given.is_empty()) => {
                     let [Expr::Static(class, ..), column] = args.as_slice() else { return Err("array_column() of the cases".into()) };
@@ -9578,7 +9674,7 @@ pub mod rust_backend {
                     let dates: Vec<(String, Value)> = shared.filter(|(_, dates)| !dates.is_empty()).map(|(name, dates)| (format!("{name}{DATED}"), Self::note(&dates))).collect();
                     let captured = self.locals.iter().map(|(name, value)| (name.clone(), if kept.contains(name) { value.clone() } else { in_cell(value) }));
                     let captured = captured.chain(dates).collect();
-                    keep_closure(Closure { params: params.clone(), body: (**body).clone(), captured })
+                    keep_closure(Closure { params: params.clone(), body: (**body).clone(), captured, returns: String::new() })
                 }
                 Expr::Invoke(function, args) => {
                     let function = self.eval(function)?;
@@ -9621,6 +9717,10 @@ pub mod rust_backend {
                         let from_start = if *at < 0 { bytes.len() as i64 + at } else { *at };
                         let byte = usize::try_from(from_start).ok().and_then(|at| bytes.get(at));
                         return byte.map(|byte| Text(vec![*byte])).ok_or_else(|| format!("{NO_CHARACTER} {at}").into());
+                    }
+                    #[cfg(rust_data)]
+                    if let Some(value) = environment::element(&array, &index)? {
+                        return Ok(value);
                     }
                     let array = array_object(&array).unwrap_or(array);
                     // $model['column'], as its property.
@@ -9792,7 +9892,7 @@ pub mod rust_backend {
     fn callable(call: impl FnOnce(Vec<Expr>) -> Expr) -> Value {
         let given = Param { name: "given".into(), kind: String::new(), written: String::new(), default: None, variadic: true, by_reference: false };
         let body = call(vec![Expr::Call("...".into(), vec![Expr::Variable("given".into())])]);
-        keep_closure(Closure { params: vec![given], body, captured: Vec::new() })
+        keep_closure(Closure { params: vec![given], body, captured: Vec::new(), returns: String::new() })
     }
 
     /// A list that a function of the test gives: the items of a collection that it made in Rust.
@@ -9859,8 +9959,26 @@ pub mod rust_backend {
         }
     }
 
+    thread_local! {
+        /// Whether who calls the next function takes what it leaves in its first parameter.
+        static TAKES_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The first argument after a call: as it was, unless the function takes it by reference.
+    fn left_in_first(function: &Value, args: Vec<Value>) -> Result<Value> {
+        let before = args.first().cloned().unwrap_or(Null);
+        let by_reference = match function {
+            Callback(id) => STATE.with_borrow(|state| id.checked_sub(CLOSURES).and_then(|index| state.closures.get(index)).and_then(|closure| closure.params.first()).is_some_and(|param| param.by_reference)),
+            _ => false,
+        };
+        TAKES_BACK.set(by_reference);
+        let (_, after) = invoke_seen(function, args)?;
+        Ok(after.filter(|_| by_reference).unwrap_or(before))
+    }
+
     /// What a function gives, and what its first parameter is when it ends.
     fn invoke_seen(function: &Value, args: Vec<Value>) -> Result<(Value, Option<Value>)> {
+        let takes_back = TAKES_BACK.replace(false);
         let passed = STATE.with_borrow_mut(|state| state.passed.take()).unwrap_or_default();
         let Callback(id) = function else { return Err(format!("a call of {}", shown(function)).into()) };
         // Below the closures' range: a callback of the case's Rust (`app.register(...)`).
@@ -9941,6 +10059,13 @@ pub mod rust_backend {
         let value = scope.signed(&closure.body);
         STATE.with_borrow_mut(|state| state.of_collections = of_collections);
         for param in closure.params.iter().filter(|param| param.by_reference) {
+            let left = scope.locals.iter().find(|(name, _)| name.strip_suffix(SHARED) == Some(&param.name)).and_then(|(_, slot)| plain_object(slot));
+            let left = left.and_then(|(_, properties)| properties.into_iter().find(|(name, _)| name == "value"));
+            if let (Some((_, left)), Some((_, held))) = (left, scope.locals.iter_mut().find(|(name, _)| *name == param.name)) {
+                *held = left;
+            }
+        }
+        for param in closure.params.iter().skip(usize::from(takes_back)).filter(|param| param.by_reference) {
             let after = scope.locals.iter().find(|(name, _)| *name == param.name).map(|(_, value)| in_cell(value));
             if value.is_ok() && after != given.iter().find(|(name, _)| *name == param.name).map(|(_, value)| value.clone()) {
                 return Err(format!("needs PHP (a function that changes ${}, which it takes by reference)", param.name).into());
@@ -10282,6 +10407,10 @@ pub mod rust_backend {
             ("time", []) => Int(laravel::now().timestamp().as_second()),
             // The application in Rust has registered its routes and its channels when the test loads their file again.
             ("require", [file]) if string(file)?.contains("/routes/") => Null,
+            #[cfg(rust_data)]
+            ("setTestEnvironment", [setting]) => environment::put(&string(setting)?),
+            #[cfg(rust_data)]
+            ("require", [file]) if environment::file(&string(file)?).is_some() => environment::file(&string(file)?).unwrap_or(Null),
             ("require", [file]) => return Err(format!("needs PHP (require {})", string(file)?).into()),
             // No PHP runs, so no double of PHPUnit expects a call.
             ("mockExpectations", []) => Int(doubles::count()),
@@ -10289,7 +10418,7 @@ pub mod rust_backend {
             // application in Rust. A step that uses one needs PHP there.
             (double, []) if short(double).starts_with("pestRustDouble_") => Null,
             #[cfg(rust_data)]
-            ("resolve" | "app", [Text(class)]) if !crate::app_facts::ROLES.is_empty() && String::from_utf8_lossy(class).trim_start_matches('\\') == packages::REGISTRAR => object(packages::REGISTRAR, Vec::new()),
+            ("resolve" | "app", [Text(class)]) if !crate::app_facts::ROLES.is_empty() && String::from_utf8_lossy(class).trim_start_matches('\\') == packages::REGISTRAR => packages::registrar(),
             #[cfg(rust_data)]
             ("resolve" | "app", [Text(class)]) if seeders::is_seeder(&String::from_utf8_lossy(class)) => seeders::make(&String::from_utf8_lossy(class))?,
             ("mockTarget", [double]) => doubles::target(double),
@@ -10736,11 +10865,18 @@ pub mod rust_backend {
             }
             // The adapter's checks of a response: the status, 200, 2xx (or the status).
             ("responseStatus", [value]) if response_of(value).is_some() => Int(response_of(value).map_or(0, |response| response.status)),
+            // assertSuccessful() of what the test only knows as it runs: a response, or a command that it began.
+            ("successful", [value]) => match response_of(value) {
+                Some(response) if (200..300).contains(&response.status) => Bool(true),
+                Some(response) => Int(response.status),
+                None => {
+                    // The command waits for run(), and only notes until then what is expected of it.
+                    let command = method(value, &Expr::Literal(Null), "assertSuccessful", Vec::new())?;
+                    method(&command, &Expr::Literal(Null), "run", Vec::new())?;
+                    Bool(true)
+                }
+            },
             ("responseOk", [value]) if response_of(value).is_some() => Bool(response_of(value).is_some_and(|response| response.status == 200)),
-            ("successful", [value]) if response_of(value).is_some() => {
-                let status = response_of(value).map_or(0, |response| response.status);
-                if (200..300).contains(&status) { Bool(true) } else { Int(status) }
-            }
             // What the adapter has for parse_str(), whose answer is in an argument.
             ("queryParams", [query]) => parse_query(&string(query)?),
             // `test()` of Pest, in a class of the tests: the test case.
@@ -10842,6 +10978,11 @@ pub mod rust_backend {
     /// which has an application of its own, unless something asks this one again.
     pub fn body_ended() {
         STATE.with_borrow_mut(|state| state.ended = true);
+    }
+
+    #[cfg(all(rust_data, not(php_application)))]
+    pub fn open<T>(work: impl FnOnce(&mut Option<(String, Option<laravel::db::Transaction<'static>>)>) -> T) -> T {
+        STATE.with_borrow_mut(|state| work(&mut state.open))
     }
 
     /// Before the case's first request: run the case again when config([...]) set values the
@@ -11067,6 +11208,14 @@ pub mod rust_backend {
         if let Some(value) = packages::static_call_of(class, name, &args)? {
             return Ok(value);
         }
+        // `Status::OPEN()` of an enum with the InvokableCases of archtechx/enums: the value of the case.
+        if args.is_empty() && name.starts_with(|letter: char| letter.is_ascii_uppercase()) {
+            let owner = class.trim_start_matches('\\');
+            let case = crate::factories::ENUMS.iter().find(|(known, case, _)| *known == owner && *case == name && !crate::factories::CONSTANTS.contains(known));
+            if let Some(value) = case.and_then(|(.., value)| parse_json(value.as_bytes())) {
+                return Ok(value);
+            }
+        }
         #[cfg(all(rust_data, not(php_application)))]
         if let Some(value) = connections::static_call(class, name, &args)? {
             return Ok(value);
@@ -11103,6 +11252,8 @@ pub mod rust_backend {
             ("Factory", "create", [] | [Text(_)]) if class.trim_start_matches('\\') == "Faker\\Factory" => array!["__faker" => Null],
             #[cfg(rust_data)]
             ("TestResponse" | "Illuminate\\Testing\\TestResponse", "fromBaseResponse", [answer]) if response_of(answer).is_none() => routes::tested(answer.clone())?,
+            #[cfg(rust_data)]
+            ("FixtureEnvironment", name, args) => environment::static_call(name, args)?.ok_or_else(|| format!("FixtureEnvironment::{name}()"))?,
             // getenv() of the test, with false for a variable that isn't there.
             ("FixtureEnvironment", "read", [name]) => std::env::var(string(name)?).map_or(Bool(false), |value| text(&value)),
             // Memoized values live in PHP; the Rust application keeps none between steps.
@@ -13766,6 +13917,8 @@ pub mod rust_backend {
                     STATE.with_borrow_mut(|state| state.headers.clear());
                     Object(u64::MAX)
                 }
+                #[cfg(rust_data)]
+                ("refreshApplication", []) => environment::refresh()?,
                 ("withoutExceptionHandling", []) | ("withExceptionHandling", []) => {
                     STATE.with_borrow_mut(|state| state.unhandled = name == "withoutExceptionHandling");
                     Object(u64::MAX)

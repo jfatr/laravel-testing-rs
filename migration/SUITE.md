@@ -1082,7 +1082,8 @@ test application (`laravel::Application::scope`): a request step goes through
   `hasMany` and `belongsTo` relations, casts of PHP, Sanctum's token model) and writes
   `factories.rs`. Each column keeps its PHP above it. Faker calls (`randomElement(Type::array())`
   of a pure expression too, `bothify`), constants, enums, `X::factory()` parents, `Str::`,
-  `Hash::make` and `state()` translate. Other PHP of the definition (`fn (array $attributes) =>
+  `Hash::make` and `state()` translate. The names, companies and cities are as many as Faker's, so that two rows don't
+  share one more often than in PHP. Other PHP of the definition (`fn (array $attributes) =>
   ...`, `now()->addHour()`) runs in the evaluator below, after the given columns, as Laravel runs
   it, with the class constants it reads written as their values; PHP the evaluator cannot do fails
   the case that uses it. Rows go in with `json_populate_record`, so the columns keep the
@@ -1214,7 +1215,10 @@ test application (`laravel::Application::scope`): a request step goes through
   all of them. A double of `Bus`, or of its dispatcher, answers `dispatch()` and `chain()` as the queue connection of
   the application, without a helper. `app()->bind()`, `singleton()` and `scoped()` with a closure put there the double
   that the closure makes. A queue connection that the test names and the application doesn't have fails with the
-  message that Laravel has for it. `rust_backend::steps::unheard` does the queries by which a helper gets its
+  message that Laravel has for it. Broadcasts don't go to that double, as they don't in PHP. `app()->afterResolving(StoreRequest::class, fn)`
+  runs its function once the request is valid: right before the first query by which the application locks or writes in a
+  transaction. It needs PHP when there is none, for a class that is no form request, and when the function reads the
+  request. `rust_backend::steps::unheard` does the queries by which a helper gets its
   arguments ready, which `DB::listen()` and the query log don't tell.
 - **Configuration.** The application in Rust reads its configuration once, when it is created.
   When a case's `config([...])` sets values that its application was not created with, the case
@@ -1229,7 +1233,11 @@ test application (`laravel::Application::scope`): a request step goes through
   configuration with `pub fn configure(config: &mut laravel::config::Config, key: &str, value:
   &Value) -> Result<()>`. `config('key')` and `config()->string('key')` read what the case set;
   `app.timezone` is UTC, as the steps keep their dates; another key is read by the helper
-  `config`, or needs PHP; `config()->set()` sets as `config([...])` does. `$this->withHeaders()`, `withHeader()` and `withToken()` add headers to
+  `config`, or needs PHP; `config()->set()` sets as `config([...])` does. `putenv()`, `$_ENV` and `$_SERVER` change
+  the environment of the case alone, never that of the process: what `$this->refreshApplication()` makes has it, and
+  so does the application that `$config['from']['address']` of `$config = require config_path('mail.php')` is read from, by the helper
+  `config.mail.from.address`, which gets nothing and gives what the application has in the place of that key.
+  `refreshApplication()` needs PHP after a `config([...])` or with a fake, which it would forget. `$this->withHeaders()`, `withHeader()` and `withToken()` add headers to
   the requests after them, and `$this->json($method, $uri, $data)` sends any method.
 - **HTTP client.** `Http::fake()`, with patterns that answer `Http::response(...)`, a status, a
   body or an array, and `Http::preventStrayRequests()`, use laravel-rust's client fake; the
@@ -1286,7 +1294,8 @@ test application (`laravel::Application::scope`): a request step goes through
   jobs that the fake recorded. What the names don't tell, two helpers do: `SendInvoiceJob::fields` gets what the job
   in PHP has and gives the fields of the one in Rust, and `SendInvoiceJob::params` the other way round, or null when a
   job in Rust that stands for two in PHP is of the other. With `params`, `Queue` and `Bus` also know
-  which of the two was dispatched. `SendInvoiceJob::properties` gives those that laravel-rust has no option for, as
+  which of the two was dispatched. `SendInvoiceJob->dispatch` queues it as the application does, when it names the queue
+  for each push, and answers false for a job that goes the usual way. `SendInvoiceJob::properties` gives those that laravel-rust has no option for, as
   `failOnTimeout`, from what the job does. `SendInvoiceJob::method` and `SendInvoiceJob->method` are
   its own methods. Services given to `handle()` are ignored when they are the container's; a double needs PHP. The
   job runs without the middleware of the queue, as in PHP, and `Attempt::connection()` is empty.

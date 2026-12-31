@@ -453,8 +453,10 @@ fn send(target: &Value, now: bool) -> Result<Value> {
     }
     // Where the application says for each push what PHP says once for the class, as `Queue::route()` does.
     if let Some(queued) = helper(&format!("{}->dispatch", short(&class))).filter(|_| !now) {
-        queued(vec![target.clone()])?;
-        return Ok(object("Illuminate\\Foundation\\Bus\\PendingDispatch", Vec::new()));
+        // False: this one goes as any other job.
+        if queued(vec![target.clone()])? != Bool(false) {
+            return Ok(object("Illuminate\\Foundation\\Bus\\PendingDispatch", Vec::new()));
+        }
     }
     let job = in_rust(&class)?;
     let fields = fields(&class, job, &properties)?;

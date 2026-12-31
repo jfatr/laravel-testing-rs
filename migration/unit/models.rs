@@ -971,6 +971,21 @@ fn insert_or_ignore(table: &str, row: &[(Value, Value)]) -> Result<i64> {
     insert_as(verb, table, row, end)
 }
 
+/// `insertUsing()`: the rows that another query finds go in, its columns in the order of these.
+fn insert_using(table: &str, columns: &[(Value, Value)], from: &Value, ignores: bool) -> Result<i64> {
+    let (_, source, conditions, orders, limit) = query_parts(from)?;
+    #[cfg(not(php_application))]
+    let source = super::connections::beside(&source).ok_or("needs PHP (->insertUsing() of a query of another connection)")?.to_owned();
+    if !orders.is_empty() || limit != Null {
+        return Err("needs PHP (->insertUsing() of a query with an order or a limit)".into());
+    }
+    let mut binds = Vec::new();
+    let filter = where_sql(&source, &conditions, &mut binds)?;
+    let names = columns.iter().map(|(_, column)| quoted(&string(column)?)).collect::<Result<Vec<_>>>()?;
+    let sql = format!("INSERT INTO {} ({}) {}{filter}{}", quoted(table)?, names.join(", "), selection(&source, &conditions)?, if ignores { " ON CONFLICT DO NOTHING" } else { "" });
+    execute(&sql, binds)
+}
+
 fn insert_as(verb: &str, table: &str, row: &[(Value, Value)], end: &str) -> Result<i64> {
     let mut binds = Vec::new();
     let sql = insert_sql(verb, table, row, &mut binds)?;
@@ -1817,7 +1832,7 @@ fn conditions_sql(table: &str, conditions: &[Value], between: &str, binds: &mut 
             let inside: Vec<Value> = inside.iter().map(|(_, part)| part.clone()).collect();
             let filter = conditions_sql(table, &inside, if *op == text(ANY) { " OR " } else { " AND " }, binds)?;
             if !filter.is_empty() {
-                parts.push(format!("({filter})"));
+                parts.push(if *op == text(NOT) { format!("NOT ({filter})") } else { format!("({filter})") });
             }
             continue;
         }
@@ -1998,6 +2013,7 @@ const SCOPE: &str = "global scope";
 /// Those of the conditions in the place of a column: any of them, or all.
 const ANY: &str = "any";
 const ALL: &str = "all";
+const NOT: &str = "not";
 
 /// A query of a model's rows, those that its soft deletes leave out apart.
 fn query_of(info: &ModelInfo) -> Result<Value> {
@@ -2069,6 +2085,26 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         }).collect();
         return if args.iter().take(columns).any(|arg| matches!(arg, Text(name) if name.starts_with(prefix.as_bytes()))) { Err("a column of a column".into()) } else { query_method(query, name, &args) };
     }
+    if !notes_of(&conditions, DISTINCT).is_empty() {
+        let every: Vec<Value> = conditions.iter().filter(|condition| note_of(condition, DISTINCT).is_none()).cloned().collect();
+        let every = query_with(class.clone(), &table, every, orders.clone(), limit.clone());
+        let is_ordered = |column: Option<&Value>| orders.iter().any(|order| items_of(order).first() != column);
+        match (name, args) {
+            ("pluck", [column @ Text(_)]) if limit == Null && !is_ordered(Some(column)) => return Ok(make_list(once(array_items(query_method(&every, name, args)?)))),
+            ("get", _) if limit == Null && class == Null && orders.is_empty() => return Ok(make_list(once(array_items(query_method(&every, name, args)?)))),
+            ("count", [column @ Text(_)]) => {
+                let mut found = once(array_items(query_method(&every, "pluck", std::slice::from_ref(column))?));
+                found.retain(|value| *value != Null);
+                return Ok(Int(found.len() as i64));
+            }
+            // Laravel leaves distinct() out of count(*), and a first row is the same.
+            ("count" | "exists" | "doesntExist", []) => return query_method(&every, name, args),
+            ("pluck" | "get" | "count" | "sum" | "avg" | "average" | "lazy" | "lazyById" | "cursor" | "each" | "eachById" | "chunk" | "chunkById" | "paginate" | "simplePaginate", _) => {
+                return Err(format!("needs PHP (->distinct()->{name}() of this query)").into());
+            }
+            _ => {}
+        }
+    }
     let model_info = match &class {
         Null => None,
         class => Some(info(&string(class)?)?),
@@ -2115,9 +2151,9 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
                 conditions.push(condition_of(column, "=", value.clone()));
             }
         }
-        ("where", [function @ Callback(_)]) => {
+        ("where" | "whereNot", [function @ Callback(_)]) => {
             let inside = invoke_on(function, query_with(class.clone(), &table, Vec::new(), Vec::new(), Null))?;
-            conditions.push(list![make_list(query_parts(&inside)?.2), ALL, Null]);
+            conditions.push(list![make_list(query_parts(&inside)?.2), if name == "where" { ALL } else { NOT }, Null]);
         }
         // Either what the query had or this: its global scopes and the rows that it hides stay apart.
         ("orWhere" | "orWhereNull" | "orWhereNotNull" | "orWhereIn" | "orWhereNotIn" | "orWhereNot" | "orWhereLike" | "orWhereRaw" | "orWhereHas" | "orWhereDoesntHave" | "orWhereRelation" | "orWhereColumn" | "orWhereBetween", given) if !given.is_empty() => {
@@ -2194,6 +2230,12 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             conditions.retain(|condition| scope_of(condition).is_none_or(|(known, _)| known != scope));
         }
         // The rows, not their models.
+        ("distinct", []) => conditions.push(list![Null, DISTINCT, Null]),
+        // The rows that have something there.
+        ("count", [column @ Text(_)]) if limit == Null && *column != text("*") => {
+            let (sql, binds) = counted(&format!("count({})", column_sql(&table, &conditions, &string(column)?)?))?;
+            return Ok(Int(number(&sql, binds)?));
+        }
         ("count", []) => {
             let (sql, binds) = counted("count(*)")?;
             let found = number(&sql, binds)?;
@@ -2490,6 +2532,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             }
             return Ok(Int(written));
         }
+        ("insertUsing" | "insertOrIgnoreUsing", [Array(columns), from]) => return Ok(Int(insert_using(&table, columns, from, name == "insertOrIgnoreUsing")?)),
         ("upsert", [Array(_), _] | [Array(_), _, Array(_) | Null]) if made_here()? && !gives_a_place(&conditions) => return upsert(&table, model_info, args),
         ("firstOr", [columns @ .., otherwise @ Callback(_)]) if columns.len() <= 1 => {
             let found = query_method(query, "first", columns)?;
@@ -2620,8 +2663,10 @@ const LOADS: &str = "loads the relation";
 const OWNED: &str = "gives the column";
 /// Another table, by the equal columns of a join().
 const JOIN: &str = "joins the table";
+/// `distinct()`: each row that it finds once.
+const DISTINCT: &str = "distinct";
 /// Those that say nothing of which rows.
-const NOTES: [&str; 7] = [PIVOT, COUNTS, COLUMNS, SELECT, LOADS, OWNED, JOIN];
+const NOTES: [&str; 8] = [PIVOT, COUNTS, COLUMNS, SELECT, LOADS, OWNED, JOIN, DISTINCT];
 
 /// What a query does with its joined tables as Laravel does. An update or a delete would leave them out.
 const KEEP_A_JOIN: [&str; 22] = [
@@ -2796,8 +2841,19 @@ fn raw_sql(table: &str, sql: &str, values: &Value) -> Result<String> {
     Ok(out)
 }
 
-/// The rows of the SQL that selectRaw() gives, by the names of its columns.
-fn selected(table: &str, conditions: &[Value], tail: &str, binds: Vec<Value>) -> Result<Vec<Vec<(String, Value)>>> {
+/// Each value once, in the place of the first.
+fn once(items: Vec<(Value, Value)>) -> Vec<Value> {
+    let mut found: Vec<Value> = Vec::new();
+    for (_, item) in items {
+        if !found.contains(&item) {
+            found.push(item);
+        }
+    }
+    found
+}
+
+/// The SQL of a query until its conditions, with the columns that it names.
+fn selection(table: &str, conditions: &[Value]) -> Result<String> {
     if driver()? != Driver::Postgres {
         return Err("->selectRaw() of this database".into());
     }
@@ -2815,7 +2871,13 @@ fn selected(table: &str, conditions: &[Value], tail: &str, binds: Vec<Value>) ->
         // Every column of every table, where a later one of the same name wins.
         return Err("->join() of a query that doesn't select its columns".into());
     }
-    let sql = format!("SELECT row_to_json(found)::text FROM (SELECT {} FROM {}{tail}) AS found", columns.join(", "), from_sql(table, conditions)?);
+    let distinct = if notes_of(conditions, DISTINCT).is_empty() { "" } else { "DISTINCT " };
+    Ok(format!("SELECT {distinct}{} FROM {}", columns.join(", "), from_sql(table, conditions)?))
+}
+
+/// The rows of the SQL that selectRaw() gives, by the names of its columns.
+fn selected(table: &str, conditions: &[Value], tail: &str, binds: Vec<Value>) -> Result<Vec<Vec<(String, Value)>>> {
+    let sql = format!("SELECT row_to_json(found)::text FROM ({}{tail}) AS found", selection(table, conditions)?);
     json_rows(&sql, binds)?
         .into_iter()
         .map(|row| {
@@ -3072,6 +3134,11 @@ pub fn is_relation(value: &Value, class: &str) -> Result<Option<bool>> {
     if value.plain_entry(&text("__relation")).is_none() && value.plain_entry(&text("__query")).is_none() {
         return Ok(None);
     }
+    // The builder that rennokki/laravel-eloquent-query-cache gives to the models that use it.
+    if class.trim_start_matches('\\').starts_with("Rennokki\\QueryCache\\") && asked == "Builder" {
+        let (of, ..) = query_parts(value)?;
+        return Ok(Some(matches!(&of, Text(_)) && crate::app_facts::CACHED.contains(&string(&of)?.as_str())));
+    }
     // The evaluator has a query of a relation and any other as the same value.
     if RELATIONS.contains(&asked) || asked == "Builder" {
         return Err(format!("needs PHP (whether a query is a {asked})").into());
@@ -3138,6 +3205,11 @@ pub fn own_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
             _ => {}
         },
         ("getTable", []) => return Ok(Some(text(info(&found.class)?.table))),
+        // One that no query gave: the connection that its class names, and null for the default one.
+        #[cfg(not(php_application))]
+        ("getConnectionName", []) if !found.exists && !has_own(info(&found.class)?, name) => {
+            return Ok(Some(super::connections::of(info(&found.class)?.table).map_or(Null, |(name, _)| text(name))));
+        }
         #[cfg(not(php_application))]
         ("getConnection", []) => {
             let named = super::connections::of(info(&found.class)?.table).map(|(name, _)| ("name".to_owned(), text(name)));
@@ -4487,6 +4559,8 @@ pub mod objects {
         static ITEMS: std::cell::RefCell<Vec<(Value, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// What a function called by the step gave last, with its kind.
         static ANSWERED: std::cell::RefCell<Option<(Value, Option<Kind>)>> = const { std::cell::RefCell::new(None) };
+        /// What a method of a class of the tests, read from its PHP, gave last, with the kind that it declares.
+        static DECLARED: std::cell::RefCell<Option<(String, Value, Kind)>> = const { std::cell::RefCell::new(None) };
         /// The columns that `$model->only()` read last, with what each one is.
         static PARTS: std::cell::RefCell<Vec<(Value, Value, Kind)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -4520,6 +4594,7 @@ pub mod objects {
         SEEN.take();
         CASES.take();
         ANSWERED.take();
+        DECLARED.take();
         LISTS.take();
         PARTS.take();
     }
@@ -5004,6 +5079,9 @@ pub mod objects {
                 Expr::Lambda(_, body) => return kind_of(body, value),
                 _ => return None,
             },
+            Expr::Method(_, name, ..) | Expr::Static(_, name, _) if of_declared(name, value).is_some() => of_declared(name, value)?,
+            // The column, as `->name` reads it.
+            Expr::Method(_, name, args, _) if matches!(name.as_str(), "getAttribute" | "getAttributeValue") && args.len() == 1 => last(),
             Expr::Method(_, name, ..) if is_array && given_by(name) == Some("array") => Kind::Plain,
             Expr::Method(_, name, ..) if !is_array && *value != Null && given_by(name).is_some_and(|given| given != "array") => Kind::Case(given_by(name)?.to_owned()),
             Expr::Method(..) if is_array && LISTS.with_borrow(|answered| answered.contains(value)) => Kind::Plain,
@@ -5066,6 +5144,22 @@ pub mod objects {
             Expr::Array(_) | Expr::Call(..) | Expr::Literal(_) | Expr::Variable(_) if is_array => Kind::Plain,
             _ => return None,
         })
+    }
+
+    /// Notes the class that a method declares to give: `scope(): OperationScope` gives a case, which is its value here.
+    pub fn declares(method: &str, class: &str, value: &Value) {
+        let kind = match value {
+            Text(_) | Int(_) if is_enum(class) => Some(Kind::Case(class.to_owned())),
+            Text(_) if matches!(short(class), "Carbon" | "CarbonImmutable" | "CarbonInterface") => Some(Kind::Date),
+            Array(_) if short(class) == "Collection" => Some(Kind::Collection),
+            Text(_) | Int(_) | Array(_) if matches!(class, "string" | "int" | "array") => Some(Kind::Plain),
+            _ => None,
+        };
+        DECLARED.set(kind.map(|kind| (method.to_owned(), value.clone(), kind)));
+    }
+
+    fn of_declared(method: &str, value: &Value) -> Option<Kind> {
+        DECLARED.with_borrow(|last| last.as_ref().filter(|(name, given, _)| name == method && given == value).map(|(.., kind)| kind.clone()))
     }
 
     /// What a function of the test gave last. One in Rust (without its body here) gives what the test holds, where a

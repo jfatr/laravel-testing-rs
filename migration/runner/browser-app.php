@@ -440,10 +440,13 @@ foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tes
         }
 // What Sanctum begins its tokens with.
 if (class_exists('Laravel\Sanctum\Sanctum')) $named['sanctum.token_prefix'] = true;
-// And what the observers and the classes that make data read of it with `config('...')`: the evaluator runs them.
+// And what the observers and the classes that make data read of it with `config('...')` or `Config::string('...')`: the
+// evaluator runs them.
 foreach (["$root/app/Observers", "$root/database", ...array_map(static fn (string $folder): string => "$root/$folder", json_decode((string) getenv('LARAVEL_TEST_DATA_FOLDERS'), true) ?: [])] as $folder)
     foreach (is_dir($folder) ? new RecursiveIteratorIterator(new RecursiveDirectoryIterator($folder, FilesystemIterator::SKIP_DOTS)) : array_filter([$folder], is_file(...)) as $file)
-        if (str_ends_with((string) $file, '.php') && preg_match_all('/\bconfig\(\s*\'([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)\'/', (string) file_get_contents((string) $file), $found)) $named += array_flip($found[1]);
+        if (str_ends_with((string) $file, '.php') && preg_match_all('/\b(?:config|Config::\w+)\(\s*\'([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)\'/', (string) file_get_contents((string) $file), $found)) $named += array_flip($found[1]);
+// What the registrar of the permissions tells of their tables.
+if (class_exists('Spatie\\Permission\\PermissionRegistrar')) $named += ['permission.column_names.permission_pivot_key' => true, 'permission.column_names.role_pivot_key' => true];
 // And the language that a text falls back to.
 $translates = array_values(array_filter(array_keys($facts), static fn ($class) => in_array('Spatie\\Translatable\\HasTranslations', class_uses_recursive($class), true)));
 if ($translates) $named['app.fallback_locale'] = true;

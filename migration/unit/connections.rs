@@ -36,6 +36,14 @@ pub fn of(table: &str) -> Option<(&str, &str)> {
     table.strip_prefix('@')?.split_once(':')
 }
 
+/// The table of a query within the one that runs, when both are of the same connection.
+pub fn beside(table: &str) -> Option<&str> {
+    match of(table) {
+        Some((name, table)) => (current_name() == name).then_some(table),
+        None => CURRENT.with_borrow(Option::is_none).then_some(table),
+    }
+}
+
 /// Does the work on a connection. A query that it gives goes on there.
 pub fn on(name: &str, work: impl FnOnce() -> Result<Value>) -> Result<Value> {
     struct Back(Option<String>);
@@ -124,10 +132,49 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             let written = numbered(&string(sql)?, &bindings)?;
             Int(super::data::execute(&written, bindings.into_iter().map(|(_, value)| value).collect())?)
         }
+        ("DB", "beginTransaction", []) => {
+            save(&["SAVEPOINT"], super::events::begin(current_name()))?;
+            Null
+        }
+        ("DB", "commit", []) => {
+            let level = super::events::level(&current_name()).ok_or("needs PHP (DB::commit() of a transaction that the test didn't begin)")?;
+            save(&["RELEASE SAVEPOINT"], level)?;
+            super::events::end(true)?;
+            Null
+        }
+        ("DB", "rollBack", []) => {
+            let level = super::events::level(&current_name()).ok_or("needs PHP (DB::rollBack() of a transaction that the test didn't begin)")?;
+            save(&["ROLLBACK TO SAVEPOINT", "RELEASE SAVEPOINT"], level)?;
+            super::events::end(false)?;
+            Null
+        }
         ("DB", "scalar", [sql]) => scalar(&string(sql)?, &[])?,
         ("DB", "scalar", [sql, Array(bindings)]) => scalar(&string(sql)?, bindings)?,
         _ => return Ok(None),
     }))
+}
+
+fn current_name() -> String {
+    CURRENT.with_borrow(|name| name.clone().unwrap_or_default())
+}
+
+/// A transaction that the test begins is a savepoint in that of its case, as Laravel has it under RefreshDatabase. A
+/// connection without one of the case would need the statements of a transaction of its own.
+///
+/// On PostgreSQL laravel-rust releases its own savepoint, `laravel_checkout`, before each query of a test, and with it
+/// all those that came later. That of the test goes under it.
+fn save(commands: &[&str], level: usize) -> Result<()> {
+    let connection = current()?;
+    let mut statements: Vec<String> = commands.iter().map(|command| format!("{command} {}{level}", super::facades::SAVEPOINT)).collect();
+    if connection.driver() == laravel::db::Driver::Postgres {
+        if commands == ["SAVEPOINT"] {
+            statements.insert(0, "RELEASE SAVEPOINT laravel_checkout".to_owned());
+        }
+        statements.push("SAVEPOINT laravel_checkout".to_owned());
+    }
+    let sql = statements.join("; ");
+    wait(connection.query(laravel::db::AssertSqlSafe(sql.clone())).unprepared()).map_err(|error| format!("needs PHP ({sql}: {error:#})"))?;
+    Ok(())
 }
 
 /// The one column of the one row, with the type that PDO gives it.
@@ -150,7 +197,7 @@ fn selected(sql: &str, bindings: &[(Value, Value)]) -> Result<Vec<Value>> {
     Ok(rows)
 }
 
-/// The rows of a query, as objects.
+/// The SQL with the numbered marks of PostgreSQL.
 fn numbered(sql: &str, bindings: &[(Value, Value)]) -> Result<String> {
     if sql.matches('?').count() != bindings.len() {
         return Err("needs PHP (a query whose marks aren't its values)".into());
@@ -163,6 +210,7 @@ fn numbered(sql: &str, bindings: &[(Value, Value)]) -> Result<String> {
     Ok(written)
 }
 
+/// The rows of a query, as objects.
 fn rows(sql: &str, bindings: &[(Value, Value)]) -> Result<Vec<Value>> {
     let written = numbered(sql, bindings)?;
     let bindings = bindings.iter().map(|(_, value)| string(value)).collect::<Result<_>>()?;
@@ -170,6 +218,65 @@ fn rows(sql: &str, bindings: &[(Value, Value)]) -> Result<Vec<Value>> {
     rows.into_iter()
         .map(|row| Ok(object("stdClass", array_items(row).into_iter().map(|(name, value)| Ok((string(&name)?, value))).collect::<Result<_>>()?)))
         .collect()
+}
+
+/// Does the work in the transaction that the test has open: a query of the application on that connection joins it, as
+/// on the one connection that PHP has by each name. What waits inside the work is in it already.
+#[cfg(not(php_application))]
+pub fn inside(transaction: laravel::db::Transaction<'static>, work: std::pin::Pin<Box<dyn Future<Output = ()> + '_>>) {
+    /// Gives it back also when the work panics.
+    struct Back(Option<laravel::db::Transaction<'static>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let transaction = self.0.take();
+            super::rust_backend::open(|open| {
+                if let Some((_, held)) = open {
+                    *held = transaction;
+                }
+            });
+        }
+    }
+    let mut held = Back(Some(transaction));
+    let Some(transaction) = held.0.as_mut() else { return };
+    let ran = super::rust_backend::wait_alone(transaction.scope(async move |_| {
+        work.await;
+        Ok(())
+    }));
+    ran.expect("a transaction runs what it is given");
+}
+
+/// `DB::connection('stats')->beginTransaction()`, `->commit()` and `->rollBack()`.
+#[cfg(not(php_application))]
+fn transaction(connection: &str, name: &str) -> Result<Value> {
+    use super::rust_backend::open;
+    let failed = |error: laravel::Error| -> Box<dyn std::error::Error> { format!("->{name}() of the connection {connection}: {error:#}").into() };
+    let is_open = match open(|open| open.as_ref().map(|(one, held)| one == connection && held.is_some())) {
+        // Of another connection, or from what runs in it.
+        Some(false) => return Err(format!("needs PHP (->{name}() of the connection {connection}, with a transaction open)").into()),
+        found => found.is_some(),
+    };
+    match name {
+        "transactionLevel" => return Ok(Int(is_open.into())),
+        "beginTransaction" => {
+            // Over the session of the test, the server has one transaction for all: this would be none of its own.
+            let session = || scalar("SELECT pg_backend_pid()", &[]);
+            if is_open || session()? == on(connection, session)? {
+                return Err(format!("needs PHP (->{name}() of the connection {connection} inside a transaction)").into());
+            }
+            let begun = wait(laravel::db::connection(connection).map_err(failed)?.begin()).map_err(failed)?;
+            open(|open| *open = Some((connection.to_owned(), Some(begun))));
+            // The cases that run at once share that database, where the rows of an open transaction would hold up those of
+            // the others, or be held up by them. They take turns until each one ends its own.
+            on(connection, || scalar("SELECT pg_advisory_xact_lock(6005193184)::text", &[]))?;
+        }
+        _ => match open(Option::take) {
+            Some((_, Some(begun))) if name == "commit" => wait(begun.commit()).map_err(failed)?,
+            Some((_, Some(begun))) => wait(begun.rollback()).map_err(failed)?,
+            _ if name == "rollBack" => {}
+            _ => return Err(format!("needs PHP (->commit() of the connection {connection} without a transaction)").into()),
+        },
+    }
+    Ok(Null)
 }
 
 /// The PDO of a connection, for a statement that a test runs under Laravel: it goes where the queries of the
@@ -205,6 +312,13 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     // The name of a connection that a listener got is not one to work on.
     if properties.iter().any(|(name, _)| name != "name") {
         return Ok(None);
+    }
+    if class == CONNECTION && name == "getName" && args.is_empty() {
+        return properties.into_iter().next().map_or_else(|| read_config("database.default", None), |(_, name)| Ok(name)).map(Some);
+    }
+    #[cfg(not(php_application))]
+    if let ("DB", "beginTransaction" | "rollBack" | "commit" | "transactionLevel", [], Some((_, connection))) = (owner, name, args, properties.first()) {
+        return transaction(&string(connection)?, name).map(Some);
     }
     let work = || super::static_call(&format!("Illuminate\\Support\\Facades\\{owner}"), name, args.to_vec());
     match properties.first() {

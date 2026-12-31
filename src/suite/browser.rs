@@ -59,6 +59,7 @@ const EVALUATOR: &[&str] = &[
     "facades.rs",
     "forms.rs",
     "logs.rs",
+    "environment.rs",
     "media.rs",
     "mailer.rs",
     "disks.rs",
