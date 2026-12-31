@@ -9797,12 +9797,9 @@ pub mod rust_backend {
     #[cfg(rust_data)]
     pub fn again_with(key: &str, value: Value) -> Box<dyn std::error::Error> {
         STATE.with_borrow(|state| {
-            let set = [(key.to_owned(), value)];
-            let mut wanted = state.config.clone();
-            for (key, value) in state.config_set.iter().chain(&set) {
-                wanted.retain(|(other, _)| other != key);
-                wanted.push((key.clone(), value.clone()));
-            }
+            let mut wanted = state.wanted();
+            wanted.retain(|(other, _)| other != key);
+            wanted.push((key.to_owned(), value));
             Box::new(Restart(wanted))
         })
     }
