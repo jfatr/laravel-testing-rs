@@ -30,6 +30,7 @@ final class ReplacementLockTimeout extends \RuntimeException {}
 
 require_once __DIR__.'/rows.php';
 require_once __DIR__.'/whole.php';
+require_once __DIR__.'/login-wait.php';
 
 // The suite configuration that `cargo laravel-test suite` writes for one run,
 // and the project's hooks. Every runner process reads the same file.

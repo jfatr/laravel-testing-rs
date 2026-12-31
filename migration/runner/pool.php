@@ -37,6 +37,9 @@ sort($check);
 if ($check!==array_keys($runs)) throw new \RuntimeException('Invalid batch schedule');
 Suite::initialize($shared->application(),$files);
 Suite::rememberMissingServiceNames();
+// OPcache's memory already gives them to every slot. And the map of a case would not have what it finds loaded.
+$classes = is_dir($config['compiled'] ?? '') ? $config['compiled'].'/classes.json' : null;
+if ((!ini_get('opcache.enable_cli') || ini_get('opcache.file_cache_only')) && !getenv('UNIT_TIA_DIR')) KeptClasses::start($root,$classes,$files);
 foreach (array_keys($shared->application()['db']->getConnections()) as $name) $shared->application()['db']->purge($name);
 // Short: the path of a Unix socket has at most 103 bytes.
 $dir = Suite::temporaryDirectory().'/u'.bin2hex(random_bytes(4));
@@ -89,6 +92,7 @@ try {
             if (@mkdir("$queue/$index",0700)) break;
             if (!is_dir("$queue/$index")) throw new \RuntimeException('Cannot claim batch');
         }
+        KeptClasses::take($queue);
         $binary = $runs[$index];
         $batch = dirname(realpath($binary));
         if (!is_executable($binary) || !is_file($batch.'/bindings.php') || !is_file($batch.'/adapter.php')) {
@@ -127,6 +131,8 @@ try {
             'order'=>is_file("$queue/cases-$index") ? "$queue/cases-$index" : null];
     };
     if (!runPoolBatches($dir,$slots,$next,__DIR__.'/worker.php',$offset,$poll,(float)($config['timeout'] ?? 0))) $exit = 1;
+    KeptClasses::take($queue);
+    KeptClasses::keep($classes);
 } finally {
     $shared->terminate();
     foreach (glob("$dir/*") as $path) unlink($path);
