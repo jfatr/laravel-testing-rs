@@ -31,3 +31,34 @@ Son 14 mensajes lógicos y 1.288 bytes con los delimitadores. Rust envió 182 by
 Las líneas llevan un identificador de operación y valores con etiquetas ASCII. Hay enteros decimales, booleanos y nulos, arrays de pares, handles de objetos, streams y callbacks, y floats codificados con sus bits. Las cadenas gráficas cortas viajan directamente. El grueso del ejemplo HTTP son cadenas en hexadecimal, entre ellas cabeceras que contienen espacios. Las cadenas largas con repeticiones exactas tienen representaciones abreviadas. Las respuestas PHP pueden solicitar callbacks de Rust antes de devolver un resultado, también durante el cierre.
 
 PHP envía `done` después del teardown y la limpieza. En un lote compartido, `ready` permite conservar el canal. En un caso aislado, Rust cierra su escritura y espera el `ok` del supervisor, que sólo se envía al comprobar el estado de salida. El supervisor puede cerrar el socket aunque un subprocesso iniciado por el caso todavía tenga un descriptor heredado. Dar por correcto un caso al recibir el resultado de la última aserción eliminaría esa comprobación.
+
+## Alojamiento
+
+Medianas de tres ejecuciones en `c61358fbbe94`, Debian 13.7, Linux 6.18.64, Intel Xeon Platinum 8573C con cuota de cuatro CPU y 16 GiB. Rust 1.101.0 con LLVM, PHP CLI 8.5.14, Laravel 13.50.0, Octane 2.28.0, Pest 5.5.0 y PostgreSQL 17.12. Las celdas indican **reloj (s) / CPU de usuario y sistema (s) / pico de PSS (MiB)**. PSS es la suma del árbol de procesos a cada muestra de `smaps_rollup`, con una pausa de 10 ms entre muestras. Los procesos del clúster dedicado de PostgreSQL también se incluyen en esa suite. Se alternó el orden de las variantes en las rondas. Se usaron cuatro trabajadores, salvo Pest en serie, y se limitó la compilación a dos trabajos.
+
+La fixture sintética repite el caso de la traza con cuatro casos en un archivo, 2.400 en 24 archivos y 64 en cuatro archivos con PostgreSQL. Se guardaron las traducciones en Git antes de compilar. La primera columna del pool incluye la compilación desde un directorio de salida nuevo. La repetición usa los binarios ya compilados. Pasaron todos los casos en el pool y en ambos modos de Pest.
+
+| Suite | Pool, primera | Pool, repetición | Pest | Pest paralelo |
+| --- | ---: | ---: | ---: | ---: |
+| SQLite, 4 | 3,046 / 5,276 / 366,6 | 1,242 / 1,958 / 184,5 | 0,551 / 0,550 / 68,8 | 1,428 / 2,314 / 120,4 |
+| SQLite, 2.400 | 10,960 / 30,963 / 394,8 | 7,048 / 21,324 / 198,9 | 24,160 / 24,084 / 119,7 | 9,528 / 30,101 / 358,2 |
+| PostgreSQL, 64 | 3,296 / 6,961 / 436,8 | 1,886 / 3,994 / 236,1 | 1,573 / 1,565 / 127,8 | 1,433 / 3,943 / 331,3 |
+
+Se hicieron dos prototipos que comprueban las mismas filas y la misma respuesta HTTP. Las cifras siguientes son diagnósticas. El cliente HTTP del prototipo arranca FrankenPHP 1.14.3 con PHP 8.6.1 ZTS y el worker de Laravel Octane. La ruta abre y revierte su propia transacción y despacha la ruta de la fixture. La variante embebida enlaza `libphp` 8.5.14 ZTS, usa cuatro hilos y arranca y termina una petición SAPI por caso. Ejecuta las aserciones en una subclase del `TestCase` de la aplicación. PostgreSQL parte del esquema ya migrado en ambos prototipos. Ninguno carga los binarios generados, ejecuta las clausuras Rust o reproduce el ciclo de vida completo de Pest.
+
+| Suite | Octane y FrankenPHP por HTTP | PHP embebido en hilos |
+| --- | ---: | ---: |
+| SQLite, 4 | 1,239 / 2,825 / 195,2 | 0,905 / 2,764 / 107,6 |
+| SQLite, 2.400 | 3,894 / 12,727 / 208,3 | 142,940 / 545,516 / 236,6 al detener la prueba sin resultado completo |
+| PostgreSQL, 64 | 0,826 / 2,270 / 239,9 | 0,988 / 3,381 / 153,2 |
+
+| Garantía | Pool con fork y reutilización | Octane y FrankenPHP | PHP embebido con ZTS |
+| --- | --- | --- | --- |
+| Estado estático | Un hijo aislado hereda el estado del padre y sus cambios mueren con él. Un lote compartido conserva las definiciones y aplica el teardown de la fixture. | Una variable estática del probe aumentó entre peticiones del mismo worker. El sandbox de Octane comparte esa tabla de PHP. | El probe de peticiones SAPI completas reinició una variable estática y liberó un alias de clase. El entorno del proceso sigue compartido. |
+| `exit()` y fatal | El supervisor exige el cierre del protocolo y el éxito del proceso. Conserva el pool tras la pérdida de un hijo. | `exit(7)` reinició el worker y la petición devolvió HTTP 200 vacío. Un error elevado a excepción por Laravel devolvió HTTP 500. Hace falta un protocolo de resultado del caso. | El prototipo registró como fallidos `exit(0)`, `exit(7)` y un fatal de PHP. Un fallo nativo puede terminar también el proceso de pruebas entero. |
+| Límite | El supervisor mide tiempo de pared y puede terminar el proceso de la prueba y sus descendientes. | El límite de ejecución de PHP y el timeout del cliente no garantizan la cancelación de una llamada bloqueada. Matar el servidor termina a los demás workers del proceso. | Un timeout del llamador no permite terminar arbitrariamente un hilo PHP y seguir usando sus extensiones con garantías. |
+| Transacción | El caso usa el PDO de su slot para fixtures y peticiones. El controlador y el pool purgan sus conexiones antes de bifurcar. | El probe pasó porque la escritura y la petición interna usaron el mismo PDO. Una petición independiente de un test que tenga una transacción abierta puede caer en otro worker y no ver sus filas. | El probe usó la conexión de su propia petición y pasó la comprobación de visibilidad y rollback. |
+| Dobles y tiempo falso | La selección de procesos aísla los dobles `alias:` y `overload:`. Los hooks y el mantenimiento de `Sleep::fake()` se ejecutan en el PHP del caso. | El alias creado por Mockery seguía definido después de `Mockery::close()`. El estado falso del cliente no acompaña a otra petición o a otro worker. | Una petición completa libera las definiciones. Una máquina compartida entre casos dentro de la misma petición conserva las clases. El prototipo no ejecutó la matriz de Mockery y `Sleep::fake()` de Pest. |
+| Instalación | PHP CLI con `pcntl`, `posix`, las extensiones del proyecto y `laravel/octane`. | Binario FrankenPHP ZTS con las extensiones adecuadas, Laravel Octane y configuración del servidor. | Biblioteca y cabeceras PHP ZTS para la plataforma, extensiones ZTS y compilador C para el prototipo. |
+
+Pest en serie gana en las dos suites pequeñas. El pool repite la suite grande más rápido que Pest paralelo, con menos CPU y PSS. El prototipo HTTP gana tiempo sobre el pool caliente en la carga grande, con más PSS y sin paridad de aislamiento. La integración de una opción requiere demostrar que mantiene el resultado del caso, sus callbacks, su transacción y sus dobles.
