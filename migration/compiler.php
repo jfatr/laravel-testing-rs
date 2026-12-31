@@ -4788,7 +4788,10 @@ final class PestCompiler
         } else {
             must($type instanceof E\ClassConstFetch && $type->class instanceof Name &&
                 $type->name instanceof Identifier && (string)$type->name==='class',$type,'literal exception class');
-            $class = 'text('.quoteRs(ltrim($this->name($type->class),'\\')).')';
+            // A PHPUnit assertion's concrete exception can be named without calling that class.
+            $resolved = $this->name($type->class,true);
+            $class = 'text('.quoteRs(ltrim($resolved==='\\PHPUnit\\Framework\\ExpectationFailedException'
+                ? $resolved : $this->name($type->class),'\\')).')';
         }
         if ($inline && isset($args[1]) && ($args[1] instanceof E\Ternary || $args[1] instanceof E\Variable || $args[1] instanceof E\ClassConstFetch ||
             $args[1] instanceof E\ArrayDimFetch || $args[1] instanceof E\ConstFetch || $args[1] instanceof E\BinaryOp\Concat ||

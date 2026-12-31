@@ -43,6 +43,9 @@ final class Sample {
     }
     public function toArray(): array { ++$this->reads; return ['name'=>$this->name,'count'=>3]; }
     public function wrap(string $value): string { return '['.$value.']'; }
+    public static function reject(): void {
+        \PHPUnit\Framework\Assert::assertSame('accepted','rejected','the service declined');
+    }
     public static function items(): \ArrayObject { return new \ArrayObject; }
     public static function name(): string { return 'sample'; }
     public static function handler(): array { return [self::class,'name']; }
@@ -67,6 +70,12 @@ test('bind to the object rather than the test',function() {
     expect($bound)->toBe('[value]');
     $callback = Sample::handler();
     expect($callback())->toBe('sample');
+});
+test('expects a PHPUnit assertion from the application',function () {
+    Sample::reject();
+})->throws(\PHPUnit\Framework\AssertionFailedError::class,'the service declined');
+test('checks the concrete exception from an application assertion',function () {
+    expect(fn()=>Sample::reject())->toThrow(\PHPUnit\Framework\ExpectationFailedException::class,'the service declined');
 });
 test('mutate an object by offset and match decimal strings',function() {
     $items = Sample::items();
@@ -189,12 +198,16 @@ build() {
 cp "$dest/ExampleTest.php" "$dest/good.php"
 build good
 "$dest/good/run" 2>&1 | tee "$dest/result"
-grep -q '19 passed; 0 failed' "$dest/result"
+grep -q '21 passed; 0 failed' "$dest/result"
 grep -q "2 ignored" "$dest/result"
 grep -q "skipped: closure reason" "$dest/result"
 grep -q "skipped: known reason" "$dest/result"
 sed -e "s/toBe('reason')/toBe('wrong')/" -e 's/\$mock->touch();/\$unused = 1;/' -e 's/throw new InvalidArgumentException(\x27expected\x27);/\$unused = 2;/' "$dest/good.php" > "$dest/bad.php"
+sed -i -e "s/AssertionFailedError::class,'the service declined'/AssertionFailedError::class,'wrong detail'/" \
+    -e "s/[^ (]*ExpectationFailedException::class,'the service declined'/DomainException::class,'the service declined'/" "$dest/bad.php"
 build bad
 if "$dest/bad/run" > "$dest/errors" 2>&1; then exit 1; fi
-grep -q '3 failed' "$dest/errors"
+grep -q '5 failed' "$dest/errors"
 grep -q "2 ignored" "$dest/errors"
+grep -q 'wrong exception type' "$dest/errors"
+grep -q 'wrong exception message' "$dest/errors"

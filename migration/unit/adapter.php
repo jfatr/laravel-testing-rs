@@ -2666,8 +2666,8 @@ function dispatch(#[\SensitiveParameter] string $line): void
         $result = $id>=1<<62 ? testingStep($id-(1<<62),$args) : invokeService($id,$args);
         Registry::$browserSync?->afterService($result);
     } catch (\Throwable $e) {
-        // An Error, such as a division by zero, can come from the PHP of a test, which may expect it.
-        if ($e!==Registry::$failure && ($e->getFile() === __FILE__ || $e instanceof Stopped || $e instanceof \PHPUnit\Framework\AssertionFailedError)) throw $e;
+        // A PHP test can expect an assertion failure from the application just like another exception.
+        if ($e!==Registry::$failure && ($e->getFile() === __FILE__ || $e instanceof Stopped)) throw $e;
         reply("! ".encode([$e::class,...array_values(class_parents($e)),...array_values(class_implements($e))]).encode($e->getMessage()).encode($e));
         return;
     }
