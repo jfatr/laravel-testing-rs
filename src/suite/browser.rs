@@ -2,8 +2,8 @@
 //! application in PHP and against the one in Rust.
 //!
 //! The translated file is one, and nothing in it says where it runs. This writes two crates in
-//! `.laravel-test/browser/` that compile it: `php`, over the models that `models.php` writes from the
-//! application in PHP, and `rust`, over the application's own.
+//! `.laravel-test/browser/` that compile it: `php`, over the generated models in
+//! `.laravel-test/application/`, and `rust`, over the application's own.
 use super::{Suite, rust, workers};
 use crate::source;
 use anyhow::{Context, Result, bail, ensure};
@@ -209,7 +209,7 @@ pub(super) fn run(
         .context("Add a [browser] section to run the browser tests with their data in Rust")?;
     let home = suite.base.join(".laravel-test/browser");
     let _lock = rust::lock(suite, "browser")?;
-    let project = Project::new(suite, browser.clone(), home.clone(), "browser")?;
+    let project = Project::new(suite, browser.clone(), home.clone(), false, None)?;
     project.models()?;
     let compiled = project.translate(&suite.select(&browser.tests)?, &suite.select(only)?)?;
     let cases = select_case(&compiled, case_name)?;
@@ -311,14 +311,11 @@ pub(super) fn run(
 
 /// `rust_data`: the process that makes the rows of the factories in Rust, compiled for the application as it
 /// is now. It only reads the application, so a run with nothing new asks cargo and goes on.
-pub(super) fn data(suite: &Suite) -> Result<PathBuf> {
+pub(super) fn data(suite: &Suite) -> Result<(PathBuf, fs::File)> {
     let home = suite.base.join(".laravel-test/data");
-    fs::create_dir_all(&home)?;
-    write_if_changed(&home.join(".gitignore"), b"*\n")?;
-    let lock = fs::File::create(home.join("run.lock"))?;
-    lock.lock().context("Cannot lock .laravel-test/data")?;
+    let _lock = rust::lock(suite, "data")?;
     let browser = suite.config.browser.clone().unwrap_or_default();
-    let project = Project::new(suite, browser, home.clone(), "data")?;
+    let project = Project::new(suite, browser, home.clone(), true, None)?;
     ensure!(
         project.driver == "pgsql",
         "rust_data needs PostgreSQL, and DB_CONNECTION is {}",
@@ -336,7 +333,10 @@ pub(super) fn data(suite: &Suite) -> Result<PathBuf> {
         status.success(),
         "The models of the application in Rust do not compile: see the errors above"
     );
-    Ok(home.join("target/debug/laravel-test-data"))
+    Ok((
+        home.join("target/debug/laravel-test-data"),
+        project.application_lock,
+    ))
 }
 
 const PASSES: &str = "passes on both";
@@ -550,7 +550,16 @@ fn engine() -> Result<&'static str> {
 pub(super) struct Project<'a> {
     suite: &'a Suite,
     browser: Browser,
+    /// The generated test crate and the evidence of this mode's runs.
     home: PathBuf,
+    /// The common template and factory output for these PHP settings.
+    application: PathBuf,
+    /// The models and the facts that depend on which tests and events they support.
+    generated: PathBuf,
+    other_variant: PathBuf,
+    model_tests: Vec<String>,
+    /// The seeders are read by path at run time, so the lock lasts through the cases.
+    application_lock: fs::File,
     /// The environment of the application in PHP.
     env: BTreeMap<String, String>,
     driver: String,
@@ -564,9 +573,13 @@ pub(super) struct Project<'a> {
 }
 
 impl<'a> Project<'a> {
-    /// `kind` ends the name of its database: each has a lock of its own, and none of them writes on another's.
-    fn new(suite: &'a Suite, browser: Browser, home: PathBuf, kind: &str) -> Result<Self> {
-        let remote = kind == "data";
+    fn new(
+        suite: &'a Suite,
+        browser: Browser,
+        home: PathBuf,
+        remote: bool,
+        schema: Option<PathBuf>,
+    ) -> Result<Self> {
         let env = rust::php_env(suite);
         let driver = env
             .get("DB_CONNECTION")
@@ -576,20 +589,81 @@ impl<'a> Project<'a> {
             ["sqlite", "pgsql", "mysql", "mariadb"].contains(&driver.as_str()),
             "suite browser supports SQLite, PostgreSQL, MySQL and MariaDB, and DB_CONNECTION is {driver}"
         );
+        let relative = |path: &Path| path.strip_prefix(&suite.base).unwrap_or(path).to_owned();
+        // migrate() gives [browser] database precedence over [rust] schema.
+        let schema = schema.filter(|_| browser.database.is_none());
+        let database = &suite.config.database;
+        let key = super::digest_text(&format!(
+            "{:?}",
+            (
+                relative(&suite.root),
+                database,
+                &env,
+                &browser.database,
+                schema.as_deref().map(relative),
+                browser
+                    .boot
+                    .as_ref()
+                    .map(|boot| relative(&suite.resolve(boot))),
+                suite
+                    .config
+                    .template
+                    .as_ref()
+                    .map(|template| (&template.seeder, template.seed)),
+                suite.config.rust.as_ref().map(|backend| &backend.data),
+            )
+        ));
+        let application = suite.base.join(".laravel-test/application").join(&key);
         let template = if driver == "sqlite" {
-            home.join("template.sqlite").display().to_string()
+            application.join("template.sqlite").display().to_string()
         } else {
-            format!("{}_{kind}", suite.config.database)
+            // Different checkouts on the same server also have distinct templates.
+            format!(
+                "lt_app_{}",
+                super::digest_text(&format!("{:?} {key}", suite.base))
+            )
         };
+        let mut native = browser.tests.clone();
+        if let Some(backend) = &suite.config.rust {
+            // An empty list tells models.php to read every model.
+            if suite.config.browser.is_none() {
+                native.clone_from(&backend.tests);
+            } else if native.is_empty() || backend.tests.is_empty() {
+                native.clear();
+            } else {
+                native.extend_from_slice(&backend.tests);
+            }
+        }
+        native.sort();
+        native.dedup();
+        let php = application.join(format!(
+            "php-{}",
+            super::digest_text(&format!("{:?}", browser.tests))
+        ));
+        let rust = application.join(format!(
+            "rust-{}",
+            super::digest_text(&format!("{native:?}"))
+        ));
+        let (generated, other_variant, model_tests) = if remote {
+            (php, rust, browser.tests.clone())
+        } else {
+            (rust, php, native)
+        };
+        let application_lock = rust::lock(suite, "application")?;
         Ok(Self {
             suite,
             browser,
             home,
+            application,
+            generated,
+            other_variant,
+            model_tests,
+            application_lock,
             env,
             driver,
             template,
             remote,
-            schema: None,
+            schema,
             suite_tables: false,
         })
     }
@@ -598,7 +672,6 @@ impl<'a> Project<'a> {
     pub(super) fn of_rust(suite: &'a Suite, backend: &rust::Backend, home: &Path) -> Result<Self> {
         let mut browser = suite.config.browser.clone().unwrap_or_default();
         browser.krate = Some(backend.krate.clone());
-        browser.tests = backend.tests.clone();
         if browser.database.is_none()
             && backend.schema.is_none()
             && rust::php_env(suite)
@@ -608,12 +681,10 @@ impl<'a> Project<'a> {
         {
             browser.database = Some(suite.config.database.clone());
         }
-        let home = home.join("data");
-        fs::create_dir_all(&home)?;
-        write_if_changed(&home.join(".gitignore"), b"*\n")?;
-        let mut project = Self::new(suite, browser, home, "models")?;
-        project.schema = backend.schema.as_ref().map(|path| suite.resolve(path));
-        project.suite_tables = project.schema.is_none();
+        let schema = backend.schema.as_ref().map(|path| suite.resolve(path));
+        let suite_tables = schema.is_none();
+        let mut project = Self::new(suite, browser, home.to_owned(), false, schema)?;
+        project.suite_tables = suite_tables;
         project.models()?;
         Ok(project)
     }
@@ -621,13 +692,41 @@ impl<'a> Project<'a> {
     /// What the evaluator knows of the application, beside the tests of `suite rust`, and the names of its models.
     pub(super) fn write_facts(&self, home: &Path) -> Result<String> {
         self.write_unit(home, &["cases.rs"])?;
-        let facts = self.home.join("facts");
-        for name in ["app.rs", "factories.rs"] {
-            write_if_changed(&home.join(name), &fs::read(facts.join(name))?)?;
-        }
         write_if_changed(&home.join("typed.rs"), self.typed(Side::Rust)?.as_bytes())?;
-        let typed = fs::read_to_string(facts.join("typed.rs"))?;
+        let typed = fs::read_to_string(self.fact("typed.rs"))?;
         Ok(located(&typed, &app_models(&self.krate()?)?).1)
+    }
+
+    fn keeps_models(&self) -> bool {
+        self.remote || self.suite.config.browser.is_some()
+    }
+
+    fn fact(&self, name: &str) -> PathBuf {
+        self.generated.join("facts").join(name)
+    }
+
+    pub(super) fn application_facts(&self) -> PathBuf {
+        self.fact("app.rs")
+    }
+
+    pub(super) fn factories(&self) -> PathBuf {
+        self.application.join("factories.rs")
+    }
+
+    /// Paths in the written crates stay relative to those crates.
+    fn included(&self, path: &Path, parents: &str) -> PathBuf {
+        Path::new(parents).join(
+            path.strip_prefix(self.suite.base.join(".laravel-test"))
+                .unwrap(),
+        )
+    }
+
+    fn includes(&self) -> String {
+        format!(
+            "include!({:?});\n#[path = {:?}]\nmod app_facts;\n",
+            self.included(&self.factories(), "../../.."),
+            self.included(&self.application_facts(), "../../.."),
+        )
     }
 
     /// The evaluator's modules and these other files of migration/unit.
@@ -685,81 +784,178 @@ impl<'a> Project<'a> {
         command
     }
 
-    /// The database, the models in Rust and what the evaluator knows of the application, written again
-    /// when the PHP that they come from is other. A change is found by content, and never left alone.
+    /// Read the application once for these inputs. The template and factories have their own
+    /// stamps because the PHP events variant and the Rust events variant use them both.
     fn models(&self) -> Result<()> {
-        let template_exists = self.template_exists()?;
-        let record = self.home.join("inputs.txt");
+        fs::create_dir_all(&self.generated)?;
         let state = inputs::state(&self.suite.root);
-        let read = self.home.join("sources.txt");
         let sources = sources(&self.suite.root)?;
-        let version = format!(
-            "{} {} {} {} {} {} {} {}\n",
-            env!("CARGO_PKG_VERSION"),
-            self.driver,
-            self.data_folders(),
-            runner_digest(self.suite)?,
-            self.browser.database.as_deref().unwrap_or_default(),
-            match &self.browser.boot {
-                Some(boot) => super::digest(&self.suite.resolve(boot))?,
-                None => String::new(),
-            },
-            match &self.schema {
-                Some(schema) => super::digest(schema)?,
-                None => String::new(),
-            },
-            // What the configuration gives to its PHP.
-            super::digest_text(&format!(
-                "{:?} {:?} {:?}",
-                self.suite.config.env,
-                self.browser.tests,
-                self.suite
-                    .config
-                    .template
-                    .as_ref()
-                    .map(|template| (&template.seeder, template.seed))
-            ))
-        );
-        let mark = self.home.join("inputs.version");
-        let changed = inputs::changed(&self.suite.root, &record);
-        let same = fs::read_to_string(&mark).is_ok_and(|known| known == version);
-        let known = fs::read_to_string(&read).unwrap_or_default();
-        let mut others = other_sources(&known, &sources);
-        if self.remote {
-            // Its cases run in PHP, and the rows that it makes for them ask nothing of the PHP of the tests.
-            others.retain(|path| !path.starts_with("tests/"));
+        let without_tests: String = sources
+            .split_inclusive('\n')
+            .filter(|line| {
+                !line
+                    .split_once(' ')
+                    .is_some_and(|(_, path)| path.starts_with("tests/"))
+            })
+            .collect();
+        let settings = self.application_settings()?;
+        let non_tests = super::digest_text(&format!("{settings}\n{state}{without_tests}"));
+        let template_mark = self.application.join("template.version");
+        let known_template = fs::read_to_string(&template_mark).unwrap_or_default();
+        let template_exists = self.template_exists()?;
+        let schema = self.application.join("schema.sql");
+        let make_template = !template_exists
+            || !schema.is_file()
+            || known_template
+                .split_once(' ')
+                .is_none_or(|(known, _)| known != non_tests);
+        let template = if make_template {
+            remove_file(&template_mark)?;
+            self.make_template()?;
+            // If the server lost the template, re-read any metadata that queried it.
+            format!("{non_tests} {:?}", std::time::SystemTime::now())
+        } else {
+            known_template
+        };
+
+        let read = self.generated.join("sources.txt");
+        let record = self.generated.join("inputs.txt");
+        let mark = self.generated.join("inputs.version");
+        let model_sources = if self.remote {
+            &without_tests
+        } else {
+            &sources
+        };
+        let model_version = super::digest_text(&format!("{template}\n{model_sources}"));
+        let read_models = fs::read_to_string(&mark).ok().as_deref() != Some(&model_version)
+            || self.keeps_models() && !self.generated.join("models/src/lib.rs").is_file()
+            || ["app.rs", "typed.rs", "facts.json"]
+                .iter()
+                .any(|name| !self.fact(name).is_file());
+
+        let factory_mark = self.application.join("factories.version");
+        let factory_tests = super::digest_text(&sources);
+        let read_factories = !self.factories().is_file()
+            || !self.application.join("seeders").is_dir()
+            || !fs::read_to_string(&factory_mark).is_ok_and(|known| {
+                known.split_once('\n').is_some_and(|(base, tests)| {
+                    base == template && (self.remote || tests == factory_tests)
+                })
+            });
+
+        if !read_models && !read_factories && !make_template {
+            return self.clean_legacy();
         }
-        let whole = changed.is_some()
-            || !same
-            || !template_exists
-            || others.iter().any(|path| !path.starts_with("tests/"));
-        if !whole && others.is_empty() {
-            return Ok(());
-        }
-        println!(
-            "Writing the models of the application in PHP again: {}",
-            changed
-                .or_else(|| others.first().map(|path| (*path).to_owned()))
-                .filter(|_| same)
-                .unwrap_or_else(|| if same {
+        if read_models {
+            let known = fs::read_to_string(&read).unwrap_or_default();
+            let changed = inputs::changed(&self.suite.root, &record)
+                .filter(|_| mark.is_file())
+                .or_else(|| {
+                    other_sources(&known, model_sources)
+                        .first()
+                        .map(|path| (*path).to_owned())
+                });
+            println!(
+                "Writing the models of the application in PHP again: {}",
+                changed.unwrap_or_else(|| if !template_exists && mark.is_file() {
                     format!("its database {} is gone", self.template)
                 } else {
                     "its first time, or another version of this command".into()
                 })
-        );
-        // Until everything is written nothing says that it is.
-        let _ = fs::remove_file(&mark);
-        if whole {
-            self.make_template()?;
+            );
+            remove_file(&mark)?;
         }
-        self.read_application()?;
+        if read_factories {
+            remove_file(&factory_mark)?;
+        }
+        std::thread::scope(|scope| {
+            let factories = read_factories.then(|| scope.spawn(|| self.read_factories()));
+            let models = if read_models {
+                self.read_models()
+            } else {
+                Ok(())
+            };
+            let factories = factories.map_or(Ok(()), |thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|_| bail!("The thread of the factories panicked"))
+            });
+            models.and(factories)
+        })?;
         ensure!(
-            inputs::state(&self.suite.root) == state && self::sources(&self.suite.root)? == sources,
+            inputs::state(&self.suite.root) == state
+                && self::sources(&self.suite.root)? == sources
+                && self.application_settings()? == settings,
             "The application in PHP changed while its models were written: run the command again"
         );
-        fs::write(&record, state)?;
-        fs::write(&read, sources)?;
-        fs::write(&mark, version)?;
+        if read_factories {
+            fs::write(&factory_mark, format!("{template}\n{factory_tests}"))?;
+        }
+        if read_models {
+            write_if_changed(&record, state.as_bytes())?;
+            fs::write(&read, model_sources)?;
+            fs::write(&mark, model_version)?;
+        }
+        if make_template {
+            fs::write(&template_mark, template)?;
+        }
+        self.clean_legacy()
+    }
+
+    fn application_settings(&self) -> Result<String> {
+        let boot = self
+            .browser
+            .boot
+            .as_ref()
+            .map(|boot| super::digest(&self.suite.resolve(boot)))
+            .transpose()?;
+        let schema = self
+            .schema
+            .as_ref()
+            .map(|schema| super::digest(schema))
+            .transpose()?;
+        Ok(format!(
+            "{} {:?} {} {boot:?} {schema:?}",
+            env!("CARGO_PKG_VERSION"),
+            self.suite.root,
+            runner_digest(self.suite)?,
+        ))
+    }
+
+    /// Retire the caches with the old inputs stamp. Leave the runner's crates, evidence and locks.
+    fn clean_legacy(&self) -> Result<()> {
+        let root = self.suite.base.join(".laravel-test");
+        for name in ["data", "browser", "rust/data"] {
+            let folder = root.join(name);
+            let mark = folder.join("inputs.version");
+            if !mark.is_file() {
+                continue;
+            }
+            for name in ["models", "facts"] {
+                remove_dir(&folder.join(name))?;
+            }
+            for name in [
+                "template.sqlite",
+                "template.sqlite-wal",
+                "template.sqlite-shm",
+                "template.sqlite-journal",
+                "inputs.txt",
+                "sources.txt",
+            ] {
+                remove_file(&folder.join(name))?;
+            }
+            remove_file(&mark)?;
+            if name == "rust/data"
+                && fs::read(folder.join(".gitignore")).as_deref().ok() == Some(b"*\n")
+            {
+                remove_file(&folder.join(".gitignore"))?;
+                match fs::remove_dir(&folder) {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => (),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
         Ok(())
     }
 
@@ -774,44 +970,33 @@ impl<'a> Project<'a> {
                 "prepare the database of the browser tests",
             )?;
         }
-        fs::create_dir_all(self.home.join("facts"))?;
-        write_if_changed(&self.home.join("facts/schema.sql"), &schema)
-    }
-
-    /// The models in Rust, and what the evaluator knows of the application and of its tests.
-    fn read_application(&self) -> Result<()> {
-        // It needs nothing of the others, and takes the longest.
-        std::thread::scope(|scope| {
-            let factories = scope.spawn(|| self.read_factories());
-            let models = self.read_models();
-            let factories = factories
-                .join()
-                .unwrap_or_else(|_| bail!("The thread of the factories panicked"));
-            models.and(factories)
-        })
+        write_if_changed(&self.application.join("schema.sql"), &schema)
     }
 
     fn read_factories(&self) -> Result<()> {
-        let facts = self.home.join("facts");
-        fs::create_dir_all(&facts)?;
         self.done(
             self.php("runner/factories.php")
                 .arg(&self.suite.root)
-                .arg(facts.join("factories.rs"))
+                .arg(self.factories())
                 .stdout(Stdio::null()),
             "read the factories of the application in PHP",
-        )
+        )?;
+        ensure!(
+            self.factories().is_file() && self.application.join("seeders").is_dir(),
+            "Reading the factories of the application in PHP did not write their facts"
+        );
+        Ok(())
     }
 
     fn read_models(&self) -> Result<()> {
-        let models = self.home.join("models");
-        fs::create_dir_all(models.join("src"))?;
-        // What an older run wrote of a model that is gone.
-        let _ = fs::remove_dir_all(models.join("written"));
+        let stage = tempfile::tempdir_in(&self.generated)?;
+        let models = stage.path().join("models");
+        let facts = stage.path().join("facts");
+        fs::create_dir(&facts)?;
         self.done(
             self.php("models.php")
                 .arg(&self.suite.root)
-                .arg(models.join("written"))
+                .arg(&models)
                 .args(
                     self.browser.boot.iter().flat_map(|boot| {
                         ["--boot".into(), self.suite.resolve(boot).into_os_string()]
@@ -819,7 +1004,7 @@ impl<'a> Project<'a> {
                 )
                 .env(
                     "LARAVEL_TEST_BROWSER_TESTS",
-                    serde_json::to_string(&self.browser.tests)?,
+                    serde_json::to_string(&self.model_tests)?,
                 )
                 .env(
                     "LARAVEL_TEST_MODELS_EVENTS",
@@ -828,7 +1013,6 @@ impl<'a> Project<'a> {
                 .stdout(Stdio::null()),
             "write the models of the application in Rust",
         )?;
-        let facts = self.home.join("facts");
         self.done(
             self.php("runner/browser-app.php")
                 .env(
@@ -836,12 +1020,31 @@ impl<'a> Project<'a> {
                     if self.remote { "php" } else { "rust" },
                 )
                 .arg(&self.suite.root)
-                .arg(models.join("written"))
+                .arg(&models)
                 .arg(&facts),
             "read the application in PHP",
         )?;
-        copy_changed(&models.join("written"), &models.join("src"))?;
-        write_if_changed(&models.join("src/lib.rs"), format!("// Written by `cargo laravel-test suite browser`.\n#![recursion_limit = \"512\"] // a json! with a whole configuration\npub mod connections;\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n{}", if self.remote { "pub mod backend;\n" } else { "" }).as_bytes())
+        ensure!(
+            ["app.rs", "typed.rs", "facts.json"]
+                .iter()
+                .all(|name| facts.join(name).is_file()),
+            "Reading the application in PHP did not write its facts"
+        );
+        sync_generated(
+            &facts,
+            &self.generated.join("facts"),
+            &self.other_variant.join("facts"),
+        )?;
+        // suite rust only reads the facts. A browser run against PHP can reuse these Rust models.
+        if self.keeps_models() {
+            sync_generated(
+                &models,
+                &self.generated.join("models/src"),
+                &self.other_variant.join("models/src"),
+            )?;
+            write_if_changed(&self.generated.join("models/src/lib.rs"), format!("// Written by `cargo laravel-test suite browser`.\n#![recursion_limit = \"512\"] // a json! with a whole configuration\npub mod connections;\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n{}", if self.remote { "pub mod backend;\n" } else { "" }).as_bytes())?;
+        }
+        Ok(())
     }
 
     fn done(&self, command: &mut Command, what: &str) -> Result<()> {
@@ -978,7 +1181,7 @@ impl<'a> Project<'a> {
         fs::write(
             &config,
             serde_json::to_vec(
-                &json!({"target": target, "files": files, "helpers": helpers, "sources": self.suite.config.translate.sources, "facts": self.home.join("facts/facts.json"), "helper_names": self.helper_names()?}),
+                &json!({"target": target, "files": files, "helpers": helpers, "sources": self.suite.config.translate.sources, "facts": self.fact("facts.json"), "helper_names": self.helper_names()?}),
             )?,
         )?;
         let mut command = self.php("browser-data.php");
@@ -1172,10 +1375,6 @@ impl<'a> Project<'a> {
         ] {
             write_if_changed(&home.join(name), &self.asset(name)?)?;
         }
-        let facts = self.home.join("facts");
-        for name in ["app.rs", "factories.rs"] {
-            write_if_changed(&home.join(name), &fs::read(facts.join(name))?)?;
-        }
         write_if_changed(&home.join("typed.rs"), self.typed(side)?.as_bytes())?;
         rust::write_signatures(self.suite, &home)?;
         let app_jobs = match side {
@@ -1196,7 +1395,7 @@ impl<'a> Project<'a> {
         let (application, laravel) = match side {
             Side::Php => {
                 let laravel = self.models_crate(feature)?;
-                let models = self.home.join("models");
+                let models = self.included(&self.generated.join("models"), "../..");
                 let written = format!(
                     "{{ package = \"laravel-test-models\", path = {:?} }}",
                     models.display().to_string()
@@ -1265,14 +1464,12 @@ impl<'a> Project<'a> {
                 b"// Written by `cargo laravel-test suite browser`.\n",
             )?,
             Side::Rust => {
-                write_if_changed(
-                    &home.join("schema.sql"),
-                    &fs::read(facts.join("schema.sql"))?,
-                )?;
+                let schema = self.included(&self.application.join("schema.sql"), "../../..");
                 write_if_changed(
                     &home.join("migrations/2000_01_01_000000_load_schema.rs"),
-                    b"//! The tables of the application in PHP, with the rows that it starts with (schema.sql).\n\npub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {\n    tx.query(laravel::db::AssertSqlSafe(include_str!(\"../schema.sql\"))).unprepared().await?;\n\n    Ok(())\n}\n",
+                    format!("//! The tables of the application in PHP, with the rows that it starts with (schema.sql).\n\npub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {{\n    tx.query(laravel::db::AssertSqlSafe(include_str!({schema:?}))).unprepared().await?;\n\n    Ok(())\n}}\n").as_bytes(),
                 )?;
+                remove_file(&home.join("schema.sql"))?;
                 rust::write_library(&home, &self.krate()?)?;
             }
         }
@@ -1286,7 +1483,11 @@ impl<'a> Project<'a> {
         write_if_changed(
             &home.join("tests/suite.rs"),
             self.suite_rs(side, cases)?.as_bytes(),
-        )
+        )?;
+        for name in ["app.rs", "factories.rs"] {
+            remove_file(&home.join(name))?;
+        }
+        Ok(())
     }
 
     fn feature(&self) -> &'static str {
@@ -1304,7 +1505,7 @@ impl<'a> Project<'a> {
             .and_then(|krate| rust::app_package(&krate))
             .map_or_else(|_| LARAVEL.to_owned(), |(_, laravel)| laravel);
         write_if_changed(
-            &self.home.join("models/Cargo.toml"),
+            &self.generated.join("models/Cargo.toml"),
             format!("# Written by `cargo laravel-test suite`.\n[package]\nname = \"laravel-test-models\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false, features = [\"{feature}\"] }}\nserde = {{ version = \"1\", features = [\"derive\"] }}\nserde_json = \"1\"\n\n[workspace]\n").as_bytes(),
         )?;
         Ok(laravel)
@@ -1316,10 +1517,11 @@ impl<'a> Project<'a> {
         fs::create_dir_all(home.join("src"))?;
         self.write_unit(&home, &RUNTIME)?;
         self.write_unit(&home, &["data.rs"])?;
-        let facts = self.home.join("facts");
-        for name in ["app.rs", "factories.rs", "typed.rs"] {
-            write_if_changed(&home.join(name), &fs::read(facts.join(name))?)?;
-        }
+        let typed = self.included(&self.fact("typed.rs"), "../..");
+        write_if_changed(
+            &home.join("typed.rs"),
+            format!("include!({typed:?});\n").as_bytes(),
+        )?;
         rust::write_signatures(self.suite, &home)?;
         write_if_changed(
             &home.join("app_jobs.rs"),
@@ -1329,14 +1531,18 @@ impl<'a> Project<'a> {
         write_if_changed(
             &home.join("src/main.rs"),
             &[
-                &b"// Written by `cargo laravel-test suite`: the models of the application, for the rows of its tests.\n#![allow(private_interfaces, dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, unused_must_use, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\ninclude!(\"../signatures.rs\");\n#[path = \"../app_jobs.rs\"]\npub mod app_jobs;\n#[path = \"../data.rs\"]\nmod data;\nuse data::browser_data;\nfn main() -> Result<()> {\n    data::main()\n}\n#[path = \"../app.rs\"]\nmod app_facts;\nuse app as php_models;\nuse app::models;\npub static PHP_FUNCTIONS: &[&str] = &[];\n"[..],
+                &b"// Written by `cargo laravel-test suite`: the models of the application, for the rows of its tests.\n#![allow(private_interfaces, dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, unused_must_use, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../signatures.rs\");\n#[path = \"../app_jobs.rs\"]\npub mod app_jobs;\n#[path = \"../data.rs\"]\nmod data;\nuse data::browser_data;\nfn main() -> Result<()> {\n    data::main()\n}\nuse app as php_models;\nuse app::models;\npub static PHP_FUNCTIONS: &[&str] = &[];\n"[..],
+                self.includes().as_bytes(),
                 rust::helpers_module(None).as_bytes(),
             ]
             .concat(),
         )?;
         let feature = self.feature();
         let laravel = self.models_crate(feature)?;
-        let models = self.home.join("models").display().to_string();
+        let models = self.included(&self.generated.join("models"), "../..");
+        for name in ["app.rs", "factories.rs"] {
+            remove_file(&home.join(name))?;
+        }
         write_if_changed(
             &home.join("Cargo.toml"),
             format!("# Written by `cargo laravel-test suite`.\n[package]\nname = \"laravel-test-data\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[features]\ndefault = [\"php\", \"events\"]\nphp = []\ndirect = []\nevents = []\n\n[dependencies]\napp = {{ package = \"laravel-test-models\", path = {models:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false, features = [\"{feature}\"] }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nlaravel_queue = {{ package = \"laravel-rust-queue\", version = \"*\", default-features = false }}\nlaravel_core = {{ package = \"laravel-rust-core\", version = \"*\" }}\nrustix = {{ version = \"1\", features = [\"net\"] }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n\n[profile.dev]\ndebug = \"line-tables-only\"\nopt-level = 1\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n\n# They are most of what is compiled, and wait for the database.\n[profile.dev.package.laravel-test-models]\nopt-level = 0\ndebug = false\n\n[workspace]\n").as_bytes(),
@@ -1345,7 +1551,7 @@ impl<'a> Project<'a> {
 
     /// typed.rs without what the models of this side lack, as an earlier build found.
     fn typed(&self, side: Side) -> Result<String> {
-        let typed = fs::read_to_string(self.home.join("facts/typed.rs"))?;
+        let typed = fs::read_to_string(self.fact("typed.rs"))?;
         let missing = self.missing(side)?;
         if side == Side::Php {
             return Ok(without(&typed, &missing).replace("app::enums", "crate::php_models::enums"));
@@ -1384,7 +1590,7 @@ impl<'a> Project<'a> {
     /// A digest of the models of this side.
     fn source(&self, side: Side) -> Result<String> {
         let root = match side {
-            Side::Php => self.home.join("models/src"),
+            Side::Php => self.generated.join("models/src"),
             Side::Rust => self.krate()?.join("src"),
         };
         let mut hash = String::new();
@@ -1403,7 +1609,7 @@ impl<'a> Project<'a> {
                 }
             }
         }
-        hash.push_str(&super::digest(&self.home.join("facts/typed.rs"))?);
+        hash.push_str(&super::digest(&self.fact("typed.rs"))?);
         use sha2::Digest;
         Ok(super::hex(&sha2::Sha256::digest(hash)))
     }
@@ -1411,15 +1617,16 @@ impl<'a> Project<'a> {
     fn suite_rs(&self, side: Side, cases: &[Case]) -> Result<String> {
         let tests = self.home.join("tests");
         let mut out = String::from(
-            "// Written by `cargo laravel-test suite browser`: the translated browser tests and what runs them.\n#![recursion_limit = \"512\"]\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, unused_must_use, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\ninclude!(\"../signatures.rs\");\n#[path = \"../app_jobs.rs\"]\npub mod app_jobs;\ninclude!(\"../browser-runtime.rs\");\ninclude!(\"../browser-try.rs\");\ninclude!(\"../browser-ops.rs\");\ninclude!(\"../browser-accessibility.rs\");\ninclude!(\"../browser.rs\");\n#[path = \"../inputs.rs\"]\nmod inputs;\n#[path = \"../app.rs\"]\nmod app_facts;\nuse laravel_testing::{TestApp, laravel_browser};\n",
+            "// Written by `cargo laravel-test suite browser`: the translated browser tests and what runs them.\n#![recursion_limit = \"512\"]\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, unused_must_use, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../signatures.rs\");\n#[path = \"../app_jobs.rs\"]\npub mod app_jobs;\ninclude!(\"../browser-runtime.rs\");\ninclude!(\"../browser-try.rs\");\ninclude!(\"../browser-ops.rs\");\ninclude!(\"../browser-accessibility.rs\");\ninclude!(\"../browser.rs\");\n#[path = \"../inputs.rs\"]\nmod inputs;\nuse laravel_testing::{TestApp, laravel_browser};\n",
         );
+        out.push_str(&self.includes());
         match side {
             Side::Php if self.helped()? => {
                 out.push_str("use written as php_models;\nuse written::models;\n")
             }
             Side::Php => out.push_str("use app as php_models;\nuse app::models;\n"),
             Side::Rust => {
-                let typed = fs::read_to_string(self.home.join("facts/typed.rs"))?;
+                let typed = fs::read_to_string(self.fact("typed.rs"))?;
                 let uses = located(&typed, &app_models(&self.krate()?)?).1;
                 out.push_str(&models_module(&self.krate()?, &uses)?);
             }
@@ -1614,13 +1821,13 @@ impl<'a> Project<'a> {
         let marked = self.database_url("\u{1}");
         let (before, after) = marked.split_once('\u{1}').context("a database URL")?;
         Ok(format!(
-            "mod settings {{\n    pub const DRIVER: &str = {:?};\n    pub const TEMPLATE: &str = {:?};\n    pub const ROOT: &str = {:?};\n    pub const LANES: &str = {:?};\n    pub const SERVER: &str = {:?};\n    pub const INPUTS: &str = {:?};\n    pub static ENV: &[(&str, &str)] = &[{env}];\n    pub fn lane(number: usize) -> String {{\n        {lane}\n    }}\n    pub fn database_url(database: &str) -> String {{\n        format!(\"{{}}{{database}}{{}}\", {before:?}, {after:?})\n    }}\n}}\n",
+            "mod settings {{\n    pub const DRIVER: &str = {:?};\n    pub const TEMPLATE: &str = {:?};\n    pub const ROOT: &str = {:?};\n    pub const LANES: &str = {:?};\n    pub const SERVER: &str = {:?};\n    pub const INPUTS: &str = include_str!({:?});\n    pub static ENV: &[(&str, &str)] = &[{env}];\n    pub fn lane(number: usize) -> String {{\n        {lane}\n    }}\n    pub fn database_url(database: &str) -> String {{\n        format!(\"{{}}{{database}}{{}}\", {before:?}, {after:?})\n    }}\n}}\n",
             self.driver,
             self.template,
             self.suite.root.display().to_string(),
             lanes.display().to_string(),
             server.display().to_string(),
-            self.home.join("inputs.txt").display().to_string(),
+            self.included(&self.generated.join("inputs.txt"), "../../.."),
         ))
     }
 
@@ -2303,25 +2510,57 @@ fn test_files(root: &Path, path: &str, found: &mut Vec<String>) {
     }
 }
 
-/// A folder as another, without touching the files that are the same: cargo looks at their dates.
-fn copy_changed(from: &Path, to: &Path) -> Result<()> {
+fn remove_file(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("Cannot remove {}", path.display())),
+    }
+}
+
+fn remove_dir(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("Cannot remove {}", path.display())),
+    }
+}
+
+/// Publish generated files by renaming from a staging folder. Keep the dates of unchanged files;
+/// a new file can share the other event variant's identical file, since changes replace the inode.
+fn sync_generated(from: &Path, to: &Path, other: &Path) -> Result<()> {
     fs::create_dir_all(to)?;
     let mut names = BTreeSet::new();
-    for entry in fs::read_dir(from)?.flatten() {
-        names.insert(entry.file_name());
-        let (source, target) = (entry.path(), to.join(entry.file_name()));
-        if source.is_dir() {
-            copy_changed(&source, &target)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let (source, target, sibling) = (entry.path(), to.join(&name), other.join(&name));
+        names.insert(name);
+        if entry.file_type()?.is_dir() {
+            sync_generated(&source, &target, &sibling)?;
         } else {
-            write_if_changed(&target, &fs::read(&source)?)?;
+            let contents = fs::read(&source)?;
+            match fs::read(&target) {
+                Ok(known) if known == contents => continue,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && fs::read(&sibling).is_ok_and(|known| known == contents)
+                        && fs::hard_link(&sibling, &target).is_ok() =>
+                {
+                    continue;
+                }
+                _ => fs::rename(&source, &target)?,
+            }
         }
     }
-    for entry in fs::read_dir(to)?.flatten() {
-        if !names.contains(&entry.file_name())
-            && entry.path().is_file()
-            && entry.file_name() != "lib.rs"
-        {
-            fs::remove_file(entry.path())?;
+    for entry in fs::read_dir(to)? {
+        let entry = entry?;
+        if !names.contains(&entry.file_name()) && entry.file_name() != "lib.rs" {
+            if entry.file_type()?.is_dir() {
+                remove_dir(&entry.path())?;
+            } else {
+                remove_file(&entry.path())?;
+            }
         }
     }
     Ok(())

@@ -991,9 +991,8 @@ the same with both backends.
 rust_data = true
 ```
 
-The first run writes the models and compiles one more program, in `.laravel-test/data/`; later runs compile it
-again only when the models, the factories or the schema change. One process of it serves all the workers. PHP
-lends it the connection of the case, so its rows are in the transaction of the case, PHP sees them at once and
+The first run prepares the models in `.laravel-test/application/` and compiles a program in
+`.laravel-test/data/process/`. One process serves all the workers. PHP lends it the connection of the case, so its rows are in the transaction of the case, PHP sees them at once and
 the rollback takes them away.
 
 What belongs to the application stays in PHP, around each row: the events of the model and its observers, its
@@ -1570,9 +1569,22 @@ A database step doesn't wait, as in Pest: assert what the page shows after the c
 
 ### Where the data comes from
 
-- **Against PHP**, `migration/models.php` writes the models of the application in a crate in `.laravel-test/browser/models`.
+- **Against PHP**, `migration/models.php` writes the models of the application to a crate in
+  `.laravel-test/application/`. The crate uses the Rust events variant.
 - **Against Rust**, the application's own models and factories are used. What its models lack of a step (a column, a
   state) is said by the cases that use it, and the others run.
+
+Each compatible PHP configuration in `.laravel-test/application/` keeps a template, its schema, the factory
+facts and their parsing cache, and the translated seeders. The models and their facts have a PHP events
+variant for `rust_data` and a Rust events variant for `suite rust` and `suite browser`. The latter reads the
+union of the configured test folders. `suite rust` reads its facts and compiles against the application's
+own `src/models`. With no `[browser]` section, it can discard the temporary Rust events models once it has
+read their facts.
+
+Configurations with different template databases, schema files or PHP settings have distinct cache entries.
+The generated browser crates in `.laravel-test/browser/` and the data process include their shared sources
+by relative path. The browser case databases, translated tests and run reports still belong to their run
+directories. A project lock protects the template and shared files while a suite command uses them.
 
 The rows go through the typed models of laravel-rust, so observers and defaults run. Reading, queries and database
 assertions go through the evaluator of `suite rust` (`migration/unit/backend.rs`), with

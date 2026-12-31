@@ -130,8 +130,15 @@ fi
 grep -Fq 'No browser case named' "$work/unknown-case.log"
 
 echo '3. The rows that Rust writes for the application in PHP'
-case $driver in sqlite) lane=$home/1.sqlite ;; *) lane=desk_testing_browser_1 ;; esac
 browser php > php.log 2>&1 || true
+case $driver in
+    sqlite) lane=$home/1.sqlite ;;
+    *)
+        template=$(sed -n 's/^    pub const TEMPLATE: &str = "\([^"]*\)";$/\1/p' "$home/php/tests/suite.rs")
+        [[ -n $template ]] || die 'The PHP browser crate has no template database'
+        lane=${template}_1
+        ;;
+esac
 one() { (cd "$home/php" && CARGO_TARGET_DIR=$home/target cargo test --quiet --test suite -- --exact "$1") > one.log 2>&1; }
 for test in $(php -r 'foreach (file($argv[1]) as $line) { $row = json_decode($line); if ($row->status === "passed") echo $row->case, "\n"; }' "$home/results-php.jsonl"); do
     one "$test" || { cat one.log; exit 1; }

@@ -11,6 +11,7 @@ use std::process::{Child, Command, Stdio};
 
 pub(super) struct Data {
     process: Child,
+    _application_lock: std::fs::File,
     folder: tempfile::TempDir,
     /// Where the steps of the last run stay, one per line: who made the rows, the step and why PHP made them.
     kept: PathBuf,
@@ -18,7 +19,7 @@ pub(super) struct Data {
 
 impl Data {
     pub(super) fn start(suite: &Suite) -> Result<Self> {
-        let binary = browser::data(suite)?;
+        let (binary, application_lock) = browser::data(suite)?;
         // The path of a Unix socket has at most 103 bytes on macOS, and the temporary folder can be long.
         let folder = tempfile::Builder::new()
             .prefix("laravel-test-")
@@ -43,6 +44,7 @@ impl Data {
         let kept = suite.base.join(".laravel-test/data/steps.jsonl");
         let data = Self {
             process,
+            _application_lock: application_lock,
             folder,
             kept,
         };

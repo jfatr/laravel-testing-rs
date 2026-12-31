@@ -11,16 +11,42 @@ for last; do :; done
 while [ "$1" = -d ]; do shift 2; done
 [ -n "$CALLS" ] && echo "${1##*/}" >> "$CALLS"
 case "$1" in
-    *factories.php) : > "$last" ;;
-    *browser-app.php) mkdir -p "$last" && : > "$last/app.rs" && : > "$last/typed.rs" ;;
-    *models.php) mkdir -p "$last" ;;
-    *databases.php) printf "$DATABASES" ;;
+    *factories.php)
+        mkdir -p "${last%/*}/seeders"
+        printf '// %s\n' "$DB_DATABASE" > "$last"
+        ;;
+    *browser-app.php)
+        mkdir -p "$last"
+        : > "$last/app.rs"
+        : > "$last/typed.rs"
+        printf '{}\n' > "$last/facts.json"
+        ;;
+    *models.php)
+        mkdir -p "$last/models"
+        printf '// %s\n' "$LARAVEL_TEST_MODELS_EVENTS" > "$last/models/events.rs"
+        printf '// shared\n' > "$last/models/shared.rs"
+        ;;
+    *browser-data.php)
+        target=$(sed -n 's/.*"target":"\([^"]*\)".*/\1/p' "$last")
+        printf '%s\n' '{"tests/Browser/SmokeTest.php":{"cases":[{"status":"generated","data":"php","data_reason":"fixture needs PHP"}]}}' > "$target/manifest.json"
+        ;;
+    *databases.php)
+        [ -n "$CALLS" ] && printf 'template %s\n' "$3" >> "$CALLS"
+        printf "$DATABASES"
+        ;;
 esac
 "#;
 
 /// Stands for `cargo test --exact NAMES`: says that it started, waits up to 3 s for the file
 /// $WAIT_FOR, as a build of the dependencies does, and only then reads the tests, as rustc does.
 const CARGO: &str = r#"#!/bin/sh
+if [ "$1" = build ]; then
+    binary="$CARGO_TARGET_DIR/debug/laravel-test-data"
+    mkdir -p "${binary%/*}"
+    printf '%s\n' '#!/bin/sh' 'echo ready' 'cat >/dev/null' > "$binary"
+    chmod +x "$binary"
+    exit 0
+fi
 [ -n "$STARTED" ] && : > "$STARTED"
 if [ -n "$WAIT_FOR" ]; then
     tries=0
@@ -67,6 +93,10 @@ fn project(base: &Path) {
 }
 
 fn suite_rust(base: &Path, file: &str) -> Command {
+    suite(base, &["rust", file])
+}
+
+fn suite(base: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"));
     command
         .current_dir(base)
@@ -84,7 +114,8 @@ fn suite_rust(base: &Path, file: &str) -> Command {
         .env_remove("WAIT_FOR")
         .env_remove("CALLS")
         .env_remove("DATABASES")
-        .args(["suite", "rust", file])
+        .arg("suite")
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
@@ -340,14 +371,22 @@ fn a_database_of_the_models_that_is_gone_is_made_again() {
         );
         let calls = std::fs::read_to_string(&calls).unwrap();
         assert_eq!(calls.matches("databases.php").count(), 1, "{calls}");
-        (said, calls.contains("browser-schema.php"))
+        let template = calls
+            .lines()
+            .find_map(|line| line.strip_prefix("template "))
+            .unwrap();
+        (
+            said,
+            calls.contains("browser-schema.php"),
+            template.to_owned(),
+        )
     };
 
     assert!(run("missing\n").1);
     assert!(!run("there\n").1);
-    let (said, made) = run("missing\n");
+    let (said, made, database) = run("missing\n");
     assert!(
-        made && said.contains("its database app_testing_models is gone"),
+        made && said.contains(&format!("its database {database} is gone")),
         "{said}"
     );
     assert!(!run("there\n").1);
@@ -385,6 +424,181 @@ fn a_suite_database_without_tables_is_told() {
                 && error.contains(says)
                 && error.contains("DB_DATABASE=app_testing php artisan migrate"),
             "{error}"
+        );
+    }
+}
+
+/// Each mode reads from one set of application inputs, with only PHP events needing new models.
+#[test]
+fn the_modes_share_the_application_and_see_edits() {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let config = fs::read_to_string(base.join("laravel-testing.toml"))
+        .unwrap()
+        .replace("schema = \"schema.sql\"\n", "")
+        + "\n[env]\nDB_CONNECTION = \"pgsql\"\n\n[browser]\n";
+    write(&base.join("laravel-testing.toml"), &config);
+    write(&base.join("app/tests/Browser/SmokeTest.php"), "<?php\n");
+    let dump = base.join("bin/pg_dump");
+    write(&dump, "#!/bin/sh\nprintf 'SELECT 1;\\n'\n");
+    fs::set_permissions(&dump, fs::Permissions::from_mode(0o755)).unwrap();
+    let calls = base.join("calls");
+    let run = |args: &[&str], expected: &[&str]| {
+        let _ = fs::remove_file(&calls);
+        let output = suite(base, args)
+            .env("CALLS", &calls)
+            .env("DATABASES", "there\n")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if args[0] == "browser" {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                !output.status.success()
+                    && stderr.contains("Browser tests failed")
+                    && stdout.contains("fixture needs PHP"),
+                "{stdout}\n{stderr}"
+            );
+        } else {
+            assert!(output.status.success(), "{args:?}: {stderr}");
+        }
+        let calls = fs::read_to_string(&calls).unwrap();
+        for script in ["models.php", "browser-app.php", "factories.php"] {
+            assert_eq!(
+                calls.lines().filter(|called| *called == script).count(),
+                usize::from(expected.contains(&script)),
+                "{args:?}: {calls}"
+            );
+        }
+    };
+    let data = ["data", "true"];
+    let rust = ["rust", "tests/Alpha.php"];
+    let browser = ["browser", "php"];
+    let all = ["models.php", "browser-app.php", "factories.php"];
+    let models = ["models.php", "browser-app.php"];
+
+    write(
+        &base.join("api/src/models.rs"),
+        "// belongs to the application\n",
+    );
+    let old = base.join(".laravel-test/browser");
+    write(&old.join("inputs.version"), "old application stamp");
+    write(&old.join("models/written/user.rs"), "// generated");
+    write(&old.join("facts/app.rs"), "// generated");
+    write(&old.join("run-php.log"), "keep the evidence");
+
+    run(&data, &all);
+    run(&rust, &models);
+    run(&browser, &[]);
+    for mode in [&data[..], &rust, &browser] {
+        run(mode, &[]);
+    }
+    assert!(!old.join("models").exists());
+    assert!(!old.join("facts").exists());
+    assert_eq!(
+        fs::read_to_string(old.join("run-php.log")).unwrap(),
+        "keep the evidence"
+    );
+    assert_eq!(
+        fs::read_to_string(base.join("api/src/models.rs")).unwrap(),
+        "// belongs to the application\n"
+    );
+
+    let mut caches: Vec<_> = fs::read_dir(base.join(".laravel-test/application"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(caches.len(), 1);
+    let cache = caches.pop().unwrap();
+    let variants: Vec<_> = fs::read_dir(&cache)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("models/src/models"))
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(variants.len(), 2);
+    assert_eq!(
+        fs::metadata(variants[0].join("shared.rs")).unwrap().ino(),
+        fs::metadata(variants[1].join("shared.rs")).unwrap().ino()
+    );
+    assert_ne!(
+        fs::read(variants[0].join("events.rs")).unwrap(),
+        fs::read(variants[1].join("events.rs")).unwrap()
+    );
+
+    for (path, initial) in [
+        ("database/factories/ExampleFactory.php", &browser[..]),
+        ("database/seeders/ExampleSeeder.php", &rust[..]),
+        ("app/Models/Example.php", &data[..]),
+    ] {
+        write(&base.join("app").join(path), "<?php // changed\n");
+        run(initial, &all);
+        if initial == data {
+            run(&rust, &models);
+        } else {
+            run(&data, &models);
+        }
+        for mode in [&data[..], &rust, &browser] {
+            run(mode, &[]);
+        }
+    }
+
+    write(
+        &base.join("app/tests/Browser/SmokeTest.php"),
+        "<?php // only a test changed\n",
+    );
+    run(&data, &[]);
+    run(&browser, &all);
+    run(&rust, &[]);
+
+    let other = config + "database = \"other_testing\"\n";
+    write(&base.join("other.toml"), &other);
+    let separate = ["browser", "php", "--config", "other.toml"];
+    run(&separate, &all);
+    run(&browser, &[]);
+    run(&separate, &[]);
+    let factories: Vec<_> = fs::read_dir(base.join(".laravel-test/application"))
+        .unwrap()
+        .filter_map(|entry| fs::read_to_string(entry.unwrap().path().join("factories.rs")).ok())
+        .collect();
+    assert_eq!(factories.len(), 2);
+    assert_ne!(factories[0], factories[1]);
+
+    write(
+        &base.join("app/database/factories/ExampleFactory.php"),
+        "<?php // another change\n",
+    );
+    fs::remove_file(&calls).unwrap();
+    let start = |args: &[&str]| {
+        suite(base, args)
+            .env("CALLS", &calls)
+            .env("DATABASES", "there\n")
+            .spawn()
+            .unwrap()
+    };
+    let first = start(&rust);
+    let second = start(&browser);
+    let first = first.wait_with_output().unwrap();
+    let second = second.wait_with_output().unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&second.stderr).contains("Browser tests failed")
+            && String::from_utf8_lossy(&second.stdout).contains("fixture needs PHP")
+    );
+    let calls = fs::read_to_string(calls).unwrap();
+    for script in all {
+        assert_eq!(
+            calls.lines().filter(|called| *called == script).count(),
+            1,
+            "{calls}"
         );
     }
 }
