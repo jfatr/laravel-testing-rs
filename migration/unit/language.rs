@@ -322,6 +322,12 @@ pub(super) fn declare(mut class: Class) -> usize {
     })
 }
 
+/// How many classes this case has read.
+#[cfg(rust_data)]
+pub(super) fn classes() -> usize {
+    CLASSES.with_borrow(Vec::len)
+}
+
 pub(super) fn declared(index: usize) -> Rc<Class> {
     CLASSES.with_borrow(|classes| classes[index].clone())
 }
@@ -462,7 +468,7 @@ fn bound(mut function: Closure, this: &Value, args: Vec<Value>) -> Result<Value>
 }
 
 /// A function as a value that can be called.
-fn kept(function: Closure) -> Value {
+pub(super) fn kept(function: Closure) -> Value {
     STATE.with_borrow_mut(|state| {
         state.closures.push(function);
         Callback(CLOSURES + state.closures.len() - 1)

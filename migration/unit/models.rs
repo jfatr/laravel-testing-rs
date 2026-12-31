@@ -1591,7 +1591,7 @@ fn scoped(info: &ModelInfo, scope: &str, query: &Value, args: &[Value]) -> Resul
     if let Some(answer) = scope.strip_prefix("scope:").and_then(|name| helper(&format!("{}::scope{}{}", short(info.class), name[..1].to_ascii_uppercase(), &name[1..]))) {
         return answer(given).map(Some);
     }
-    let made = php(source, Vec::new()).and_then(|function| invoke(&function, given)).map_err(|error| -> Box<dyn std::error::Error> {
+    let made = code_of(source).and_then(|function| invoke(&function, given)).map_err(|error| -> Box<dyn std::error::Error> {
         if error.to_string().contains("needs PHP") { error } else { format!("needs PHP (the scope {scope} of {}: {error})", short(info.class)).into() }
     })?;
     Ok(Some(made))
@@ -2753,13 +2753,37 @@ pub fn own_static(class: &str, name: &str, args: &[Value]) -> Result<Option<Valu
     run_source(class, name, source, args.to_vec()).map(Some)
 }
 
-fn run_source(class: &str, name: &str, source: &str, args: Vec<Value>) -> Result<Value> {
+/// The function that the application or the tests write in this PHP, made anew for each call and read only once in a
+/// run. One with a `new class` is read each time: it has the place of that class among those of its case.
+fn code_of(source: &'static str) -> Result<Value> {
+    static READ: std::sync::LazyLock<std::sync::Mutex<HashMap<(usize, usize), Closure>>> = std::sync::LazyLock::new(Default::default);
+    let read = || READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // By its place: the texts of the tables never move, and some are long.
+    let place = (source.as_ptr() as usize, source.len());
+    let known = read().get(&place).cloned();
+    if let Some(function) = known {
+        return Ok(super::language::kept(function));
+    }
+    let classes = super::language::classes();
+    let function = php(source, Vec::new())?;
+    if let Some(closure) = closure_of(&function).filter(|_| super::language::classes() == classes) {
+        read().insert(place, closure);
+    }
+    Ok(function)
+}
+
+fn closure_of(function: &Value) -> Option<Closure> {
+    let Callback(id) = function else { return None };
+    STATE.with_borrow(|state| state.closures.get(id.checked_sub(CLOSURES)?).cloned())
+}
+
+fn run_source(class: &str, name: &str, source: &'static str, args: Vec<Value>) -> Result<Value> {
     run_written(source, args, || format!("{}::{name}()", short(class)))
 }
 
 /// Runs a function that the application or the tests wrote. An error that isn't of the case says which function it is.
-fn run_written(source: &str, args: Vec<Value>, named: impl FnOnce() -> String) -> Result<Value> {
-    php(source, Vec::new()).and_then(|function| invoke(&function, args)).map_err(|error| {
+fn run_written(source: &'static str, args: Vec<Value>, named: impl FnOnce() -> String) -> Result<Value> {
+    code_of(source).and_then(|function| invoke(&function, args)).map_err(|error| {
         if error.to_string().contains("needs PHP") || error.is::<Failed>() || error.is::<ServiceException>() || error.is::<Restart>() { error } else { format!("needs PHP ({}: {error})", named()).into() }
     })
 }
@@ -2778,9 +2802,7 @@ pub fn case_method(name: &str, args: &[Value]) -> Result<Option<Value>> {
 /// The parameters of that method, for its named arguments: the first of its PHP is the test case.
 pub fn case_parameters(name: &str) -> Result<Option<Closure>> {
     let Some((_, source)) = case_source(name)? else { return Ok(None) };
-    let Callback(id) = php(source, Vec::new())? else { return Ok(None) };
-    let function = STATE.with_borrow(|state| state.closures.get(id.checked_sub(CLOSURES)?).cloned());
-    Ok(function.map(|mut function| {
+    Ok(closure_of(&code_of(source)?).map(|mut function| {
         function.params.remove(0);
         function
     }))
@@ -3026,7 +3048,7 @@ pub const FACTORY_OF: &str = "the factory of ";
 pub fn factory_object(info: &ModelInfo) -> Result<Value> {
     let mut properties = Vec::new();
     for (_, name, source) in crate::factories::FACTORY_METHODS.iter().filter(|(class, name, _)| *class == info.class && name.starts_with('$')) {
-        properties.push((name[1..].to_owned(), invoke(&php(source, Vec::new())?, vec![Null])?));
+        properties.push((name[1..].to_owned(), invoke(&code_of(source)?, vec![Null])?));
     }
     Ok(super::object(&format!("{FACTORY_OF}{}", info.class), properties))
 }
@@ -3042,7 +3064,7 @@ fn of_factory(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     let Some((_, _, source)) = crate::factories::FACTORY_METHODS.iter().find(|(owner, method, _)| *owner == class && *method == name) else {
         return factory_method(&array!["__factory" => list![class, list![], list![], Null]], name, args).map(Some);
     };
-    php(source, Vec::new()).and_then(|function| invoke(&function, std::iter::once(target.clone()).chain(args.iter().cloned()).collect())).map(Some)
+    code_of(source).and_then(|function| invoke(&function, std::iter::once(target.clone()).chain(args.iter().cloned()).collect())).map(Some)
 }
 
 /// `Model::factory()`: `["__factory" => [class, states, relations, count]]`. A state is
@@ -3116,7 +3138,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
                 return Err(format!("needs PHP (the factory of {} has a create() of its own)", short(own.class)).into());
             }
             let given = vec![factory.clone(), given.first().cloned().unwrap_or(list![]), Null];
-            return php(source, Vec::new()).and_then(|function| invoke(&function, given)).map_err(|error| {
+            return code_of(source).and_then(|function| invoke(&function, given)).map_err(|error| {
                 if error.to_string().contains("needs PHP") || error.is::<Failed>() { error } else { format!("needs PHP (the factory of {}, ->create(): {error})", short(own.class)).into() }
             });
         }
