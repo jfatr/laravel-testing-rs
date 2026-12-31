@@ -137,9 +137,9 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         };
     }
     let Some(found) = model(target) else { return Ok(None) };
-    // The evaluator reads the database each time: it has no query kept to forget.
-    if matches!(name, "flushQueryCache" | "flushQueryCacheWithTag") && crate::app_facts::CACHED.contains(&found.class.as_str()) && !has_own(info(&found.class)?, name) {
-        return Ok(Some(Bool(true)));
+    if of_cached_query(&found.class, name, args) {
+        let class = info(&found.class)?;
+        return Ok(Some(query_new(text(class.class), class.table)));
     }
     if let Some(value) = texts(target, info(&found.class)?, name, args)? {
         return Ok(Some(value));
@@ -152,6 +152,17 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     permissions(target, guards, name, args)
 }
 
+/// What the package that keeps queries in the cache adds to one. The evaluator reads the database each
+/// time, so nothing is kept to forget, and it gives the query again, as Laravel does with what its own
+/// builder doesn't answer.
+pub fn of_cached_query(class: &str, name: &str, args: &[Value]) -> bool {
+    let known = match (name, args) {
+        ("dontCache" | "doNotCache", [] | [Bool(true)]) | ("flushQueryCache", [] | [Array(_)]) | ("flushQueryCacheWithTag", [Text(_)]) => true,
+        _ => false,
+    };
+    known && crate::app_facts::CACHED.contains(&class) && info(class).is_ok_and(|info| !has_own(info, name))
+}
+
 pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let class = class.trim_start_matches('\\');
     if matches!(class, "Feature" | "Laravel\\Pennant\\Feature") && !crate::app_facts::PENNANT.is_empty() {
@@ -161,7 +172,11 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
         }
         return Ok(Some(match (name, args) {
             ("for", scopes) => object(SCOPED, vec![("scope".into(), list_of(scopes.to_vec()))]),
-            ("flushCache" | "useMorphMap", _) => Null,
+            ("flushCache", _) => forget_answers()?,
+            ("useMorphMap", _) => Null,
+            // The class answers for itself, as it does without this.
+            ("define", [feature]) if definition(&string(feature)?).is_none() => Null,
+            ("define", [feature, resolver]) => define(&string(feature)?, resolver)?,
             ("activateForEveryone", [names]) => for_everyone(names, Bool(true))?,
             ("activateForEveryone", [names, value]) => for_everyone(names, value.clone())?,
             ("deactivateForEveryone", [names]) => for_everyone(names, Bool(false))?,
@@ -451,12 +466,78 @@ pub fn is_feature(class: &str) -> bool {
     !crate::app_facts::PENNANT.is_empty() && crate::app_facts::FEATURES.iter().any(|(known, ..)| *known == class.trim_start_matches('\\'))
 }
 
+/// `Feature::define(Beta::class, fn (User $user) => ...)`: what answers for a scope that has no value yet.
+#[derive(Clone)]
+pub struct Defined {
+    name: String,
+    resolver: Value,
+    /// The scopes that it answered for, whose values Pennant keeps.
+    answered: Vec<String>,
+}
+
+fn definition(feature: &str) -> Option<Defined> {
+    let name = name_of(feature);
+    STATE.with_borrow(|state| state.features.iter().find(|defined| defined.name == name).cloned())
+}
+
+/// The application in Rust can't ask the closure of a test: who is signed in gets its answer before each request, as a
+/// value that is kept. A project whose application asks for others too says with `Feature::define` how it has it.
+fn define(feature: &str, resolver: &Value) -> Result<Value> {
+    // What was answered stays, and only the application knows for whom it asked.
+    if STATE.with_borrow(|state| state.asked_features) {
+        return Err(format!("needs PHP (Feature::define() of {} after a request, which may have its value already)", short(feature)).into());
+    }
+    let name = name_of(feature);
+    let answered = definition(feature).map(|defined| defined.answered).unwrap_or_default();
+    STATE.with_borrow_mut(|state| {
+        state.features.retain(|defined| defined.name != name);
+        state.features.push(Defined { name, resolver: resolver.clone(), answered });
+    });
+    Ok(Null)
+}
+
+/// The answer of a definition for a scope, kept as Pennant keeps it unless the scope has a value.
+fn defined_answer(defined: &Defined, scope: &Value) -> Result<Option<Value>> {
+    let answer = |scope: &Value| if matches!(defined.resolver, Callback(_)) { invoke(&defined.resolver, vec![scope.clone()]) } else { Ok(defined.resolver.clone()) };
+    let kept = keep(&defined.name, scope, &|| answer(scope))?;
+    if kept.is_some() {
+        let scope = scope_name(scope)?;
+        STATE.with_borrow_mut(|state| {
+            if let Some(defined) = state.features.iter_mut().find(|known| known.name == defined.name) {
+                defined.answered.push(scope);
+            }
+        });
+    }
+    Ok(kept)
+}
+
+/// `Feature::flushCache()` of a test: the definitions are asked again.
+fn forget_answers() -> Result<Value> {
+    let answered = STATE.with_borrow_mut(|state| {
+        state.asked_features = false;
+        state.features.iter_mut().map(|defined| (defined.name.clone(), std::mem::take(&mut defined.answered))).collect::<Vec<_>>()
+    });
+    for (name, scopes) in answered {
+        for scope in scopes {
+            delete_rows(crate::app_facts::PENNANT[0].0, &[list!["name", "=", text(&name)], list!["scope", "=", text(&scope)]])?;
+        }
+    }
+    Ok(Null)
+}
+
 /// `app()->instance(Beta::class, new BetaForEveryone)`: Pennant asks that object, the first time that the application
 /// wants the feature of who is signed in, and keeps the answer in the table.
 pub fn ask_bound() -> Result<()> {
+    if crate::app_facts::PENNANT.is_empty() {
+        return Ok(());
+    }
+    STATE.with_borrow_mut(|state| state.asked_features = true);
     let user = steps_user();
     if user == Null {
         return Ok(());
+    }
+    for defined in STATE.with_borrow(|state| state.features.clone()) {
+        defined_answer(&defined, &user)?;
     }
     for class in STATE.with_borrow(|state| state.bound.iter().map(|(class, _)| class.clone()).collect::<Vec<_>>()) {
         if is_feature(&class) {
@@ -469,12 +550,17 @@ pub fn ask_bound() -> Result<()> {
 /// What the object that the test bound as a feature answers for a scope, kept as Pennant keeps it.
 fn answered(feature: &str, scope: &Value) -> Result<Option<Value>> {
     let Some(object) = super::doubles::resolved(feature) else { return Ok(None) };
+    keep(&name_of(feature), scope, &|| php("$object->resolve($scope)\0object\0scope", vec![object.clone(), scope.clone()]))
+}
+
+/// The answer for a scope that has no value, which is its value from then on.
+fn keep(name: &str, scope: &Value, answer: &dyn Fn() -> Result<Value>) -> Result<Option<Value>> {
     let (table, _) = crate::app_facts::PENNANT[0];
-    let row = [(text("name"), text(&name_of(feature))), (text("scope"), text(&scope_name(scope)?))];
+    let row = [(text("name"), text(name)), (text("scope"), text(&scope_name(scope)?))];
     if super::data::one_row(table, &row)?.is_some() {
         return Ok(None);
     }
-    let answer = php("$object->resolve($scope)\0object\0scope", vec![object, scope.clone()])?;
+    let answer = answer()?;
     let now = text(&now());
     put_row(table, &row, &[(text("value"), json(&answer)?), (text("updated_at"), now.clone())], &[(text("created_at"), now)])?;
     Ok(Some(answer))
@@ -509,6 +595,11 @@ fn features(properties: &[(String, Value)], name: &str, args: &[Value]) -> Resul
             if let Some(found) = super::data::one_row(table, &row)? {
                 let stored = found.iter().find(|(column, _)| column == "value").map(|(_, value)| string(value)).transpose()?.ok_or("a feature without its value")?;
                 return Ok(parse_json(stored.as_bytes()).ok_or("a feature whose value is no JSON")?);
+            }
+        }
+        if let Some(defined) = definition(feature).filter(|_| !known.is_some_and(|(.., before)| *before)) {
+            if let Some(answer) = defined_answer(&defined, scope)? {
+                return Ok(answer);
             }
         }
         if let Some((class, _, false)) = known {

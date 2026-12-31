@@ -11,4 +11,10 @@ enum Seat: string
     {
         return "a seat to {$ability}";
     }
+
+    /** Plan has one too, which its own methods call. */
+    public function module(): string
+    {
+        return 'seats';
+    }
 }

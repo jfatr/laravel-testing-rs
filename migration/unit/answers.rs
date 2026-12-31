@@ -389,6 +389,60 @@ pub fn missing_row(output: &str, headers: &Value, rows: &Value) -> Result<Option
     Ok(absent.or(wanted.first()).cloned())
 }
 
+/// The items of a list as PostgreSQL writes it: `{7,8}`, `{"a b",c}`. None: one with lists or null in it.
+pub fn list_items(list: &str) -> Option<Vec<String>> {
+    let mut left = list.strip_prefix('{')?.strip_suffix('}')?;
+    let mut found = Vec::new();
+    while !left.is_empty() {
+        let mut item = String::new();
+        if let Some(quoted) = left.strip_prefix('"') {
+            let mut letters = quoted.char_indices();
+            loop {
+                match letters.next()? {
+                    (at, '"') => {
+                        left = &quoted[at + 1..];
+                        break;
+                    }
+                    (_, '\\') => item.push(letters.next()?.1),
+                    (_, letter) => item.push(letter),
+                }
+            }
+        } else {
+            let end = left.find(',').unwrap_or(left.len());
+            item.push_str(&left[..end]);
+            if item.contains(['{', '}']) || item.eq_ignore_ascii_case("null") {
+                return None;
+            }
+            left = &left[end..];
+        }
+        found.push(item);
+        left = if left.is_empty() { left } else { left.strip_prefix(',')? };
+    }
+    Some(found)
+}
+
+/// `= any (?)` as `in (?, ?)` for each list of this size; a value that isn't one has none.
+pub fn spread_marks(sql: &str, sizes: &[Option<usize>]) -> String {
+    // One that uses a value twice has more marks than values.
+    if sql.matches('?').count() != sizes.len() {
+        return sql.to_owned();
+    }
+    let mut parts = sql.split('?');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for (part, size) in parts.zip(sizes) {
+        let start = size.and_then(|_| out.to_ascii_lowercase().trim_end_matches('(').trim_end().strip_suffix("= any").map(str::len));
+        match (size, start) {
+            (Some(size), Some(start)) => {
+                out.truncate(start);
+                out.push_str(&format!("in ({}", vec!["?"; *size].join(", ")));
+            }
+            _ => out.push('?'),
+        }
+        out.push_str(part);
+    }
+    out
+}
+
 /// SQL as Laravel's query builder writes it, which is what a test looks for: `insert into "posts"` of an
 /// `INSERT INTO posts` that the application wrote.
 pub fn as_built(sql: &str) -> String {

@@ -2,7 +2,7 @@
 // compile them again. `suite rust` writes its `JOBS`, below.
 
 use laravel::queue::__queueable::ModelRows;
-use laravel::queue::{Attempt, Job, JobOptions, QueueFake};
+use laravel::queue::{Attempt, Job, JobList, JobOptions, QueueFake};
 use laravel_queue::queue::{EncodedJob, Outcome, Payload, Place};
 use std::future::Future;
 use std::pin::Pin;
@@ -28,6 +28,10 @@ pub struct AppJob {
     pub send: fn(Json, bool) -> Work<'static, ()>,
     /// The fields, the queue and the seconds of delay of each one.
     pub recorded: fn(&QueueFake) -> laravel::Result<Vec<(Json, String, u64)>>,
+    /// The jobs that wait for each one of `recorded`, in its order.
+    pub chains: fn(&QueueFake) -> Vec<JobList>,
+    /// The fields of the job at this place of a chain, when it is one of these.
+    pub chained: fn(&JobList, usize) -> laravel::Result<Option<Json>>,
     pub only: fn(QueueFake) -> QueueFake,
     pub except: fn(QueueFake) -> QueueFake,
 }
@@ -64,6 +68,8 @@ pub const fn job<J: Job>(name: &'static str, says: &'static [&'static str], fiel
             let batched = fake.batched_jobs::<J>().into_iter().map(|job| Ok((job.__store(&mut ModelRows::new())?, "default".to_owned(), 0)));
             pushed.chain(batched).collect()
         },
+        chains: |fake| fake.pushed::<J>().iter().map(|job| job.chain().clone()).collect(),
+        chained: |chain, index| chain.get::<J>(index).map(|job| job.__store(&mut ModelRows::new())).transpose(),
         only: |fake| fake.only::<J>(),
         except: |fake| fake.except::<J>(),
     }

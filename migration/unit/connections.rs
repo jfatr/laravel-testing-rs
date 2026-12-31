@@ -98,6 +98,7 @@ fn is_default(name: &str) -> bool {
 
 pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (facade(class), name, args) {
+        ("DB", "raw", [sql @ (Text(_) | Int(_) | Float(_))]) => object(super::language::EXPRESSION, vec![("value".into(), sql.clone())]),
         ("DB", "connection", [Null]) => object(CONNECTION, Vec::new()),
         ("DB" | "Schema", "connection", [name @ Text(_)]) => {
             let kind = if facade(class) == "DB" { CONNECTION } else { BUILDER };
@@ -105,6 +106,15 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         }
         ("DB", "purge", [name @ Text(_)]) if !is_default(&string(name)?) => {
             laravel::db::manager().purge(&string(name)?);
+            Null
+        }
+        // The one of the case has the transaction with its rows, which would be lost.
+        ("DB", "disconnect", []) if CURRENT.with_borrow(Option::is_some) => {
+            current()?.disconnect();
+            Null
+        }
+        ("DB", "disconnect", [name @ Text(_)]) if !is_default(&string(name)?) => {
+            laravel::db::manager().disconnect(&string(name)?);
             Null
         }
         ("DB", "select", [sql]) => super::steps::list_of(selected(&string(sql)?, &[])?),
@@ -156,7 +166,7 @@ fn numbered(sql: &str, bindings: &[(Value, Value)]) -> Result<String> {
 fn rows(sql: &str, bindings: &[(Value, Value)]) -> Result<Vec<Value>> {
     let written = numbered(sql, bindings)?;
     let bindings = bindings.iter().map(|(_, value)| string(value)).collect::<Result<_>>()?;
-    let rows = query_json(&format!("SELECT to_json(row_to_json(t))::text FROM ({written}) AS t"), bindings)?;
+    let rows = query_json(&format!("SELECT to_json(row_to_json(rows_of_the_test))::text FROM ({written}) AS rows_of_the_test"), bindings)?;
     rows.into_iter()
         .map(|row| Ok(object("stdClass", array_items(row).into_iter().map(|(name, value)| Ok((string(&name)?, value))).collect::<Result<_>>()?)))
         .collect()
@@ -198,6 +208,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     }
     let work = || super::static_call(&format!("Illuminate\\Support\\Facades\\{owner}"), name, args.to_vec());
     match properties.first() {
+        Some((_, connection)) if owner == "DB" && name == "disconnect" && args.is_empty() => static_call("DB", name, std::slice::from_ref(connection)),
         Some((_, connection)) => on(&string(connection)?, work).map(Some),
         None if matches!(name, "getDriverName" | "beforeExecuting") => Ok(None),
         None => work().map(Some),

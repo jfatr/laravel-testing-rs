@@ -7,7 +7,7 @@ mod wire {
     include!("../migration/unit/wire.rs");
 }
 
-use wire::{Wire, column_read, given_to, keyed_by, rows_read, watch};
+use wire::{Wire, column_read, given_to, keyed_by, listed, rows_read, rows_shown, typed, watch};
 
 fn message(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut message = vec![kind];
@@ -175,6 +175,127 @@ fn a_query_without_the_key_tells_what_it_asked_for_and_how_many_rows_it_gave() {
 }
 
 #[test]
+fn a_statement_that_another_connection_described_has_its_types_and_columns() {
+    const DUE: &str = "SELECT due_at, is_open, title FROM tasks WHERE project_id = CAST($1 AS uuid) AND due_at > $2";
+    let bind = |name: &str| {
+        let key = b"0198a4c0-0000-7000-8000-000000000001";
+        let bytes = [
+            &[0][..],
+            name.as_bytes(),
+            &[0, 0, 2, 0, 0, 0, 1, 0, 2],
+            &(key.len() as u32).to_be_bytes(),
+            key,
+            &8_u32.to_be_bytes(),
+            &823_083_630_500_000_i64.to_be_bytes(),
+            &[0, 1, 0, 1],
+        ];
+        message(b'B', &bytes.concat())
+    };
+    let mut first = session(4006);
+    first.sent(&message(b'P', format!("s1\0{DUE}\0\0\0").as_bytes()));
+    first.sent(&message(b'D', b"Ss1\0"));
+    first.received(&message(
+        b't',
+        &[
+            &[0, 2][..],
+            &2950_u32.to_be_bytes(),
+            &1114_u32.to_be_bytes(),
+        ]
+        .concat(),
+    ));
+    first.received(&row_description(&[
+        ("due_at", 1114),
+        ("is_open", 16),
+        ("title", 25),
+    ]));
+    // sqlx has what the server said of it, and doesn't ask again on another connection.
+    let mut second = session(4007);
+    watch(4007);
+    second.sent(&message(b'P', format!("s9\0{DUE}\0\0\0").as_bytes()));
+    second.sent(&bind("s9"));
+    second.received(&message(b'2', b""));
+    second.received(&row(&[
+        Some(&823_083_630_500_000_i64.to_be_bytes()),
+        Some(&[1]),
+        None,
+    ]));
+    second.received(&message(b'C', b"SELECT 1\0"));
+    assert_eq!(
+        typed(4007, DUE, 1),
+        Some(("s", Some("0198a4c0-0000-7000-8000-000000000001".to_owned())))
+    );
+    let moment = Some("2026-01-30 10:20:30.5".to_owned());
+    assert_eq!(typed(4007, DUE, 2), Some(("s", moment.clone())));
+    let shown = [
+        ("due_at".to_owned(), "s", moment),
+        ("is_open".to_owned(), "b", Some("true".to_owned())),
+        ("title".to_owned(), "s", None),
+    ];
+    assert_eq!(rows_shown(4007, DUE), Some(vec![shown.to_vec()]));
+}
+
+#[test]
+fn an_array_gives_each_of_its_values() {
+    const SOME: &str = "SELECT id FROM tasks WHERE id = ANY($1) AND state = ANY($2)";
+    let mut wire = session(4008);
+    watch(4008);
+    wire.sent(&message(b'P', format!("s1\0{SOME}\0\0\0").as_bytes()));
+    wire.sent(&message(b'D', b"Ss1\0"));
+    wire.received(&message(
+        b't',
+        &[
+            &[0, 2][..],
+            &1016_u32.to_be_bytes(),
+            &1009_u32.to_be_bytes(),
+        ]
+        .concat(),
+    ));
+    wire.received(&row_description(&[("id", 20)]));
+    let ids = [
+        &1_u32.to_be_bytes()[..],
+        &1_u32.to_be_bytes(),
+        &20_u32.to_be_bytes(),
+        &2_u32.to_be_bytes(),
+        &1_u32.to_be_bytes(),
+        &8_u32.to_be_bytes(),
+        &17_i64.to_be_bytes(),
+        &u32::MAX.to_be_bytes(),
+    ]
+    .concat();
+    let mut run = |states: &[u8]| {
+        let values = [
+            &b"\0s1\0"[..],
+            &[0, 2, 0, 1, 0, 0, 0, 2],
+            &(ids.len() as u32).to_be_bytes(),
+            &ids,
+            &(states.len() as u32).to_be_bytes(),
+            states,
+            &[0, 1, 0, 1],
+        ]
+        .concat();
+        wire.sent(&message(b'B', &values));
+        wire.received(&message(b'2', b""));
+        wire.received(&message(b'C', b"SELECT 0\0"));
+    };
+    run(b"{open,closed}");
+    assert_eq!(
+        listed(4008, SOME, 1),
+        Some(("i", vec![Some("17".to_owned()), None]))
+    );
+    assert_eq!(
+        listed(4008, SOME, 2),
+        Some((
+            "s",
+            vec![Some("open".to_owned()), Some("closed".to_owned())]
+        ))
+    );
+    run(b"{}");
+    assert_eq!(listed(4008, SOME, 2), Some(("s", Vec::new())));
+    run(b"{\"a,b\"}");
+    assert_eq!(listed(4008, SOME, 2), None);
+}
+
+#[test]
 fn only_a_condition_of_the_query_itself_says_its_key() {
     let of = |sql: &str| keyed_by(sql, "tasks", "id");
     assert_eq!(of("SELECT title FROM tasks WHERE id = $1"), Some(1));
@@ -203,4 +324,54 @@ fn only_a_condition_of_the_query_itself_says_its_key() {
     ] {
         assert_eq!(of(other), None, "{other}");
     }
+}
+
+/// A text goes as it is beside a number in the binary form, and a query may give one form for them all.
+#[test]
+fn each_value_of_a_query_is_read_in_the_form_that_it_went_in() {
+    const CLAIM: &str = "UPDATE tasks SET agent = $1, is_urgent = $2 WHERE id = $3";
+    let mut wire = session(4009);
+    watch(4009);
+    wire.sent(&message(b'P', format!("s3\0{CLAIM}\0\0\0").as_bytes()));
+    wire.sent(&message(b'D', b"Ss3\0"));
+    let types = [25_u32, 16, 20].map(u32::to_be_bytes).concat();
+    wire.received(&message(b't', &[&[0, 3][..], &types].concat()));
+    wire.received(&message(b'n', b""));
+    let mut run = |formats: &[u8], values: [Option<&[u8]>; 3]| {
+        let mut body = [&b"\0s3\0"[..], formats, &[0, 3]].concat();
+        for value in values {
+            body.extend(
+                value
+                    .map_or(u32::MAX, |value| value.len() as u32)
+                    .to_be_bytes(),
+            );
+            body.extend(value.unwrap_or_default());
+        }
+        wire.sent(&message(b'B', &body));
+        wire.received(&message(b'2', b""));
+        wire.received(&message(b'C', b"UPDATE 1\0"));
+        [1, 2, 3].map(|place| typed(4009, CLAIM, place))
+    };
+    let known = |value: &str, kind| Some((kind, Some(value.to_owned())));
+    let expected = [known("codex", "s"), known("true", "b"), known("17", "i")];
+    let id = 17_i64.to_be_bytes();
+    assert_eq!(
+        run(
+            &[0, 3, 0, 0, 0, 0, 0, 1],
+            [Some(b"codex"), Some(b"t"), Some(&id)]
+        ),
+        expected
+    );
+    assert_eq!(
+        run(&[0, 1, 0, 1], [Some(b"codex"), Some(&[1]), Some(&id)]),
+        expected
+    );
+    assert_eq!(
+        run(&[0, 0], [Some(b"codex"), Some(b"t"), Some(b"17")]),
+        expected
+    );
+    assert_eq!(
+        run(&[0, 0], [None, Some(b"f"), None]),
+        [Some(("s", None)), known("false", "b"), Some(("i", None))]
+    );
 }

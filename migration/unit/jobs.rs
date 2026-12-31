@@ -195,11 +195,11 @@ fn seconds(delay: laravel::time::ExactDuration) -> Value {
 }
 
 /// The job as the test holds it: what its constructor got, and the options that a class declares as properties.
-fn held(class: &'static str, properties: Vec<(String, Value)>) -> Value {
+fn held(class: &'static str, properties: Vec<(String, Value)>) -> Result<Value> {
     held_as(app_job(class), class, properties)
 }
 
-fn held_as(job: Option<&AppJob>, class: &str, mut properties: Vec<(String, Value)>) -> Value {
+fn held_as(job: Option<&AppJob>, class: &str, mut properties: Vec<(String, Value)>) -> Result<Value> {
     if let Some(job) = job {
         let options = (job.options)();
         let backoff: Vec<Value> = options.backoff.iter().copied().map(seconds).collect();
@@ -213,13 +213,24 @@ fn held_as(job: Option<&AppJob>, class: &str, mut properties: Vec<(String, Value
                 [one] => one.clone(),
                 _ => list_of(backoff),
             }),
+            // Laravel Rust holds every dispatch of a transaction until its commit, and has no way to ask for less.
+            ("afterCommit", Bool(true)),
         ] {
             if !properties.iter().any(|(own, _)| own == name) {
                 properties.push((name.to_owned(), value));
             }
         }
     }
-    object(class, properties)
+    // What laravel-rust has no option for, and the application does in its own way.
+    if let Some(helper) = helper(&format!("{}::properties", short(class))) {
+        for (name, value) in array_items(helper(Vec::new())?) {
+            let name = string(&name)?;
+            if !properties.iter().any(|(own, _)| *own == name) {
+                properties.push((name, value));
+            }
+        }
+    }
+    Ok(object(class, properties))
 }
 
 /// `new SendInvoiceJob($order)`.
@@ -237,7 +248,7 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
         };
         properties.push(((*name).to_owned(), value));
     }
-    Ok(Some(held(class, properties)))
+    held(class, properties).map(Some)
 }
 
 /// Whether the arguments of `$job->handle(...)` are the services that the container gives it: the application in Rust has
@@ -455,7 +466,7 @@ fn send(target: &Value, now: bool) -> Result<Value> {
     Ok(if now { Null } else { object("Illuminate\\Foundation\\Bus\\PendingDispatch", Vec::new()) })
 }
 
-fn is_job(value: &Value) -> bool {
+pub fn is_job(value: &Value) -> bool {
     plain_object(value).is_some_and(|(class, _)| php_job(&class).is_some())
 }
 
@@ -526,7 +537,7 @@ pub fn recorded_sends(by_queue: bool) -> Result<Vec<(Value, Value)>> {
             properties.push((SENT_BY.into(), text(job.name)));
             properties.push((FIELDS.into(), text(&fields)));
             properties.push(("queue".into(), queue.clone()));
-            found.push((held_as(Some(job), SENDS, properties), queue));
+            found.push((held_as(Some(job), SENDS, properties)?, queue));
         }
     }
     if let Some(mails) = helper("SendQueuedNotifications::mails") {
@@ -560,6 +571,9 @@ fn method_of_sends(target: &Value, properties: &[(String, Value)], name: &str) -
 pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
     if class == SENDS {
         return method_of_sends(target, properties, name).map(Some);
+    }
+    if class == SENDS_MAIL && name == "backoff" {
+        return Ok(Some(property(properties, "backoff").clone()));
     }
     // `(new ChannelManager(app()))->sendNow($user, $notification, $channels)`, which no fake takes.
     if class == CHANNELS && name == "sendNow" {
@@ -659,44 +673,91 @@ pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name:
 pub fn recorded(fake: &QueueFake, class: &str) -> Result<Vec<(Value, Value)>> {
     let (class, params) = php_job(class).ok_or_else(|| format!("needs PHP ({class} is no job of the application)"))?;
     let job = in_rust(class)?;
+    let chains = (job.chains)(fake);
     let mut found = Vec::new();
-    for (stored, queue, delay) in (job.recorded)(fake).map_err(|error| error.to_string())? {
-        let read = |field: &str| stored.get(field).map(|value| parse_json(value.to_string().as_bytes()).unwrap_or(Null));
-        let told = match helper(&format!("{}::params", short(class))) {
-            Some(helper) => match helper(vec![parse_json(stored.to_string().as_bytes()).ok_or("a job")?])? {
-                Null => continue,
-                told => array_items(told),
-            },
-            None => Vec::new(),
-        };
-        let mut properties = Vec::new();
-        for (name, _, kind) in *params {
-            let own = snake(name);
-            let value = match told.iter().find(|(param, _)| *param == text(name)) {
-                Some((_, value)) => Some(value.clone()),
-                None => match (read(&own), read(&format!("{own}_id"))) {
-                    (Some(id), _) | (None, Some(id)) if info(kind).is_ok() && id != Null => Some(super::rust_backend::static_call(kind, "find", vec![id])?),
-                    (value, _) => value,
-                },
-            };
-            if let Some(value) = value {
-                properties.push(((*name).to_owned(), value));
-            }
-        }
-        // What the class declares besides them.
-        for (name, value) in &told {
-            let name = string(name)?;
-            if name != "delay" && !params.iter().any(|(param, ..)| *param == name) {
-                properties.push((name, value.clone()));
-            }
-        }
-        let later = || format_time(laravel::now().timestamp() + std::time::Duration::from_secs(delay));
-        let is_delayed = delay > 0 || told.iter().any(|(name, value)| *name == text("delay") && value.truthy());
-        let in_seconds = told.iter().any(|(name, value)| *name == text("delay") && *value == text("seconds"));
-        properties.push(("delay".into(), if !is_delayed { Null } else if in_seconds { Int(i64::try_from(delay)?) } else { text(&later()) }));
+    for (index, (stored, queue, delay)) in (job.recorded)(fake).map_err(|error| error.to_string())?.into_iter().enumerate() {
+        let Some(mut properties) = in_php(class, params, &stored, delay)? else { continue };
         let queue = if queue == "default" { Null } else { text(&queue) };
         properties.push(("queue".into(), queue.clone()));
-        found.push((held(class, properties), queue));
+        properties.push(("chained".into(), list_of(chains.get(index).map(chained).transpose()?.unwrap_or_default())));
+        found.push((held(class, properties)?, queue));
     }
     Ok(found)
+}
+
+/// The jobs that wait for another in its chain, which PHP keeps serialized: unserialize() gives each one as it is here.
+fn chained(chain: &laravel::queue::JobList) -> Result<Vec<Value>> {
+    let mut found = Vec::new();
+    for index in 0..chain.len() {
+        let mut one = object("a job that waits in a chain", Vec::new());
+        for job in all() {
+            let Some(stored) = (job.chained)(chain, index).map_err(|error| error.to_string())? else { continue };
+            for (class, params) in classes_in_php(job).into_iter().filter_map(php_job) {
+                if let Some(properties) = in_php(class, params, &stored, 0)? {
+                    one = held(class, properties)?;
+                }
+            }
+            break;
+        }
+        found.push(one);
+    }
+    Ok(found)
+}
+
+pub const SENDS_MAIL: &str = "Illuminate\\Mail\\SendQueuedMailable";
+
+/// The mails that wait in the queue, each in the job of the application that sends it: PHP has one class for them all,
+/// whose options are those of the mailable.
+pub fn recorded_mails(carriers: impl Iterator<Item = &'static AppJob>) -> Result<Vec<(Value, Value)>> {
+    let mut found = Vec::new();
+    for job in carriers {
+        let mail = helper(&format!("{}::mail", job.name.rsplit("::").next().unwrap_or(job.name))).ok_or("a helper")?;
+        let recorded = FAKES.with_borrow(|fakes| fakes.queue.as_ref().map(|fake| (job.recorded)(fake))).transpose();
+        for (fields, queue, _) in recorded.map_err(|error| error.to_string())?.unwrap_or_default() {
+            let mailable = mail(vec![parse_json(fields.to_string().as_bytes()).ok_or("a job")?])?;
+            if mailable != Null {
+                let queue = if queue == "default" { Null } else { text(&queue) };
+                found.push((held_as(Some(job), SENDS_MAIL, vec![("mailable".into(), mailable), ("queue".into(), queue.clone())])?, queue));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The properties of the job of PHP that these fields are of, or None when they are of another class.
+fn in_php(class: &str, params: &[(&'static str, &'static str, &'static str)], stored: &Json, delay: u64) -> Result<Option<Vec<(String, Value)>>> {
+    let read = |field: &str| stored.get(field).map(|value| parse_json(value.to_string().as_bytes()).unwrap_or(Null));
+    let told = match helper(&format!("{}::params", short(class))) {
+        Some(helper) => match helper(vec![parse_json(stored.to_string().as_bytes()).ok_or("a job")?])? {
+            Null => return Ok(None),
+            told => array_items(told),
+        },
+        None => Vec::new(),
+    };
+    let mut properties = Vec::new();
+    for (name, _, kind) in params {
+        let own = snake(name);
+        let value = match told.iter().find(|(param, _)| *param == text(name)) {
+            Some((_, value)) => Some(value.clone()),
+            None => match (read(&own), read(&format!("{own}_id"))) {
+                (Some(id), _) | (None, Some(id)) if info(kind).is_ok() && id != Null => Some(super::rust_backend::static_call(kind, "find", vec![id])?),
+                (value, _) => value,
+            },
+        };
+        if let Some(value) = value {
+            properties.push(((*name).to_owned(), value));
+        }
+    }
+    // What the class declares besides them.
+    for (name, value) in &told {
+        let name = string(name)?;
+        if name != "delay" && !params.iter().any(|(param, ..)| *param == name) {
+            properties.push((name, value.clone()));
+        }
+    }
+    let later = || format_time(laravel::now().timestamp() + std::time::Duration::from_secs(delay));
+    let is_delayed = delay > 0 || told.iter().any(|(name, value)| *name == text("delay") && value.truthy());
+    let in_seconds = told.iter().any(|(name, value)| *name == text("delay") && *value == text("seconds"));
+    properties.push(("delay".into(), if !is_delayed { Null } else if in_seconds { Int(i64::try_from(delay)?) } else { text(&later()) }));
+    Ok(Some(properties))
 }

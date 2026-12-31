@@ -52,6 +52,52 @@ pub fn constant(name: &str) -> Option<Value> {
     })
 }
 
+/// `valuePredicate()`: whether a matcher of Pest that makes several checks holds, and how many it made until one failed.
+fn value_predicate(matcher: &str, actual: &Value, wanted: &[Value]) -> Result<Option<Value>> {
+    let answer = |holds: bool, checks: i64| Ok(Some(list![Bool(holds), Int(checks)]));
+    let items = || match actual {
+        Array(items) => Some(items.clone()),
+        other => data::objects::collection(other).map(array_items),
+    };
+    match (matcher, wanted) {
+        ("toBeCallable", []) if matches!(actual, Callback(_)) => answer(true, 1),
+        ("toBeList", []) if matches!(actual, Array(_)) => {
+            answer(array_items(actual.clone()).iter().enumerate().all(|(at, (key, _))| *key == Int(at as i64)), 1)
+        }
+        ("toHaveLength", [Int(length)]) => match (actual, items()) {
+            (Text(bytes), _) => answer(String::from_utf8_lossy(bytes).chars().count() as i64 == *length, 1),
+            (_, Some(items)) => answer(items.len() as i64 == *length, 1),
+            _ => Ok(None),
+        },
+        ("toContainOnlyInstancesOf", [class]) => {
+            let Some(items) = items() else { return Ok(None) };
+            for (_, item) in items {
+                match function("instanceMatches", &[item, class.clone()])? {
+                    Some(Bool(true)) => {}
+                    Some(Bool(false)) => return answer(false, 1),
+                    _ => return Ok(None),
+                }
+            }
+            answer(true, 1)
+        }
+        ("toHaveProperty", [name, rest @ ..]) if rest.len() <= 1 => {
+            let Some((class, properties)) = plain_object(actual) else {
+                return if matches!(actual, Object(_)) || model(actual).is_some() { Ok(None) } else { answer(false, 1) };
+            };
+            let name = string(name)?;
+            // An object of a helper may have only some of the properties that it has in PHP.
+            let Some((_, value)) = properties.iter().find(|(key, _)| *key == name) else {
+                return Err(format!("needs PHP (whether {} has ${name})", short(&class)).into());
+            };
+            match rest {
+                [expected] => answer(equal(value, expected)?, 3),
+                _ => answer(true, 2),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 fn path_parts(path: &str) -> [Option<String>; 4] {
     if path.is_empty() {
         return [None, Some(String::new()), None, Some(String::new())];
@@ -270,6 +316,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("equality", [actual, method, expected, ..]) if *method == text("toEqual") => Bool(equal(actual, expected)?),
         ("containsValue", [Text(subject), needle]) => Bool(String::from_utf8_lossy(subject).contains(&string(needle)?)),
         ("containsValue", [Array(items), needle]) => Bool(items.iter().any(|(_, item)| item == needle)),
+        ("valuePredicate", [Text(matcher), actual, wanted @ ..]) => return value_predicate(&String::from_utf8_lossy(matcher), actual, wanted),
         ("instanceMatches", [value, class]) => {
             let class = string(class)?;
             let is = |actual: &str| actual.trim_start_matches('\\') == class.trim_start_matches('\\');
@@ -729,11 +776,23 @@ pub fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value
         };
     }
     let reported = super::facades::reported_messages().len();
-    let done = wait(std::future::IntoFuture::into_future(run));
+    let absent = |said: &str| said.contains("unrecognized subcommand") || said.contains("unexpected argument") || said.contains("unknown command");
+    let lacks = |said: &str| format!("needs PHP (the application in Rust has no command `{}`: {})", line.join(" "), said.lines().next().unwrap_or_default());
+    // A command that isn't there asks nothing either, and what the test awaits it to ask ends the case before its answer.
+    let done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wait(std::future::IntoFuture::into_future(run)))) {
+        Ok(done) => done,
+        Err(unmet) => {
+            let said = unmet.downcast_ref::<String>().cloned().unwrap_or_default();
+            match said.lines().find(|line| absent(line)) {
+                Some(line) => return Err(lacks(line).into()),
+                None => std::panic::resume_unwind(unmet),
+            }
+        }
+    };
     events::heard()?;
     let said = format!("{}{}", done.output(), done.error_output());
-    if done.exit_code() != 0 && (said.contains("unrecognized subcommand") || said.contains("unexpected argument") || said.contains("unknown command")) {
-        return Err(format!("needs PHP (the application in Rust has no command `{}`: {})", line.join(" "), said.lines().next().unwrap_or_default()).into());
+    if done.exit_code() != 0 && absent(&said) {
+        return Err(lacks(&said).into());
     }
     STATE.with_borrow_mut(|state| (state.output, state.requested) = (said.clone(), true));
     // The error that ends a command reaches the test in PHP: of these, a constraint that a row breaks has its exception.
@@ -831,13 +890,11 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
     }
     Ok(Some(match (facade(class), name, args) {
         ("UploadedFile", "fake", []) => object(FILES, Vec::new()),
-        // The class that it is bound to only lets it call what is private, which nobody asks here.
-        ("Closure", "bind", [function @ Callback(_), Null, rest @ ..]) if rest.len() <= 1 => function.clone(),
         ("Request", "create", [uri, rest @ ..]) if class.trim_start_matches('\\') == REQUEST && rest.len() <= 6 => super::forms::request(&std::iter::once(uri).chain(rest).cloned().collect::<Vec<_>>())?,
         ("UploadedFile" | "File", "image", args) => factory("image", args)?,
         ("File", "create", args) => factory("create", args)?,
         ("App", "setLocale" | "getLocale" | "currentLocale" | "isLocale", args) => return locale(name, args),
-        ("App", "environment" | "runningUnitTests", args) => super::rust_backend::call_method(&application(), name, args.to_vec())?,
+        ("App", "environment" | "runningUnitTests" | "isProduction" | "isLocal", args) => return method_of(&application(), APPLICATION, &[], name, args),
         ("Auth", name, args) => who(name, args)?,
         ("Artisan", "call", [command, rest @ ..]) if rest.len() <= 1 => Int(run_command(command, rest.first().unwrap_or(&list![]), &[])?.0),
         ("Artisan", "output", []) => text(&STATE.with_borrow(|state| state.output.clone())),
@@ -860,6 +917,15 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
         ("FixtureBuffer", "take", []) => return function("ob_get_clean", args),
         ("Collection", "times", [count, function @ Callback(_)]) => {
             Array((1..=int_of(count)?).map(|index| Ok((Int(index - 1), invoke(function, vec![Int(index)])?))).collect::<Result<_>>()?)
+        }
+        ("Schema", "getTableListing", args) if args.len() <= 2 => {
+            let schemas = match args.first() {
+                None => Vec::new(),
+                Some(schema) if !schema.truthy() => Vec::new(),
+                Some(Array(schemas)) => schemas.iter().map(|(_, schema)| string(schema)).collect::<Result<_>>()?,
+                Some(schema) => vec![string(schema)?],
+            };
+            list_of(super::data::table_names(&schemas, args.get(1).is_none_or(Value::truthy))?)
         }
         ("Schema", "hasTable", [table]) => Bool(super::data::has_table(&string(table)?)?),
         ("Schema", "hasColumn", [table, column]) => {
@@ -896,6 +962,15 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             Bool(wait(laravel::cache::forget(&string(key)?)).map_err(|error| format!("Cache::forget(): {error:#}"))?)
         }
         // The locks of the store that the application in Rust locks in.
+        // The key of a named limiter is a hash in PHP, and another one in the application in Rust.
+        ("RateLimiter", "clear", [key]) if cfg!(not(php_application)) => {
+            let key = string(key)?;
+            if key.len() == 32 && key.bytes().all(|letter| letter.is_ascii_hexdigit()) {
+                return Err("needs PHP (RateLimiter::clear() of the key of a named limiter)".into());
+            }
+            wait(laravel::rate_limit::clear(&key)).map_err(|error| format!("RateLimiter::clear(): {error:#}"))?;
+            Null
+        }
         ("Cache", "lock", [name, seconds]) if cfg!(not(php_application)) => {
             app()?;
             let ttl = laravel::time::SignedDuration::from_secs(int_of(seconds)?);
@@ -1164,6 +1239,8 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             ("environment", []) => environment(),
             ("environment", [Array(patterns)]) => super::rust_backend::static_call("Str", "is", vec![Array(patterns.clone()), environment()])?,
             ("environment", patterns) => super::rust_backend::static_call("Str", "is", vec![list_of(patterns.iter().cloned()), environment()])?,
+            ("isProduction", []) => Bool(environment() == text("production")),
+            ("isLocal", []) => Bool(environment() == text("local")),
             // laravel-rust only rolls a database back in the environment `testing`, so the project's `configure` sets
             // what another one changes in its application, or says that it can't.
             ("detectEnvironment", [function @ Callback(_)]) => {
@@ -1358,9 +1435,13 @@ fn tell_listeners(ran: &str, bindings: &[laravel::db::Binding], time: Option<f64
     if of_sign_in(ran) {
         return Ok(());
     }
+    let own = as_eloquent(ran);
     let sql = as_php(ran)?;
     for listener in STATE.with_borrow(|state| state.query_listeners.clone()) {
-        let event = vec![("sql".into(), text(&sql)), ("bindings".into(), super::bindings::list(bindings, time.map(|_| ran))), ("time".into(), Float(time.unwrap_or_default())), ("connectionName".into(), text(connection))];
+        let (spread, bindings) = super::bindings::spread(&own, ran, &super::bindings::list(bindings, time.map(|_| ran)));
+        // The one that a helper gives is of PHP already.
+        let sql = if sql == own { &spread } else { &sql };
+        let event = vec![("sql".into(), text(sql)), ("bindings".into(), bindings), ("time".into(), Float(time.unwrap_or_default())), ("connectionName".into(), text(connection))];
         let event = object("Illuminate\\Database\\Events\\QueryExecuted", event);
         catching(|| invoke(&listener, vec![event]).and_then(|_| super::bindings::ended())).map_err(|error| match error.downcast_ref::<ServiceException>() {
             Some(thrown) => {
@@ -1371,6 +1452,28 @@ fn tell_listeners(ran: &str, bindings: &[laravel::db::Binding], time: Option<f64
         })?;
     }
     Ok(())
+}
+
+/// `$this->expectsDatabaseQueryCount($count)`: those from here to the end of the case.
+pub fn expect_queries(count: i64) -> Result<()> {
+    queries()?;
+    listen()?;
+    skip("$this->expectsDatabaseQueryCount(): the queries are those of the application in Rust, with its own SQL".into());
+    STATE.with_borrow_mut(|state| state.query_counts.push((count, 0)));
+    Ok(())
+}
+
+/// What each `expectsDatabaseQueryCount()` of the case asserts at its end.
+pub fn counted_queries() -> Result<()> {
+    if STATE.with_borrow(|state| state.query_counts.is_empty()) {
+        return Ok(());
+    }
+    queries()?;
+    let connection = laravel::db::manager().default_connection_name();
+    match STATE.with_borrow_mut(|state| std::mem::take(&mut state.query_counts)).into_iter().find(|(expected, actual)| expected != actual) {
+        Some((expected, actual)) => Err(Box::new(Failed(format!("Expected {expected} database queries on the [{connection}] connection. {actual} occurred.")))),
+        None => Ok(()),
+    }
 }
 
 fn threw_in_transaction() -> Option<usize> {
@@ -1384,6 +1487,8 @@ pub fn queries() -> Result<()> {
     let Some(heard) = STATE.with_borrow(|state| state.queries.clone()) else { return Ok(()) };
     let made = std::mem::take(&mut *locked(&heard));
     STATE.with_borrow_mut(|state| {
+        let counted = made.iter().filter(|(sql, _)| state.actor.is_none() || !is_token_use(sql)).count();
+        state.query_counts.iter_mut().for_each(|(_, count)| *count += counted as i64);
         let (listening, signed) = (state.listening, state.actor.is_some());
         if let Some(log) = state.query_log.as_mut().filter(|_| listening) {
             log.extend(made.into_iter().filter(|(sql, _)| !signed || !is_token_use(sql)).map(|(sql, time)| array!["query" => as_php(&sql).unwrap_or(sql), "bindings" => list![], "time" => Float(time)]));

@@ -14,6 +14,11 @@ enum Plan: string
         return $module === null ? null : "{$ability}.{$module}.{$seats}";
     }
 
+    public function called(string $greeting): string
+    {
+        return "{$greeting}, {$this->name}";
+    }
+
     private function module(): ?string
     {
         return match ($this) {

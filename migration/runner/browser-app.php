@@ -426,6 +426,18 @@ sort($paths);
 $named = $configured = [];
 foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests", FilesystemIterator::SKIP_DOTS)) as $file)
     if ($file->getExtension() === 'php' && preg_match_all('/\'([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)\'/', (string) file_get_contents((string) $file), $found)) $named += array_flip($found[1]);
+// Those with a variable in their name: `config("queue.connections.{$connection}.retry_after")`, each one that there is.
+foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests", FilesystemIterator::SKIP_DOTS)) as $file)
+    if ($file->getExtension() === 'php' && preg_match_all('/\bconfig\((?:\)->\w+\()?"((?:[A-Za-z0-9_-]+\.)+(?:(?:[A-Za-z0-9_-]+|\{\$\w+\}|\$\w+)(?:\.(?=[\w{$-])|(?=")))+)"/', (string) file_get_contents((string) $file), $found))
+        foreach (array_filter($found[1], static fn (string $name): bool => str_contains($name, '$')) as $name) {
+            $known = [''];
+            foreach (explode('.', $name) as $part)
+                $known = array_merge([], ...array_map(static function (string $before) use ($part): array {
+                    $parts = !str_contains($part, '$') ? [$part] : array_keys((array) config(rtrim($before, '.')));
+                    return array_values(array_filter(array_map(static fn ($part): string => "$before$part.", $parts), static fn (string $key): bool => config()->has(rtrim($key, '.'))));
+                }, $known));
+            $named += array_fill_keys(array_map(static fn (string $key): string => rtrim($key, '.'), $known), true);
+        }
 // What Sanctum begins its tokens with.
 if (class_exists('Laravel\Sanctum\Sanctum')) $named['sanctum.token_prefix'] = true;
 // And what the observers and the classes that make data read of it with `config('...')`: the evaluator runs them.
@@ -493,6 +505,12 @@ foreach (array_keys($facts) as $class)
     if (in_array('Stancl\\VirtualColumn\\VirtualColumn', class_uses_recursive($class), true)) $virtual[] = '    ('.rust($class).', '.rust($class::getDataColumn()).', &['.implode(', ', array_map(rust(...), $class::getCustomColumns())).']),';
 // The models whose queries rennokki/laravel-eloquent-query-cache can keep.
 $cached = array_values(array_filter(array_keys($facts), static fn ($class) => in_array('Rennokki\\QueryCache\\Traits\\QueryCacheable', class_uses_recursive($class), true)));
+// The models that store their dates in a format of their own, such as one with microseconds.
+$dateFormats = [];
+foreach (array_keys($facts) as $class) {
+    try { $format = (new $class)->getDateFormat(); } catch (Throwable) { continue; }
+    if ($format !== 'Y-m-d H:i:s') $dateFormats[] = '    ('.rust($class).', '.rust($format).'),';
+}
 // The package of roles: its models, and the guards of each class with them.
 $guarded = $roles = [];
 if (class_exists('Spatie\\Permission\\Guard') && !config('permission.teams') && !config('permission.enable_wildcard_permission') && !config('permission.events_enabled')) {
@@ -617,6 +635,7 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// The tenants of the application: their model, the names of their databases or schemas, those of the central application and the columns that change the configuration.\npub struct Tenancy {\n    pub model: &'static str,\n    pub prefix: &'static str,\n    pub suffix: &'static str,\n    pub schemas: bool,\n    pub creates: bool,\n    pub shared: bool,\n    pub central: &'static [&'static str],\n    pub config: &'static [(&'static str, &'static [&'static str])],\n}\npub static TENANCY: &[Tenancy] = &[\n".implode("\n", $tenancy)."\n];\n\n".
     "/// The models that keep the columns that their table lacks in one of JSON: class, that column, the columns of the table.\npub static VIRTUAL: &[(&str, &str, &[&str])] = &[\n".implode("\n", $virtual)."\n];\n\n".
     "/// The models whose queries a package keeps in the cache.\npub static CACHED: &[&str] = &[\n".implode("\n", array_map(static fn ($class) => '    '.rust($class).',', $cached))."\n];\n\n".
+    "/// The models whose dates have a format of their own in the table: class, that format.\npub static DATE_FORMATS: &[(&str, &str)] = &[\n".implode("\n", $dateFormats)."\n];\n\n".
     "/// The models of the permissions and of the roles.\npub static ROLES: &[(&str, &str)] = &[\n".implode("\n", $roles)."\n];\n\n".
     "/// The models whose columns have a text for each language: class, columns, whether one without a text takes another's, and the language and whether any will do.\npub static TRANSLATABLE: &[(&str, &[&str], bool, Option<&str>, bool)] = &[\n".implode("\n", $translatable)."\n];\n\n".
     "/// The models that have them: class, the guard of its names, all its guards.\npub static GUARDED: &[(&str, &str, &[&str])] = &[\n".implode("\n", $guarded)."\n];\n\n".

@@ -37,6 +37,8 @@ pub struct Memory {
     /// The functions that wait for the end of DB::transaction(), and how many are open.
     waiting: Vec<Value>,
     transactions: usize,
+    /// What the listeners of the application, and the test through the same functions, keep in Laravel's context.
+    context: Vec<(Value, Value)>,
 }
 
 const OBSERVABLE: &[&str] =
@@ -181,6 +183,35 @@ fn method_source(class: &str, name: &str) -> Option<&'static str> {
 pub fn observer_method(class: &str, name: &str, observer: &Value, args: &[Value]) -> Result<Option<Value>> {
     let Some(source) = method_source(class, name) else { return Ok(None) };
     listen(class, source, std::iter::once(observer.clone()).chain(args.iter().cloned()).collect()).map(Some)
+}
+
+/// `Context::get('seeding', false)` of a function that a listener asks. None: another method.
+pub fn context(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let held = |key: &Value| memory(|memory| memory.context.iter().find(|(own, _)| own == key).map(|(_, value)| value.clone()));
+    Ok(Some(match (name, args) {
+        ("has", [key]) => Bool(held(key).is_some()),
+        ("missing", [key]) => Bool(held(key).is_none()),
+        ("get", [key, rest @ ..]) if rest.len() <= 1 => match (held(key).filter(|value| *value != Null), rest) {
+            (Some(value), _) => value,
+            (None, [default @ Callback(_)]) => invoke(default, Vec::new())?,
+            (None, [default]) => default.clone(),
+            (None, _) => Null,
+        },
+        ("add", [key, rest @ ..]) if rest.len() <= 1 => {
+            let given = if let Array(given) = key { given.clone() } else { vec![(key.clone(), rest.first().cloned().unwrap_or(Null))] };
+            memory(|memory| {
+                memory.context.retain(|(own, _)| !given.iter().any(|(key, _)| key == own));
+                memory.context.extend(given);
+            });
+            Null
+        }
+        ("forget", [key]) => {
+            let keys: Vec<Value> = if let Array(keys) = key { keys.iter().map(|(_, key)| key.clone()).collect() } else { vec![key.clone()] };
+            memory(|memory| memory.context.retain(|(own, _)| !keys.contains(own)));
+            Null
+        }
+        _ => return Ok(None),
+    }))
 }
 
 // --- After the transaction ------------------------------------------------------------
@@ -437,8 +468,8 @@ enum Rows {
     Of(Vec<String>),
     /// The only one that the table had.
     Only,
-    /// Without their keys, which is enough for a listener that doesn't look at its model.
-    Some(usize, String),
+    /// Without their keys: what the query read of each one, which is all that a listener can look at.
+    Some(Vec<Vec<(String, Value)>>),
 }
 
 /// The classes that the application read since their listeners ran, and the reason why one can't.
@@ -488,10 +519,10 @@ fn reads(class: &str) -> Result<()> {
                 Some(vec![key; wire::rows_read(process, &query.sql)?])
             })
         });
-        let rows = match (keys, process.and_then(|process| wire::rows_read(process, &query.sql))) {
+        let rows = match (keys, process.and_then(|process| wire::rows_shown(process, &query.sql))) {
             (Some(keys), _) => Rows::Of(keys),
             (None, _) if is_alone => Rows::Only,
-            (None, Some(count)) => Rows::Some(count, query.sql.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()),
+            (None, Some(rows)) => Rows::Some(rows.into_iter().map(columns_read).collect()),
             (None, None) => {
                 known(&read).untold.get_or_insert(format!("{}: laravel-rust doesn't tell which rows of {} it read", untold(&listened, "retrieved"), info.table));
                 return;
@@ -533,6 +564,8 @@ struct Late {
     place: usize,
     row: Model,
     is_before: bool,
+    /// What it threw.
+    why: String,
 }
 
 #[cfg(all(rust_data, not(php_application)))]
@@ -741,7 +774,7 @@ fn about_to_write(info: &ModelInfo, wrote: &Wrote, note: &Write) -> Result<()> {
     for function in listeners(info, before).into_iter().filter(looks_at_its_model).chain(after.into_iter().filter(|function| !only_throws(function))) {
         invoke(&function, vec![row.clone()])?;
     }
-    Err(format!("{}, which threw only the first time", untold(info.class, first)).into())
+    Err(format!("{}, which threw only the first time: {}", untold(info.class, first), late.why).into())
 }
 
 /// The listeners of after an update that look at its row, the one that is not as it was. An update that changed nothing
@@ -799,8 +832,8 @@ fn inserted(info: &ModelInfo, had: &[Value], place: usize) -> Result<()> {
         for function in listeners(info, before).into_iter().filter(looks_at_its_model) {
             let made = model(&row).ok_or("expected a model")?;
             let left = catching(|| invoke(&function, vec![row.clone()]));
-            if left.is_err() {
-                LATE.set(Some(Late { class: info.class, place, row: Model { exists: false, original: Vec::new(), ..made }, is_before: true }));
+            if let Err(error) = &left {
+                LATE.set(Some(Late { class: info.class, place, row: Model { exists: false, original: Vec::new(), ..made }, is_before: true, why: error.to_string() }));
             }
             if !matches!(left, Ok(ref answer) if *answer != Bool(false)) {
                 without(&["deleting", "deleted"], || php(&format!("\\{}::query()->withoutGlobalScopes()->whereKey($key)->toBase()->delete()", info.class), vec![key(&row)?]))?;
@@ -813,7 +846,7 @@ fn inserted(info: &ModelInfo, had: &[Value], place: usize) -> Result<()> {
             if let Err(error) = catching(|| invoke(&function, vec![row.clone()])) {
                 // Outside of a transaction the row stays.
                 if super::facades::open_transactions() > 0 {
-                    LATE.set(Some(Late { class: info.class, place, row: made, is_before: false }));
+                    LATE.set(Some(Late { class: info.class, place, row: made, is_before: false, why: error.to_string() }));
                 }
                 return Err(error);
             }
@@ -832,14 +865,18 @@ fn tell(read: &Read) {
             let keys = match rows {
                 Rows::Of(keys) => Some(keys),
                 Rows::Only => None,
-                Rows::Some(0, _) => return Ok(()),
-                Rows::Some(count, sql) => {
+                Rows::Some(rows) => {
                     let functions = listeners(info, &["retrieved"]);
-                    if functions.iter().any(looks_at_its_model) {
-                        return Err(format!("{}: laravel-rust doesn't tell which rows of {} it read with {sql}", untold(&class, "retrieved"), info.table).into());
-                    }
-                    for function in std::iter::repeat_n(&functions, count).flatten() {
-                        invoke(function, vec![Null])?;
+                    for (function, row) in rows.into_iter().flat_map(|row| functions.iter().map(move |function| (function, row.clone()))) {
+                        if !looks_at_its_model(function) {
+                            invoke(function, vec![Null])?;
+                            continue;
+                        }
+                        let model = super::remember(Model { class: class.clone(), original: row.clone(), attributes: row, exists: true });
+                        OF_A_ROW.set(Some(model.clone()));
+                        let told = invoke(function, vec![model]);
+                        OF_A_ROW.set(None);
+                        told?;
                     }
                     return Ok(());
                 }
@@ -889,6 +926,39 @@ pub fn heard() -> Result<()> {
     Ok(())
 }
 
+/// The columns of a row that the relay saw, with the values of a model.
+#[cfg(all(rust_data, not(php_application)))]
+fn columns_read(row: Vec<(String, &'static str, Option<String>)>) -> Vec<(String, Value)> {
+    row.into_iter()
+        .map(|(column, kind, value)| {
+            let value = match (kind, value) {
+                (_, None) => Null,
+                ("b", Some(value)) => Bool(value == "true" || value == "t"),
+                ("i", Some(value)) => value.parse().map_or_else(|_| text(&value), Int),
+                (_, Some(value)) => text(&value),
+            };
+            (column, value)
+        })
+        .collect()
+}
+
+#[cfg(rust_data)]
+thread_local! {
+    /// The model that a listener has with only what its query read, while the listener runs.
+    static OF_A_ROW: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the query that a model comes from read this column: Eloquent reads them all, and the application in Rust only
+/// those that it needs.
+pub fn has_read(model: &Value, column: &str) -> Result<()> {
+    #[cfg(rust_data)]
+    if OF_A_ROW.with_borrow(|of| of.as_ref() == Some(model)) {
+        return Err(format!("needs PHP (->{column} of a row that the application in Rust read without it)").into());
+    }
+    let _ = (model, column);
+    Ok(())
+}
+
 /// Whether the body of a listener has the model that it gets.
 #[cfg(all(rust_data, not(php_application)))]
 fn looks_at_its_model(function: &Value) -> bool {
@@ -931,6 +1001,18 @@ fn reads_rows(sql: &str, table: &str) -> bool {
     });
     let Some((at, _)) = from else { return false };
     let (columns, rest) = (&columns[..at], &columns[at + " from ".len()..]);
+    // `SELECT … FROM (SELECT … FROM table …) AS ranked WHERE …`: the rows of the inner query, those that are left.
+    if let Some(inner) = rest.strip_prefix('(') {
+        let mut depth = 1;
+        let end = inner.char_indices().find(|(_, letter)| {
+            depth += i32::from(*letter == '(') - i32::from(*letter == ')');
+            depth == 0
+        });
+        let Some((end, _)) = end else { return false };
+        let after = &inner[end + 1..];
+        let gives_rows = !["count(", "sum(", "min(", "max(", "avg(", "exists("].iter().any(|function| columns.contains(function)) && ![" group by ", " join ", " union ", "select "].iter().any(|word| after.contains(word));
+        return gives_rows && reads_rows(&inner[..end], table);
+    }
     let one = columns.parse::<i64>().is_ok() || ["count(", "exists(", "exists (", "sum(", "min(", "max("].iter().any(|start| columns.starts_with(start));
     // What a group or an aggregate gives is no model.
     let mut depth = 0;
@@ -1076,6 +1158,11 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         }
         ("syncOriginal", []) => {
             synced(target);
+            target.clone()
+        }
+        ("discardChanges", []) => {
+            replace(target, Model { attributes: found.original.clone(), ..found.clone() });
+            memory(|memory| memory.changes.remove(&id));
             target.clone()
         }
         ("setRelation", [relation, value]) => {

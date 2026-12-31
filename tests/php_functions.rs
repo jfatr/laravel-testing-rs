@@ -65,6 +65,21 @@ mod helpers {
                     vec![("weight".into(), Int(5))],
                 ))
             }),
+            // An Iterator, which gives the parcels of a belt that a loop may add to.
+            ("Belt->valid", |args| {
+                let (_, belt) = rust_backend::plain_object(&args[0]).ok_or("no object")?;
+                Ok(Value::Bool(belt[0].1 != Int(0)))
+            }),
+            ("Belt->current", |args| {
+                let (_, belt) = rust_backend::plain_object(&args[0]).ok_or("no object")?;
+                Ok(belt[0].1.clone())
+            }),
+            ("Belt->next", |args| {
+                let (_, belt) = rust_backend::plain_object(&args[0]).ok_or("no object")?;
+                let left = rust_backend::int_of(&belt[0].1)? - 1;
+                rust_backend::set_property(&args[0], "left", Int(left));
+                Ok(Null)
+            }),
             // Where the application in Rust gets the object that a test puts in the container.
             ("Parcel::instance", |args| {
                 rust_backend::php("$parcel->weight * 2\0parcel", vec![args[0].clone()])?;
@@ -196,6 +211,21 @@ mod factories {
             "",
         ),
         (
+            "App\\Data\\Told",
+            "a fromArray() of its own",
+            "",
+            "",
+            &[(
+                "wordsOf",
+                &["string"],
+                false,
+                true,
+                Some("null"),
+                ["", "", ""],
+            )],
+            "",
+        ),
+        (
             "App\\Data\\Strange",
             "a pipeline() of its own",
             "",
@@ -250,6 +280,13 @@ mod factories {
         (
             "Tests\\RequestFactories\\Desk\\CloseRequestFactory",
             "extends \\Worksome\\RequestFactories\\RequestFactory { public function definition(): array { return ['reason' => 'done']; } }",
+        ),
+        (
+            "App\\Data\\Told",
+            "extends \\Spatie\\LaravelData\\Data { public function __construct(public ?string $wordsOf = null) {} \
+         public static function fromArray(array $kept): \\App\\Data\\Told { $now = []; foreach ($kept as $name => $value) { $now[\\Illuminate\\Support\\Str::camel($name)] = $value; } \
+         return new \\App\\Data\\Told(wordsOf: \\App\\Data\\Told::told($now['wordsOf'] ?? null)); } \
+         private static function told(mixed $value): ?string { return is_string($value) ? $value : null; } }",
         ),
         // Over a class of the application that the project has helpers for, with and without leave to extend it.
         (
@@ -306,6 +343,8 @@ mod factories {
         ("App\\Services\\Desk", "::waiting", "collection"),
         ("App\\Services\\Desk", "opensAt", "date"),
     ];
+    pub static SERVICE_PROPERTIES: &[(&str, &str, &str)] =
+        &[("App\\Support\\Busy", "table", "\"desks\"")];
     pub static LISTENERS: &[(&str, &str, &str)] = &[
         (
             "App\\Models\\Ticket",
@@ -2246,7 +2285,7 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     // A date that says its offset is told there.
     (
         "\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->toDateTimeString()",
-        None,
+        Some(r#""2026-01-31 10:20:30""#),
     ),
     (
         "\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->getTimestamp()",
@@ -2254,7 +2293,7 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ),
     (
         "\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->eq('2026-01-31 08:20:30')",
-        None,
+        Some("true"),
     ),
     (
         "\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->toJSON()",
@@ -2262,7 +2301,7 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ),
     (
         "\\Carbon\\Carbon::parse('2026-01-31 23:30:00-0500')->toDateString()",
-        None,
+        Some(r#""2026-01-31""#),
     ),
     (
         "\\Carbon\\Carbon::parse('2026-01-31T10:20:30Z')->format('H:i')",
@@ -2279,12 +2318,67 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("is_null(json_decode('{\"\\\\u0000a\":1}'))", Some("true")),
     (
         "\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->format('H:i')",
-        None,
+        Some(r#""10:20""#),
     ),
     (
         "\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->addDay()",
         None,
     ),
+    // What the clocks of another timezone say, and back.
+    (
+        "\\Carbon\\Carbon::parse('2026-07-31 23:30')->setTimezone('Europe/Madrid')->toDateString()",
+        Some(r#""2026-08-01""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-07-31 23:30')->setTimezone('Europe/Madrid')->toIso8601String()",
+        Some(r#""2026-08-01T01:30:00+02:00""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-07-31 23:30')->setTimezone('Europe/Madrid')->hour",
+        Some("1"),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-07-31 23:30')->setTimezone('Europe/Madrid')->setTimezone('UTC')->format('d H:i')",
+        Some(r#""31 23:30""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-07-31 23:30')->setTimezone('Europe/Madrid')->format('T')",
+        None,
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-07-31 23:30')->setTimezone('Europe/Madrid')->startOfDay()",
+        None,
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-07-31 23:30')->getTimezone()->getName()",
+        Some(r#""UTC""#),
+    ),
+    // PHP's own dates are objects.
+    (
+        "(new \\DateTimeImmutable('2026-01-31 +10 days'))->format('Y-m-d H:i')",
+        Some(r#""2026-02-10 00:00""#),
+    ),
+    (
+        "(new \\DateTime('2026-07-31 23:30', new \\DateTimeZone('Europe/Madrid')))->format('c')",
+        Some(r#""2026-07-31T23:30:00+02:00""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse(new \\DateTime('2026-01-31'))->addDay()->toDateString()",
+        Some(r#""2026-02-01""#),
+    ),
+    (
+        "(fn ($date) => [$date->modify('+1 day')->format('d'), $date->format('d')])(new \\DateTime('2026-01-30'))",
+        Some(r#"["31","31"]"#),
+    ),
+    (
+        "(fn ($date) => [$date->modify('+1 day')->format('d'), $date->format('d')])(new \\DateTimeImmutable('2026-01-30'))",
+        Some(r#"["31","30"]"#),
+    ),
+    (
+        "(new \\DateTime('2026-01-31')) instanceof \\DateTimeInterface",
+        Some("true"),
+    ),
+    ("new \\DateTime('tomorrow')", None),
     // The hour that the clocks repeat is the second one in Madrid and the first one in New York.
     (
         "\\Carbon\\Carbon::parse('2026-10-25 02:30', 'Europe/Madrid')->utc()->format('H:i')",
@@ -2313,6 +2407,324 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     (
         "\\Carbon\\Carbon::parse('2026-10-28 02:30', 'Europe/Madrid') < \\Carbon\\Carbon::parse('2026-10-28 02:00')",
         None,
+    ),
+    // The same moment in another timezone: what it says of itself is of there, and what moves it isn't known here.
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31 23:30')->setTimezone('Asia/Tokyo')->toDateTimeString()",
+        Some(r#""2026-02-01 08:30:00""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31 23:30')->tz('Asia/Tokyo')->toIso8601String()",
+        Some(r#""2026-02-01T08:30:00+09:00""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31 23:30')->timezone('Asia/Tokyo')->isSunday()",
+        Some(r#"true"#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31 23:30')->setTimezone('Asia/Tokyo')->day",
+        Some(r#"1"#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31 23:30', 'America/New_York')->day",
+        Some(r#"31"#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31 23:30', 'America/New_York')->setTimezone('UTC')->toDateTimeString()",
+        Some(r#""2026-02-01 04:30:00""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31 23:30')->setTimezone('Asia/Tokyo')->toJSON()",
+        Some(r#""2026-01-31T23:30:00.000000Z""#),
+    ),
+    (
+        "'at '.\\Carbon\\Carbon::parse('2026-01-31')->setTimezone('Asia/Tokyo')",
+        Some(r#""at 2026-01-31 09:00:00""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31')->endOfDay()->tz('UTC')->toJSON()",
+        Some(r#""2026-01-31T23:59:59.999999Z""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31')->endOfDay()->tz('Asia/Tokyo')->toJSON()",
+        None,
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31')->setTimezone('Asia/Tokyo')->format('T')",
+        None,
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31')->setTimezone('Asia/Tokyo')->startOfDay()",
+        None,
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31')->parse('2026-08-10 12:00')->toDateTimeString()",
+        Some(r#""2026-08-10 12:00:00""#),
+    ),
+    // The other ways that array_unique() compares.
+    (
+        "array_unique([1, '1', 2, 2.0, 'a', 'A'], SORT_REGULAR)",
+        Some(r#"{"0":1,"2":2,"4":"a","5":"A"}"#),
+    ),
+    (
+        "array_unique([[1], [1], [2]], SORT_REGULAR)",
+        Some(r#"{"0":[1],"2":[2]}"#),
+    ),
+    (
+        "array_unique(['10', 10, '1e1', 'x'], SORT_NUMERIC)",
+        Some(r#"{"0":"10","3":"x"}"#),
+    ),
+    (
+        "array_unique([3, '3', 'b', 'b'], SORT_STRING)",
+        Some(r#"{"0":3,"2":"b"}"#),
+    ),
+    (
+        "bin2hex(mb_convert_encoding('PEÑA € 日', 'ISO-8859-1', 'UTF-8'))",
+        Some(r#""5045d141203f203f""#),
+    ),
+    (
+        "bin2hex(mb_convert_encoding('Ñ €', 'Windows-1252', 'UTF-8'))",
+        Some(r#""d12080""#),
+    ),
+    (
+        "bin2hex(mb_convert_encoding('ñ', 'UTF-16LE'))",
+        Some(r#""f100""#),
+    ),
+    (
+        "bin2hex(mb_convert_encoding(hex2bin('61f16f80'), 'UTF-8', 'Windows-1252'))",
+        Some(r#""61c3b16fe282ac""#),
+    ),
+    (
+        "mb_convert_encoding(hex2bin('ff'), 'ISO-8859-1', 'UTF-8')",
+        None,
+    ),
+    ("mb_convert_encoding('a', 'SJIS')", None),
+    // The letters of a value for HTML, for XML and for each kind of quote.
+    (
+        "htmlspecialchars(\"<a href='x' b=\\\"y\\\">&é\", ENT_QUOTES | ENT_XML1, 'UTF-8')",
+        Some(r##""&lt;a href=&apos;x&apos; b=&quot;y&quot;&gt;&amp;\u00e9""##),
+    ),
+    (
+        "htmlspecialchars(\"<a href='x' b=\\\"y\\\">&é\", ENT_QUOTES | ENT_SUBSTITUTE)",
+        Some(r##""&lt;a href=&#039;x&#039; b=&quot;y&quot;&gt;&amp;\u00e9""##),
+    ),
+    (
+        "htmlspecialchars(\"<a href='x' b=\\\"y\\\">&é\", ENT_COMPAT)",
+        Some(r##""&lt;a href='x' b=&quot;y&quot;&gt;&amp;\u00e9""##),
+    ),
+    (
+        "htmlspecialchars(\"<a href='x' b=\\\"y\\\">&é\", ENT_NOQUOTES)",
+        Some(r##""&lt;a href='x' b=\"y\"&gt;&amp;\u00e9""##),
+    ),
+    (
+        "htmlspecialchars('&amp;', ENT_QUOTES, 'UTF-8', false)",
+        None,
+    ),
+    (
+        "mb_trim(\"\\u{3000}\\u{a0} \\u{180e}\\u{85}\\u{feff}a \\0\")",
+        Some(r##""\ufeffa""##),
+    ),
+    (
+        "mb_ltrim(\"\\u{2003}\\u{200b}a \")",
+        Some(r##""\u200ba ""##),
+    ),
+    ("mb_rtrim(\" a\\u{2028}\\u{205f}\")", Some(r##"" a""##)),
+    (
+        "bin2hex(hash('sha256', 'a', true))",
+        Some(r##""ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb""##),
+    ),
+    (
+        "bin2hex(sha1('a', true))",
+        Some(r##""86f7e437faa5a7fce15d1ddcb9eaeaea377667b8""##),
+    ),
+    // An assignment is a value wherever one goes.
+    (
+        "[strtoupper($x = strtolower('AB') . 'c'), $x]",
+        Some(r##"["ABC","abc"]"##),
+    ),
+    (
+        "(function () { $f = fn () => fn ($n) => $n + 1; return [max($y = ($f)()(3), 2), $y]; })()",
+        Some(r##"[4,4]"##),
+    ),
+    // foreach by reference: the variable is the element.
+    (
+        "(function () { $a = [1, 2]; foreach ($a as &$x) { $x *= 2; } unset($x); return $a; })()",
+        Some(r##"[2,4]"##),
+    ),
+    (
+        "(function () { $a = [1, 2]; foreach ($a as &$x) $x = \"<{$x}>\"; return $a; })()",
+        Some(r##"["<1>","<2>"]"##),
+    ),
+    (
+        "(function () { $d = ['rows' => [['a' => 1], ['a' => 2]], 't' => 0]; foreach ($d['rows'] as $i => &$row) { if ($i === 1) { continue; } $row['b'] = $row['a'] * 2; $d['t'] += $row['a']; } unset($row); return $d; })()",
+        Some(r##"{"rows":[{"a":1,"b":2},{"a":2}],"t":1}"##),
+    ),
+    (
+        "(function () { $d = [['x' => [1, 2]], ['x' => [3]]]; foreach ($d as &$g) { foreach ($g['x'] as &$n) { $n++; } unset($n); } unset($g); return $d; })()",
+        Some(r##"[{"x":[2,3]},{"x":[4]}]"##),
+    ),
+    (
+        "(function () { $a = [1, 2, 3]; foreach ($a as &$x) { if ($x === 2) { break; } $x = 0; } unset($x); $x = 5; return [$a, $x]; })()",
+        Some(r##"[[0,2,3],5]"##),
+    ),
+    (
+        "(function () { $a = [1, 2]; foreach ($a as &$x) { $x++; } $x = 9; return $a; })()",
+        None,
+    ),
+    (
+        "(function () { $a = [1, 2]; foreach ($a as &$x) { if (count($a) < 4) { $a[] = $x; } } unset($x); return $a; })()",
+        None,
+    ),
+    // A loop with nothing in it, and members and functions that a value names.
+    (
+        "(function () { for ($i = 0, $j = 5; $i < $j; $i++, $j--); return [$i, $j]; })()",
+        Some(r##"[3,2]"##),
+    ),
+    (
+        "(function () { $m = 'upper'; return [\\Illuminate\\Support\\Str::{$m}('a'), \\Illuminate\\Support\\Str::$m('b')]; })()",
+        Some(r##"["A","B"]"##),
+    ),
+    (
+        "(function () { $m = 'map'; return collect([1])->{$m}(fn ($n) => $n + 1)->$m(fn ($n) => $n * 2)->all(); })()",
+        Some(r##"[4]"##),
+    ),
+    (
+        "(function () { $o = (object) ['a' => 1]; $k = 'a'; return [$o->{$k}, $o->$k, $o->{'a'}]; })()",
+        Some(r##"[1,1,1]"##),
+    ),
+    (
+        "(new class { public function __invoke($x) { return $x * 2; } })(4)",
+        Some(r##"8"##),
+    ),
+    (
+        "(function () { $f = ['a' => fn ($n) => $n + 1]; return [($f['a'])(1), $f['a'](2)]; })()",
+        Some(r##"[2,3]"##),
+    ),
+    ("(true ? fn () => 1 : fn () => 2)()", Some(r##"1"##)),
+    ("('strtoupper')('a')", Some(r##""A""##)),
+    // filter_var().
+    (
+        "array_map(fn ($v) => filter_var($v, FILTER_VALIDATE_INT), ['-0', '+5', ' 7 ', '07', '', '-', '1.0', '9223372036854775808', '-9223372036854775808', 5, 1.5, true])",
+        Some(r##"[0,5,7,false,false,false,false,false,-9223372036854775808,5,false,1]"##),
+    ),
+    (
+        "array_map(fn ($v) => filter_var($v, FILTER_VALIDATE_BOOL, FILTER_NULL_ON_FAILURE), ['ON', 'Off', ' no ', '', null, false, 1, 'x', '2'])",
+        Some(r##"[true,false,false,false,false,false,true,null,null]"##),
+    ),
+    (
+        "array_map(fn ($v) => filter_var($v, FILTER_VALIDATE_EMAIL), ['a.b+c@x-y.es', 'a..b@x.es', '.a@x.es', 'a@x.1s', 'a@x', 'a@-x.es', 'ñ@x.es', 'a@x_y.es', \"a@b.co\\n\", 'a@b@c.es', 'a@x.e-s', 'a@x.s1', 'a b@x.es', 'a@x..es', 'a@x.es.'])",
+        Some(
+            r##"["a.b+c@x-y.es",false,false,false,false,false,false,false,false,false,"a@x.e-s","a@x.s1",false,false,false]"##,
+        ),
+    ),
+    ("filter_var('\"a b\"@x.es', FILTER_VALIDATE_EMAIL)", None),
+    // BCMath cuts the decimals that are over, without rounding.
+    (
+        "[bcadd('-0.001', '0', 2), bcsub('1', '1.001', 2), bcmul('1.234', '5.1', 3), bcdiv('10', '3', 4), bcdiv('-1', '3', 0), bcmod('10.5', '0.4', 2), bcmod('-10', '3')]",
+        Some(r##"["0.00","0.00","6.293","3.3333","0","0.10","-1"]"##),
+    ),
+    (
+        "[bcadd('99999999999999999999', '1', 3), bcadd('+5', '007', 1), bcadd(5, 1.5, 1), bcmul(num1: '2', num2: '3', scale: 1), bcadd('1', '2')]",
+        Some(r##"["100000000000000000000.000","12.0","6.5","6.0","3"]"##),
+    ),
+    (
+        "[bccomp('1.001', '1.002', 2), bccomp('-1', '-2'), bccomp('0', '-0.001', 2), bccomp('2', '10')]",
+        Some(r##"[0,1,0,-1]"##),
+    ),
+    ("bcadd('abc', '1')", None),
+    ("bcdiv('1', '0')", None),
+    // What PHP writes of a value.
+    (
+        "var_export([1, 'a' => null, 'b' => [true, 1.0], 'c' => []], true)",
+        Some(
+            r##""array (\n  0 => 1,\n  'a' => NULL,\n  'b' => \n  array (\n    0 => true,\n    1 => 1.0,\n  ),\n  'c' => \n  array (\n  ),\n)""##,
+        ),
+    ),
+    (
+        "var_export(\"it's a\\0b\\\\n\", true)",
+        Some(r##""'it\\'s a' . \"\\0\" . 'b\\\\n'""##),
+    ),
+    ("escapeshellarg(\"it's\")", Some(r##""'it'\\''s'""##)),
+    (
+        "bin2hex(pack('a5', 'ab') . pack('A5', 'ab') . pack('a*', 'xyz') . pack('n*', 1, 2) . pack('C3', 1, 2, 3) . pack('v', 258) . pack('P', 1) . pack('H*', 'ff00') . pack('NV', 1, 1))",
+        Some(
+            r##""6162000000616220202078797a0001000201020302010100000000000000ff000000000101000000""##,
+        ),
+    ),
+    (
+        "\\Illuminate\\Support\\Str::ascii('ñandú @ 1')",
+        Some(r##""nandu @ 1""##),
+    ),
+    ("\\Illuminate\\Support\\Str::ascii('ß')", None),
+    ("\\Illuminate\\Support\\Str::ascii(\"a\\nb\")", None),
+    // CSV, and a stream in memory.
+    (
+        "[str_getcsv('a,\"b \"\"c\"\"\",d'), str_getcsv(''), str_getcsv(' a , \"b\" x,\"c\"y'), str_getcsv('\"a\\\"b\",c'), str_getcsv('a;b,', ';')]",
+        Some(r##"[["a","b \"c\"","d"],[null],[" a ","b x","cy"],["a\\\"b","c"],["a","b,"]]"##),
+    ),
+    (
+        "(function () { $h = fopen('php://memory', 'w+b'); fwrite($h, \"a,\\\"x\\ny\\\"\\r\\n\\n1,2\"); rewind($h); $r = []; while (($l = fgetcsv($h, 0, ',')) !== false) { $r[] = [$l, feof($h), ftell($h)]; } return [$r, feof($h)]; })()",
+        Some(r##"[[[["a","x\ny"],false,9],[[null],false,10],[["1","2"],true,13]],true]"##),
+    ),
+    (
+        "(function () { $h = fopen('php://temp', 'r+'); fputcsv($h, ['a\\\\\"b', \"t\\ta\", '', null, true, 1.5, ' x'], ';'); rewind($h); return stream_get_contents($h); })()",
+        Some(r##""\"a\\\"b\";\"t\ta\";;;1;1.5;\" x\"\n""##),
+    ),
+    (
+        "(function () { $h = fopen('php://memory', 'w+'); fwrite($h, \"one\\ntwo\"); rewind($h); return [fgets($h), feof($h), fgets($h), feof($h), fgets($h), is_resource($h), fclose($h), is_resource($h), gettype($h)]; })()",
+        Some(r##"["one\n",false,"two",true,false,true,true,false,"resource (closed)"]"##),
+    ),
+    (
+        "(function () { $h = fopen('php://memory', 'w+'); fwrite($h, 'abcdef'); fseek($h, 2); $x = fread($h, 2); fwrite($h, 'X'); rewind($h); return [$x, stream_get_contents($h), feof($h), ftell($h), is_object($h), gettype($h)]; })()",
+        Some(r##"["cd","abcdXf",true,6,false,"resource"]"##),
+    ),
+    // The arguments of PHP's functions by their names.
+    (
+        "array_slice([1, 2, 3], 1, preserve_keys: true)",
+        Some(r##"{"1":2,"2":3}"##),
+    ),
+    (
+        "array_filter([1, null, 2], mode: ARRAY_FILTER_USE_KEY, callback: fn ($k) => $k > 0)",
+        Some(r##"{"1":null,"2":2}"##),
+    ),
+    (
+        "[in_array('1', [1], strict: true), number_format(num: 1.5, decimals: 2), explode(separator: ',', string: 'a,b'), round(num: 1.255, precision: 2)]",
+        Some(r##"[false,"1.50",["a","b"],1.26]"##),
+    ),
+    // A date of another timezone is written without its offset.
+    (
+        "(string) \\Carbon\\Carbon::parse('2024-02-29 23:59:59')->tz('America/New_York')",
+        Some(r##""2024-02-29 18:59:59""##),
+    ),
+    (
+        "(string) \\Carbon\\Carbon::parse('1771-06-01 08:30:00')->tz('America/New_York')",
+        None,
+    ),
+    // The first 48 bits of a UUIDv7 are its time.
+    (
+        "substr((string) \\Illuminate\\Support\\Str::uuid7(\\Carbon\\Carbon::parse('2026-01-01 10:00:00')), 0, 15)",
+        Some(r#""019b78ff-f900-7""#),
+    ),
+    ("(function () { return 5; })->bindTo(null)()", Some(r#"5"#)),
+    (
+        "\\Closure::bind(fn (int $a) => $a + 1, null, null)(4)",
+        Some(r#"5"#),
+    ),
+    (
+        "(new \\Illuminate\\Database\\Eloquent\\ModelNotFoundException)->setModel('App\\Models\\User', [1, 2])->getMessage()",
+        Some(r#""No query results for model [App\\Models\\User] 1, 2""#),
+    ),
+    (
+        "(new \\Illuminate\\Database\\Eloquent\\ModelNotFoundException)->setModel('App\\Models\\User')->getMessage()",
+        Some(r#""No query results for model [App\\Models\\User].""#),
+    ),
+    (
+        "(new \\Illuminate\\Database\\Eloquent\\ModelNotFoundException)->setModel('A', 5)->getIds()",
+        Some(r#"[5]"#),
+    ),
+    (
+        "(function () { try { throw (new \\Illuminate\\Database\\Eloquent\\ModelNotFoundException)->setModel('A', [3]); } catch (\\RuntimeException $e) { return $e->getMessage(); } })()",
+        Some(r#""No query results for model [A] 3""#),
     ),
     // A few more that the second replay found.
     ("data_get(['x.y' => 1], 'x.y', 'd')", Some(r#""d""#)),
@@ -3215,6 +3627,14 @@ mod events_of_models {
     }
 
     #[test]
+    fn a_model_forgets_its_changes() {
+        let value = ticket(&[("title", "Old")], true);
+        of("$value0->fill(['title' => 'New'])", &value);
+        assert_eq!(of("$value0->discardChanges()->title", &value), text("Old"));
+        assert_eq!(of("$value0->isDirty()", &value), Value::Bool(false));
+    }
+
+    #[test]
     fn what_a_listener_changes_reaches_the_row() {
         let value = ticket(&[("title", "Old"), ("slug", "old"), ("log", "")], true);
         of("$value0->fill(['title' => 'New'])", &value);
@@ -3261,6 +3681,42 @@ mod events_of_models {
                 &value
             ),
             of("['New', false, true]", &value)
+        );
+    }
+
+    #[test]
+    fn a_public_property_of_a_service_starts_with_what_its_class_says() {
+        let busy = rust_backend::object("App\\Support\\Busy", vec![]);
+        assert_eq!(of("$value0->table", &busy), text("desks"));
+        of("$value0->table = 'copy'", &busy);
+        assert_eq!(of("$value0->table", &busy), text("copy"));
+        assert!(rust_backend::php("$value0->other", vec![busy]).is_err());
+    }
+
+    #[test]
+    fn what_a_listener_asks_of_the_context_is_what_the_test_put_there() {
+        let asks = |code: &str| rust_backend::php(code, vec![]).unwrap();
+        assert_eq!(
+            asks("\\Illuminate\\Log\\Context\\Repository::get('busy', false) === true"),
+            Bool(false)
+        );
+        asks("\\Illuminate\\Log\\Context\\Repository::add('busy', true)");
+        assert_eq!(
+            asks("\\Illuminate\\Log\\Context\\Repository::get('busy', false) === true"),
+            Bool(true)
+        );
+        asks("\\Illuminate\\Log\\Context\\Repository::forget('busy')");
+        assert_eq!(
+            asks("\\Illuminate\\Log\\Context\\Repository::get('busy', false) === true"),
+            Bool(false)
+        );
+        // The application may have written there too, which a test that uses the facade would ask.
+        assert!(
+            rust_backend::php(
+                "\\Illuminate\\Support\\Facades\\Context::get('busy')",
+                vec![]
+            )
+            .is_err()
         );
     }
 
@@ -3797,8 +4253,12 @@ fn a_date_is_read_in_the_timezone_that_the_test_names() {
         php("Carbon::parse('2026-10-28T23:30:00Z', 'Europe/Madrid')->toDateTimeString()").unwrap(),
         text("2026-10-28 23:30:00")
     );
-    // Its text has no place for the timezone in the rest of the methods.
-    assert!(php(&format!("{madrid}->toDateTimeString()")).is_err());
+    assert_eq!(
+        php(&format!("{madrid}->toDateTimeString()")).unwrap(),
+        text("2026-10-28 23:30:00")
+    );
+    // Its text has no place for the name of the timezone, which the next change of the clocks asks for.
+    assert!(php(&format!("{madrid}->addMonths(6)")).is_err());
 }
 
 #[test]
@@ -4307,6 +4767,7 @@ fn carbon_creates_a_date_of_its_parts() {
             ("2026, 1, 0", "2025-12-31 00:00:00"),
             ("2026, 1, 1, 25, 61, 61", "2026-01-02 02:02:01"),
             ("2026, 99, 99", "2034-06-07 00:00:00"),
+            ("20, 9, 15", "0020-09-15 00:00:00"),
             ("'2026-03-04'", "2026-03-04 00:00:00"),
         ] {
             let code = format!("\\Carbon\\Carbon::create({parts})->toDateTimeString()");
@@ -4606,6 +5067,51 @@ fn a_shared_function_is_known_by_its_own_name() {
     assert!(evaluated_json("hall()").is_err_and(|error| error.contains("several")));
 }
 
+/// An Iterator of the application gives one item at a time, after what the body did with the one before.
+#[test]
+fn a_foreach_asks_an_iterator_as_it_goes() {
+    let walk = "(function ($belt) { $seen = []; foreach ($belt as $at => $left) { $seen[] = [$at, $left]; \
+                if ($left === 5) { $belt->left = 3; } if ($left === 1) { break; } } return [$seen, $belt->left]; })";
+    let belt = rust_backend::object("App\\Services\\Belt", vec![("left".into(), Int(5))]);
+    let seen = rust_backend::php(&format!("{walk}($belt)"), vec![belt]).unwrap();
+    assert_eq!(seen, list![list![list![0, 5], list![1, 2], list![2, 1]], 1]);
+    let other = rust_backend::object("App\\Services\\Parcel", vec![("weight".into(), Int(5))]);
+    assert!(
+        rust_backend::php(
+            "(function ($parcel) { foreach ($parcel as $item) {} })($parcel)",
+            vec![other]
+        )
+        .is_err()
+    );
+}
+
+/// Pest names a row by its values, which is all that the case in Rust has of a row that PHP wrote.
+#[test]
+fn a_row_is_read_in_its_name() {
+    let row = |name: &str| {
+        evaluated_json(&format!(
+            "\\PestRustUnit\\Suite::row('RoomTest', \"{name}\", 0)"
+        ))
+    };
+    assert_eq!(row("('X-Key')").as_deref(), Ok("[\"X-Key\"]"));
+    assert_eq!(
+        row("('X-Key', 7, null)").as_deref(),
+        Ok("[\"X-Key\",7,null]")
+    );
+    let case = "(App\\Enums\\Plan Enum (Team, 'team'), 'team', App\\Enums\\Level Enum (High, 3))";
+    assert_eq!(
+        evaluated_json(&format!(
+            "\\PestRustUnit\\Suite::row('RoomTest', '{}', 0)",
+            case.replace('\'', "\\'")
+        ))
+        .as_deref(),
+        Ok("[\"team\",\"team\",3]")
+    );
+    for other in ["('It…s')", "('It's')", "dataset 'keys'", "(3.5)"] {
+        assert!(row(other).is_err(), "{other}");
+    }
+}
+
 /// What a case answers to something needs the code of the enum: a helper says it, and never the methods that a text has.
 #[test]
 fn a_method_of_an_enum_with_arguments_is_a_helper() {
@@ -4724,6 +5230,22 @@ fn the_ids_of_a_test_grow_within_a_millisecond() {
 }
 
 #[test]
+fn an_ordered_uuid_begins_with_its_time() {
+    let ticks = |uuid: &str| u128::from_str_radix(&uuid.replace('-', "")[..12], 16).unwrap();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+            / 10
+    };
+    let before = now();
+    let uuid = rust_backend::ordered_uuid();
+    assert!((before..=now()).contains(&ticks(&uuid)));
+    assert_eq!((uuid.len(), uuid.as_bytes()[14]), (36, b'4'));
+}
+
+#[test]
 fn a_hash_leads_to_the_text_that_the_case_hashed() {
     use rust_backend::language::{forget_hashes, text_of_md5};
     let hash = rust_backend::php("md5('uploads'.7)", vec![]).unwrap();
@@ -4742,6 +5264,63 @@ fn an_element_of_an_array_may_name_its_value() {
         evaluated_json(sums).as_deref(),
         Ok(r#"{"net":5,"0":2,"total":7}"#)
     );
+}
+
+/// Eloquent has no `= ANY(...)`: it gives each value of the list a mark and a binding.
+#[test]
+fn a_query_with_a_list_is_the_one_of_eloquent() {
+    use rust_backend::answers::{list_items, spread_marks};
+    let items = |list| list_items(list);
+    assert_eq!(items("{}"), Some(Vec::new()));
+    assert_eq!(items("{7,8}"), Some(vec!["7".to_owned(), "8".to_owned()]));
+    assert_eq!(
+        items(r#"{"a b",c,"say \"hi\", \\"}"#),
+        Some(vec![
+            "a b".to_owned(),
+            "c".to_owned(),
+            r#"say "hi", \"#.to_owned()
+        ])
+    );
+    for other in ["{{1},{2}}", "{1,NULL}", "7", "{\"a}"] {
+        assert_eq!(items(other), None, "{other}");
+    }
+    assert_eq!(
+        spread_marks(
+            r#"select * from "tasks" where "kind" = ? and "id" = ANY (?) order by "id" for update"#,
+            &[None, Some(2)]
+        ),
+        r#"select * from "tasks" where "kind" = ? and "id" in (?, ?) order by "id" for update"#
+    );
+    // A list that goes elsewhere stays one value, as does one of a query with more marks than values.
+    let unnested = "select * from unnest(?)";
+    assert_eq!(spread_marks(unnested, &[Some(2)]), unnested);
+    let twice = r#""id" = any (?) or "root_id" = any (?)"#;
+    assert_eq!(spread_marks(twice, &[Some(2)]), twice);
+}
+
+/// The name that Pest gives a row, only when it says the values whole.
+#[test]
+fn the_name_of_a_row_has_its_values() {
+    let row = rust_backend::language::row;
+    let text = |value: &str| Text(value.as_bytes().to_vec());
+    assert_eq!(
+        row("('X-Key', 7, -1, true, null)"),
+        Some(list![text("X-Key"), 7, -1, true, Null])
+    );
+    assert_eq!(row("('')"), Some(list![text("")]));
+    for other in [
+        "X-Key",
+        "('a long text…')",
+        "('a long text...')",
+        r"('two\nlines')",
+        "('it's')",
+        "(1.5)",
+        "([…])",
+        "(App\\Models\\User Object (...))",
+        "()",
+    ] {
+        assert_eq!(row(other), None, "{other}");
+    }
 }
 
 #[test]
@@ -4772,6 +5351,113 @@ fn a_value_that_after_each_sets_back_is_for_the_next_case() {
         assert!(rust_backend::reconfigured().is_err());
         Ok(())
     });
+}
+
+/// The translator gives a method named as a check this way: the function throws what the method does.
+#[test]
+fn a_guard_of_a_service_is_its_method() {
+    let guard = |collection: &str, method: &str, arguments: &str| {
+        rust_backend::php(
+            &format!("applicationGuard(collect({collection}), '{method}')({arguments})"),
+            vec![],
+        )
+    };
+    assert_eq!(guard("[3, 4]", "get", "1").unwrap(), Value::Int(4));
+    assert_eq!(
+        guard("[3, 4]", "implode", "'-'").unwrap(),
+        Value::from("3-4")
+    );
+    assert!(guard("[3, 4]", "sole", "").is_err());
+}
+
+/// `throw (new ModelNotFoundException)->setModel(...)`, with the messages of Laravel.
+#[test]
+fn a_missing_model_has_the_message_of_laravel() {
+    let of = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    let new = "(new Illuminate\\Database\\Eloquent\\ModelNotFoundException)";
+    assert_eq!(
+        of(&format!("{new}->setModel('App\\Desk')->getMessage()")),
+        Value::from("No query results for model [App\\Desk].")
+    );
+    assert_eq!(
+        of(&format!(
+            "{new}->setModel('App\\Desk', [3, 4])->getMessage()"
+        )),
+        Value::from("No query results for model [App\\Desk] 3, 4")
+    );
+    assert_eq!(
+        of(&format!("{new}->setModel('App\\Desk', 3)->getIds()[0]")),
+        Value::Int(3)
+    );
+    assert_eq!(
+        of(&format!("{new}->setModel('App\\Desk')->getModel()")),
+        Value::from("App\\Desk")
+    );
+    assert_eq!(
+        of(&format!(
+            "{new} instanceof \\Illuminate\\Database\\RecordsNotFoundException"
+        )),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn sql_in_the_place_of_a_column_is_a_condition_of_sql() {
+    let raw = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    let list = |values: &[Value]| {
+        Value::Array(
+            values
+                .iter()
+                .enumerate()
+                .map(|(at, value)| (Value::Int(at as i64), value.clone()))
+                .collect(),
+        )
+    };
+    let made = |name: &str, args: &[Value]| rust_backend::language::raw_method(name, args).unwrap();
+    let lower = raw("DB::raw('lower(name)')");
+    let (a, b) = (Value::from("a"), Value::from("b"));
+    let is = |sql: &str, values: &[Value]| Some(("whereRaw", vec![Value::from(sql), list(values)]));
+    assert_eq!(
+        made("whereIn", &[lower.clone(), list(&[a.clone(), b.clone()])]),
+        is("lower(name) in (?, ?)", &[a.clone(), b.clone()])
+    );
+    assert_eq!(
+        made("whereIn", &[lower.clone(), list(&[])]),
+        is("0 = 1", &[])
+    );
+    assert_eq!(
+        made("whereNotIn", &[lower.clone(), list(&[])]),
+        is("1 = 1", &[])
+    );
+    assert_eq!(
+        made("where", &[lower.clone(), a.clone()]),
+        is("lower(name) = ?", &[a.clone()])
+    );
+    assert_eq!(
+        made("where", &[lower.clone(), Value::from("LIKE"), a.clone()]),
+        is("lower(name)::text like ?", &[a.clone()])
+    );
+    assert_eq!(
+        made("where", &[lower.clone(), Value::Null]),
+        is("lower(name) is null", &[])
+    );
+    assert_eq!(
+        made("orderByDesc", &[lower.clone()]),
+        Some(("orderByRaw", vec![Value::from("lower(name) desc")]))
+    );
+    assert_eq!(made("where", &[a, b]), None);
+    assert!(rust_backend::language::raw_method("groupBy", &[lower]).is_err());
+}
+
+/// The Str of laravel-json-api/core has a method that Laravel's has not.
+#[test]
+fn the_str_of_json_api_has_underscore() {
+    let of = |code: &str| rust_backend::php(code, vec![]);
+    assert_eq!(
+        of("\\LaravelJsonApi\\Core\\Support\\Str::underscore('sumMax-at')").unwrap(),
+        Value::from("sum_max_at")
+    );
+    assert!(of("\\Illuminate\\Support\\Str::underscore('sumMax')").is_err());
 }
 
 /// Unlike assertIncluded(), it lets the document have others, and the type is the one that the check says.
@@ -4884,4 +5570,113 @@ fn a_spreadsheet_has_the_rows_that_openspout_reads() {
         ),
         "4a5f5a69dfbcc16f76d5b4615a78cf2e"
     );
+}
+
+/// Each row is what `MessageSelector::choose()` of Laravel 13 answered for that line, number and language.
+#[test]
+fn a_number_takes_its_form_of_a_line() {
+    for (line, number, locale, want) in [
+        ("one thing|many things", Value::Int(1), "en", "one thing"),
+        ("one thing|many things", Value::Int(0), "en", "many things"),
+        ("one thing|many things", Value::Int(-1), "es", "one thing"),
+        ("one thing|many things", Value::Int(0), "fr", "one thing"),
+        (
+            "one thing|many things",
+            Value::Float(1.5),
+            "en",
+            "many things",
+        ),
+        (
+            "{0} none|{1} one|[2,*] :count of them",
+            Value::Int(0),
+            "en",
+            "none",
+        ),
+        (
+            "{0} none|{1} one|[2,*] :count of them",
+            Value::Int(7),
+            "en",
+            ":count of them",
+        ),
+        (
+            "[*,0] none |[1,3] some|[4,*] many",
+            Value::Int(-4),
+            "en",
+            "none",
+        ),
+        (
+            "[*,0] none |[1,3] some|[4,*] many",
+            Value::Int(3),
+            "en",
+            "some",
+        ),
+        ("{5} five|other", Value::Int(1), "en", " five"),
+        ("{5} five|other", Value::Int(2), "en", "other"),
+        ("a|b|c", Value::Int(3), "pl", "b"),
+        ("a|b|c", Value::Int(13), "pl", "c"),
+        ("a|b|c", Value::Int(21), "ru", "a"),
+        ("a|b|c", Value::Int(11), "ru", "c"),
+        ("a|b|c", Value::Int(4), "cs", "b"),
+        ("only", Value::Int(9), "en", "only"),
+        ("a|b", Value::Int(9), "ja", "a"),
+    ] {
+        assert_eq!(
+            rust_backend::form_for(line, &number, locale).unwrap(),
+            want,
+            "{line} {number:?} {locale}"
+        );
+    }
+}
+
+/// The package hands the array to the `fromArray()` of the class, which here takes the older name of a property too.
+#[test]
+fn a_data_class_makes_itself_of_an_array_in_its_own_way() {
+    for (given, want) in [
+        ("['words_of' => 'late']", r#"{"wordsOf":"late"}"#),
+        (
+            "['wordsOf' => 'late', 'more' => 1]",
+            r#"{"wordsOf":"late"}"#,
+        ),
+        ("['words_of' => 3]", r#"{"wordsOf":null}"#),
+    ] {
+        let made = evaluated_json(&format!("\\App\\Data\\Told::from({given})->toArray()"));
+        assert_eq!(made.as_deref(), Ok(want), "{given}");
+    }
+}
+
+/// The keys and the certificates of a test, with what PHP's OpenSSL answers of them.
+#[test]
+fn a_test_makes_its_keys_and_certificates() {
+    let made = r#"$key = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+        $request = openssl_csr_new(['commonName' => 'Añil, "x" $ S.L.', 'countryName' => 'ES'], $key);
+        $signed = openssl_csr_sign($request, null, $key, 365, ['digest_alg' => 'sha256'], 123456789012345678);
+        openssl_x509_export($signed, $pem);"#;
+    for (code, want) in [
+        (
+            "$of = openssl_x509_parse($pem); return [$of['subject'], $of['issuer'] === $of['subject'], $of['serialNumber'], $of['serialNumberHex'], $of['validTo_time_t'] - $of['validFrom_time_t']];",
+            r#"[{"CN":"Añil, \"x\" $ S.L.","C":"ES"},true,"123456789012345678","01B69B4BA630F34E",31536000]"#,
+        ),
+        (
+            "openssl_sign('x', $signature, $key, OPENSSL_ALGO_SHA256); $public = openssl_pkey_get_details($key)['key'];
+             return [openssl_verify('x', $signature, $public, OPENSSL_ALGO_SHA256), openssl_verify('y', $signature, $public, OPENSSL_ALGO_SHA256)];",
+            "[1,0]",
+        ),
+        (
+            "$ok = openssl_pkcs12_export($signed, $bundle, $key, 'a'); openssl_pkcs12_read($bundle, $read, 'a'); openssl_pkey_export($key, $private);
+             return [$ok, array_keys($read), $read['cert'] === $pem, $read['pkey'] === $private, openssl_pkcs12_read($bundle, $none, 'b')];",
+            r#"[true,["cert","pkey"],true,true,false]"#,
+        ),
+        (
+            "$details = openssl_pkey_get_details(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']));
+             return [$details['bits'], $details['type'], openssl_x509_parse('none'), openssl_pkey_get_private('none'), openssl_pkey_get_details($key)['bits']];",
+            "[256,3,false,false,2048]",
+        ),
+    ] {
+        let php = format!("json_encode((function () {{ {made} {code} }})(), JSON_UNESCAPED_UNICODE)");
+        let given = match rust_backend::php(&php, Vec::new()).unwrap() {
+            Value::Text(text) => String::from_utf8(text).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(given, want, "{code}");
+    }
 }

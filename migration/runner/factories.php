@@ -194,8 +194,10 @@ final class FactoryTranslator
         $this->constants = new ConstExprEvaluator(function (E $expr) {
             if ($expr instanceof E\ClassConstFetch && $expr->class instanceof Node\Name && $expr->name instanceof Node\Identifier) {
                 $class = $expr->class->toString();
-                if (in_array(strtolower($class), ['self', 'static', 'parent'], true)) throw new RuntimeException('relative class');
-                $value = constant($class.'::'.$expr->name->toString());
+                $isOwn = $this->factory !== null && isSelf($expr->class);
+                if (!$isOwn && in_array(strtolower($class), ['self', 'static', 'parent'], true)) throw new RuntimeException('relative class');
+                // Also one that only the factory reads.
+                $value = $isOwn ? (new ReflectionClassConstant($this->factory, $expr->name->toString()))->getValue() : constant($class.'::'.$expr->name->toString());
                 return $value instanceof BackedEnum ? $value->value : $value;
             }
             if ($expr instanceof E\ConstFetch) return constant($expr->name->toString());
@@ -263,6 +265,16 @@ final class FactoryTranslator
                 if ($node->getComments()) $node->setAttribute('comments', []);
                 if ($node instanceof E\PropertyFetch && $node->var instanceof E\Variable && $node->var->name === $this->self && $node->name instanceof Node\Identifier && $node->name->toString() === 'faker') {
                     return new E\FuncCall(new Node\Name('fake'));
+                }
+                // A text cannot begin a part with the static call that takes the place of `$this` in an enum: "{$this->name}".
+                if ($node instanceof Node\Scalar\InterpolatedString && $this->class !== null && enum_exists($this->class)) {
+                    return array_reduce($node->parts, static fn (E $text, Node $part) => new E\BinaryOp\Concat($text, $part instanceof E ? $part : new Node\Scalar\String_($part->value)), new Node\Scalar\String_(''));
+                }
+                // A case is its value for the evaluator: what an enum asks of itself says of which enum it is.
+                if (($node instanceof E\MethodCall || $node instanceof E\PropertyFetch && $node->name instanceof Node\Identifier && $node->name->toString() !== 'value') &&
+                    $node->var instanceof E\Variable && $node->var->name === $this->self && $this->class !== null && enum_exists($this->class)) {
+                    $node->var = new E\StaticCall(new Node\Name\FullyQualified($this->class), new Node\Identifier('from'), [new Node\Arg($node->var)]);
+                    return $node;
                 }
                 if ($node instanceof E\Variable && $node->name === 'this') return new E\Variable($this->self);
                 if ($node instanceof E\StaticCall && isSelf($node->class)) {
@@ -1019,6 +1031,8 @@ $rust .= "];\n\n/// What the methods of the models and the enums say that they g
 foreach (array_unique([...array_keys($models), ...array_filter($classes, enum_exists(...))]) as $class) foreach (returned($class) as $name => $type) $rust .= '    '.rustTuple($class, (string) $name, $type).",\n";
 $rust .= "];\n\n/// The same of the other classes of the application that the tests name, with `date` and `collection` too.\npub static SERVICE_RETURNS: &[(&str, &str, &str)] = &[\n";
 foreach ($classes as $class) if (!isset($models[$class]) && preg_match('/\b'.preg_quote(substr((string) strrchr('\\'.$class, '\\'), 1), '/').'\b/', $testSources) && class_exists($class) && !enum_exists($class)) foreach (serviceReturns($class) as $name => $type) $rust .= '    '.rustTuple($class, (string) $name, $type).",\n";
+$rust .= "];\n\n/// The public properties of those classes that start with a value, as JSON, and that their constructor leaves alone.\npub static SERVICE_PROPERTIES: &[(&str, &str, &str)] = &[\n";
+foreach ($classes as $class) if (!isset($models[$class]) && preg_match('/\b'.preg_quote(substr((string) strrchr('\\'.$class, '\\'), 1), '/').'\b/', $testSources) && class_exists($class) && !enum_exists($class)) foreach (serviceProperties($class) as $name => $value) $rust .= '    '.rustTuple($class, (string) $name, $value).",\n";
 $rust .= "];\n\n/// The methods of the classes and the traits of the tests (`::` before the static ones), in PHP, with the test case as their first argument.\npub static TEST_METHODS: &[(&str, &str, &str)] = &[\n";
 ksort($testClasses);
 foreach ($testClasses as $class => $file) foreach (testMethods($class, $file, $parser, $translator) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
@@ -1074,12 +1088,21 @@ $rust .= "];\n\n/// The listeners that the application queues, which Queue::fake
 foreach (queuedListeners() as $class) $rust .= '    '.rustString($class).",\n";
 $observers = [];
 $rust .= "];\n\n/// The closures that a model gives to its events: model, where, and what it does, in PHP.\npub static LISTENERS: &[(&str, &str, &str)] = &[\n";
-foreach (array_keys($models) as $class) foreach (listenerSources($class, $root, $parser, $translator, $observers) as $where => $source) $rust .= '    '.rustTuple($class, (string) $where, $source).",\n";
+$heard = '';
+foreach (array_keys($models) as $class) foreach (listenerSources($class, $root, $parser, $translator, $observers) as $where => $source) {
+    $heard .= $source;
+    $rust .= '    '.rustTuple($class, (string) $where, $source).",\n";
+}
 $rust .= "];\n\n/// The observers of the models: class, the properties that its constructor takes with their types, and when it hears: `` at once, `commit` after the transaction, `queue` in a job.\npub static OBSERVERS: &[(&str, &[(&str, &str)], &str)] = &[\n";
 ksort($observers);
 foreach (array_keys($observers) as $class) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(static fn ($name, $type) => rustTuple($name, $type), array_keys($given = observerProperties($class)), $given)).'], '.rustString(observerHears($class))."),\n";
 $rust .= "];\n\n/// The methods of the observers (`::` before the static ones), in PHP, with the observer as their first argument.\npub static OBSERVER_METHODS: &[(&str, &str, &str)] = &[\n";
-foreach (array_keys($observers) as $class) foreach (observerMethods($class, $parser, $translator) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
+foreach (array_keys($observers) as $class) foreach (observerMethods($class, $parser, $translator) as $name => $source) {
+    $heard .= $source;
+    $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
+}
+preg_match_all('/\\\\(App\\\\[\w\\\\]+)::\w+\(/', $heard, $asked);
+foreach (array_diff(array_unique($asked[1]), array_keys($observers), array_keys($models)) as $class) foreach (contextMethods($class, $parser, $translator) as $name => $source) $rust .= '    '.rustTuple($class, '::'.$name, $source).",\n";
 $rust .= "];\n\n/// The properties that the models declare besides their columns, with their first value as JSON.\npub static MODEL_PROPERTIES: &[(&str, &str, &str)] = &[\n";
 foreach (array_keys($models) as $class) foreach (modelProperties($class) as $name => $value) $rust .= '    '.rustTuple($class, $name, $value).",\n";
 $rust .= "];\n\n$functions}\n";
@@ -1363,10 +1386,12 @@ function modelMethods(string $class, PhpParser\Parser $parser, FactoryTranslator
 {
     $found = [];
     $app = app_path().'/';
+    // An enum has a line or more for each of its cases.
+    $most = enum_exists($class) ? 400 : 60;
     foreach ((new ReflectionClass($class))->getMethods() as $method) {
         $file = (string) $method->getFileName();
         $type = $method->getReturnType();
-        if ($method->isAbstract() || !str_starts_with($file, $app) || $method->getEndLine() - $method->getStartLine() > 60 || str_starts_with($method->name, '__') ||
+        if ($method->isAbstract() || !str_starts_with($file, $app) || $method->getEndLine() - $method->getStartLine() > $most || str_starts_with($method->name, '__') ||
             preg_match('/^scope[A-Z]|^(boot|booted|booting|casts|newFactory|newEloquentBuilder|newCollection)$|^(get|set)\w+Attribute$/', $method->name) ||
             relationType($method) !== '' || $type instanceof ReflectionNamedType && is_a($type->getName(), Illuminate\Database\Eloquent\Casts\Attribute::class, true) ||
             $method->getAttributes('Illuminate\Database\Eloquent\Attributes\Scope')) {
@@ -2198,6 +2223,26 @@ function observerMethods(string $class, PhpParser\Parser $parser, FactoryTransla
     return $found;
 }
 
+/**
+ * The static methods that only read or write Laravel's context, of a class that a listener asks: they are a name for
+ * a value of the process, and nothing of the application runs in them. What they call has the name of the repository
+ * behind the facade, for a test that uses the facade itself asks for what the application may have written there.
+ *
+ * @return array<string, string>
+ */
+function contextMethods(string $class, PhpParser\Parser $parser, FactoryTranslator $translator): array
+{
+    $found = [];
+    foreach (class_exists($class) ? (new ReflectionClass($class))->getMethods(ReflectionMethod::IS_STATIC) : [] as $method) {
+        if (!str_starts_with((string) $method->getFileName(), app_path().'/') || !($node = methodNode($method, $parser))) continue;
+        $calls = (new PhpParser\NodeFinder)->find($node->stmts ?? [], static fn (Node $inner) => $inner instanceof E\CallLike || $inner instanceof E\Include_ || $inner instanceof E\Eval_);
+        $others = array_filter($calls, static fn (Node $call) => !$call instanceof E\StaticCall || !$call->class instanceof Node\Name || $call->class->toString() !== Illuminate\Support\Facades\Context::class);
+        if (!$calls || $others || ($source = $translator->portable('__context', $node->params, $node->stmts ?? [], $class, true)) === null) continue;
+        $found[$method->name] = str_replace('\\Illuminate\\Support\\Facades\\Context::', '\\Illuminate\\Log\\Context\\Repository::', $source);
+    }
+    return $found;
+}
+
 /** @return array<string, string> the objects that the container gives to an observer, by the property that keeps each. */
 function observerProperties(string $class): array
 {
@@ -2214,6 +2259,24 @@ function observerHears(string $class): string
 {
     if (is_subclass_of($class, Illuminate\Contracts\Queue\ShouldQueue::class)) return 'queue';
     return is_subclass_of($class, 'Illuminate\Contracts\Events\ShouldHandleEventsAfterCommit') || ((new ReflectionClass($class))->getDefaultProperties()['afterCommit'] ?? false) ? 'commit' : '';
+}
+
+/** @return array<string, string> */
+function serviceProperties(string $class): array
+{
+    $reflection = new ReflectionClass($class);
+    $made = $reflection->getConstructor();
+    if ($made?->isInternal()) return [];
+    $code = $made ? implode('', array_slice((array) file((string) $made->getFileName()), $made->getStartLine() - 1, $made->getEndLine() - $made->getStartLine() + 1)) : '';
+    // One that calls another method may set anything there.
+    if (preg_match('/\$this->\w+\s*\(|parent::|static::|self::/', $code)) return [];
+    $found = [];
+    foreach ($reflection->getProperties(ReflectionProperty::IS_PUBLIC) as $property) {
+        if ($property->isStatic() || $property->isPromoted() || !$property->hasDefaultValue() || !str_starts_with((string) $property->getDeclaringClass()->getFileName(), app_path().'/')) continue;
+        $value = $property->getDefaultValue();
+        if ((is_scalar($value) || $value === null && $property->hasType()) && !preg_match('/\$this->'.$property->name.'\b/', $code)) $found[$property->name] = json_encode($value, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
+    }
+    return $found;
 }
 
 /** @return array<string, string> what the application declares in its model that Eloquent has no use for: empty for one that its own setAttribute() changes, which doesn't run here. */

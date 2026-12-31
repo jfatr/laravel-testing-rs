@@ -1967,21 +1967,31 @@ impl Value {
         let this = opened.as_ref().unwrap_or(self);
         #[cfg(not(rust_data))]
         let this = self;
+        #[cfg(rust_data)]
+        let mut walk = rust_backend::Walk::of_iterator(this);
         let (items, pull) = match this {
             Array(items) => (items.clone(), None),
+            #[cfg(rust_data)]
+            Object(_) if walk.is_some() => (Vec::new(), None),
             Object(_) => (Vec::new(), Some(Php::function("iteration", vec![("", Php::from(self))]).now())),
             _ => raise("expected iterable for foreach".into()),
         };
         let mut items = items.into_iter();
-        std::iter::from_fn(move || match &pull {
-            None => items.next(),
-            Some(pull) => match pull.apply(Vec::new()).now() {
-                Array(pair) => {
-                    let mut pair = pair.into_iter().map(|(_, part)| part);
-                    pair.next().zip(pair.next())
-                }
-                _ => None,
-            },
+        std::iter::from_fn(move || {
+            #[cfg(rust_data)]
+            if let Some(walk) = &mut walk {
+                return walk.next().or_raise();
+            }
+            match &pull {
+                None => items.next(),
+                Some(pull) => match pull.apply(Vec::new()).now() {
+                    Array(pair) => {
+                        let mut pair = pair.into_iter().map(|(_, part)| part);
+                        pair.next().zip(pair.next())
+                    }
+                    _ => None,
+                },
+            }
         })
     }
     /// The entry of a path of keys, or null without one: `rows.lookup(list![0, "name"])?`

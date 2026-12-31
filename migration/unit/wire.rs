@@ -1,7 +1,7 @@
 // The rows that the application read, as the relay sees them pass: laravel-rust tells the SQL of a query and not its rows.
 // Only a connection that a case watches keeps them, and of its last queries.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 const BOOLEAN: u32 = 16;
 const UUID: u32 = 2950;
@@ -15,8 +15,20 @@ struct Read {
     columns: Columns,
     rows: Vec<Values>,
     in_text: bool,
-    /// The values that it was bound with, each with its type. Empty when they went as text.
-    given: Vec<(Option<Vec<u8>>, u32)>,
+    /// The values that it was bound with, each with its type and whether it went as text.
+    given: Vec<(Option<Vec<u8>>, u32, bool)>,
+}
+
+/// The types of the parameters of a statement, and its columns.
+type Described = (Vec<u32>, Columns);
+
+/// What the server said of each statement that a connection asked about: the types of its parameters and its columns.
+/// sqlx asks once, and the other connections of the process prepare the same statement without asking.
+static DESCRIBED: Mutex<Option<HashMap<String, Described>>> = Mutex::new(None);
+
+fn described<T>(sql: &str, read: impl FnOnce(&mut Described) -> T) -> T {
+    let mut described = DESCRIBED.lock().unwrap_or_else(PoisonError::into_inner);
+    read(described.get_or_insert_with(HashMap::new).entry(sql.to_owned()).or_default())
 }
 
 static WATCHED: Mutex<Vec<(u32, VecDeque<Read>)>> = Mutex::new(Vec::new());
@@ -45,16 +57,106 @@ pub fn rows_read(process: u32, sql: &str) -> Option<usize> {
     reads.iter().rev().find(|read| read.sql == sql).map(|read| read.rows.len())
 }
 
-/// The value of `$place` in the last query with this SQL, when it is of a type that is read here, which may be null.
-pub fn given_to(process: u32, sql: &str, place: usize) -> Option<Option<String>> {
+/// The name of a column, its type as `kind_of` tells it, and its value.
+type Shown = (String, &'static str, Option<String>);
+
+/// The rows that the last query with this SQL gave, each with the columns that are of a type that is read here.
+pub fn rows_shown(process: u32, sql: &str) -> Option<Vec<Vec<Shown>>> {
     let watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
     let (_, reads) = watched.iter().find(|(known, _)| *known == process)?;
     let read = reads.iter().rev().find(|read| read.sql == sql)?;
-    let (value, kind) = read.given.get(place.checked_sub(1)?)?;
-    match value {
-        Some(value) => shown(value, *kind, false).map(Some),
-        None => Some(None),
+    let rows = read.rows.iter().map(|row| {
+        let columns = read.columns.iter().zip(row);
+        let columns = columns.filter_map(|((name, kind), value)| match value {
+            Some(value) => shown(value, *kind, read.in_text).map(|value| (name.clone(), kind_of(*kind), Some(value))),
+            None => Some((name.clone(), kind_of(*kind), None)),
+        });
+        columns.collect()
+    });
+    Some(rows.collect())
+}
+
+/// Whether the server has a type as a boolean, a whole number or a text.
+fn kind_of(kind: u32) -> &'static str {
+    match kind {
+        BOOLEAN => "b",
+        20 | 21 | 23 => "i",
+        _ => "s",
     }
+}
+
+/// The value of `$place` in the last query with this SQL, when it is of a type that is read here, which may be null.
+pub fn given_to(process: u32, sql: &str, place: usize) -> Option<Option<String>> {
+    typed(process, sql, place).map(|(_, value)| value)
+}
+
+/// The same value, with whether the server takes it as a text, a whole number or a boolean.
+pub fn typed(process: u32, sql: &str, place: usize) -> Option<(&'static str, Option<String>)> {
+    let watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_, reads) = watched.iter().find(|(known, _)| *known == process)?;
+    let read = reads.iter().rev().find(|read| read.sql == sql)?;
+    let (value, kind, in_text) = read.given.get(place.checked_sub(1)?)?;
+    let is = kind_of(*kind);
+    match value {
+        // A boolean in text is one letter.
+        Some(value) if *in_text && *kind == BOOLEAN => Some((is, Some((value == b"t" || value == b"true").to_string()))),
+        Some(value) => shown(value, *kind, *in_text).map(|value| (is, Some(value))),
+        None => Some((is, None)),
+    }
+}
+
+/// The elements of the value of `$place`, when the server takes it as an array of one dimension: Laravel binds each one of
+/// an `in (?, ?)`.
+pub fn listed(process: u32, sql: &str, place: usize) -> Option<(&'static str, Vec<Option<String>>)> {
+    let watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
+    let (_, reads) = watched.iter().find(|(known, _)| *known == process)?;
+    let read = reads.iter().rev().find(|read| read.sql == sql)?;
+    let (value, kind, in_text) = read.given.get(place.checked_sub(1)?)?;
+    let of = match kind {
+        1005 => 21,
+        1007 => 23,
+        1016 => 20,
+        1009 | 1015 => 25,
+        2951 => UUID,
+        _ => return None,
+    };
+    let value = value.as_deref()?;
+    let elements = if *in_text { elements_of(std::str::from_utf8(value).ok()?) } else { elements(value, of) };
+    elements.map(|elements| (kind_of(of), elements))
+}
+
+/// `{1,2}`. None for one that has quotes or another array.
+fn elements_of(value: &str) -> Option<Vec<Option<String>>> {
+    let inner = value.strip_prefix('{')?.strip_suffix('}')?;
+    if inner.contains(['"', '{', '\\']) {
+        return None;
+    }
+    Some(inner.split(',').filter(|_| !inner.is_empty()).map(|one| (!one.eq_ignore_ascii_case("null")).then(|| one.to_owned())).collect())
+}
+
+/// The binary form: how many dimensions, whether it has nulls, the type of its elements, how many and from which index, and
+/// the elements as a DataRow has its values.
+fn elements(value: &[u8], of: u32) -> Option<Vec<Option<String>>> {
+    if number(value, 0)? == 0 {
+        return Some(Vec::new());
+    }
+    if number(value, 0)? != 1 {
+        return None;
+    }
+    let mut found = Vec::new();
+    let mut rest = value.get(20..)?;
+    for _ in 0..number(value, 12)? {
+        let length = number(rest, 0)?;
+        rest = rest.get(4..)?;
+        if length == u32::MAX {
+            found.push(None);
+            continue;
+        }
+        let (element, after) = rest.split_at_checked(length as usize)?;
+        found.push(Some(shown(element, of, false)?));
+        rest = after;
+    }
+    Some(found)
 }
 
 /// The place of the value that a query asks the key of this table to have, so that it reads no other row of it:
@@ -129,10 +231,35 @@ fn shown(bytes: &[u8], kind: u32, in_text: bool) -> Option<String> {
         (BOOLEAN, 1) => Some((bytes[0] != 0).to_string()),
         (21, 2) => Some(i16::from_be_bytes(bytes.try_into().ok()?).to_string()),
         (23, 4) => Some(i32::from_be_bytes(bytes.try_into().ok()?).to_string()),
+        // timestamp without a time zone: microseconds since 2000.
+        (1114, 8) => moment(i64::from_be_bytes(bytes.try_into().ok()?)),
         // text, character varying and the unknown type of a literal.
         (25 | 1043 | 705, _) => String::from_utf8(bytes.to_vec()).ok(),
         _ => None,
     }
+}
+
+/// A moment as PostgreSQL shows it: `2026-01-31 10:20:30.5`.
+fn moment(micros: i64) -> Option<String> {
+    const DAY: i64 = 86_400_000_000;
+    let (days, rest) = (micros.div_euclid(DAY), micros.rem_euclid(DAY));
+    // The days of the civil calendar since 0000-03-01, in eras of 400 years: 2000-01-01 is 730425 days after it.
+    let days = days.checked_add(730_425)?;
+    let (era, of_era) = (days.div_euclid(146_097), days.rem_euclid(146_097));
+    let year = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let month = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * month + 2) / 5 + 1;
+    let (year, month) = if month < 10 { (year + era * 400, month + 3) } else { (year + era * 400 + 1, month - 9) };
+    if !(1..=9999).contains(&year) {
+        return None;
+    }
+    let seconds = rest / 1_000_000;
+    let mut shown = format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if rest % 1_000_000 != 0 {
+        shown.push_str(format!(".{:06}", rest % 1_000_000).trim_end_matches('0'));
+    }
+    Some(shown)
 }
 
 /// A prepared statement.
@@ -145,8 +272,11 @@ struct Statement {
     takes: Vec<u32>,
 }
 
-/// The values of a row or of a statement, where None is null.
+/// The values of a row, where None is null.
 type Values = Vec<Option<Vec<u8>>>;
+
+/// The name of a statement, with the values that it was bound with and whether each went as text.
+type Bound = (Vec<u8>, Vec<(Option<Vec<u8>>, bool)>);
 
 /// What a connection says to the server and hears from it.
 #[derive(Default)]
@@ -155,7 +285,7 @@ pub struct Wire {
     statements: Vec<Statement>,
     described: VecDeque<Vec<u8>>,
     /// The name of each statement that the application bound, with its values.
-    bound: VecDeque<(Vec<u8>, Values)>,
+    bound: VecDeque<Bound>,
     simple: Option<String>,
     reading: Option<Read>,
     keeps: bool,
@@ -187,20 +317,20 @@ fn columns(body: &[u8]) -> Option<Columns> {
     Some(found)
 }
 
-/// ParameterDescription: the type of each one.
+/// ParameterDescription, and the end of Parse: the type of each one.
 fn parameters(body: &[u8]) -> Option<Vec<u32>> {
     (0..short(body, 0)?).map(|at| number(body, 2 + at * 4)).collect()
 }
 
 /// Bind: the names of the portal and of the statement, the formats of the values, and the values as a DataRow has them.
-/// Only those in the binary form are kept.
-fn bind(body: &[u8]) -> Option<(Vec<u8>, Values)> {
+/// A format is 1 for binary, and one alone is of all the values.
+fn bind(body: &[u8]) -> Option<Bound> {
     let (_, rest) = terminated(body)?;
     let (name, rest) = terminated(rest)?;
-    let formats = short(rest, 0).unwrap_or(0);
-    let is_binary = formats > 0 && (0..formats).all(|at| short(rest, 2 + at * 2) == Some(1));
-    let given = rest.get(2 + formats * 2..).filter(|_| is_binary).and_then(values).unwrap_or_default();
-    Some((name.to_vec(), given))
+    let formats = (0..short(rest, 0)?).map(|at| short(rest, 2 + at * 2)).collect::<Option<Vec<_>>>()?;
+    let given = values(rest.get(2 + formats.len() * 2..)?)?;
+    let is_text = |at: usize| if let [one] = formats[..] { one == 0 } else { formats.get(at).is_none_or(|format| *format == 0) };
+    Some((name.to_vec(), given.into_iter().enumerate().map(|(at, value)| (value, is_text(at))).collect()))
 }
 
 /// DataRow: of each column, its length, which is -1 for null, and its value.
@@ -242,9 +372,12 @@ impl Wire {
         match message[0] {
             b'P' => {
                 let Some((name, rest)) = terminated(body) else { return };
-                let Some((sql, _)) = terminated(rest) else { return };
+                let Some((sql, types)) = terminated(rest) else { return };
+                let sql = String::from_utf8_lossy(sql).into_owned();
                 self.statements.retain(|known| known.name != name);
-                self.statements.push(Statement { name: name.to_vec(), sql: String::from_utf8_lossy(sql).into_owned(), ..Statement::default() });
+                let (known, columns) = described(&sql, |known| known.clone());
+                let takes = if known.is_empty() { parameters(types).unwrap_or_default() } else { known };
+                self.statements.push(Statement { name: name.to_vec(), sql, columns, takes });
             }
             b'D' if body.first() == Some(&b'S') => self.described.extend(terminated(&body[1..]).map(|(name, _)| name.to_vec())),
             b'B' => self.bound.extend(bind(body)),
@@ -260,12 +393,14 @@ impl Wire {
             b't' => {
                 if let Some(statement) = self.described.front().and_then(|name| self.statements.iter_mut().find(|known| known.name == *name)) {
                     statement.takes = parameters(body).unwrap_or_default();
+                    described(&statement.sql, |known| known.0.clone_from(&statement.takes));
                 }
             }
             b'T' => match (self.described.pop_front(), &self.simple) {
                 (Some(name), _) => {
                     if let Some(statement) = self.statements.iter_mut().find(|known| known.name == name) {
                         statement.columns = columns(body).unwrap_or_default();
+                        described(&statement.sql, |known| known.1.clone_from(&statement.columns));
                     }
                 }
                 (None, Some(sql)) => {
@@ -280,7 +415,7 @@ impl Wire {
             b'2' => {
                 self.reading = self.bound.pop_front().and_then(|(name, given)| {
                     let statement = self.statements.iter().find(|known| known.name == name)?;
-                    let given = given.into_iter().zip(statement.takes.iter().copied()).collect();
+                    let given = given.into_iter().zip(&statement.takes).map(|((value, in_text), kind)| (value, *kind, in_text)).collect();
                     Some(Read { sql: statement.sql.clone(), columns: statement.columns.clone(), rows: Vec::new(), in_text: false, given })
                 });
                 self.keeps = self.is_watched();

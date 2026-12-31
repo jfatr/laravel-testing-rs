@@ -153,6 +153,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             put(vec![needed, given])?;
             Some(Null)
         }
+        (HEADERS, name, args) => header_method(&properties, name, args)?,
         (facades::CONNECTION, "getDatabaseName", []) => Some(database_name()?),
         (MESSAGE, "to" | "cc" | "bcc", [addresses]) => {
             let more = match addresses {
@@ -430,6 +431,62 @@ pub fn request(args: &[Value]) -> Result<Value> {
     ]))
 }
 
+const HEADERS: &str = "Symfony\\Component\\HttpFoundation\\HeaderBag";
+
+/// What `Request::create()` puts for those that the test doesn't give.
+const OF_SYMFONY: [(&str, &str); 4] = [
+    ("user-agent", "Symfony"),
+    ("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+    ("accept-language", "en-us,en;q=0.5"),
+    ("accept-charset", "ISO-8859-1,utf-8;q=0.7,*;q=0.7"),
+];
+
+/// `$request->headers` of a request that the test made: what it changes there, the request has.
+pub fn headers_of(request: &Value, class: &str, properties: &[(String, Value)], name: &str) -> Option<Value> {
+    let is_made = class == HANDLED && name == "headers" && properties.iter().any(|(key, _)| key == "server headers");
+    is_made.then(|| object(HEADERS, vec![("request".into(), request.clone())]))
+}
+
+/// The methods of `$request->headers`, whose names are in lower case.
+fn header_method(bag: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let request = property(bag, "request");
+    let Some((_, properties)) = plain_object(request) else { return Ok(None) };
+    let given = property(&properties, "server headers").clone();
+    let key = || Ok::<_, Box<dyn std::error::Error>>(text(&string(&args[0])?.to_ascii_lowercase().replace('_', "-")));
+    let of_symfony = |key: &Value| match OF_SYMFONY.iter().find(|(name, _)| text(name) == *key) {
+        Some((_, value)) => Some(text(value)),
+        None if *key == text("host") => Some(property(&properties, "host").clone()),
+        None => None,
+    };
+    let found = |key: &Value| given.plain_entry(key).cloned().or_else(|| of_symfony(key));
+    Ok(Some(match (name, args) {
+        ("get", [_, rest @ ..]) if rest.len() <= 1 => found(&key()?).unwrap_or_else(|| rest.first().cloned().unwrap_or(Null)),
+        ("has", [_]) => Bool(found(&key()?).is_some()),
+        ("set", [_, value @ (Text(_) | Int(_))]) => {
+            let mut headers = given;
+            headers.put(key()?, text(&string(value)?))?;
+            set_property(request, "server headers", headers);
+            Null
+        }
+        ("remove", [_]) if of_symfony(&key()?).is_none() => {
+            let gone = key()?;
+            set_property(request, "server headers", Array(array_items(given).into_iter().filter(|(name, _)| *name != gone).collect()));
+            Null
+        }
+        ("all", []) => {
+            let mut all = array!["host" => list![property(&properties, "host").clone()]];
+            for (name, value) in OF_SYMFONY {
+                all.put(text(name), list![text(value)])?;
+            }
+            for (name, value) in array_items(given) {
+                all.put(name, list![value])?;
+            }
+            all
+        }
+        _ => return Err(format!("needs PHP (->headers->{name}() of a request)").into()),
+    }))
+}
+
 /// Whether the request says that its body is JSON.
 fn is_json(properties: &[(String, Value)]) -> bool {
     property(properties, "server headers").plain_entry(&text("content-type")).and_then(|kind| string(kind).ok()).is_some_and(|kind| kind.contains("/json") || kind.contains("+json"))
@@ -489,10 +546,10 @@ pub fn request_method(target: &Value, properties: &[(String, Value)], name: &str
             resolver => invoke(resolver, vec![rest.first().cloned().unwrap_or(Null)])?,
         },
         ("header", [header, rest @ ..]) if rest.len() <= 1 => {
-            let header = string(header)?.to_ascii_lowercase();
-            or_default(property(properties, "server headers").plain_entry(&text(&header)).cloned().unwrap_or(Null), rest)
+            let asked: Vec<Value> = std::iter::once(header).chain(rest).cloned().collect();
+            return header_method(&[("request".into(), target.clone())], "get", &asked);
         }
-        ("hasHeader", [header]) => Bool(property(properties, "server headers").plain_entry(&text(&string(header)?.to_ascii_lowercase())).is_some()),
+        ("hasHeader", [_]) => return header_method(&[("request".into(), target.clone())], "has", args),
         ("getContent", []) => property(properties, "content").clone(),
         ("ip", []) => property(properties, "ip").clone(),
         ("isJson", []) => Bool(is_json(properties)),

@@ -441,6 +441,14 @@ fn response(target: &Value, response: &Response, name: &str, args: &[Value]) -> 
             }
         }
         ("assertLocation", [uri]) => redirects(uri),
+        ("assertRedirectContains", [part]) => {
+            if !is_redirect(response.status) {
+                return failed(format!("Expected response status code [201, 301, 302, 303, 307, 308] but received {}.\n{}", response.status, shown_body()));
+            }
+            let (part, location) = (string(part)?, response.header("location").unwrap_or_default());
+            // Str::contains() of nothing is false.
+            holds(!part.is_empty() && location.contains(&part), format!("Redirect location [{location}] does not contain [{part}]."))
+        }
         ("assertJsonFragment", [Array(wanted)]) => {
             let missing = fragments(response.json(), wanted)?.into_iter().find(|(_, found)| !found);
             holds(missing.is_none(), format!("Unable to find JSON fragment: {}", missing.map_or(String::new(), |(needle, _)| needle)))
@@ -720,8 +728,9 @@ pub fn answer_embeddings() -> Result<()> {
 /// The client answers these requests and sends the others where they went.
 fn answer_only(pattern: &str, handler: laravel::http::client::FakeHandler) -> Result<()> {
     let faked = HTTP.with_borrow(Option::is_some);
-    http_fake(|fake| {
-        let fake = fake.with(pattern, handler);
+    let pattern = pattern.to_owned();
+    http_fake(move |fake| {
+        let fake = fake.with(&pattern, handler.clone());
         if faked { fake } else { fake.allow_stray_requests(["*"]) }
     })?;
     held(|held| held.strays |= !faked);
@@ -762,6 +771,8 @@ thread_local! {
 
 struct Events {
     fake: laravel::broadcast::BroadcastFake,
+    /// Those of the applications that the case was in before.
+    before: Vec<laravel::broadcast::BroadcastFake>,
     /// Event::fake([...]) keeps these only, and Event::fakeExcept([...]) all but these.
     except: bool,
     classes: Vec<String>,
@@ -774,6 +785,20 @@ pub fn fakes_events() -> bool {
 /// The fake goes before the application's scope ends.
 pub fn forget_events() {
     EVENTS.with_borrow_mut(Option::take);
+}
+
+/// The case went to another application, whose events the test records too.
+pub fn follow_events() {
+    if !fakes_events() {
+        return;
+    }
+    let fake = here(laravel::broadcast::fake);
+    EVENTS.with_borrow_mut(|events| {
+        if let Some(events) = events {
+            let had = std::mem::replace(&mut events.fake, fake);
+            events.before.push(had);
+        }
+    });
 }
 
 /// Event::fake(), which starts to record again when it is called twice.
@@ -789,7 +814,7 @@ fn fake_events(except: bool, classes: Option<&Value>) -> Result<()> {
         return Err(super::rust_backend::again_with(RECORDS_EVENTS, Bool(true)));
     }
     let fake = here(laravel::broadcast::fake);
-    EVENTS.with_borrow_mut(|events| *events = Some(Events { fake, except, classes }));
+    EVENTS.with_borrow_mut(|events| *events = Some(Events { fake, before: Vec::new(), except, classes }));
     Ok(())
 }
 
@@ -809,7 +834,7 @@ fn dispatched(class: &Value, filter: Option<&Value>) -> Result<Value> {
         let recorded = recorded.as_ref()?;
         let named = recorded.classes.iter().any(|named| named.trim_start_matches('\\') == class);
         let kept = if recorded.except { !named } else { named || recorded.classes.is_empty() };
-        Some(if kept { recorded.fake.broadcast_named(&name) } else { Vec::new() })
+        Some(if kept { recorded.before.iter().chain([&recorded.fake]).flat_map(|fake| fake.broadcast_named(&name)).collect() } else { Vec::new() })
     });
     let recorded = recorded.ok_or("needs PHP (Event::dispatched() without Event::fake())")?;
     let recorded = recorded.into_iter().map(|broadcast| {
@@ -904,18 +929,24 @@ fn embeddings(name: &str, args: &[Value]) -> Result<Value> {
 
 /// `DB::beforeExecuting()`: the function runs before each query of the application, on the thread of the case.
 fn before_executing(function: &Value) -> Result<()> {
-    let Callback(id) = function else { return Err("needs PHP (DB::beforeExecuting() without a function)".into()) };
     if cfg!(php_application) {
         return Err("needs PHP (the queries of the application in PHP)".into());
     }
     // A function that looks for a query that the application writes in another way never does its part.
     skip("DB::beforeExecuting(): the queries of the application in Rust, which the test tells by their SQL".into());
+    before_queries(function, |_| true)
+}
+
+/// The same before the queries that this picks: for a helper whose method takes a function that PHP runs in the middle
+/// of its work, as a query of it that isn't built yet.
+pub fn before_queries(function: &Value, picks: impl Fn(&str) -> bool + Send + Sync + 'static) -> Result<()> {
+    let Callback(id) = function else { return Err("needs PHP (a function for a query, without a function)".into()) };
     let id = *id;
     let case = std::thread::current().id();
     let asked = asks::sender();
     laravel::db::default_connection().map_err(|error| error.to_string())?.before_executing(move |query| {
         // The evaluator's own queries have no place in PHP's.
-        if steps::own_query(query.location) {
+        if steps::own_query(query.location) || !picks(&query.sql) {
             return Ok(());
         }
         let (sql, bindings, connection) = (query.sql.clone(), query.bindings.clone(), query.connection.clone());
@@ -1085,6 +1116,8 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("session", [key @ Text(_), rest @ ..]) if rest.len() <= 1 => session("get", &[std::slice::from_ref(key), rest].concat())?,
         ("sha1", [value]) => text(&hex(&sha1(&bytes_of(value)?))),
         ("serialize", [value]) => Text(serialize(value)?),
+        ("unserialize", [Text(data)]) => unserialize(data).ok_or("needs PHP (unserialize() of an object)")?,
+        ("unserialize", [job]) if super::jobs::is_job(job) => job.clone(),
         ("encrypt", [value]) => {
             let plain = String::from_utf8(serialize(value)?).map_err(|_| "needs PHP (encrypt() of bytes that are not UTF-8)")?;
             text(&encrypt_string(&plain)?)
@@ -1124,7 +1157,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             if held(|held| held.embeds || held.broadcasts) {
                 return Err("needs PHP (Http::swap() after Embeddings::fake() or Event::fake())".into());
             }
-            HTTP.with_borrow_mut(|fake| *fake = None);
+            super::forget_http();
             held(|held| held.strays = false);
             STATE.with_borrow_mut(|state| state.http_patterns = false);
             Null
@@ -1153,6 +1186,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             Bool(super::rust_backend::has_line(&string(key)?, locale.as_deref(), name == "has" && rest.get(1).is_none_or(Value::truthy)))
         }
         ("Lang", "get" | "trans", _) => super::rust_backend::function("__", args.to_vec())?,
+        ("Lang", "choice" | "transChoice", _) => super::rust_backend::function("trans_choice", args.to_vec())?,
         ("Http", "failedConnection", [] | [Null | Text(_)]) => object(FAILED_CONNECTION, vec![("message".into(), args.first().cloned().unwrap_or(Null))]),
         // Its bindings have the types that PHP gives them: a statement with some needs PHP.
         ("DB", "statement", [sql]) if cfg!(not(php_application)) => {

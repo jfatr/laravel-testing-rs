@@ -151,10 +151,23 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
     })
 }
 
-/// `resolve('mailer')`, `app('mailer')`.
-pub fn function(name: &str, args: &[Value]) -> Option<Value> {
-    let mailer = matches!((name, args), ("resolve" | "app", [Text(service)]) if service == b"mailer") && helper("Mail::messages").is_some() && !by_hand();
-    mailer.then(|| object(MAILER, Vec::new()))
+/// `resolve('mailer')`, `app('mail.manager')`: the application in Rust has one mailer.
+pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let ("resolve" | "app", [Text(service)]) = (name, args) else { return Ok(None) };
+    let is_manager = matches!(service.strip_prefix(b"\\").unwrap_or(service), b"mail.manager" | b"Illuminate\\Contracts\\Mail\\Factory");
+    if helper("Mail::messages").is_none() || !is_manager && (service != b"mailer" || by_hand()) {
+        return Ok(None);
+    }
+    // Who asks for the manager sends with its `array` mailer: the record begins.
+    if is_manager && by_hand() {
+        outbox(|_| ())?;
+    }
+    Ok(Some(object(MAILER, Vec::new())))
+}
+
+/// Whether a mailable is sent with the mailer of the tests.
+pub fn is_mailer(value: &Value) -> bool {
+    plain_object(value).is_some_and(|(class, _)| class == MAILER)
 }
 
 /// Whether the mails of the case are those that it sends itself with `Mail::raw()`: forms.rs keeps them.
@@ -189,6 +202,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     let property = |name: &str| Ok(Some(steps::property(&properties, name).clone()));
     match (class.as_str(), name, args) {
         (MAILER, "getSymfonyTransport", []) => transport().map(Some),
+        (MAILER, "mailer", [] | [_]) => Ok(Some(target.clone())),
         (TRANSPORT, "messages", []) => property("messages"),
         (SENT, "getOriginalMessage", []) => property("original"),
         (EMAIL, "getSubject", []) => property("subject"),

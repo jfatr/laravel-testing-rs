@@ -67,6 +67,7 @@ const EVALUATOR: &[&str] = &[
     "wire.rs",
     "fixtures.rs",
     "spreadsheets.rs",
+    "openssl.rs",
     "events.rs",
     "tenancy.rs",
     "packages.rs",

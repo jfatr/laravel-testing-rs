@@ -1133,7 +1133,9 @@ test application (`laravel::Application::scope`): a request step goes through
   the key of one row: what it throws before a write stops the write. laravel-rust tells the SQL of a
   query and not its values, so a listener that reads a value that is being written needs PHP, and so
   does one of another event once the application is entered. The rows that a query read and the values
-  that it was bound with are those that the relay in front of PostgreSQL saw pass. A listener that throws
+  that it was bound with are those that the relay in front of PostgreSQL saw pass: each value of an array of
+  `id = ANY($1)` is a binding, as in the `in (?, ?)` of the builder. A listener of `retrieved` whose rows come without
+  their key gets a model with the columns that the query read, and another column of it needs PHP. A listener that throws
   after the last query of a transaction has none left to fail: the case runs again with it before that query.
 - **Named arguments.** `makeUser(role: 'admin')`, `new Request(uri: ...)`, `->postJson(data: ...)`
   reorder by the PHP signature: `suite rust` reads the functions and methods of the application's
@@ -1152,6 +1154,17 @@ test application (`laravel::Application::scope`): a request step goes through
 - **Objects.** `new Class(...)` of a model is an unsaved model; a helper may return a plain object
   (`rust_backend::object(class, properties)`) whose properties read and assign, and whose methods
   are the helpers `Class->method`. `new` of another class needs PHP.
+  An object with the helpers `Class->valid`, `Class->current` and `Class->next` is an Iterator: a `foreach` asks it for one
+  item at a time, so what its body does is there for the next one. `Request::create(...)->headers` has `set`, `get`,
+  `has` and `remove`. A helper that gets a function which PHP runs in the middle of its work gives it to
+  `rust_backend::facades::before_queries(&function, |sql| ...)`, which runs it before the query that the second one
+  picks; and `rust_backend::data::with_refused(|error| ...)` reads the last error of the database, as the application
+  gets it, in a helper that catches the `QueryException` of what the test gave it.
+- **Jobs and mails that wait.** A pushed job has `->afterCommit`, which is true because laravel-rust holds every job
+  until its transaction commits, and `->chained`, whose jobs `unserialize()` gives. A mailable that waits in the queue is a
+  `SendQueuedMailable`, whose helper `<Job>::mail` gives the mailable. `app('mail.manager')` and
+  `app(Illuminate\Contracts\Mail\Factory::class)` are the mailer of the tests, whose `array` transport keeps what goes out
+  from then on.
 - **JSON:API.** `$this->jsonApi('type')` builds a request: `withData`, `withPayload`, `filter`,
   `page`, `sort`, `includePaths`, `query`, `withHeader(s)`, then `get`/`post`/`patch`/`put`/
   `delete`, sent with `application/vnd.api+json`.
@@ -1270,7 +1283,8 @@ test application (`laravel::Application::scope`): a request step goes through
   jobs that the fake recorded. What the names don't tell, two helpers do: `SendInvoiceJob::fields` gets what the job
   in PHP has and gives the fields of the one in Rust, and `SendInvoiceJob::params` the other way round, or null when a
   job in Rust that stands for two in PHP is of the other. With `params`, `Queue` and `Bus` also know
-  which of the two was dispatched. `SendInvoiceJob::method` and `SendInvoiceJob->method` are
+  which of the two was dispatched. `SendInvoiceJob::properties` gives those that laravel-rust has no option for, as
+  `failOnTimeout`, from what the job does. `SendInvoiceJob::method` and `SendInvoiceJob->method` are
   its own methods. Services given to `handle()` are ignored when they are the container's; a double needs PHP. The
   job runs without the middleware of the queue, as in PHP, and `Attempt::connection()` is empty.
 - **Session, users and facades.** `assertAuthenticatedAs()`, `Auth::user()`, `session()`, `assertRedirect()`,

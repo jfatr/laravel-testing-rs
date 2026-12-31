@@ -90,7 +90,9 @@ fn taken(class: &str, (name, types, optional, nullable, _, [.., items]): &Proper
 /// `SomeData::from([...])`.
 pub fn from(class: &str, value: &Value) -> Result<Value> {
     let (class, gap, _, constructor, properties, _) = class_of(class).ok_or_else(|| format!("needs PHP ({}: no data class of the application)", short(class)))?;
-    if !gap.is_empty() {
+    // The package hands an array to the fromArray() of the class. Any other thing that the class has stays with PHP.
+    let own = *gap == "a fromArray() of its own" && matches!(value, Array(_) | Text(_));
+    if !gap.is_empty() && !own {
         return Err(format!("needs PHP (the data class {} has {gap})", short(class)).into());
     }
     let items = match value {
@@ -105,6 +107,10 @@ pub fn from(class: &str, value: &Value) -> Result<Value> {
             _ => return Err(format!("needs PHP ({}::from() of {})", short(class), shown(other)).into()),
         },
     };
+    if own {
+        let made = super::language::static_method(class, "fromArray", &[Array(items)])?;
+        return made.ok_or_else(|| format!("needs PHP (the data class {} has {gap})", short(class)).into());
+    }
     let mut made = Vec::new();
     for property in *properties {
         let (name, _, optional, nullable, default, [other, ..]) = property;

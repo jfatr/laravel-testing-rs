@@ -102,6 +102,50 @@ pub(super) fn escape(chars: &[char], at: usize) -> Result<Option<(Vec<u8>, usize
     Ok(Some((vec![(number & 0xff) as u8], end)))
 }
 
+/// The values of a row that only PHP can compute, when the name that Pest gives it has them whole: `('a', 7)`.
+pub fn row(name: &str) -> Option<Value> {
+    let mut left = name.strip_prefix('(')?.strip_suffix(')')?;
+    let mut values = Vec::new();
+    loop {
+        // `App\Enums\Plan Enum (Team, 'team')`: a case is its value here.
+        let class = left.find(|letter: char| !letter.is_alphanumeric() && !matches!(letter, '\\' | '_')).unwrap_or(left.len());
+        if let Some(case) = left[class..].strip_prefix(" Enum (") {
+            let (case, rest) = case.split_once(')')?;
+            let (_, value) = case.split_once(", ")?;
+            let [(_, value)] = array_items(row(&format!("({value})"))?).try_into().ok()?;
+            values.push(value);
+            if rest.is_empty() {
+                return Some(make_list(values));
+            }
+            left = rest.strip_prefix(", ")?;
+            continue;
+        }
+        let end;
+        if let Some(rest) = left.strip_prefix('\'') {
+            let value = &rest[..rest.find('\'')?];
+            // Pest cuts a long text short, writes a line's end as `\n` and leaves a quote as it is.
+            if value.contains(['…', '\\']) || value.contains("...") {
+                return None;
+            }
+            values.push(text(value));
+            end = value.len() + 2;
+        } else {
+            end = left.find(", ").unwrap_or(left.len());
+            values.push(match &left[..end] {
+                "true" => Bool(true),
+                "false" => Bool(false),
+                "null" => Null,
+                number => Int(number.parse().ok()?),
+            });
+        }
+        left = &left[end..];
+        if left.is_empty() {
+            return Some(make_list(values));
+        }
+        left = left.strip_prefix(", ")?;
+    }
+}
+
 /// The constants of PHP that don't change with its version, and those that the tests use, as PHP said.
 pub(super) fn constant(name: &str) -> Option<Value> {
     let name = name.strip_prefix("PestRustUnit\\").unwrap_or(name);
@@ -110,6 +154,10 @@ pub(super) fn constant(name: &str) -> Option<Value> {
         "ZipArchive::CREATE" => 1,
         "ZipArchive::OVERWRITE" => 8,
         "FILTER_VALIDATE_IP" => 275,
+        "FILTER_VALIDATE_INT" => 257,
+        "FILTER_VALIDATE_BOOL" | "FILTER_VALIDATE_BOOLEAN" => 258,
+        "FILTER_VALIDATE_EMAIL" => 274,
+        "FILTER_NULL_ON_FAILURE" => 134_217_728,
         "FILTER_FLAG_IPV4" => 1_048_576,
         "FILTER_FLAG_IPV6" => 2_097_152,
         "E_WARNING" => 2,
@@ -120,10 +168,19 @@ pub(super) fn constant(name: &str) -> Option<Value> {
         "E_USER_NOTICE" => 1024,
         "E_DEPRECATED" => 8192,
         "E_USER_DEPRECATED" => 16384,
+        "OPENSSL_KEYTYPE_RSA" => 0,
+        "OPENSSL_KEYTYPE_EC" => 3,
+        "OPENSSL_ALGO_SHA1" => 1,
+        "OPENSSL_ALGO_SHA256" => 7,
+        "OPENSSL_ALGO_SHA384" => 8,
+        "OPENSSL_ALGO_SHA512" => 9,
         "ENT_COMPAT" => 2,
         "ENT_QUOTES" => 3,
         "ENT_NOQUOTES" => 0,
         "ENT_SUBSTITUTE" => 8,
+        "ENT_HTML401" => 0,
+        "ENT_XML1" => 16,
+        "ENT_XHTML" => 32,
         "ENT_HTML5" => 48,
         "STR_PAD_LEFT" => 0,
         "STR_PAD_RIGHT" => 1,
@@ -192,12 +249,41 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("LengthException", "LogicException"),
     ("OutOfRangeException", "LogicException"),
     ("RuntimeException", "Exception"),
+    ("Illuminate\\Database\\RecordsNotFoundException", "RuntimeException"),
+    (NOT_FOUND, "Illuminate\\Database\\RecordsNotFoundException"),
     ("OutOfBoundsException", "RuntimeException"),
     ("OverflowException", "RuntimeException"),
     ("RangeException", "RuntimeException"),
     ("UnderflowException", "RuntimeException"),
     ("UnexpectedValueException", "RuntimeException"),
 ];
+
+/// The exception of `findOrFail()`, which says the model and the keys that it had.
+const NOT_FOUND: &str = "Illuminate\\Database\\Eloquent\\ModelNotFoundException";
+
+/// `->setModel()`, `->getModel()` and `->getIds()` of a ModelNotFoundException.
+fn not_found(target: &Value, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let property = |wanted: &str| properties.iter().find(|(name, _)| name == wanted).map_or(Null, |(_, value)| value.clone());
+    Ok(Some(match (name, args) {
+        ("setModel", [model, ids @ ..]) if ids.len() <= 1 => {
+            let ids = match ids.first() {
+                None | Some(Null) => list![],
+                Some(ids @ Array(_)) => ids.clone(),
+                Some(id) => list![id.clone()],
+            };
+            let named: Vec<String> = array_items(ids.clone()).iter().map(|(_, id)| string(id)).collect::<Result<_>>()?;
+            let end = if named.is_empty() { ".".to_owned() } else { format!(" {}", named.join(", ")) };
+            let message = text(&format!("No query results for model [{}]{end}", string(model)?));
+            for (name, value) in [("model", model.clone()), ("ids", ids), ("message", message)] {
+                set_property(target, name, value);
+            }
+            target.clone()
+        }
+        ("getModel", []) => property("model"),
+        ("getIds", []) => property("ids"),
+        _ => return Ok(None),
+    }))
+}
 
 pub(super) fn known_parents(class: &str) -> Option<Vec<String>> {
     let class = class.trim_start_matches('\\');
@@ -242,6 +328,84 @@ pub(super) fn exception(class: &str, args: &[Value]) -> Option<Result<Value>> {
     }
     let given = |at: usize, other: Value| args.get(at).cloned().unwrap_or(other);
     Some(Ok(object(class, vec![("message".into(), given(0, text(""))), ("code".into(), given(1, Int(0))), ("previous".into(), given(2, Null))])))
+}
+
+/// A static method of a package's class that has the short name of one of Laravel.
+pub fn of_package(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    match (class.trim_start_matches('\\'), name, args) {
+        // Laravel's snake(), and `_` for each hyphen.
+        ("LaravelJsonApi\\Core\\Support\\Str", "underscore", [value]) => {
+            let snake = super::static_call("Illuminate\\Support\\Str", "snake", vec![value.clone()])?;
+            Ok(Some(text(&string(&snake)?.replace('-', "_"))))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// What `DB::raw()` gives, whose SQL a query takes as it is.
+pub const EXPRESSION: &str = "Illuminate\\Database\\Query\\Expression";
+
+/// The SQL of a `DB::raw()`, or None for another value.
+pub fn sql_of(value: &Value) -> Result<Option<String>> {
+    let Some((class, properties)) = plain_object(value) else { return Ok(None) };
+    if class != EXPRESSION {
+        return Ok(None);
+    }
+    string(&properties.first().ok_or("an expression without its SQL")?.1).map(Some)
+}
+
+/// A method of a query with a `DB::raw()` in the place of a column, as the one that takes SQL: `whereIn(DB::raw('lower(name)'), $names)`
+/// is `whereRaw('lower(name) in (?, ?)', $names)`. None for one without it.
+pub fn raw_method(name: &str, args: &[Value]) -> Result<Option<(&'static str, Vec<Value>)>> {
+    let Some(sql) = args.first().map(sql_of).transpose()?.flatten() else { return Ok(None) };
+    let mark = |value: &Value, values: &mut Vec<Value>| -> Result<String> {
+        Ok(match sql_of(value)? {
+            Some(sql) => sql,
+            None => {
+                values.push(value.clone());
+                "?".to_owned()
+            }
+        })
+    };
+    let mut values = Vec::new();
+    let made = match (name, &args[1..]) {
+        ("orderBy", rest) if rest.len() <= 1 => {
+            let direction = rest.first().map_or(Ok("asc".to_owned()), string)?.to_lowercase();
+            if !matches!(direction.as_str(), "asc" | "desc") {
+                return Err(format!("->orderBy() with the direction {direction}").into());
+            }
+            return Ok(Some(("orderByRaw", vec![text(&format!("{sql} {direction}"))])));
+        }
+        ("orderByDesc" | "latest", []) => return Ok(Some(("orderByRaw", vec![text(&format!("{sql} desc"))]))),
+        ("oldest", []) => return Ok(Some(("orderByRaw", vec![text(&format!("{sql} asc"))]))),
+        ("whereNull", []) | ("where", [Null]) => format!("{sql} is null"),
+        ("whereNotNull", []) | ("whereNot", [Null]) => format!("{sql} is not null"),
+        ("whereIn" | "whereNotIn", [Array(among)]) => {
+            let not = name == "whereNotIn";
+            if among.is_empty() {
+                // As the grammar of Laravel writes none.
+                (if not { "1 = 1" } else { "0 = 1" }).to_owned()
+            } else {
+                let marks = among.iter().map(|(_, value)| mark(value, &mut values)).collect::<Result<Vec<_>>>()?;
+                format!("{sql} {}in ({})", if not { "not " } else { "" }, marks.join(", "))
+            }
+        }
+        ("where", [value]) if !matches!(value, Array(_)) => format!("{sql} = {}", mark(value, &mut values)?),
+        ("where", [op, value]) if !matches!(value, Array(_)) => {
+            let op = string(op)?.to_lowercase();
+            match (op.as_str(), value) {
+                ("=", Null) => format!("{sql} is null"),
+                ("!=" | "<>", Null) => format!("{sql} is not null"),
+                (_, Null) => return Err(format!("->where() of SQL with {op} null").into()),
+                // The grammar of PostgreSQL compares the text of the column.
+                ("like" | "not like" | "ilike" | "not ilike", _) => format!("{sql}::text {op} {}", mark(value, &mut values)?),
+                ("=" | "!=" | "<>" | "<" | ">" | "<=" | ">=", _) => format!("{sql} {op} {}", mark(value, &mut values)?),
+                _ => return Err(format!("->where() of SQL with {op}").into()),
+            }
+        }
+        _ => return Err(format!("->{name}() of a DB::raw()").into()),
+    };
+    Ok(Some(("whereRaw", vec![text(&made), listed(values)])))
 }
 
 /// `new HttpException(422, 'No.')`: those of Symfony, where the status or a header may come before the message.
@@ -741,6 +905,11 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
             }
             _ => return Err(format!("needs PHP (->{name}() of an ArrayObject)").into()),
         }));
+    }
+    if class == NOT_FOUND {
+        if let Some(value) = not_found(target, &properties, name, args)? {
+            return Ok(Some(value));
+        }
     }
     if let ("getMessage" | "getCode" | "getPrevious", []) = (name, args) {
         let property = name[3..].to_ascii_lowercase();
@@ -2102,6 +2271,9 @@ pub(super) fn expectation_method(target: &Value, name: &str, args: &[Value]) -> 
 
 /// A function of PHP; None for one that isn't here.
 pub(super) fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if let Some(value) = of_streams(name, args)? {
+        return Ok(Some(value));
+    }
     let name = name.trim_start_matches('\\');
     match (name, args) {
         ("strtotime", [value]) => return Ok(Some(Int(parse_time(string(value)?.trim_end_matches(" UTC"))?.as_second()))),
@@ -2564,7 +2736,7 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
             Text(out)
         }
         // Each search of a list, in every text of another one.
-        ("str_replace" | "str_ireplace", [search, replace, Array(subjects)]) => Array(subjects.iter().map(|(key, subject)| Ok((key.clone(), super::function(name, vec![search.clone(), replace.clone(), subject.clone()])?))).collect::<Result<_>>()?),
+        ("str_replace" | "str_ireplace", [search, replace, Array(subjects)]) if !subjects.iter().any(|(_, subject)| matches!(subject, Array(_))) => Array(subjects.iter().map(|(key, subject)| Ok((key.clone(), super::function(name, vec![search.clone(), replace.clone(), subject.clone()])?))).collect::<Result<_>>()?),
         // Each search of a list, one after another, with its replacement.
         ("str_ireplace" | "preg_replace", [Array(searches), replace, subject]) => {
             let mut subject = subject.clone();
@@ -2605,6 +2777,35 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
             let glue = |at: usize, other: &str| rest.get(at).filter(|glue| **glue != Null).map_or(Ok(other.to_owned()), string);
             text(&number_format(number.number()?, rest.first().map_or(Ok(0), int_of)?, &glue(1, ".")?, &glue(2, ",")?)?)
         }
+        ("bcadd" | "bcsub" | "bcmul" | "bcdiv" | "bcmod", [one, other, rest @ ..]) if matches!(rest, [] | [Null | Int(_)]) => text(&exact(name, &string(one)?, &string(other)?, scale_of(rest)?)?),
+        ("bccomp", [one, other, rest @ ..]) if matches!(rest, [] | [Null | Int(_)]) => {
+            let scale = scale_of(rest)?;
+            let (one, other) = (Exact::read(&string(one)?)?.cut(scale), Exact::read(&string(other)?)?.cut(scale));
+            Int(one.against(&other) as i64)
+        }
+        ("escapeshellarg", [value]) => {
+            let value = utf8(value)?;
+            if value.contains('\0') {
+                return Err("escapeshellarg() of a null byte, which throws".into());
+            }
+            text(&format!("'{}'", value.replace('\'', "'\\''")))
+        }
+        ("var_export", [value, Bool(true)]) => {
+            let mut out = String::new();
+            exported(value, 0, &mut out)?;
+            text(&out)
+        }
+        ("pack", [codes, values @ ..]) => Text(packed(&string(codes)?, values)?),
+        ("str_getcsv", [line, rest @ ..]) => match row_of_csv(&bytes_of(line)?, 0, &marks_of_csv(rest)?) {
+            (Some(row), end) if end >= bytes_of(line)?.len() => row,
+            // PHP leaves the line break in the last field.
+            _ => return Err("needs PHP (str_getcsv() of more than a line)".into()),
+        },
+        ("sha1" | "md5", [value, Bool(binary)]) => match function(name, std::slice::from_ref(value))?.ok_or("a hash")? {
+            hash if *binary => function("hex2bin", &[hash])?.ok_or("hex2bin()")?,
+            hash => hash,
+        },
+        ("iterator_count", [items @ Array(_)]) => super::function("count", vec![items.clone()])?,
         ("md5", [_]) => hashed(&bytes(0)?),
         ("sha1", [_]) => text(&sha1_hex(&bytes(0)?)),
         ("hash", [algorithm, value]) => match string(algorithm)?.as_str() {
@@ -2637,6 +2838,32 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("ord", [_]) => Int(i64::from(bytes(0)?.first().copied().unwrap_or(0))),
         ("chr", [Int(number)]) => Text(vec![number.rem_euclid(256) as u8]),
         ("addslashes", [_]) => Text(bytes(0)?.into_iter().flat_map(|byte| match byte { 0 => b"\\0".to_vec(), b'\'' | b'"' | b'\\' => vec![b'\\', byte], byte => vec![byte] }).collect()),
+        ("htmlspecialchars", [value, Int(flags), rest @ ..])
+            if flags & !(3 | 8 | 48) == 0 && flags & 3 != 1 && rest.first().is_none_or(|kind| *kind == Null || string(kind).is_ok_and(|kind| kind.eq_ignore_ascii_case("utf-8"))) && rest.get(1).is_none_or(|again| *again == Bool(true)) =>
+        {
+            let mut escaped = utf8(value)?.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            if flags & 2 != 0 {
+                escaped = escaped.replace('"', "&quot;");
+            }
+            // HTML 4.01 has no name for this one.
+            if flags & 1 != 0 {
+                escaped = escaped.replace('\'', if flags & 48 == 0 { "&#039;" } else { "&apos;" });
+            }
+            text(&escaped)
+        }
+        ("mb_trim" | "mb_ltrim" | "mb_rtrim", [value]) => {
+            let blank = |letter: char| matches!(letter, ' ' | '\u{c}' | '\n' | '\r' | '\t' | '\u{b}' | '\0' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{85}' | '\u{180e}');
+            let value = utf8(value)?;
+            text(match name {
+                "mb_ltrim" => value.trim_start_matches(blank),
+                "mb_rtrim" => value.trim_end_matches(blank),
+                _ => value.trim_matches(blank),
+            })
+        }
+        ("hash", [algorithm, value, Bool(binary)]) => match super::function("hash", vec![algorithm.clone(), value.clone()])? {
+            hash if *binary => function("hex2bin", &[hash])?.ok_or("hex2bin()")?,
+            hash => hash,
+        },
         ("htmlspecialchars", [_]) => super::function("e", args.to_vec())?,
         ("htmlspecialchars_decode", [_]) => text(&utf8(&args[0])?.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#039;", "'").replace("&#39;", "'").replace("&amp;", "&")),
         ("urldecode" | "rawurldecode", [_]) => Text(url_decoded(&bytes(0)?, name == "urldecode")),
@@ -2656,6 +2883,28 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 _ => byte.is_ascii_punctuation(),
             };
             Bool(!value.is_empty() && value.iter().all(is))
+        }
+        // FILTER_VALIDATE_INT, _BOOL and _EMAIL, with FILTER_NULL_ON_FAILURE.
+        ("filter_var", [Text(_) | Int(_) | Float(_) | Bool(_) | Null, Int(filter @ (257 | 258 | 274)), rest @ ..]) if matches!(rest, [] | [Int(0 | 134_217_728)]) => {
+            let or_null = matches!(rest, [Int(134_217_728)]);
+            let value = string(&args[0])?;
+            // PHP leaves these letters out before it looks, but for an address.
+            let trimmed = value.trim_matches([' ', '\t', '\n', '\r', '\u{b}', '\0']);
+            let found = match filter {
+                257 => {
+                    let digits = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
+                    let is_whole = digits == "0" || (!digits.starts_with('0') && !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit()));
+                    if is_whole { trimmed.parse().ok().map(Int) } else { None }
+                }
+                258 => match trimmed.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "on" | "yes" => Some(Bool(true)),
+                    "0" | "false" | "off" | "no" | "" => Some(Bool(false)),
+                    _ => None,
+                },
+                _ if value.contains(['"', '[']) => return Err("needs PHP (filter_var() of an address with a quoted part or an IP)".into()),
+                _ => is_address(&value).then(|| text(&value)),
+            };
+            found.unwrap_or(if or_null { Null } else { Bool(false) })
         }
         // FILTER_VALIDATE_IP, with FILTER_FLAG_IPV4, _IPV6, _NO_PRIV_RANGE and _NO_RES_RANGE.
         ("filter_var", [Text(_), Int(275), rest @ ..]) if matches!(rest, [] | [Int(_)]) => {
@@ -2681,6 +2930,10 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("mb_strlen", [value]) => Int(utf8(value)?.chars().count() as i64),
         ("mb_check_encoding", [value, rest @ ..]) if rest.first().is_none_or(|kind| string(kind).is_ok_and(|kind| kind.eq_ignore_ascii_case("utf-8"))) => Bool(std::str::from_utf8(&bytes_of(value)?).is_ok()),
         ("mb_strtoupper" | "mb_strtolower" | "mb_strlen" | "mb_substr_count", [value, kind]) if string(kind)?.eq_ignore_ascii_case("utf-8") => super::function(name, vec![value.clone()])?,
+        ("mb_convert_encoding", [value @ Text(_), to @ Text(_), from @ ..]) if matches!(from, [] | [Null | Text(_)]) => {
+            let from = if let [from @ Text(_)] = from { string(from)? } else { "UTF-8".to_owned() };
+            encoded(&bytes_of(value)?, &string(to)?, &from)?
+        }
         ("mb_substr_count", [value, part]) if *part != text("") => Int(utf8(value)?.matches(&utf8(part)?).count() as i64),
         ("trim" | "ltrim" | "rtrim", [_, set]) => {
             // 'a..z': from one byte to another.
@@ -3032,7 +3285,11 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         ("Arr", "isAssoc", [value @ Array(_)]) => Bool(!value.is_list()),
         ("Arr", "isList", [value @ Array(_)]) => Bool(value.is_list()),
         ("Arr", "exists", [value @ Array(_), key]) => Bool(entry(value, key)?.is_some()),
+        ("DB", "raw", [sql @ Text(_)]) => super::object(EXPRESSION, vec![("value".into(), sql.clone())]),
         ("Str", "of", [value]) => stringable_of(text(&string(value)?)),
+        // It takes a line break for a space, and what isn't seen away.
+        ("Str", "ascii", [value]) if utf8(value)?.contains(|letter: char| letter.is_control()) => return Err("needs PHP (Str::ascii() of a letter that isn't seen)".into()),
+        ("Str", "ascii", [value]) => text(&plain_letters(&utf8(value)?).ok_or("needs PHP (Str::ascii() of a letter that some languages write otherwise)")?),
         ("Str", "slug", [value, rest @ ..]) if rest.len() <= 1 => {
             let separator = rest.first().map_or(Ok("-".to_owned()), string)?;
             text(&slug(&string(value)?, &separator).ok_or("Str::slug() of letters that PHP transliterates")?)
@@ -3102,7 +3359,7 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
             text(&letters.next().map(|first| first.to_uppercase().chain(letters).collect::<String>()).unwrap_or_default())
         }
         ("Str", "replace", [search, replace, subject]) => super::function("str_replace", vec![search.clone(), replace.clone(), subject.clone()])?,
-        ("Str", "repeat", [value, times]) => super::function("str_repeat", vec![value.clone(), times.clone()])?,
+        ("Str", "repeat", [value, times]) if *value != Null => super::function("str_repeat", vec![value.clone(), times.clone()])?,
         ("Str", "trim", [value]) if has_plain_spaces(&utf8(value)?) => text(utf8(value)?.trim_matches([' ', '\n', '\r', '\t', '\x0b', '\0'])),
         ("Str", "squish", [value]) if has_plain_spaces(&utf8(value)?) => text(&utf8(value)?.split_ascii_whitespace().collect::<Vec<_>>().join(" ")),
         ("Str", "start", [value, prefix]) => {
@@ -3367,8 +3624,8 @@ fn of_stringable(value: &Value, name: &str, args: &[Value]) -> Result<Value> {
     })
 }
 
-/// Str::slug() of a text of letters that Str::ascii() writes the same in any language, or None.
-fn slug(value: &str, separator: &str) -> Option<String> {
+/// Str::ascii() of letters that it writes the same in any language, or None.
+fn plain_letters(value: &str) -> Option<String> {
     let mut plain = String::new();
     for letter in value.chars() {
         plain.push_str(match letter {
@@ -3393,6 +3650,12 @@ fn slug(value: &str, separator: &str) -> Option<String> {
             _ => return None,
         });
     }
+    Some(plain)
+}
+
+/// Str::slug() of such a text, or None.
+fn slug(value: &str, separator: &str) -> Option<String> {
+    let plain = plain_letters(value)?;
     // The other separator becomes this one, `@` its word, and what is no letter, number or space goes.
     let other = if separator == "-" { '_' } else { '-' };
     let mark = separator.chars().next()?;
@@ -3403,6 +3666,59 @@ fn slug(value: &str, separator: &str) -> Option<String> {
     let words = plain.replace(other, separator).replace('@', &format!("{separator}at{separator}")).to_lowercase();
     let kept: String = words.chars().filter(|letter| *letter == mark || letter.is_ascii_alphanumeric() || letter.is_ascii_whitespace()).collect();
     Some(kept.split(|letter: char| letter == mark || letter.is_ascii_whitespace()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(separator))
+}
+
+/// What Windows-1252 has from 0x80 to 0x9F; five of them are no letter, and PHP leaves those as they are.
+const OF_WINDOWS: [u32; 32] = [
+    0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0, 0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161,
+    0x203A, 0x0153, 0, 0x017E, 0x0178,
+];
+
+/// `mb_convert_encoding()` between UTF-8, ISO-8859-1, Windows-1252, ASCII and UTF-16. A letter that the other one lacks is `?`.
+fn encoded(bytes: &[u8], to: &str, from: &str) -> Result<Value> {
+    let unknown = |name: &str| -> Box<dyn std::error::Error> { format!("needs PHP (mb_convert_encoding() with {name})").into() };
+    let short = |name: &str| match name.to_ascii_lowercase().as_str() {
+        "utf-8" | "utf8" => Some("utf-8"),
+        "iso-8859-1" | "iso8859-1" | "latin1" => Some("latin1"),
+        "windows-1252" | "cp1252" => Some("windows"),
+        "ascii" | "us-ascii" => Some("ascii"),
+        "utf-16le" => Some("utf-16le"),
+        "utf-16be" | "utf-16" => Some("utf-16be"),
+        _ => None,
+    };
+    let (source, target) = (short(from).ok_or_else(|| unknown(from))?, short(to).ok_or_else(|| unknown(to))?);
+    // PHP writes a `?` for each mistake in the bytes, and what one is depends on the encoding.
+    let broken = || -> Box<dyn std::error::Error> { format!("needs PHP (mb_convert_encoding() of bytes that aren't {from})").into() };
+    let letters: Vec<char> = match source {
+        "utf-8" => std::str::from_utf8(bytes).map_err(|_| broken())?.chars().collect(),
+        "latin1" => bytes.iter().map(|byte| char::from(*byte)).collect(),
+        "windows" => bytes
+            .iter()
+            .map(|byte| match byte {
+                0x80..=0x9F => char::from_u32(OF_WINDOWS[usize::from(byte - 0x80)]).filter(|letter| *letter != '\0').unwrap_or(char::from(*byte)),
+                byte => char::from(*byte),
+            })
+            .collect(),
+        "ascii" if bytes.is_ascii() => bytes.iter().map(|byte| char::from(*byte)).collect(),
+        "utf-16le" | "utf-16be" if bytes.len() % 2 == 0 && !(from.eq_ignore_ascii_case("utf-16") && matches!(bytes, [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..])) => {
+            let units = bytes.chunks_exact(2).map(|pair| if source == "utf-16le" { u16::from_le_bytes([pair[0], pair[1]]) } else { u16::from_be_bytes([pair[0], pair[1]]) });
+            char::decode_utf16(units).collect::<std::result::Result<_, _>>().map_err(|_| broken())?
+        }
+        _ => return Err(broken()),
+    };
+    let mut out = Vec::new();
+    for letter in letters {
+        let code = u32::from(letter);
+        match target {
+            "utf-8" => out.extend(letter.encode_utf8(&mut [0; 4]).bytes()),
+            "utf-16le" => out.extend(letter.encode_utf16(&mut [0; 2]).iter().flat_map(|unit| unit.to_le_bytes())),
+            "utf-16be" => out.extend(letter.encode_utf16(&mut [0; 2]).iter().flat_map(|unit| unit.to_be_bytes())),
+            "windows" if (0x80..0xA0).contains(&code) => return Err(unknown("a control character")),
+            "windows" if OF_WINDOWS.contains(&code) && code != 0 => out.push(0x80 + OF_WINDOWS.iter().position(|known| *known == code).unwrap_or_default() as u8),
+            _ => out.push(u8::try_from(code).ok().filter(|byte| target != "ascii" || byte.is_ascii()).unwrap_or(b'?')),
+        }
+    }
+    Ok(Text(out))
 }
 
 // --- In the words of PHP ------------------------------------------------------------------
@@ -3575,6 +3891,8 @@ pub(super) fn in_php(class: &str, name: &str) -> Option<&'static str> {
         }
         ("Date", "age") => "fn ($date) => (int) $date->diffInYears()",
         // In English: call_in_php() asks for the language.
+        // The factory's own, called on a date: it reads nothing of it.
+        ("Date", "parse") => "fn ($date, $text, $zone = null) => $zone === null ? \\Carbon\\Carbon::parse($text ?? 'now') : \\Carbon\\Carbon::parse($text ?? 'now', $zone)",
         ("Date", "dayName" | "englishDayOfWeek") => "fn ($date) => $date->format('l')",
         ("Date", "shortDayName") => "fn ($date) => $date->format('D')",
         ("Date", "monthName" | "englishMonth") => "fn ($date) => $date->format('F')",
@@ -3728,6 +4046,130 @@ pub(super) fn from_format(format: &str, value: &str) -> Result<Value> {
     Ok(text(&format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")))
 }
 
+/// A moment as the clocks of a timezone tell it: with its offset, when they aren't those of the application.
+pub fn told_in(time: Time, name: &str) -> Result<Value> {
+    // PHP reads the name in any case, and gives it as its list has it.
+    let other = laravel::time::tz::TimeZone::get(name).map_err(|_| format!("needs PHP (the timezone {name})"))?;
+    if other.iana_name() == zone().iana_name() {
+        return Ok(time_text(time));
+    }
+    if time.subsec_nanosecond() != 0 {
+        return Err("needs PHP (a date of another timezone with a fraction)".into());
+    }
+    if other.to_offset(time).seconds() % 60 != 0 {
+        return Err("needs PHP (a date of a timezone from before its offset was of whole minutes)".into());
+    }
+    Ok(text(&time.to_zoned_datetime(other).strftime("%Y-%m-%d %H:%M:%S%:z").to_string()))
+}
+
+/// What a date has that is told with the offset of its clocks: what these say, and what is the same moment anywhere.
+/// The name of its timezone isn't there, so what goes over a change of the clocks needs PHP.
+pub fn elsewhere(written: &str, name: &str, args: &[Value]) -> Result<Value> {
+    let time = parse_time(written)?;
+    let refused = || format!("needs PHP (->{name}() of a date of another timezone)");
+    match (name, args) {
+        ("setTimezone" | "timezone" | "tz", [to]) => told_in(time, &zone_name(to)?),
+        ("utc", []) => told_in(time, "UTC"),
+        ("getTimestamp", []) => Ok(Int(time.as_second())),
+        // The same moment wherever it is told.
+        ("toJSON" | "toISOString" | "toIsoString" | "jsonSerialize" | "toIso8601ZuluString" | "isPast" | "isFuture", [])
+        | ("eq" | "equalTo" | "ne" | "notEqualTo" | "gt" | "greaterThan" | "gte" | "greaterThanOrEqualTo" | "lt" | "lessThan" | "lte" | "lessThanOrEqualTo" | "isBefore" | "isAfter", [_]) => {
+            super::rust_backend::call_method(&time_text(time), name, args.to_vec())
+        }
+        _ => match of_offset(written, time, name, args)? {
+            Some(value) => Ok(value),
+            None if args.is_empty() => part_of_clock(&there(written, time)?, name).ok_or_else(|| refused().into()),
+            None => Err(refused().into()),
+        },
+    }
+}
+
+/// `new DateTimeZone('UTC')`.
+const PHP_ZONE: &str = "DateTimeZone";
+
+pub fn zone_of_php(name: &str) -> Value {
+    object(PHP_ZONE, vec![("timezone".into(), text(name))])
+}
+
+/// The timezone that a method of a date takes: its name, or PHP's object of it.
+pub fn zone_name(value: &Value) -> Result<String> {
+    match plain_object(value) {
+        Some((class, properties)) if class == PHP_ZONE => properties.first().map_or_else(|| Err("a timezone".into()), |(_, name)| string(name)),
+        None if matches!(value, Text(_)) => string(value),
+        _ => Err(format!("{} as a timezone", shown(value)).into()),
+    }
+}
+
+fn is_php_date(class: &str) -> bool {
+    matches!(class.trim_start_matches('\\'), "DateTime" | "DateTimeImmutable")
+}
+
+/// A date of PHP's own as the steps have those of Carbon.
+pub fn date_of(value: &Value) -> Option<Value> {
+    plain_object(value).filter(|(class, _)| is_php_date(class)).and_then(|(_, properties)| properties.into_iter().next()).map(|(_, date)| date)
+}
+
+/// `new DateTime('2026-01-31')`, `new DateTimeImmutable($day.' +10 days', new DateTimeZone('UTC'))`: an object of PHP,
+/// which no text of a date is. PHP reads one that doesn't say its day from the clock of the machine, and travel()
+/// doesn't move that.
+pub fn new_date(class: &str, args: &[Value]) -> Result<Option<Value>> {
+    let class = class.trim_start_matches('\\');
+    if let (EXPRESSION, [sql @ Text(_)]) = (class, args) {
+        return Ok(Some(super::object(EXPRESSION, vec![("value".into(), sql.clone())])));
+    }
+    if class == PHP_ZONE {
+        let [name @ Text(_)] = args else { return Ok(None) };
+        let name = string(name)?;
+        laravel::time::tz::TimeZone::get(&name).map_err(|_| format!("needs PHP (the timezone {name})"))?;
+        return Ok(Some(zone_of_php(&name)));
+    }
+    let (true, [Text(_), rest @ ..]) = (is_php_date(class), args) else { return Ok(None) };
+    let written = string(&args[0])?;
+    let day = written.get(..10).filter(|day| day.bytes().enumerate().all(|(index, byte)| if matches!(index, 4 | 7) { byte == b'-' } else { byte.is_ascii_digit() }));
+    if day.is_none() {
+        return Err(format!("needs PHP (new {class}({written:?}))").into());
+    }
+    let change = [" +", " -"].iter().filter_map(|sign| written.find(sign)).min().filter(|at| written[at + 2..].contains(|letter: char| letter.is_ascii_alphabetic()));
+    let (date, change) = written.split_at(change.unwrap_or(written.len()));
+    let mut given = vec![text(date)];
+    match rest {
+        [] | [Null] => {}
+        [zone] => given.push(text(&zone_name(zone)?)),
+        _ => return Ok(None),
+    }
+    let mut date = static_date(given)?;
+    if !change.is_empty() {
+        date = super::rust_backend::call_method(&date, "modify", vec![text(change.trim())])?;
+    }
+    Ok(Some(object(class, vec![("date".into(), date)])))
+}
+
+fn static_date(given: Vec<Value>) -> Result<Value> {
+    super::rust_backend::static_call("\\Carbon\\Carbon", "parse", given)
+}
+
+/// The methods of PHP's own dates and timezones. A DateTime changes, and a DateTimeImmutable gives another one.
+pub fn date_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let Some((class, _)) = plain_object(target) else { return Ok(None) };
+    if class == PHP_ZONE {
+        return if name == "getName" && args.is_empty() { zone_name(target).map(|name| Some(text(&name))) } else { Err(format!("needs PHP ({class}->{name}())").into()) };
+    }
+    let Some(date) = date_of(target) else { return Ok(None) };
+    match name {
+        "format" | "getTimestamp" => super::rust_backend::call_method(&date, name, args.to_vec()).map(Some),
+        "getTimezone" if super::rust_backend::offset_of(&string(&date)?).is_none() => super::rust_backend::call_method(&date, name, args.to_vec()).map(Some),
+        "modify" | "setTime" | "setDate" | "setTimezone" => {
+            let date = super::rust_backend::call_method(&date, name, args.to_vec())?;
+            if class == "DateTimeImmutable" {
+                return Ok(Some(object(&class, vec![("date".into(), date)])));
+            }
+            set_property(target, "date", date);
+            Ok(Some(target.clone()))
+        }
+        _ => Err(format!("needs PHP ({class}->{name}())").into()),
+    }
+}
+
 /// The methods of a date that time_method() lacks.
 pub(super) fn of_time(time: Time, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let formatted = |format: &str| -> Result<Value> { Ok(text(&clock(time).strftime(&strftime_of(format)?).to_string())) };
@@ -3830,6 +4272,7 @@ pub(super) fn of_time(time: Time, name: &str, args: &[Value]) -> Result<Option<V
             let (a, b) = (other(a)?, other(b)?);
             Bool(a.min(b) <= time && time <= a.max(b))
         }
+        ("min" | "minimum" | "max" | "maximum", [Text(with)]) if super::told_with_offset(with) => return Err(format!("needs PHP (->{name}() of a date and one of another timezone)").into()),
         ("min" | "minimum", [with]) => time_text(time.min(other(with)?)),
         ("max" | "maximum", [with]) => time_text(time.max(other(with)?)),
         ("setDate", [year, month, day]) => {
@@ -3842,8 +4285,47 @@ pub(super) fn of_time(time: Time, name: &str, args: &[Value]) -> Result<Option<V
     }))
 }
 
+/// The hour that the clocks say in the place of a date `2026-10-28 23:30:00+01:00`.
+fn there(date: &str, time: Time) -> Result<laravel::time::ZonedDateTime> {
+    let offset = super::offset_of(date).ok_or("the offset of a date")?;
+    Ok(time.to_zoned_datetime(offset.to_time_zone()))
+}
+
+/// What a date of another timezone says of itself. What moves it reads the changes of the clocks there, which the
+/// offset doesn't tell.
+pub(super) fn of_offset(date: &str, time: Time, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let there = there(date, time)?;
+    let format = match (name, args) {
+        ("format" | "rawFormat", [format]) => string(format)?,
+        ("toDateTimeString", []) => "Y-m-d H:i:s".to_owned(),
+        ("toDateString", []) => "Y-m-d".to_owned(),
+        ("toTimeString", []) => "H:i:s".to_owned(),
+        ("toDateTimeLocalString", []) => "Y-m-d\\TH:i:s".to_owned(),
+        ("toIso8601String" | "toAtomString" | "toW3cString" | "toRfc3339String", []) => "Y-m-d\\TH:i:sP".to_owned(),
+        ("toRfc2822String" | "toRfc1123String" | "toRssString", []) => "D, d M Y H:i:s O".to_owned(),
+        ("toFormattedDateString", []) => "M j, Y".to_owned(),
+        ("isMonday" | "isTuesday" | "isWednesday" | "isThursday" | "isFriday" | "isSaturday" | "isSunday", []) => return Ok(Some(Bool(there.strftime("is%A").to_string() == name))),
+        ("toRfc7231String" | "toIso8601ZuluString" | "getTimestampMs", _) => return super::time_method(&format_time(time), name, args).map(Some),
+        ("isWeekend" | "isWeekday", []) => return Ok(Some(Bool((there.weekday().to_monday_one_offset() > 5) == (name == "isWeekend")))),
+        _ => return Ok(None),
+    };
+    // The name of the timezone, as `\\T` isn't.
+    let mut letters = format.chars();
+    while let Some(letter) = letters.next() {
+        match letter {
+            '\\' => drop(letters.next()),
+            'e' | 'T' | 'I' => return Err(format!("needs PHP (->format({format:?}) of a date of another timezone)").into()),
+            _ => {}
+        }
+    }
+    Ok(Some(text(&there.strftime(&strftime_of(&format)?).to_string())))
+}
+
 pub(super) fn part_of_time(time: Time, name: &str) -> Option<Value> {
-    let clock = clock(time);
+    part_of_clock(&clock(time), name)
+}
+
+fn part_of_clock(clock: &laravel::time::ZonedDateTime, name: &str) -> Option<Value> {
     Some(Int(match name {
         "year" => clock.year().into(),
         "month" => clock.month().into(),
@@ -4162,4 +4644,523 @@ fn xxh128(data: &[u8]) -> Option<u128> {
         _ => return None,
     };
     Some(u128::from(high) << 64 | u128::from(low))
+}
+
+/// An address as FILTER_VALIDATE_EMAIL takes it, but for a quoted local part and an IP in place of the domain.
+fn is_address(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else { return false };
+    let atom = |part: &str| !part.is_empty() && part.bytes().all(|letter| letter.is_ascii_alphanumeric() || b"!#$%&'*+/=?^_`{|}~-".contains(&letter));
+    let label = |part: &str| part.len() < 64 && !part.is_empty() && !part.starts_with('-') && !part.ends_with('-') && part.bytes().all(|letter| letter.is_ascii_alphanumeric() || letter == b'-');
+    let labels: Vec<&str> = domain.split('.').collect();
+    value.len() <= 254 && local.len() <= 64 && local.split('.').all(atom) && labels.len() > 1 && labels.iter().all(|part| label(part)) && labels.last().is_some_and(|last| last.starts_with(|letter: char| letter.is_ascii_alphabetic()))
+}
+
+// --- Numbers of any length ------------------------------------------------------------
+
+/// A number of BCMath: its digits, the last ones of which are decimals.
+#[derive(Clone)]
+struct Exact {
+    negative: bool,
+    digits: Vec<u8>,
+    decimals: usize,
+}
+
+fn scale_of(rest: &[Value]) -> Result<usize> {
+    match rest {
+        [Int(scale)] => usize::try_from(*scale).map_err(|_| "a scale below 0, which throws".into()),
+        // The ini `bcmath.scale`, which is 0.
+        _ => Ok(0),
+    }
+}
+
+impl Exact {
+    fn read(value: &str) -> Result<Self> {
+        let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
+        let (whole, decimals) = digits.split_once('.').unwrap_or((digits, ""));
+        if whole.is_empty() || !(whole.to_owned() + decimals).bytes().all(|digit| digit.is_ascii_digit()) {
+            return Err(format!("needs PHP ({value:?} as a number of BCMath)").into());
+        }
+        Ok(Self { negative: value.starts_with('-'), digits: whole.bytes().chain(decimals.bytes()).map(|digit| digit - b'0').collect(), decimals: decimals.len() })
+    }
+
+    /// With these decimals: the ones that are over go, without rounding.
+    fn cut(mut self, decimals: usize) -> Self {
+        let whole = self.digits.len() - self.decimals;
+        self.digits.resize(whole + decimals, 0);
+        self.decimals = decimals;
+        self.negative &= self.digits.iter().any(|digit| *digit != 0);
+        self
+    }
+
+    /// The digits of both with the same places.
+    fn level(&self, other: &Self) -> (Vec<u8>, Vec<u8>) {
+        let decimals = self.decimals.max(other.decimals);
+        let whole = (self.digits.len() - self.decimals).max(other.digits.len() - other.decimals);
+        let of = |number: &Self| {
+            let mut digits = vec![0; whole - (number.digits.len() - number.decimals)];
+            digits.extend(&number.digits);
+            digits.resize(whole + decimals, 0);
+            digits
+        };
+        (of(self), of(other))
+    }
+
+    fn against(&self, other: &Self) -> std::cmp::Ordering {
+        let (one, two) = self.level(other);
+        match (self.negative, other.negative) {
+            (false, false) => one.cmp(&two),
+            (true, true) => two.cmp(&one),
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+        }
+    }
+
+    fn plus(&self, other: &Self) -> Self {
+        let (one, two) = self.level(other);
+        let decimals = self.decimals.max(other.decimals);
+        if self.negative == other.negative {
+            let mut digits = vec![0; one.len() + 1];
+            let mut over = 0;
+            for at in (0..one.len()).rev() {
+                let sum = one[at] + two[at] + over;
+                digits[at + 1] = sum % 10;
+                over = sum / 10;
+            }
+            digits[0] = over;
+            return Self { negative: self.negative, digits, decimals };
+        }
+        let (large, small, negative) = if one >= two { (one, two, self.negative) } else { (two, one, other.negative) };
+        Self { negative, digits: without(&large, &small), decimals }
+    }
+
+    fn times(&self, other: &Self) -> Self {
+        let mut sums = vec![0_u32; self.digits.len() + other.digits.len()];
+        for (at, one) in self.digits.iter().enumerate().rev() {
+            for (place, two) in other.digits.iter().enumerate().rev() {
+                let sum = sums[at + place + 1] + u32::from(*one) * u32::from(*two);
+                sums[at + place + 1] = sum % 10;
+                sums[at + place] += sum / 10;
+            }
+        }
+        Self { negative: self.negative != other.negative, digits: sums.into_iter().map(|digit| digit as u8).collect(), decimals: self.decimals + other.decimals }
+    }
+
+    fn over(&self, other: &Self, scale: usize) -> Result<Self> {
+        if other.digits.iter().all(|digit| *digit == 0) {
+            return Err("a division of BCMath by zero, which throws".into());
+        }
+        let (mut one, two) = self.level(other);
+        one.resize(one.len() + scale, 0);
+        let (mut digits, mut rest) = (Vec::with_capacity(one.len()), vec![0; two.len() + 1]);
+        let two: Vec<u8> = std::iter::once(0).chain(two).collect();
+        for next in one {
+            rest.remove(0);
+            rest.push(next);
+            let mut times = 0;
+            while rest >= two {
+                rest = without(&rest, &two);
+                times += 1;
+            }
+            digits.push(times);
+        }
+        // At least one digit before the point.
+        while digits.len() <= scale {
+            digits.insert(0, 0);
+        }
+        Ok(Self { negative: self.negative != other.negative, digits, decimals: scale })
+    }
+
+    fn written(self) -> String {
+        let (whole, decimals) = self.digits.split_at(self.digits.len() - self.decimals);
+        let of = |digits: &[u8]| digits.iter().map(|digit| char::from(b'0' + digit)).collect::<String>();
+        let whole = of(whole);
+        let whole = whole.trim_start_matches('0');
+        format!("{}{}{}{}", if self.negative { "-" } else { "" }, if whole.is_empty() { "0" } else { whole }, if decimals.is_empty() { "" } else { "." }, of(decimals))
+    }
+}
+
+/// The digits of a number less those of another that is not larger, with as many places.
+fn without(large: &[u8], small: &[u8]) -> Vec<u8> {
+    let mut digits = large.to_vec();
+    let mut under = 0;
+    for at in (0..digits.len()).rev() {
+        let take = small[at] + under;
+        under = u8::from(digits[at] < take);
+        digits[at] = digits[at] + 10 * under - take;
+    }
+    digits
+}
+
+fn exact(name: &str, one: &str, other: &str, scale: usize) -> Result<String> {
+    let (one, mut other) = (Exact::read(one)?, Exact::read(other)?);
+    let made = match name {
+        "bcmul" => one.times(&other),
+        "bcdiv" => one.over(&other, scale)?,
+        "bcmod" => {
+            let whole = one.over(&other, 0)?;
+            let mut taken = whole.times(&other);
+            taken.negative = !taken.negative;
+            one.plus(&taken)
+        }
+        _ => {
+            other.negative ^= name == "bcsub";
+            one.plus(&other)
+        }
+    };
+    Ok(made.cut(scale).written())
+}
+
+// --- What PHP writes of a value -----------------------------------------------------
+
+/// var_export(), at this depth.
+fn exported(value: &Value, depth: usize, out: &mut String) -> Result<()> {
+    match value {
+        Null => out.push_str("NULL"),
+        Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+        Int(i64::MIN) => out.push_str("-9223372036854775807-1"),
+        Int(number) => out.push_str(&number.to_string()),
+        // Rust writes the same digits, but where PHP has an exponent.
+        Float(number) if *number == 0.0 || (1e-4..1e15).contains(&number.abs()) => out.push_str(&format!("{number:?}")),
+        Text(_) => out.push_str(&format!("'{}'", utf8(value)?.replace('\\', "\\\\").replace('\'', "\\'").replace('\0', "' . \"\\0\" . '"))),
+        Array(items) => {
+            let margin = " ".repeat(depth);
+            out.push_str("array (\n");
+            for (key, item) in items {
+                out.push_str(&format!("{margin}  "));
+                exported(key, 0, out)?;
+                out.push_str(" => ");
+                if matches!(item, Array(_)) {
+                    out.push_str(&format!("\n{margin}  "));
+                }
+                exported(item, depth + 2, out)?;
+                out.push_str(",\n");
+            }
+            out.push_str(&format!("{margin})"));
+        }
+        _ => return Err("needs PHP (var_export() of an object)".into()),
+    }
+    Ok(())
+}
+
+/// pack() of whole numbers, of hexadecimal digits and of texts.
+fn packed(codes: &str, values: &[Value]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut values = values.iter();
+    let mut codes = codes.chars().peekable();
+    while let Some(code) = codes.next() {
+        let mut times = String::new();
+        while let Some(next) = codes.next_if(|next| next.is_ascii_digit() || *next == '*') {
+            times.push(next);
+        }
+        let mut next = || values.next().ok_or_else(|| Box::<dyn std::error::Error>::from("pack() with fewer values than codes, which throws"));
+        match code {
+            'H' | 'a' | 'A' if times == "*" && code == 'H' => {
+                let hex = function("hex2bin", &[next()?.clone()])?.filter(|bytes| matches!(bytes, Text(_))).ok_or("needs PHP (pack('H*') of no pairs of digits)")?;
+                out.extend(bytes_of(&hex)?);
+            }
+            'a' | 'A' => {
+                let bytes = bytes_of(next()?)?;
+                let long = match times.as_str() {
+                    "*" => bytes.len(),
+                    "" => 1,
+                    times => times.parse()?,
+                };
+                let fill = if code == 'a' { 0 } else { b' ' };
+                out.extend(bytes.into_iter().chain(std::iter::repeat(fill)).take(long));
+            }
+            'C' | 'c' | 'n' | 'v' | 'N' | 'V' | 'J' | 'P' => {
+                let count = match times.as_str() {
+                    "*" => values.len(),
+                    "" => 1,
+                    times => times.parse()?,
+                };
+                for _ in 0..count {
+                    let number = int_of(values.next().ok_or("pack() with fewer values than codes, which throws")?)?;
+                    match code {
+                        'n' => out.extend((number as u16).to_be_bytes()),
+                        'v' => out.extend((number as u16).to_le_bytes()),
+                        'N' => out.extend((number as u32).to_be_bytes()),
+                        'V' => out.extend((number as u32).to_le_bytes()),
+                        'J' => out.extend(number.to_be_bytes()),
+                        'P' => out.extend(number.to_le_bytes()),
+                        _ => out.push(number as u8),
+                    }
+                }
+            }
+            other => return Err(format!("needs PHP (pack() with the code {other})").into()),
+        }
+    }
+    if values.next().is_some() {
+        return Err("pack() with more values than codes, which warns".into());
+    }
+    Ok(out)
+}
+
+// --- CSV and the streams in memory ------------------------------------------------------
+
+/// The delimiter, the enclosure and the escape letter that a function of CSV is given.
+struct Marks {
+    between: u8,
+    quote: u8,
+    escape: Option<u8>,
+}
+
+fn marks_of_csv(rest: &[Value]) -> Result<Marks> {
+    let one = |at: usize, usual: u8| match rest.get(at) {
+        None => Ok(Some(usual)),
+        Some(Text(letters)) if letters.len() <= 1 => Ok(letters.first().copied()),
+        _ => Err("a letter of CSV of more than a byte, which throws"),
+    };
+    let wrong = "an empty letter of CSV, which throws";
+    Ok(Marks { between: one(0, b',')?.ok_or(wrong)?, quote: one(1, b'"')?.ok_or(wrong)?, escape: one(2, b'\\')? })
+}
+
+/// The row of CSV that starts there, None at the end, and where the next one starts.
+fn row_of_csv(bytes: &[u8], from: usize, marks: &Marks) -> (Option<Value>, usize) {
+    if from >= bytes.len() {
+        // str_getcsv('') has a field, which is null.
+        return if bytes.is_empty() { (Some(list![Null]), 0) } else { (None, from) };
+    }
+    let mut fields = Vec::new();
+    let mut at = from;
+    let is_end = |at: usize| at >= bytes.len() || matches!(bytes[at], b'\n' | b'\r');
+    if is_end(at) {
+        fields.push(Null);
+    } else {
+        loop {
+            let mut field = Vec::new();
+            let start = at + bytes[at..].iter().take_while(|byte| matches!(byte, b' ' | b'\t') && **byte != marks.between).count();
+            if bytes.get(start) == Some(&marks.quote) {
+                at = start + 1;
+                while let Some(byte) = bytes.get(at) {
+                    if Some(*byte) == marks.escape && *byte != marks.quote && at + 1 < bytes.len() {
+                        field.extend([*byte, bytes[at + 1]]);
+                        at += 2;
+                    } else if *byte != marks.quote {
+                        field.push(*byte);
+                        at += 1;
+                    } else if bytes.get(at + 1) == Some(&marks.quote) {
+                        field.push(*byte);
+                        at += 2;
+                    } else {
+                        at += 1;
+                        break;
+                    }
+                }
+            }
+            // What follows the closing quote is of the field too.
+            while !is_end(at) && bytes[at] != marks.between {
+                field.push(bytes[at]);
+                at += 1;
+            }
+            fields.push(Text(field));
+            if is_end(at) {
+                break;
+            }
+            at += 1;
+            if is_end(at) {
+                fields.push(text(""));
+                break;
+            }
+        }
+    }
+    if bytes.get(at) == Some(&b'\r') && bytes.get(at + 1) == Some(&b'\n') {
+        at += 1;
+    }
+    (Some(listed(fields)), (at + 1).min(bytes.len()))
+}
+
+/// The line that fputcsv() writes of a row.
+fn line_of_csv(row: &[Value], marks: &Marks, end: &[u8]) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    for (at, field) in row.iter().enumerate() {
+        if at > 0 {
+            line.push(marks.between);
+        }
+        let field = bytes_of(&text(&string(field)?))?;
+        if !field.iter().any(|byte| [marks.between, marks.quote, b'\n', b'\r', b'\t', b' '].contains(byte) || Some(*byte) == marks.escape) {
+            line.extend(field);
+            continue;
+        }
+        line.push(marks.quote);
+        let mut escaped = false;
+        for byte in field {
+            if Some(byte) == marks.escape && byte != marks.quote {
+                escaped = true;
+            } else if !escaped && byte == marks.quote {
+                line.push(marks.quote);
+            } else {
+                escaped = false;
+            }
+            line.push(byte);
+        }
+        line.push(marks.quote);
+    }
+    line.extend(end);
+    Ok(line)
+}
+
+const STREAM: &str = "resource (stream)";
+
+pub(super) fn is_stream(value: &Value) -> bool {
+    plain_object(value).is_some_and(|(class, _)| class == STREAM)
+}
+
+struct Stream {
+    bytes: Vec<u8>,
+    at: usize,
+    /// Whether a read asked for more than there was.
+    ended: bool,
+}
+
+thread_local! {
+    /// The streams that the test opened, None once it closes one.
+    static STREAMS: std::cell::RefCell<Vec<Option<Stream>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The functions of a stream of `php://memory` and `php://temp`, and what PHP says of one. None for what is of no stream.
+fn of_streams(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if name == "fopen" {
+        let [Text(path), Text(mode)] = args else { return Ok(None) };
+        let path = String::from_utf8_lossy(path);
+        if path != "php://memory" && !path.starts_with("php://temp") || !mode.contains(&b'+') || mode.contains(&b'a') {
+            return Ok(None);
+        }
+        let id = STREAMS.with_borrow_mut(|streams| {
+            streams.push(Some(Stream { bytes: Vec::new(), at: 0, ended: false }));
+            streams.len() - 1
+        });
+        return Ok(Some(object(STREAM, vec![("id".into(), Int(id as i64))])));
+    }
+    let Some((class, parts)) = args.first().and_then(plain_object).filter(|(class, _)| class == STREAM) else {
+        return Ok(match (name, args) {
+            ("is_resource", [_]) => Some(Bool(false)),
+            _ => None,
+        });
+    };
+    debug_assert_eq!(class, STREAM);
+    let id = int_of(&parts[0].1)? as usize;
+    let is_open = STREAMS.with_borrow(|streams| streams[id].is_some());
+    match (name, args) {
+        ("is_resource", [_]) => return Ok(Some(Bool(is_open))),
+        ("is_object" | "is_string" | "is_array" | "is_int" | "is_bool" | "is_float" | "is_null" | "is_scalar" | "is_numeric" | "is_callable", [_]) => return Ok(Some(Bool(false))),
+        ("gettype", [_]) => return Ok(Some(text(if is_open { "resource" } else { "resource (closed)" }))),
+        ("fclose", [_]) if is_open => {
+            STREAMS.with_borrow_mut(|streams| streams[id] = None);
+            return Ok(Some(Bool(true)));
+        }
+        _ if !is_open => return Err(format!("{name}() of a closed stream, which throws").into()),
+        _ => {}
+    }
+    STREAMS.with_borrow_mut(|streams| {
+        let stream = streams[id].as_mut().ok_or("a closed stream")?;
+        let mut write = |stream: &mut Stream, bytes: &[u8]| {
+            // A place after the end is filled up to there.
+            if stream.bytes.len() < stream.at + bytes.len() {
+                stream.bytes.resize(stream.at + bytes.len(), 0);
+            }
+            stream.bytes[stream.at..stream.at + bytes.len()].copy_from_slice(bytes);
+            stream.at += bytes.len();
+            Int(bytes.len() as i64)
+        };
+        let take = |stream: &mut Stream, count: usize| {
+            let from = stream.at.min(stream.bytes.len());
+            let end = from.saturating_add(count).min(stream.bytes.len());
+            stream.ended |= end - from < count;
+            stream.at = stream.at.max(end);
+            stream.bytes[from..end].to_vec()
+        };
+        Ok(Some(match (name, &args[1..]) {
+            ("fwrite" | "fputs", [value]) => write(stream, &bytes_of(&text_of(value)?)?),
+            ("rewind", []) => {
+                (stream.at, stream.ended) = (0, false);
+                Bool(true)
+            }
+            ("ftell", []) => Int(stream.at as i64),
+            ("feof", []) => Bool(stream.ended),
+            ("fseek", [Int(to)]) if *to >= 0 && *to as usize <= stream.bytes.len() => {
+                (stream.at, stream.ended) = (*to as usize, false);
+                Int(0)
+            }
+            ("stream_get_contents", []) => Text(take(stream, usize::MAX)),
+            ("fread", [Int(count)]) if *count > 0 => Text(take(stream, *count as usize)),
+            ("fgets", []) => {
+                let from = stream.at.min(stream.bytes.len());
+                match stream.bytes[from..].iter().position(|byte| *byte == b'\n') {
+                    Some(line) => Text(take(stream, line + 1)),
+                    None => match take(stream, usize::MAX) {
+                        line if line.is_empty() => Bool(false),
+                        line => Text(line),
+                    },
+                }
+            }
+            ("fputcsv", [Array(row), rest @ ..]) if rest.len() <= 4 => {
+                let end = rest.get(3).map_or(Ok(b"\n".to_vec()), bytes_of)?;
+                let row: Vec<Value> = row.iter().map(|(_, field)| field.clone()).collect();
+                let line = line_of_csv(&row, &marks_of_csv(&rest[..rest.len().min(3)])?, &end)?;
+                write(stream, &line)
+            }
+            ("fgetcsv", rest) if rest.is_empty() || matches!(rest[0], Null | Int(0)) => {
+                let marks = marks_of_csv(rest.get(1..).unwrap_or_default())?;
+                if stream.at >= stream.bytes.len() {
+                    stream.ended = true;
+                    return Ok(Some(Bool(false)));
+                }
+                let (row, next) = row_of_csv(&stream.bytes, stream.at, &marks);
+                stream.ended = next >= stream.bytes.len() && stream.bytes.last() != Some(&b'\n');
+                stream.at = next;
+                row.unwrap_or(Bool(false))
+            }
+            _ => return Err(format!("needs PHP ({name}() of a stream)").into()),
+        }))
+    })
+}
+
+fn text_of(value: &Value) -> Result<Value> {
+    if let Text(_) = value { Ok(value.clone()) } else { Ok(text(&string(value)?)) }
+}
+
+// --- The names of the arguments ------------------------------------------------------------
+
+/// The parameters of the functions of PHP that a test calls by their names, with what each one has by default.
+pub(super) fn signature(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    Some(match name.trim_start_matches('\\') {
+        "json_encode" => &[("value", ""), ("flags", "0"), ("depth", "512")],
+        "json_decode" => &[("json", ""), ("associative", "null"), ("depth", "512"), ("flags", "0")],
+        "in_array" | "array_search" => &[("needle", ""), ("haystack", ""), ("strict", "false")],
+        "array_filter" => &[("array", ""), ("callback", "null"), ("mode", "0")],
+        "array_slice" => &[("array", ""), ("offset", ""), ("length", "null"), ("preserve_keys", "false")],
+        "array_fill" => &[("start_index", ""), ("count", ""), ("value", "")],
+        "array_fill_keys" => &[("keys", ""), ("value", "")],
+        "array_unique" => &[("array", ""), ("flags", "SORT_STRING")],
+        "array_column" => &[("array", ""), ("column_key", ""), ("index_key", "null")],
+        "array_reduce" => &[("array", ""), ("callback", ""), ("initial", "null")],
+        "array_pad" => &[("array", ""), ("length", ""), ("value", "")],
+        "array_chunk" => &[("array", ""), ("length", ""), ("preserve_keys", "false")],
+        "array_combine" => &[("keys", ""), ("values", "")],
+        "array_reverse" => &[("array", ""), ("preserve_keys", "false")],
+        "array_key_exists" => &[("key", ""), ("array", "")],
+        "iterator_to_array" => &[("iterator", ""), ("preserve_keys", "true")],
+        "explode" => &[("separator", ""), ("string", ""), ("limit", "PHP_INT_MAX")],
+        "implode" => &[("separator", ""), ("array", "")],
+        "number_format" => &[("num", ""), ("decimals", "0"), ("decimal_separator", "'.'"), ("thousands_separator", "','")],
+        "round" => &[("num", ""), ("precision", "0")],
+        "intdiv" => &[("num1", ""), ("num2", "")],
+        "range" => &[("start", ""), ("end", ""), ("step", "1")],
+        "str_repeat" => &[("string", ""), ("times", "")],
+        "str_pad" => &[("string", ""), ("length", ""), ("pad_string", "' '"), ("pad_type", "STR_PAD_RIGHT")],
+        "str_replace" => &[("search", ""), ("replace", ""), ("subject", "")],
+        "str_contains" | "str_starts_with" | "str_ends_with" => &[("haystack", ""), ("needle", "")],
+        "substr" => &[("string", ""), ("offset", ""), ("length", "null")],
+        "mb_substr" => &[("string", ""), ("start", ""), ("length", "null")],
+        "preg_replace" => &[("pattern", ""), ("replacement", ""), ("subject", ""), ("limit", "-1")],
+        "preg_split" => &[("pattern", ""), ("subject", ""), ("limit", "-1"), ("flags", "0")],
+        "hash" => &[("algo", ""), ("data", ""), ("binary", "false")],
+        "base64_decode" => &[("string", ""), ("strict", "false")],
+        "htmlspecialchars" => &[("string", ""), ("flags", "11"), ("encoding", "null"), ("double_encode", "true")],
+        "var_export" => &[("value", ""), ("return", "false")],
+        "filter_var" => &[("value", ""), ("filter", "516"), ("options", "0")],
+        "bcadd" | "bcsub" | "bcmul" | "bcdiv" | "bcmod" | "bccomp" => &[("num1", ""), ("num2", ""), ("scale", "null")],
+        _ => return None,
+    })
 }

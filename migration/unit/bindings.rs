@@ -79,13 +79,45 @@ fn sent_value(kind: &str, value: Option<String>) -> Option<Value> {
 pub fn list(bindings: &[Binding], ran: Option<&str>) -> Value {
     let one = |index: usize, binding: &Binding| {
         let kind = kind(binding.type_name);
-        let sent = || sent_value(kind, super::relay::wire::given_to(PROCESS.get()?, ran?, index + 1)?);
+        let sent = || {
+            let (is, value) = super::relay::wire::typed(PROCESS.get()?, ran?, index + 1)?;
+            // A type of the application's own is what the server gets of it.
+            match (kind, value) {
+                ("", None) => Some(Null),
+                ("", value) => sent_value(is, value),
+                (kind, value) => sent_value(kind, value),
+            }
+        };
         binding.value.as_deref().and_then(|debug| shown_value(kind, debug)).or_else(sent).unwrap_or_else(|| {
             GIVEN.set(true);
             stand_in(kind)
         })
     };
     Array(bindings.iter().enumerate().map(|(index, binding)| (Int(index as i64), one(index, binding))).collect())
+}
+
+/// Whether the query compares a column with any of the list that it gets at this place.
+fn is_any(ran: &str, place: usize) -> bool {
+    let ran: String = ran.chars().filter(|letter| !letter.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    [format!("=any(${place})"), format!("=any(${place}::"), format!("=any(cast(${place}as")].iter().any(|form| ran.contains(form))
+}
+
+/// `id = ANY($1)` with a list, which Eloquent writes as `id in (?, ?)` with a binding for each: the text of the query
+/// that ran, given as Eloquent would write it, and its bindings.
+pub fn spread(sql: &str, ran: &str, bindings: &Value) -> (String, Value) {
+    let mut all = Vec::new();
+    let mut sizes = Vec::new();
+    for (index, (_, value)) in array_items(bindings.clone()).into_iter().enumerate() {
+        let given = || {
+            let (is, items) = super::relay::wire::listed(PROCESS.get()?, ran, index + 1).filter(|(_, items)| !items.is_empty() && is_any(ran, index + 1))?;
+            items.into_iter().map(|item| item.map_or(Some(Null), |item| sent_value(is, Some(item)))).collect::<Option<Vec<_>>>()
+        };
+        let given = given();
+        sizes.push(given.as_ref().map(Vec::len));
+        all.extend(given.unwrap_or_else(|| vec![value]));
+    }
+    let values = Array(all.into_iter().enumerate().map(|(index, value)| (Int(index as i64), value)).collect());
+    (super::answers::spread_marks(sql, &sizes), values)
 }
 
 /// The kind of a stand-in, when the value is one.
