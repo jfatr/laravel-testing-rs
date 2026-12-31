@@ -499,11 +499,10 @@ and without a server for each case.
 
 #### A quick pass on Blood Browser
 
-[Blood Browser](https://github.com/context-dot-dev/blood-browser) is a small new
-browser. The tests of the direct engine take about half the time on it, and a
-fifth of the CPU, which helps while you write them. It isn't Chrome, it is days
-old and nobody has audited it, so a pass on it is never final: **run the tests on
-Chrome before a merge**.
+[Blood Browser](https://github.com/context-dot-dev/blood-browser) gives fast
+feedback on browser-heavy tests while you write them. Rendering, input events and
+some browser settings can give different results. **Run the full suite on Chrome
+before a merge.**
 
 You choose it when the tests run, not when you migrate them. The same binary runs
 on both:
@@ -520,8 +519,9 @@ cargo test --test shop
 - The output says which browser the tests ran on, with its version. Tests that
   the translator left on Playwright always run on its Chromium. `cargo laravel-test suite browser`
   says it too, and writes it in its report.
-- `--retry-on-chrome` runs again on Chrome the tests that failed on Blood Browser,
-  and takes that result. The others that passed there still haven't seen Chrome.
+- `--retry-on-chrome` repeats failed cases that used a running Blood Browser and
+  takes their Chrome result. Cases that failed before acquiring Blood report
+  their original failure. The cases that passed on Blood still need a Chrome run.
 - The direct engine makes up for what Blood Browser is known to get wrong, such as
   clicks on what a `clip-path` cuts away. Where it can't, the test fails and says to run
   it on Chrome. See [the comparison](https://github.com/jfatr/laravel-browser-rs/blob/main/benches/engines/BLOOD.md).
@@ -529,11 +529,13 @@ cargo test --test shop
 
 Nothing downloads it. Take the program for your system from
 [its releases](https://github.com/context-dot-dev/blood-browser/releases) and check
-it before you run it. The direct engine was checked with 0.1.12, so keep to that version:
+it before you run it. This quick pass was evaluated with Blood Browser 0.1.14.
+It uses the Blood-support revision of `laravel-browser-rs` because its published
+0.5.3 release lacks the Blood launcher and the corresponding compatibility checks.
 
 ```bash
 mkdir -p ~/blood && cd ~/blood
-from=https://github.com/context-dot-dev/blood-browser/releases/download/v0.1.12
+from=https://github.com/context-dot-dev/blood-browser/releases/download/v0.1.14
 curl -fLO $from/blood-browser-linux-x64.gz -O $from/SHA256SUMS
 grep ' blood-browser-linux-x64.gz$' SHA256SUMS | sha256sum -c && gunzip blood-browser-linux-x64.gz
 mv blood-browser-linux-x64 blood-browser && chmod +x blood-browser
