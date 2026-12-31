@@ -65,6 +65,7 @@ const EVALUATOR: &[&str] = &[
     "disks.rs",
     "connections.rs",
     "bindings.rs",
+    "relay.rs",
     "wire.rs",
     "checkout.rs",
     "fixtures.rs",
@@ -87,7 +88,7 @@ const RUNTIME: [&str; 4] = ["runtime.rs", "testing.rs", "backend.rs", "language.
 
 const BUILD: &str = r#"fn main() {
     println!("cargo::rerun-if-changed=build.rs");
-    for name in ["rust_backend", "rust_data", "php_application", "direct_engine", "rust_events", "unit_runtime"] {
+    for name in ["rust_backend", "rust_data", "php_application", "direct_engine", "relay_crate", "rust_events", "unit_runtime"] {
         println!("cargo::rustc-check-cfg=cfg({name})");
     }
     println!("cargo::rustc-cfg=rust_backend");

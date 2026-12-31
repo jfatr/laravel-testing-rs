@@ -1,7 +1,7 @@
 // The connections of an application over one session of PostgreSQL. In PHP, the tables of a tenant are read on the
 // connection of the test; laravel-tenancy-rs opens one for each tenant, whose own transaction would not see the rows
 // that the test wrote and never commits. Each connection keeps its search_path and its prepared statements, and the
-// transaction of the first one, which is the test's, is that of all. Compiled inside the relay of backend.rs.
+// transaction of the first one, which is the test's, is that of all. Compiled inside relay.rs.
 use super::checkout::Answer;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -39,11 +39,10 @@ thread_local! {
     static LISTENING: RefCell<Option<Listening>> = const { RefCell::new(None) };
 }
 
-pub fn start(target: &str) -> std::io::Result<u16> {
+pub fn start(runtime: &Runtime, target: &str) -> std::io::Result<u16> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
-    let runtime = super::super::runtime();
     let _guard = runtime.enter();
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let (target, lines) = (target.to_owned(), Lines::default());

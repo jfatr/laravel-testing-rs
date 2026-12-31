@@ -5,6 +5,7 @@
 //!
 //! - `evaluator/`: the runtime, `backend.rs` (which answers the steps with the application in Rust), the
 //!   factories generated from the PHP ones and the project's Rust helpers.
+//! - `relay/`: what is between the cases and PostgreSQL, compiled once.
 //! - `files/`: the test files, a few in each crate, so that a change of one compiles only those.
 //! - `tests/suite.rs`: the cases of the selected files, and the tables of `facts.rs`.
 use super::{Suite, workers};
@@ -210,7 +211,8 @@ const BUILD: &str = r#"fn main() {
     println!("cargo:rustc-cfg=rust_data");
     // The macros of the runtime are those of the crates of the tests.
     println!("cargo:rustc-cfg=unit_runtime");
-    for name in ["rust_backend", "rust_data", "php_application", "rust_events", "unit_runtime"] {
+    println!("cargo:rustc-cfg=relay_crate");
+    for name in ["rust_backend", "rust_data", "php_application", "relay_crate", "rust_events", "unit_runtime"] {
         println!("cargo::rustc-check-cfg=cfg({name})");
     }
     println!("cargo::rerun-if-changed=build.rs");
@@ -438,6 +440,7 @@ pub(super) fn run(
     );
     let laravel = format!("{{ package = \"laravel-rust\", {laravel}, default-features = false }}");
     write_evaluator_manifest(&home, backend, &app, &laravel)?;
+    write_relay(&home)?;
     // The application's versions of the crates they share, again whenever its lockfile changes.
     if krate.join("Cargo.lock").is_file() {
         let digest = super::digest(&krate.join("Cargo.lock"))?;
@@ -1205,9 +1208,27 @@ fn workspace_manifest(
         .map(|(name, version)| format!("{name} = {version}\n"))
         .collect();
     format!(
-        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = false\n\n[dependencies]\nlaravel = {laravel}\n\n[dev-dependencies]\napp = {app}\nlaravel-test-evaluator = {{ path = \"evaluator\" }}\n{files}\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the evaluator and the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n{}\n[workspace]\n\n[workspace.dependencies]\n{given}",
+        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = false\n\n[dependencies]\nlaravel = {laravel}\n\n[dev-dependencies]\napp = {app}\nlaravel-test-evaluator = {{ path = \"evaluator\" }}\n{files}\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the evaluator and the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n{}{RELAY_PROFILE}\n[workspace]\n\n[workspace.dependencies]\n{given}",
         super::jobs::PROFILE,
     )
+}
+
+/// Each byte between a case and its database goes through the relay (unit/relay.rs). Nothing in it is of the project, so
+/// it compiles once, and optimized it costs a case a fraction.
+const RELAY_PROFILE: &str =
+    "\n[profile.dev.package.laravel-test-relay]\nopt-level = 3\ncodegen-units = 1\n";
+
+/// The crate of the relay in `home`.
+fn write_relay(home: &Path) -> Result<()> {
+    write_if_changed(
+        &home.join("relay/src/lib.rs"),
+        format!("// Written by `cargo laravel-test suite rust`.\n{ATTRIBUTES}include!(\"../../relay.rs\");\n").as_bytes(),
+    )?;
+    write_if_changed(
+        &home.join("relay/Cargo.toml"),
+        b"# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-relay\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\ntokio = { version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }\n",
+    )?;
+    write_if_changed(&home.join("relay/build.rs"), BUILD.as_bytes())
 }
 
 fn write_evaluator_manifest(
@@ -1222,7 +1243,7 @@ fn write_evaluator_manifest(
         .map(|name| format!("{name} = {{ workspace = true }}\n"))
         .collect();
     let cargo = format!(
-        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-evaluator\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\nlaravel_test_jobs = {{ package = \"laravel-test-jobs\", path = \"../jobs\" }}\napp = {app}\nlaravel = {laravel}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nlaravel_core = {{ package = \"laravel-rust-core\", version = \"*\" }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\ntracing = \"0.1\"\n{given}"
+        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-evaluator\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\nlaravel_test_jobs = {{ package = \"laravel-test-jobs\", path = \"../jobs\" }}\nlaravel_test_relay = {{ package = \"laravel-test-relay\", path = \"../relay\" }}\napp = {app}\nlaravel = {laravel}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nlaravel_core = {{ package = \"laravel-rust-core\", version = \"*\" }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\ntracing = \"0.1\"\n{given}"
     );
     write_if_changed(&home.join("evaluator/Cargo.toml"), cargo.as_bytes())?;
     write_if_changed(&home.join("evaluator/build.rs"), BUILD.as_bytes())
