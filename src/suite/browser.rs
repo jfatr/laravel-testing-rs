@@ -2180,6 +2180,7 @@ fn runner_digest(suite: &Suite) -> Result<String> {
         "models/backend.rs",
         "models/fake.rs",
         "runner/browser-app.php",
+        "runner/reaches.php",
         "runner/factories.php",
         "runner/browser-schema.php",
     ] {
