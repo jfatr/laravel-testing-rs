@@ -408,7 +408,7 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 | `database` | required | `DB_DATABASE`. Use `test` or `testing` as the last word, optionally followed by `.sqlite`, `.sqlite3` or `.db`. SQLite also accepts `:memory:`. |
 | `databases` | `[database]` | The databases that each worker gets a copy of. |
 | `contexts` | `contexts.php` in `tests` | The map with the PHP class that each test file runs in. The runner writes it. |
-| `workers` | CPU cores | PHP processes that run cases at the same time, at most. A run whose cases take little, by the durations of `--timings`, starts fewer: each process needs its own copy of the databases. `--workers` sets the number. |
+| `workers` | CPU cores | PHP processes that run cases at the same time, at most. The runner estimates case time from `--timings`. With in-memory SQLite, automatic selection also respects the CPU capacity available to the process and keeps the smallest pool near its fastest estimate. Each extra worker needs its own heap and database. `--workers` sets the number directly. |
 | `pools` | 1 | Parent processes. `workers` must be a multiple of it. A run has no more of them than batches, and one when `workers` is not a multiple. |
 | `shared` | `["tests/"]` | Folders whose cases reuse one PHP process for each batch. |
 | `isolated` | `fork` | A case that needs its own process starts PHP (`process`) or forks the booted slot (`fork`). |

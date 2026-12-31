@@ -258,6 +258,20 @@ fn processes(millis: u64, cases: usize, most: usize) -> usize {
     best.clamp(1, most.max(1)).min(cases.max(1))
 }
 
+// Each additional in-memory worker has its own PHP heap and SQLite state.
+// Use the smallest pool within 3% of the fastest estimate, with at most
+// one worker's startup cost in additional estimated wall time.
+fn memory_processes(millis: u64, cases: usize, most: usize) -> usize {
+    let fastest = processes(millis, cases, most);
+    let elapsed =
+        |count: usize| millis as f64 / count as f64 + (PROCESS_MILLIS * count as u64) as f64;
+    let shortest = elapsed(fastest);
+    let budget = (shortest * 0.03).min(PROCESS_MILLIS as f64);
+    (1..fastest)
+        .find(|&count| elapsed(count) <= shortest + budget)
+        .unwrap_or(fastest)
+}
+
 // A pool takes whole batches: one without a batch only boots the application for nothing.
 fn pools_for(workers: usize, batches: usize, configured: usize) -> usize {
     let pools = configured.min(batches).max(1);
@@ -3391,6 +3405,9 @@ fn execute(
     // A small selection needs no more processes, each with its databases, than its cases fill.
     let workers = match o.workers {
         Some(workers) => workers.min(cases.max(1)),
+        None if config.database == ":memory:" => {
+            memory_processes(millis, cases, config.workers.min(workers()))
+        }
         None => processes(millis, cases, config.workers),
     };
     let pools = pools_for(workers, suite.batches.len(), config.pools);
@@ -5061,6 +5078,16 @@ mod tests {
         assert_eq!(pools_for(8, 1, 2), 1);
         assert_eq!(pools_for(8, 5, 2), 2);
         assert_eq!(pools_for(7, 5, 2), 1);
+    }
+
+    #[test]
+    fn in_memory_workers_stop_near_the_fastest_estimate() {
+        assert_eq!(memory_processes(3_504, 40, 2), 2);
+        assert_eq!(memory_processes(3_504, 40, 4), 4);
+        assert_eq!(memory_processes(3_504, 40, 8), 4);
+        assert_eq!(memory_processes(31_069, 2400, 4), 4);
+        assert!(memory_processes(40_000, 2400, 20) < processes(40_000, 2400, 20));
+        assert_eq!(memory_processes(40_000, 1, 1), 1);
     }
 
     #[test]
