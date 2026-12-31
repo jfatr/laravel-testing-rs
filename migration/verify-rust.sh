@@ -67,8 +67,9 @@ for database in :memory: testing.sqlite; do
     fi
     grep -q '2 passed, 0 skipped, 1 failed of 3 cases' sqlite.log || { cat sqlite.log; exit 1; }
     grep -q 'Failed: .*fails an incorrect SQLite count' sqlite.log
-    grep -qE 'Factories: 0 in Rust, 1 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 1 in PHP' sqlite.log
+    grep -qE 'Factories: 0 in Rust, 1 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 2 in PHP' sqlite.log
     grep -q 'the database assertion names a connection' sqlite.log
+    grep -q 'SQLite table or column name requires' sqlite.log
     if grep -q 'Differs:' sqlite.log; then cat sqlite.log; exit 1; fi
 done
 rm app/tests/Feature/SqliteRowsTest.php

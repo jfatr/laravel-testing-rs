@@ -9,6 +9,7 @@ it('sees rows that PHP has not committed', function () {
     $this->assertDatabaseHas('users', ['email' => 'same@example.test', 'email_verified_at' => null]);
     $this->assertDatabaseMissing('users', ['name' => 'Second']);
     $this->assertDatabaseCount('users', 1, 'sqlite');
+    $this->assertDatabaseCount('users as members', 1);
 });
 
 it('starts with its own rows', function () {

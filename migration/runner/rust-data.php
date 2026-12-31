@@ -514,7 +514,11 @@ final class RustData
             }
             self::$socket = $socket;
         }
-        $answer = self::ask(['step'=>$step,'table'=>$args[0],'prefix'=>$connection->getTablePrefix(),'columns'=>$columns]);
+        try {
+            $answer = self::ask(['step'=>$step,'table'=>$args[0],'prefix'=>$connection->getTablePrefix(),'columns'=>$columns],1024*1024);
+        } catch (NeedsPhp $why) {
+            return $refuse($why->getMessage());
+        }
         if (isset($answer['php'])) return self::refuse($name,$answer['php'],false,'reads');
         // This is the same PDO as Laravel uses for reads inside the transaction. Preserve its exceptions and events.
         $result = (array)$connection->selectOne($answer['query'],$bindings,false);
@@ -1137,16 +1141,17 @@ final class RustData
         self::$socket = self::$lent = null;
     }
 
-    private static function ask(array $request): array
+    private static function ask(array $request, ?int $limit = null): array
     {
-        self::send($request);
+        self::send($request,$limit);
         return self::receive();
     }
 
-    private static function send(array $message): void
+    private static function send(array $message, ?int $limit = null): void
     {
         $json = json_encode($message,JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE|JSON_PRESERVE_ZERO_FRACTION);
         if ($json===false) throw new NeedsPhp('a value that is not text');
+        if ($limit!==null && strlen($json)>$limit) throw new NeedsPhp('the SQLite data request is too large');
         $bytes = pack('N',strlen($json)).$json;
         for ($sent = 0; $sent<strlen($bytes); $sent += $count) {
             $count = @socket_write(self::$socket,substr($bytes,$sent));
