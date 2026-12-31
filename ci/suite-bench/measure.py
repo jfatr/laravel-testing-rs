@@ -25,15 +25,19 @@ parser.add_argument("--already-warm", action="store_true",
 args = parser.parse_args()
 args.logs = args.logs.resolve()
 args.logs.mkdir(parents=True, exist_ok=True)
-variants = [tuple(Path(value).resolve() for value in variant) for variant in args.variant]
-if len({work.name for work, _, _ in variants}) != len(variants):
-    parser.error("variant work directory names must be distinct")
+paths = [tuple(Path(value).resolve() for value in variant) for variant in args.variant]
+shared_work = len({work for work, _, _ in paths}) < len(paths)
+variants = [(binary.name if shared_work else work.name, work, binary, repo) for work, binary, repo in paths]
+if len({name for name, *_ in variants}) != len(variants):
+    parser.error("use distinct work directory names or distinct binary names if sharing a work directory")
+if shared_work and args.already_warm:
+    parser.error("a shared fixture needs a warmup after switching binaries")
 
 results = []
 env = dict(os.environ, APP_ENV="testing")
 
-def measure(label, directory, command, expected=None, *, timed=True):
-    ident = f"{directory.name}-{label}-{turn}{'' if timed else '-warmup'}"
+def measure(variant, label, directory, command, expected=None, *, timed=True):
+    ident = f"{variant}-{label}-{turn}{'' if timed else '-warmup'}"
     log = args.logs / f"{ident}.log"
     meter = args.logs / f"{ident}.time"
     with log.open("w") as output:
@@ -46,7 +50,7 @@ def measure(label, directory, command, expected=None, *, timed=True):
         raise SystemExit(f"{ident} failed its result check. See {log}")
     seconds, user, system, rss = meter.read_text().strip().split(",")
     if timed:
-        row = [directory.name, label, turn, float(seconds), float(user), float(system), int(rss)]
+        row = [variant, label, turn, float(seconds), float(user), float(system), int(rss)]
         results.append(row)
         with (args.logs / "samples.csv").open("a") as output:
             csv.writer(output).writerow(row)
@@ -62,7 +66,7 @@ with (args.logs / "samples.csv").open("x") as output:
 
 for turn in range(args.repeats):
     ordered = variants if turn % 2 == 0 else list(reversed(variants))
-    for directory, binary, repo in ordered:
+    for variant, directory, binary, repo in ordered:
         suite = [binary, "laravel-test", "suite"]
         for phase in args.phases:
             if phase == "translate":
@@ -78,24 +82,24 @@ for turn in range(args.repeats):
                 config = (directory / "laravel-testing.toml").read_text().replace('tests = "translated"', 'tests = "translated-standalone"')
                 (directory / "translate-bench.toml").write_text(config)
                 command = [*suite, phase, "--jobs", "4", "--config", "translate-bench.toml"]
-                measure("translate-first", directory, command, rf", {args.cases} active cases, 0 incomplete files")
+                measure(variant, "translate-first", directory, command, rf", {args.cases} active cases, 0 incomplete files")
                 path = directory / "app/tests/Feature/Records000Test.php"
                 content = path.read_text()
                 try:
                     modify(path, content, content.replace("serves record 000-0", "serves edited record 000-0", 1))
-                    measure("translate-edited", directory, command, rf", {args.cases} active cases, 0 incomplete files")
+                    measure(variant, "translate-edited", directory, command, rf", {args.cases} active cases, 0 incomplete files")
                     # An explicitly selected translation, also the path exercised by automatic preparation.
-                    measure("translate-selected", directory, [*command, "tests/Feature/Records000Test.php"], r", 8 active cases, 0 incomplete files")
+                    measure(variant, "translate-selected", directory, [*command, "tests/Feature/Records000Test.php"], r", 8 active cases, 0 incomplete files")
                 finally:
                     path.write_text(content)
             elif phase in ("models", "factories"):
-                cold = args.logs / f"{directory.name}-{phase}-first-{turn}"
+                cold = args.logs / f"{variant}-{phase}-first-{turn}"
                 cold.mkdir(exist_ok=False)
                 output = cold / "factories.rs" if phase == "factories" else cold
                 app = args.source_app.resolve() if args.source_app else directory / "app"
                 command = ["php", repo / ("migration/runner/factories.php" if phase == "factories" else "migration/models.php"),
                            app, output]
-                measure(f"{phase}-first", directory, command)
+                measure(variant, f"{phase}-first", directory, command)
                 filename = "database/factories/Entry000Factory.php" if phase == "factories" else "app/Models/Entry000.php"
                 path = app / filename
                 content = path.read_text()
@@ -105,7 +109,7 @@ for turn in range(args.repeats):
                     edited = content.replace("    protected $casts", "    protected $hidden = ['score'];\n    protected $casts", 1)
                 try:
                     modify(path, content, edited)
-                    measure(f"{phase}-edited", directory, command)
+                    measure(variant, f"{phase}-edited", directory, command)
                 finally:
                     path.write_text(content)
             else:
@@ -121,9 +125,9 @@ for turn in range(args.repeats):
                 if phase == "data":
                     # The normal result line comes after the Rust-data counters.
                     expected = r"Factories: [1-9][0-9]* in Rust, [0-9]+ in PHP\. Questions about the rows: [1-9][0-9]* in Rust,[\s\S]*" + expected
-                if turn == 0 and not args.already_warm:
-                    measure(phase, directory, command, expected, timed=False)
-                measure(phase, directory, command, expected)
+                if shared_work or (turn == 0 and not args.already_warm):
+                    measure(variant, phase, directory, command, expected, timed=False)
+                measure(variant, phase, directory, command, expected)
 
 print("variant,phase,wall_s,user_s,sys_s,max_rss_kib")
 for key in sorted({tuple(row[:2]) for row in results}):

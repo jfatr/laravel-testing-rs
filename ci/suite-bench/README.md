@@ -52,3 +52,8 @@ for each invocation.
 
 A successful process exit and the expected case count are both required.
 The data run's logs show how many factories and database assertions used Rust.
+
+To reuse compiled Rust dependencies and generated crates, give both variants the
+same work directory and give the binary files different names. The script runs
+an untimed warmup after each switch so that each measured run sees its own
+prepared state through the normal runner commands.
