@@ -470,7 +470,9 @@ final class RustSource
     public function render(array $cases, string $path): array
     {
         $this->reserve();
-        $names = $used = [];
+        $names = [];
+        preg_match_all('~\bfn (\w+)\b~',$this->code,$functions);
+        $used = array_fill_keys($functions[1],true);
         foreach ($cases as $id=>$label) {
             $name = trim(preg_replace('~[^a-z0-9]+~','_',strtolower(iconv('UTF-8','ASCII//TRANSLIT//IGNORE',
                 preg_replace('~(?<=[a-z0-9])(?=[A-Z])~','_',$label)) ?: '')),'_');
@@ -478,7 +480,7 @@ final class RustSource
             if ($name==='' || ctype_digit($name[0])) $name = "case_$name";
             if (!str_contains($name,'_')) $name = "test_$name"; // Never a keyword or a runtime item.
             $base = $name;
-            for ($i=2;isset($used[$name]) || preg_match('~\bfn '.$name.'\b~',$this->code);++$i) $name = $base.'_'.$i;
+            for ($i=2;isset($used[$name]);++$i) $name = $base.'_'.$i;
             $used[$name] = true;
             $names[$id] = $name;
         }
