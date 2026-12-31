@@ -210,6 +210,37 @@ final class Kept
         return $this->now[$key][0];
     }
 
+    /** The translated body and the names it refers to, with the constants it inlined.
+     * Classes that use traits also depend on other files. Read those afresh. */
+    public function seeder(string $class, string $file, FactoryTranslator $translator, string $root, PhpParser\Parser $parser, bool $operation = false): ?array
+    {
+        $key = ($operation ? 'operation ' : 'seeder ').$class.' '.$this->content($file);
+        $previous = $this->before[$key] ?? null;
+        if ($previous && $translator->stillReads($previous[1])) {
+            $this->now[$key] = $previous;
+            return $previous[0];
+        }
+        try {
+            $tree = tree($file, $parser);
+        } catch (Throwable $error) {
+            if ($operation && !$error instanceof PhpParser\Error) throw $error;
+            return null;
+        }
+        $finder = new PhpParser\NodeFinder;
+        $node = $operation
+            ? $finder->findFirst($tree, static fn (Node $node) => $node instanceof T\Return_ && $node->expr instanceof E\New_ && $node->expr->class instanceof T\Class_)?->expr->class
+            : $finder->findFirst($tree, static fn (Node $node) => $node instanceof T\Class_ && $node->name && $node->namespacedName->toString() === $class);
+        if (!$node) return null;
+        $single = !$node->getTraitUses();
+        if (!$single) $node = withTraits($node, $root, $parser);
+        [$body, $constants] = $translator->reading(static fn () => $translator->classBody($node, $class));
+        $names = [];
+        foreach ((new PhpParser\NodeFinder)->findInstanceOf([$node], Node\Name\FullyQualified::class) as $name) $names[$name->toString()] = true;
+        $result = [$body, array_keys($names), $node->extends?->toString()];
+        if ($single) $this->now[$key] = [$result, $constants];
+        return $result;
+    }
+
     private function content(string $file): string
     {
         return $this->contents[$file] ??= hash_file('sha256', $file);
@@ -1066,7 +1097,7 @@ $translator->factory = null;
 $rust .= "pub static MODELS: &[ModelInfo] = &[\n$entries];\n\n";
 preg_match_all('/^use ([\\\\\w]+);/m', $testSources.$factorySources, $imported);
 $makers = dataMakers($root, $parser, $kept);
-$seeders = seeders($root, $testSources, array_keys($makers), $parser, $translator);
+$seeders = seeders($root, $testSources, array_keys($makers), $parser, $translator, $kept);
 // The seeders and the operations have whole names.
 preg_match_all('/\\\\((?:\w+\\\\)+\w+)/', implode("\n", $seeders), $seeded);
 $dataCasts = array_merge(...array_values(array_map(static fn (array $info) => array_map(static fn (string $cast) => explode(':', $cast)[0], array_values($info['php_casts'])), $models)));
@@ -1257,7 +1288,7 @@ function withTraits(T\Class_ $node, string $root, PhpParser\Parser $parser): T\C
  * @param list<string> $makers the classes that make data, some of them seeders that only another one names
  * @return array<string, string>
  */
-function seeders(string $root, string $tests, array $makers, PhpParser\Parser $parser, FactoryTranslator $translator): array
+function seeders(string $root, string $tests, array $makers, PhpParser\Parser $parser, FactoryTranslator $translator, Kept $kept): array
 {
     $base = 'Illuminate\Database\Seeder';
     preg_match_all('/\\\\?((?:\w+\\\\)+\w+)/', $tests, $named);
@@ -1268,38 +1299,30 @@ function seeders(string $root, string $tests, array $makers, PhpParser\Parser $p
     preg_match_all('~\b\d{4}_\d\d_\d\d_\d{6}_\w+~', $tests, $dated);
     foreach (array_unique([...$files[1], ...$dated[0]]) as $name) {
         if (!is_file($file = "$root/database/operations/$name.php")) continue;
-        try {
-            $tree = tree($file, $parser);
-        } catch (PhpParser\Error) {
-            continue;
-        }
-        $node = (new PhpParser\NodeFinder)->findFirst($tree, static fn (Node $node) => $node instanceof T\Return_ && $node->expr instanceof E\New_ && $node->expr->class instanceof T\Class_)?->expr->class;
-        if (!$node) continue;
-        $node = withTraits($node, $root, $parser);
-        $found[$class = 'Operations\\'.preg_replace('/\W/', '_', "_$name")] = $translator->classBody($node, $class);
-        foreach ((new PhpParser\NodeFinder)->findInstanceOf([$node], Node\Name\FullyQualified::class) as $one) $wanted[] = $one->toString();
+        $class = 'Operations\\'.preg_replace('/\W/', '_', "_$name");
+        $result = $kept->seeder($class, $file, $translator, $root, $parser, true);
+        if (!$result) continue;
+        [$found[$class], $names, $parent] = $result;
+        foreach ($names as $one) $wanted[] = $one;
         // What the package's class gives them.
-        $parent = $node->extends?->toString();
         if (!$parent || isset($found[$parent]) || !class_exists($parent)) continue;
         $type = (new PhpParser\NodeFinder)->findFirst(parsed((string) (new ReflectionClass($parent))->getFileName(), $parser), static fn (Node $node) => $node instanceof T\Class_ && $node->name && $node->namespacedName->toString() === $parent);
         if ($type) $found[$parent] = $translator->classBody($type, $parent);
     }
-    while (($class = array_shift($wanted)) !== null) {
+    for ($index = 0; isset($wanted[$index]); $index++) {
+        $class = $wanted[$index];
         try {
             if (isset($found[$class]) || str_starts_with($class, 'Tests\\') || !class_exists($class)) continue;
             $file = (string) (new ReflectionClass($class))->getFileName();
             // A class beside them, with the rows of several, is data too.
             if (!str_starts_with($file, is_subclass_of($class, $base) ? $root.'/' : $root.'/database/') || str_starts_with($file, $root.'/vendor/') || is_subclass_of($class, Illuminate\Database\Eloquent\Factories\Factory::class)) continue;
-            // Some are of thousands of lines: their trees are not kept.
-            $tree = tree($file, $parser);
         } catch (Throwable) {
             continue;
         }
-        $node = (new PhpParser\NodeFinder)->findFirst($tree, static fn (Node $node) => $node instanceof T\Class_ && $node->name && $node->namespacedName->toString() === $class);
-        if (!$node) continue;
-        $node = withTraits($node, $root, $parser);
-        $found[$class] = $translator->classBody($node, $class);
-        foreach ((new PhpParser\NodeFinder)->findInstanceOf([$node], Node\Name\FullyQualified::class) as $name) $wanted[] = $name->toString();
+        $result = $kept->seeder($class, $file, $translator, $root, $parser);
+        if (!$result) continue;
+        [$found[$class], $names] = $result;
+        foreach ($names as $name) $wanted[] = $name;
     }
     ksort($found);
     return $found;
@@ -1962,6 +1985,8 @@ function testUses(string $root, array $testClasses, array $makers, PhpParser\Par
     }
     $found['classes'] = array_diff_key($declared, $twice);
     foreach ([...$testClasses, ...$makers] as $class => $path) {
+        // A seeder already loaded by seeders() cannot contribute a test class.
+        if (class_exists($class, false) && is_subclass_of($class, Illuminate\Database\Seeder::class)) continue;
         try {
             $node = $finder->findFirst(parsed($path, $parser), static fn (Node $node) => $node instanceof T\Class_ && $node->name && $node->namespacedName->toString() === $class);
             if (!$node || !class_exists($class) || is_subclass_of($class, 'PHPUnit\Framework\TestCase') || is_subclass_of($class, Illuminate\Database\Seeder::class)) continue;
