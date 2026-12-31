@@ -127,7 +127,7 @@ function rustValue(mixed $value): ?string
 
 // Hash::make($plain) as the application's hasher makes it, but the same on every run for bcrypt:
 // a new salt each time would change factories.rs, and the test crate would build again.
-function stableHash(mixed $plain): string
+function stableHash(mixed $plain, Kept $kept): string
 {
     if (!is_string($plain)) throw new InvalidArgumentException('a string to hash');
     if (config('hashing.driver', 'bcrypt') !== 'bcrypt') return Illuminate\Support\Facades\Hash::make($plain);
@@ -136,7 +136,8 @@ function stableHash(mixed $plain): string
     if (isset($known[$plain])) return $known[$plain];
     $rounds = (int) config('hashing.bcrypt.rounds', 12);
     $salt = substr(strtr(base64_encode(hash('sha256', $plain, true)), '+', '.'), 0, 22);
-    $hash = crypt($plain, sprintf('$2y$%02d$', $rounds).$salt);
+    $setting = sprintf('$2y$%02d$', $rounds).$salt;
+    $hash = $plain === 'password' ? $kept->examplePassword($setting) : crypt($plain, $setting);
     if (strlen($hash) !== 60) return Illuminate\Support\Facades\Hash::make($plain);
     return $known[$plain] = $hash;
 }
@@ -191,6 +192,16 @@ final class Kept
             $this->before = $entries;
             $this->checksum = $checksum;
         }
+    }
+
+    /** Only the public example in Laravel's UserFactory. Never store another
+     * plaintext or a fast digest of it as a lookup key. */
+    public function examplePassword(string $setting): string
+    {
+        $key = 'example '.$setting;
+        $hash = $this->before[$key] ?? crypt('password', $setting);
+        if (strlen($hash) === 60) $this->now[$key] = $hash;
+        return $hash;
     }
 
     /** What $read gives of a file, whose answer comes from its text alone. */
@@ -277,7 +288,7 @@ final class FactoryTranslator
     /** The factory whose columns and states are read now, which its `self::` names. */
     public ?string $factory = null;
 
-    public function __construct()
+    public function __construct(private Kept $kept)
     {
         $this->constants = new ConstExprEvaluator(function (E $expr) {
             if ($expr instanceof E\ClassConstFetch && $expr->class instanceof Node\Name && $expr->name instanceof Node\Identifier) {
@@ -653,7 +664,7 @@ final class FactoryTranslator
             }
             if (in_array($class, ['Illuminate\Support\Facades\Hash'], true) && $method === 'make' && count($expr->args) === 1 && $expr->args[0] instanceof Node\Arg) {
                 try {
-                    return rustValue(stableHash($this->constant($expr->args[0]->value)));
+                    return rustValue(stableHash($this->constant($expr->args[0]->value), $this->kept));
                 } catch (Throwable) {
                     return null;
                 }
@@ -666,7 +677,7 @@ final class FactoryTranslator
             if ($function === 'now' && !$expr->args) return 'text(&now())';
             if ($function === 'bcrypt' && count($expr->args) === 1 && $expr->args[0] instanceof Node\Arg) {
                 try {
-                    return rustValue(stableHash($this->constant($expr->args[0]->value)));
+                    return rustValue(stableHash($this->constant($expr->args[0]->value), $this->kept));
                 } catch (Throwable) {
                     return null;
                 }
@@ -802,8 +813,8 @@ function rustIdent(string $class): string
 }
 
 $parser = (new ParserFactory)->createForHostVersion();
-$translator = new FactoryTranslator;
 $kept = new Kept("$output.kept");
+$translator = new FactoryTranslator($kept);
 
 // The factories, by the model they make.
 $factories = [];

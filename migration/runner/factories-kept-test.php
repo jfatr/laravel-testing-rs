@@ -34,6 +34,7 @@ try {
     $put('vendor/autoload.php', '<?php $loader = require '.var_export($autoload, true).'; foreach (["App\\\\" => "app", "Tests\\\\" => "tests", "Database\\\\Factories\\\\" => "database/factories", "Database\\\\Seeders\\\\" => "database/seeders", "Package\\\\" => "vendor/package"] as $name => $folder) $loader->addPsr4($name, dirname(__DIR__)."/$folder"); return $loader;');
     $put('bootstrap/app.php', '<?php return Illuminate\Foundation\Application::configure(basePath: dirname(__DIR__))->withExceptions()->withMiddleware()->create();');
     mkdir("$dir/bootstrap/cache");
+    $put('config/hashing.php', '<?php return ["driver" => "bcrypt", "bcrypt" => ["rounds" => 4]];');
     $put('config/auth.php', '<?php return ["guards" => ["web" => ["driver" => "session", "provider" => "users"]], "providers" => ["users" => ["driver" => "eloquent", "model" => "FirstUser"]]];');
     $put('config/database.php', '<?php return ["default" => "sqlite", "connections" => ["sqlite" => ["driver" => "sqlite", "database" => ":memory:", "prefix" => ""]]];');
     $put('app/Limits.php', '<?php namespace App; class Limits { const MOST = "most one"; }');
@@ -44,7 +45,7 @@ try {
         public function kind() { return self::KIND; } public function most() { return \App\Limits::MOST; } public function status() { return \App\Status::FIRST; }
         public function getTitleAttribute() { return \App\Limits::MOST." title"; } public function own() { return "own one"; } }');
     $put('database/factories/OrderFactory.php', '<?php namespace Database\Factories; class OrderFactory extends \Illuminate\Database\Eloquent\Factories\Factory { protected $model = \App\Models\Order::class;
-        public function definition(): array { return ["most" => \App\Limits::MOST]; } }');
+        public function definition(): array { return ["most" => \App\Limits::MOST, "password" => bcrypt("password")]; } }');
     $put('app/Service.php', '<?php namespace App; class Service { public function find(string $term = "term one") { return $term; } }');
     $put('tests/Feature/OrderTest.php', '<?php use App\Limits; use App\Service; const LOCAL = "local one"; it("reads", function () { expect(Limits::MOST)->toBe(LOCAL); (new Service)->find(term: "x"); });');
 
@@ -84,6 +85,8 @@ try {
         $edit($file, $from, $to);
         $same($change, [$to], [$from]);
     }
+    $edit('config/hashing.php', '"rounds" => 4', '"rounds" => 5');
+    $same('the bcrypt cost', ['$2y$05$'], ['$2y$04$']);
     $edit('app/Status.php', 'const FIRST = "first two"; case Paid', 'case FIRST = "case one"; case Paid');
     $same('a constant that is now a case', ['\\\\App\\\\Status::FIRST'], ['first two']);
     $edit('app/Limits.php', '"most two"', '\App\Models\Base::KIND." of the limits"');
