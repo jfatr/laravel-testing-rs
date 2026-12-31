@@ -631,8 +631,10 @@ impl<'a> Project<'a> {
     fn models(&self) -> Result<()> {
         let record = self.home.join("inputs.txt");
         let state = inputs::state(&self.suite.root);
+        let read = self.home.join("sources.txt");
+        let sources = sources(&self.suite.root)?;
         let version = format!(
-            "{} {} {} {} {} {} {}\n",
+            "{} {} {} {} {} {} {} {}\n",
             env!("CARGO_PKG_VERSION"),
             self.driver,
             self.data_folders(),
@@ -645,22 +647,60 @@ impl<'a> Project<'a> {
             match &self.schema {
                 Some(schema) => super::digest(schema)?,
                 None => String::new(),
-            }
+            },
+            // What the configuration gives to its PHP.
+            super::digest_text(&format!(
+                "{:?} {:?} {:?}",
+                self.suite.config.env,
+                self.browser.tests,
+                self.suite
+                    .config
+                    .template
+                    .as_ref()
+                    .map(|template| (&template.seeder, template.seed))
+            ))
         );
         let mark = self.home.join("inputs.version");
         let changed = inputs::changed(&self.suite.root, &record);
         let same = fs::read_to_string(&mark).is_ok_and(|known| known == version);
-        if changed.is_none() && same && self.template_exists() {
+        let known = fs::read_to_string(&read).unwrap_or_default();
+        let mut others = other_sources(&known, &sources);
+        if self.remote {
+            // Its cases run in PHP, and the rows that it makes for them ask nothing of the PHP of the tests.
+            others.retain(|path| !path.starts_with("tests/"));
+        }
+        let whole = changed.is_some()
+            || !same
+            || !self.template_exists()
+            || others.iter().any(|path| !path.starts_with("tests/"));
+        if !whole && others.is_empty() {
             return Ok(());
         }
         println!(
             "Writing the models of the application in PHP again: {}",
             changed
+                .or_else(|| others.first().map(|path| (*path).to_owned()))
                 .filter(|_| same)
                 .unwrap_or_else(|| "its first time, or another version of this command".into())
         );
         // Until everything is written nothing says that it is.
         let _ = fs::remove_file(&mark);
+        if whole {
+            self.make_template()?;
+        }
+        self.read_application()?;
+        ensure!(
+            inputs::state(&self.suite.root) == state && self::sources(&self.suite.root)? == sources,
+            "The application in PHP changed while its models were written: run the command again"
+        );
+        fs::write(&record, state)?;
+        fs::write(&read, sources)?;
+        fs::write(&mark, version)?;
+        Ok(())
+    }
+
+    /// The database of the application, and its schema.
+    fn make_template(&self) -> Result<()> {
         self.migrate()?;
         let schema = self.schema()?;
         // After its schema is read: what goes back between two cases is of the copies, and not of the application.
@@ -670,6 +710,36 @@ impl<'a> Project<'a> {
                 "prepare the database of the browser tests",
             )?;
         }
+        fs::create_dir_all(self.home.join("facts"))?;
+        write_if_changed(&self.home.join("facts/schema.sql"), &schema)
+    }
+
+    /// The models in Rust, and what the evaluator knows of the application and of its tests.
+    fn read_application(&self) -> Result<()> {
+        // It needs nothing of the others, and takes the longest.
+        std::thread::scope(|scope| {
+            let factories = scope.spawn(|| self.read_factories());
+            let models = self.read_models();
+            let factories = factories
+                .join()
+                .unwrap_or_else(|_| bail!("The thread of the factories panicked"));
+            models.and(factories)
+        })
+    }
+
+    fn read_factories(&self) -> Result<()> {
+        let facts = self.home.join("facts");
+        fs::create_dir_all(&facts)?;
+        self.done(
+            self.php("runner/factories.php")
+                .arg(&self.suite.root)
+                .arg(facts.join("factories.rs"))
+                .stdout(Stdio::null()),
+            "read the factories of the application in PHP",
+        )
+    }
+
+    fn read_models(&self) -> Result<()> {
         let models = self.home.join("models");
         fs::create_dir_all(models.join("src"))?;
         // What an older run wrote of a model that is gone.
@@ -706,23 +776,8 @@ impl<'a> Project<'a> {
                 .arg(&facts),
             "read the application in PHP",
         )?;
-        self.done(
-            self.php("runner/factories.php")
-                .arg(&self.suite.root)
-                .arg(facts.join("factories.rs"))
-                .stdout(Stdio::null()),
-            "read the factories of the application in PHP",
-        )?;
         copy_changed(&models.join("written"), &models.join("src"))?;
-        write_if_changed(&models.join("src/lib.rs"), format!("// Written by `cargo laravel-test suite browser`.\n#![recursion_limit = \"512\"] // a json! with a whole configuration\npub mod connections;\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n{}", if self.remote { "pub mod backend;\n" } else { "" }).as_bytes())?;
-        write_if_changed(&facts.join("schema.sql"), &schema)?;
-        ensure!(
-            inputs::state(&self.suite.root) == state,
-            "The application in PHP changed while its models were written: run the command again"
-        );
-        fs::write(&record, state)?;
-        fs::write(&mark, version)?;
-        Ok(())
+        write_if_changed(&models.join("src/lib.rs"), format!("// Written by `cargo laravel-test suite browser`.\n#![recursion_limit = \"512\"] // a json! with a whole configuration\npub mod connections;\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n{}", if self.remote { "pub mod backend;\n" } else { "" }).as_bytes())
     }
 
     fn done(&self, command: &mut Command, what: &str) -> Result<()> {
@@ -2027,6 +2082,94 @@ fn runner_digest(suite: &Suite) -> Result<String> {
     }
     use sha2::Digest;
     Ok(super::hex(&sha2::Sha256::digest(all)[..8]))
+}
+
+/// What the models and the facts are read from besides `inputs`: the tests, the languages, and the code that Composer
+/// loads from other folders than `app` and `database`. Each file with the digest of its content, one per line.
+fn sources(root: &Path) -> Result<String> {
+    let json = |name: &str| -> Result<Value> {
+        let path = root.join(name);
+        if !path.is_file() {
+            return Ok(Value::Null);
+        }
+        super::read_json(&path)
+    };
+    let mut pending: Vec<PathBuf> = [
+        "tests",
+        "lang",
+        "resources/lang",
+        ".env",
+        "composer.json",
+        "phpunit.xml.dist",
+    ]
+    .map(PathBuf::from)
+    .into();
+    fn texts<'v>(value: &'v Value, all: &mut Vec<PathBuf>) {
+        let inner: Vec<&'v Value> = match value {
+            Value::String(text) => return all.push(PathBuf::from(text)),
+            Value::Array(items) => items.iter().collect(),
+            Value::Object(items) => items.values().collect(),
+            _ => return,
+        };
+        inner.into_iter().for_each(|value| texts(value, all));
+    }
+    let composer = json("composer.json")?;
+    for section in ["autoload", "autoload-dev"] {
+        for kind in ["psr-4", "psr-0", "classmap", "files"] {
+            texts(&composer[section][kind], &mut pending);
+        }
+    }
+    // Composer links a package of a folder, whose lock says nothing when its code changes.
+    let lock = json("composer.lock")?;
+    for section in ["packages", "packages-dev"] {
+        for package in lock[section].as_array().into_iter().flatten() {
+            if package["dist"]["type"] == "path" {
+                texts(&package["dist"]["url"], &mut pending);
+            }
+        }
+    }
+    let mut found = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        let full = root.join(&path);
+        if full.is_dir() {
+            // The whole project, when Composer loads all of it, has its packages and its caches too.
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let foreign = ["vendor", "node_modules", "storage"].contains(&name.as_ref())
+                || name.starts_with('.');
+            if foreign && !path.starts_with("tests") || !seen.insert(full.canonicalize()?) {
+                continue;
+            }
+            for entry in fs::read_dir(&full)? {
+                let inner = path.join(entry?.file_name());
+                if root.join(&inner).is_dir()
+                    || inner
+                        .extension()
+                        .is_some_and(|kind| kind == "php" || kind == "json")
+                {
+                    pending.push(inner);
+                }
+            }
+        } else if full.is_file() {
+            let name = super::lexical(&path).to_string_lossy().into_owned();
+            found.insert(name, super::digest(&full)?);
+        }
+    }
+    Ok(found
+        .iter()
+        .map(|(path, digest)| format!("{digest} {path}\n"))
+        .collect())
+}
+
+/// The files that two lists of [`sources`] don't have alike.
+fn other_sources<'a>(before: &'a str, now: &'a str) -> Vec<&'a str> {
+    let lines = |text: &'a str| text.lines().collect::<BTreeSet<_>>();
+    let paths: BTreeSet<&str> = lines(before)
+        .symmetric_difference(&lines(now))
+        .filter_map(|line| line.split_once(' '))
+        .map(|(_, path)| path)
+        .collect();
+    paths.into_iter().collect()
 }
 
 fn write_if_changed(path: &Path, content: &[u8]) -> Result<()> {

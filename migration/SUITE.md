@@ -1051,6 +1051,10 @@ source graph, among those of `[rust] tests`. The map knows the PHP application o
 the `[rust]` crate, its `helpers` or `schema`, or `laravel-testing.toml` runs every case. With
 `--changed`, give their paths relative to the application (`../backend-rust/src/lib.rs`).
 
+The tests are translated again when they or their sources change. PHP reads the application again when something
+changes in the tests, `app`, `database`, `config`, `routes`, `bootstrap`, `lang`, the environment files,
+the other folders that Composer loads for the project, its packages or `[env]`.
+
 Nothing in a translated file says which backend it runs on. The suite build compiles it against
 PHP; `rust` compiles it again, with `cfg(rust_backend)`, into a cargo crate in
 `.laravel-test/rust/` that depends on the application's crate. Each case runs inside the Rust

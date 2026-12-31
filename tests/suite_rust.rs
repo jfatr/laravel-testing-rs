@@ -4,10 +4,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Writes nothing in each file and folder that the runner's PHP writes of the application, its last argument.
+/// Writes nothing in each file and folder that the runner's PHP writes of the application, its last argument, and
+/// the name of its script in $CALLS.
 const PHP: &str = r#"#!/bin/sh
 for last; do :; done
 while [ "$1" = -d ]; do shift 2; done
+[ -n "$CALLS" ] && echo "${1##*/}" >> "$CALLS"
 case "$1" in
     *factories.php) : > "$last" ;;
     *browser-app.php) mkdir -p "$last" && : > "$last/app.rs" && : > "$last/typed.rs" ;;
@@ -79,6 +81,7 @@ fn suite_rust(base: &Path, file: &str) -> Command {
         // The stub cargo writes to $STARTED: never to a path of the caller's.
         .env_remove("STARTED")
         .env_remove("WAIT_FOR")
+        .env_remove("CALLS")
         .args(["suite", "rust", file])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -154,4 +157,58 @@ fn the_crate_has_the_rows_and_the_dependencies_of_the_configuration() {
         Some("0.4")
     );
     assert_eq!(manifest["dependencies"]["serde_json"].as_str(), Some("1"));
+}
+
+/// The facts of the application come from its tests and languages too, so a change of one reads them again.
+#[test]
+fn a_change_of_what_the_facts_come_from_reads_them_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    write(
+        &base.join("app/composer.json"),
+        r#"{"autoload": {"psr-4": {"App\\": "app/", "Shop\\": "modules/shop"}}}"#,
+    );
+    let calls = base.join("calls");
+    let scripts = |change: &str| {
+        let _ = std::fs::remove_file(&calls);
+        let output = suite_rust(base, "tests/Alpha.php")
+            .env("CALLS", &calls)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{change}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read_to_string(&calls).unwrap_or_default()
+    };
+    let read = |calls: &str| {
+        ["factories.php", "models.php", "browser-app.php"]
+            .iter()
+            .all(|script| calls.contains(script))
+    };
+
+    assert!(read(&scripts("the first run")));
+    let same = scripts("no change");
+    assert!(!same.contains("factories.php"), "{same}");
+    for (path, text) in [
+        ("tests/Concerns/Totals.php", "<?php trait Totals {}"),
+        ("tests/Concerns/Totals.php", "<?php trait Totals { }"),
+        ("lang/es/validation.php", "<?php return [];"),
+        ("modules/shop/Price.php", "<?php class Price {}"),
+    ] {
+        write(&base.join("app").join(path), text);
+        let calls = scripts(path);
+        assert!(read(&calls), "{path}: {calls}");
+        let same = scripts(path);
+        assert!(!same.contains("factories.php"), "{path}: {same}");
+    }
+    std::fs::remove_file(base.join("app/tests/Concerns/Totals.php")).unwrap();
+    assert!(read(&scripts("a file that goes")));
+    // What the configuration gives to that PHP.
+    let config = base.join("laravel-testing.toml");
+    let text = std::fs::read_to_string(&config).unwrap() + "\n[env]\nAPP_LOCALE = \"es\"\n";
+    write(&config, &text);
+    assert!(read(&scripts("[env]")));
 }
