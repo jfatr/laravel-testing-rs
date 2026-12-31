@@ -242,9 +242,13 @@ fn compiled(config: &BTreeMap<String, String>, millis: u64, home: &Path) -> Opti
 const COMPILED_MILLIS: u64 = 40_000;
 /// OPcache starts to pay between 10 and 30 s of cases, and its JIT at about 30 s.
 const SHORT_MILLIS: u64 = 15_000;
+/// A short suite whose startup costs can dominate its cases.
+const SMALL_SUITE_CASES: usize = 64;
 /// What one more process costs a run: the copy of its databases and the first case it runs cold.
 const PROCESS_MILLIS: u64 = 150;
-/// A case that never ran counts as this long.
+/// The scheduling estimate for an unfamiliar case in a small in-memory SQLite suite.
+const SMALL_SQLITE_CASE_MILLIS: u64 = 40;
+/// A case that never ran counts as this long for other suites and for choosing PHP settings.
 const UNKNOWN_MILLIS: u64 = 1_000;
 
 // The processes that end the soonest a run of these cases: each one shares the work and adds its
@@ -2017,7 +2021,6 @@ fn build(
     // The caller has staged the runtime before any concurrent PHP work.
     // A small pipelined suite can finish with LLVM while a new machine is still
     // downloading Forge. Use Forge if it is ready, or provision it on request.
-    const SMALL_SUITE_CASES: usize = 64;
     let provision = ready.is_none() || cases > SMALL_SUITE_CASES;
     let rustc = codegen::Rustc::select(suite.config.codegen.as_deref(), provision)?;
     report_line(&format!("Compiling with {}.", rustc.name()));
@@ -2509,11 +2512,15 @@ fn case_millis(history: &Timings, report: &Value) -> Option<(Vec<u64>, usize)> {
     Some((millis.collect(), count))
 }
 
-// How many cases a batch has and the milliseconds they take, as far as the profile knows them.
-fn case_work(history: &Timings, report: &Value) -> (usize, u64) {
-    cases(report).fold((0, 0), |(count, millis), (file, name, _)| {
+// The number of cases, the number timed, and the total duration known from earlier runs.
+fn case_work(history: &Timings, report: &Value) -> (usize, usize, u64) {
+    cases(report).fold((0, 0, 0), |(count, timed, millis), (file, name, _)| {
         let known = history.get(file).and_then(|times| times.get(name));
-        (count + 1, millis + known.copied().unwrap_or(UNKNOWN_MILLIS))
+        (
+            count + 1,
+            timed + usize::from(known.is_some()),
+            millis + known.copied().unwrap_or_default(),
+        )
     })
 }
 
@@ -3353,17 +3360,27 @@ fn execute(
     let quiet = sequence.is_some();
     let config = &suite.config;
     let history = read_timings(o.timings.as_deref());
-    // How many cases, and how long they take one after another.
-    let (mut cases, mut millis) = (0, 0);
+    let (mut cases, mut timed, mut known_millis) = (0, 0, 0);
     for batch in &suite.batches {
-        let (count, known) = case_work(&history, &read_json(&batch.join("report.json"))?);
+        let (count, recorded, duration) =
+            case_work(&history, &read_json(&batch.join("report.json"))?);
         cases += count;
-        millis += known;
+        timed += recorded;
+        known_millis += duration;
     }
-    // A small selection needs no more processes, each with its databases, than its cases fill.
+    let unknown = (cases - timed) as u64;
+    let millis = known_millis + unknown * UNKNOWN_MILLIS;
+    // A first run of a small SQLite suite pays for its migrations in every slot. Balance
+    // the known durations and a small case estimate against that cost. Keep the conservative
+    // estimate for larger suites and for PHP settings.
+    let work = if config.database == ":memory:" && cases <= SMALL_SUITE_CASES {
+        known_millis + unknown * SMALL_SQLITE_CASE_MILLIS
+    } else {
+        millis
+    };
     let workers = match o.workers {
         Some(workers) => workers.min(cases.max(1)),
-        None => processes(millis, cases, config.workers),
+        None => processes(work, cases, config.workers),
     };
     let pools = pools_for(workers, suite.batches.len(), config.pools);
     let (mut order, mut priorities, covered) = plan(suite, &history, workers / pools)?;
@@ -4997,14 +5014,16 @@ mod tests {
         assert_eq!(processes(60_000, 400, 8), 8);
         assert_eq!(processes(60_000, 3, 8), 3);
         assert_eq!(processes(0, 0, 8), 1);
-        // Cases without a duration are not taken for short ones.
+        assert_eq!(processes(42 * super::SMALL_SQLITE_CASE_MILLIS, 42, 4), 3);
+        assert_eq!(processes(2 * super::SMALL_SQLITE_CASE_MILLIS, 2, 4), 1);
+        // Keep unknown durations distinct so callers can estimate them.
         let report = json!({"files": [{"path": "tests/ATest.php"}], "cases": [
             {"file": 0, "name": "a", "rust": "case_f0_0"}, {"file": 0, "name": "b", "rust": "case_f0_1"}]});
         let history = Timings::from([(
             "tests/ATest.php".to_string(),
             BTreeMap::from([("a".to_string(), 40)]),
         )]);
-        assert_eq!(case_work(&history, &report), (2, 1_040));
+        assert_eq!(case_work(&history, &report), (2, 1, 40));
         // One batch goes to one pool, which then has all the processes.
         assert_eq!(pools_for(8, 1, 2), 1);
         assert_eq!(pools_for(8, 5, 2), 2);
