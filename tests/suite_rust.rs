@@ -248,3 +248,61 @@ fn a_change_of_a_helper_writes_the_tables_alone() {
     assert!(facts.contains(r#"("total", &[("tax", "2")])"#), "{facts}");
     assert_eq!(evaluator, same);
 }
+
+/// The cases of `[[rust.not_applicable]]` are not in the crate, and the run says how many and why.
+#[test]
+fn cases_that_do_not_apply_to_rust_are_told_and_do_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let config = base.join("laravel-testing.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    let run = |entry: &str| {
+        write(
+            &config,
+            &format!("{before}\n[[rust.not_applicable]]\n{entry}\n"),
+        );
+        let output = suite_rust(base, "tests").output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    let (passed, stdout, stderr) =
+        run("tests = \"tests/Alpha.php\"\nreason = \"it reads the PHP\"");
+    assert!(passed, "{stdout}{stderr}");
+    assert!(
+        stdout.contains("Rust backend: 1 of 1 cases, 1 don't apply, compiling 1 of 2 files"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("- 1 of tests/Alpha.php: it reads the PHP\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("ran Beta__it_works") && !stdout.contains("Alpha__it_works"),
+        "{stdout}"
+    );
+    let suite = std::fs::read_to_string(base.join(".laravel-test/rust/tests/suite.rs")).unwrap();
+    assert!(!suite.contains("Alpha__it_works"), "{suite}");
+
+    for (entry, error) in [
+        ("tests = \"tests/Alpha.php\"", "missing field `reason`"),
+        (
+            "tests = \"tests/Gamma.php\"\nreason = \"it is gone\"",
+            "matches no test file",
+        ),
+        (
+            "tests = \"tests/Alpha.php\"\nname = \"it worked\"\nreason = \"it has another name\"",
+            "matches no case",
+        ),
+    ] {
+        let (passed, stdout, stderr) = run(entry);
+        assert!(
+            !passed && stderr.contains(error) && !stdout.contains("ran "),
+            "{stdout}{stderr}"
+        );
+    }
+}

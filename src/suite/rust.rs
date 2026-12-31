@@ -42,6 +42,9 @@ pub(super) struct Backend {
     /// Only the cases whose Rust test name (`InvoiceSearchTest__it_finds_…`) contains one of these.
     #[serde(default)]
     cases: Vec<String>,
+    /// The cases that say nothing of the application in Rust, such as those that read the PHP source.
+    #[serde(default)]
+    not_applicable: Vec<NotApplicable>,
     /// The test files in the crate: those with a case to run, or every file of `tests`.
     #[serde(default)]
     compile: Compile,
@@ -58,6 +61,71 @@ pub(super) struct Backend {
     /// The crates that its helpers use beside those of the generated one, as Cargo.toml has them.
     #[serde(default)]
     dependencies: BTreeMap<String, toml::Value>,
+}
+
+/// Cases that don't apply to the application in Rust: they neither run nor pass there, and are counted apart. In PHP
+/// they run as the others.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotApplicable {
+    /// A test file, a folder of them or a glob.
+    tests: String,
+    /// Only the test with this PHP name, with all its data sets.
+    name: Option<String>,
+    reason: String,
+}
+
+impl std::fmt::Display for NotApplicable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.tests)?;
+        self.name
+            .iter()
+            .try_for_each(|name| write!(f, " ({name:?})"))
+    }
+}
+
+/// An entry of `not_applicable` and its test files.
+struct Apart<'a> {
+    entry: &'a NotApplicable,
+    files: BTreeSet<&'a str>,
+}
+
+impl Apart<'_> {
+    fn has(&self, path: &str, name: &str) -> bool {
+        self.files.contains(path)
+            && self
+                .entry
+                .name
+                .as_ref()
+                .is_none_or(|test| source::excluded_case(name, std::slice::from_ref(test)))
+    }
+}
+
+/// The files of each entry, among those of `[rust] tests`. One without a reason or without a file is an error.
+fn apart<'a>(entries: &'a [NotApplicable], files: &'a BTreeSet<String>) -> Result<Vec<Apart<'a>>> {
+    entries
+        .iter()
+        .map(|entry| {
+            ensure!(
+                !entry.reason.trim().is_empty(),
+                "[[rust.not_applicable]] {entry}: say the reason"
+            );
+            let glob = globset::Glob::new(&entry.tests)
+                .context("[[rust.not_applicable]] tests")?
+                .compile_matcher();
+            let folder = [entry.tests.trim_end_matches('/').to_owned()];
+            let files: BTreeSet<&str> = files
+                .iter()
+                .map(String::as_str)
+                .filter(|path| source::selected(&folder, path) || glob.is_match(path))
+                .collect();
+            ensure!(
+                !files.is_empty(),
+                "[[rust.not_applicable]] {entry} matches no test file of [rust] tests"
+            );
+            Ok(Apart { entry, files })
+        })
+        .collect()
 }
 
 /// `selected` builds in a fraction of the time and disk when few cases of a large suite run.
@@ -78,11 +146,13 @@ struct FileCases<'a> {
     cases: Vec<(&'a str, &'a str, String)>,
     /// The Rust test names of those to run.
     chosen: Vec<String>,
+    /// Of those that would run, the ones that don't apply: the entry of each.
+    apart: Vec<usize>,
 }
 
 impl FileCases<'_> {
     fn compiled(&self, compile: Compile) -> bool {
-        compile == Compile::All || !self.chosen.is_empty()
+        compile == Compile::All && !self.cases.is_empty() || !self.chosen.is_empty()
     }
 }
 
@@ -241,6 +311,10 @@ pub(super) fn run(
     let _lock = lock(suite, "rust")?;
     times.waited = lap(&mut clock);
     let home = suite.base.join(".laravel-test/rust");
+    let mut all: BTreeSet<String> = suite.test_files(&[])?.into_iter().collect();
+    all.extend(source::read_manifest(&suite.tests)?.into_keys());
+    all.retain(|path| source::selected(&targets, path));
+    let apart = apart(&backend.not_applicable, &all)?;
     // The tests of [rust] tests that changed are translated again, as `suite test` does.
     let mut selected = suite.test_files(only)?;
     selected.retain(|path| source::selected(&targets, path));
@@ -286,18 +360,22 @@ pub(super) fn run(
         .resolve(&backend.krate)
         .canonicalize()
         .context("The [rust] crate does not exist")?;
-    let plan = plan(&files, &excluded, only, &backend.cases)?;
+    check_apart(&apart, &files, &excluded, only)?;
+    let plan = plan(&files, &excluded, &apart, only, &backend.cases)?;
+    let (left_out, reasons) = not_applicable(&apart, &plan);
     let chosen: Vec<&String> = plan.iter().flat_map(|file| &file.chosen).collect();
     let cases: usize = plan.iter().map(|file| file.cases.len()).sum();
     if chosen.is_empty() {
         println!(
-            "Rust backend: 0 of {cases} cases, of {} files; no case of these files is in [rust] cases, nothing to run",
-            plan.len()
+            "Rust backend: 0 of {cases} cases, of {} files{left_out}; no {}case of these files is in [rust] cases, nothing to run",
+            plan.len(),
+            if left_out.is_empty() { "" } else { "other " }
         );
+        print!("{reasons}");
         return Ok(true);
     }
     println!(
-        "Rust backend: {} of {cases} cases, compiling {} of {} files, against {}",
+        "Rust backend: {} of {cases} cases{left_out}, compiling {} of {} files, against {}",
         chosen.len(),
         plan.iter()
             .filter(|file| file.compiled(backend.compile))
@@ -498,6 +576,7 @@ pub(super) fn run(
     }
     let passed = command.status().context("Cannot start cargo")?.success();
     times.ran = lap(&mut clock);
+    print!("{reasons}");
     println!("{times}");
     Ok(passed)
 }
@@ -797,6 +876,7 @@ fn literal_at(code: &str, at: usize) -> Option<usize> {
 fn plan<'a>(
     files: &[(&'a String, &'a serde_json::Value)],
     excluded: &BTreeMap<String, Vec<String>>,
+    apart: &[Apart],
     only: &[String],
     filters: &[String],
 ) -> Result<Vec<FileCases<'a>>> {
@@ -811,6 +891,7 @@ fn plan<'a>(
             path,
             cases: Vec::new(),
             chosen: Vec::new(),
+            apart: Vec::new(),
         };
         for case in row["cases"].as_array().into_iter().flatten() {
             let (Some(function), Some(name)) = (case[0].as_str(), case[1].as_str()) else {
@@ -823,10 +904,14 @@ fn plan<'a>(
                 continue;
             }
             let test = test_name(stem, function, index, &mut names);
-            if source::selected(only, path)
+            let chosen = source::selected(only, path)
                 && (filters.is_empty()
-                    || filters.iter().any(|filter| test.contains(filter.as_str())))
-            {
+                    || filters.iter().any(|filter| test.contains(filter.as_str())));
+            if let Some(entry) = apart.iter().position(|entry| entry.has(path, name)) {
+                file.apart.extend(chosen.then_some(entry));
+                continue;
+            }
+            if chosen {
                 file.chosen.push(test.clone());
             }
             file.cases.push((function, name, test));
@@ -834,6 +919,51 @@ fn plan<'a>(
         plan.push(file);
     }
     Ok(plan)
+}
+
+/// An entry of `not_applicable` without a case is an error: its test has another name now, or is gone. Only the entries
+/// whose files were all selected can tell, as the others may have an old translation.
+fn check_apart(
+    apart: &[Apart],
+    files: &[(&String, &serde_json::Value)],
+    excluded: &BTreeMap<String, Vec<String>>,
+    only: &[String],
+) -> Result<()> {
+    let whole = |entry: &&Apart| entry.files.iter().all(|path| source::selected(only, path));
+    for entry in apart.iter().filter(whole) {
+        let found = files.iter().any(|(path, row)| {
+            let left_out = excluded.get(*path).map_or(&[][..], Vec::as_slice);
+            let mut names = row["cases"].as_array().into_iter().flatten();
+            names.any(|case| {
+                case[1].as_str().is_some_and(|name| {
+                    entry.has(path, name) && !source::excluded_case(name, left_out)
+                })
+            })
+        });
+        ensure!(
+            found,
+            "[[rust.not_applicable]] {} matches no case",
+            entry.entry
+        );
+    }
+    Ok(())
+}
+
+/// How many cases of a run don't apply, for its first line, and why, for its last ones.
+fn not_applicable(apart: &[Apart], plan: &[FileCases]) -> (String, String) {
+    let mut counts = vec![0; apart.len()];
+    for entry in plan.iter().flat_map(|file| &file.apart) {
+        counts[*entry] += 1;
+    }
+    let all: usize = counts.iter().sum();
+    if all == 0 {
+        return Default::default();
+    }
+    let mut reasons = format!("{all} don't apply to the application in Rust:\n");
+    for (Apart { entry, .. }, count) in apart.iter().zip(counts).filter(|(_, count)| *count > 0) {
+        reasons.push_str(&format!("- {count} of {entry}: {}\n", entry.reason));
+    }
+    (format!(", {all} don't apply"), reasons)
 }
 
 /// The class and the traits that `uses(...)->in(...)` of Pest.php gives to each file, from what
@@ -1495,7 +1625,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let all = plan(&files, &excluded, &[], &[]).unwrap();
+        let all = plan(&files, &excluded, &[], &[], &[]).unwrap();
         assert_eq!(
             names(&all),
             vec![
@@ -1507,14 +1637,21 @@ mod tests {
         assert!(all.iter().all(|file| file.chosen.len() == file.cases.len()));
 
         // By file and by [rust] cases: the second UserTest keeps its name without the first.
-        let one = plan(&files, &excluded, &paths[1..2], &["it_saves".to_string()]).unwrap();
+        let one = plan(
+            &files,
+            &excluded,
+            &[],
+            &paths[1..2],
+            &["it_saves".to_string()],
+        )
+        .unwrap();
         assert_eq!(names(&one), names(&all));
         assert_eq!(
             chosen(&one),
             vec![vec![], vec!["UserTest_1__it_saves".to_string()], vec![]]
         );
         assert!(
-            plan(&files, &excluded, &[], &["nothing".to_string()])
+            plan(&files, &excluded, &[], &[], &["nothing".to_string()])
                 .unwrap()
                 .iter()
                 .all(|file| file.chosen.is_empty())
@@ -1536,7 +1673,7 @@ mod tests {
             serde_json::json!({"cases": [["it_b", "it b"]]}),
         ];
         let files: Vec<_> = paths.iter().zip(&rows).collect();
-        let plan = plan(&files, &BTreeMap::new(), &paths[1..], &[]).unwrap();
+        let plan = plan(&files, &BTreeMap::new(), &[], &paths[1..], &[]).unwrap();
 
         let [a, b] = [0, 1].map(|file| module_name(&paths[file]));
 
@@ -1596,7 +1733,7 @@ mod tests {
         let row = serde_json::json!({"cases": [["it_works", "it works"]]});
         let crates = |paths: &[String]| {
             let files: Vec<_> = paths.iter().map(|path| (path, &row)).collect();
-            let plan = plan(&files, &BTreeMap::new(), &[], &[]).unwrap();
+            let plan = plan(&files, &BTreeMap::new(), &[], &[], &[]).unwrap();
             test_crates(dir.path(), &plan, Compile::Selected, &BTreeMap::new())
                 .unwrap()
                 .crates
@@ -1659,6 +1796,82 @@ mod tests {
                 .to_string()
                 .starts_with("Times: 15.0 s, 5.0 s waiting for another run, 2.0 s preparing")
         );
+    }
+
+    #[test]
+    fn cases_that_do_not_apply_are_counted_apart() {
+        let entries = |text: &str| {
+            toml::from_str::<Backend>(&format!("crate = \"app\"\ntests = []\n{text}"))
+                .map(|backend| backend.not_applicable)
+        };
+        let entry = |tests: &str, name: &str| {
+            entries(&format!(
+                "[[not_applicable]]\ntests = {tests:?}\n{name}reason = \"it reads the PHP\"\n"
+            ))
+            .unwrap()
+        };
+        assert!(entries("[[not_applicable]]\ntests = \"tests\"\n").is_err());
+
+        let paths = ["tests/Arch/LayersTest.php", "tests/ArchTest.php"].map(String::from);
+        let row = serde_json::json!({"cases": [["it_a", "it a"], ["it_a_b", "it a b"], ["it_c_1", "it c with data set \"(1)\""], ["it_c_2", "it c with data set \"(2)\""]]});
+        let files: Vec<_> = paths.iter().map(|path| (path, &row)).collect();
+        let none = BTreeMap::new();
+        let all = BTreeSet::from(paths.clone());
+        // The cases that run, and what is said of the others.
+        let run = |entries: &[NotApplicable], only: &[String], filters: &[String]| {
+            let apart = apart(entries, &all)?;
+            check_apart(&apart, &files, &none, only)?;
+            let plan = plan(&files, &none, &apart, only, filters)?;
+            let chosen = plan.iter().map(|file| file.chosen.len()).sum::<usize>();
+            // The harness runs all that the crate has, so it doesn't have them.
+            let compiled = plan.iter().map(|file| file.cases.len()).sum::<usize>();
+            anyhow::Ok((chosen, compiled, not_applicable(&apart, &plan).1))
+        };
+        let said = |count: usize, entry: &str| {
+            format!(
+                "{count} don't apply to the application in Rust:\n- {count} of {entry}: it reads the PHP\n"
+            )
+        };
+        assert_eq!(run(&[], &[], &[]).unwrap(), (8, 8, String::new()));
+        // A folder is not the start of a name.
+        assert_eq!(
+            run(&entry("tests/Arch", ""), &[], &[]).unwrap(),
+            (4, 4, said(4, "tests/Arch"))
+        );
+        assert_eq!(
+            run(&entry("tests/*Test.php", "name = \"it c\"\n"), &[], &[]).unwrap(),
+            (4, 4, said(4, "tests/*Test.php (\"it c\")"))
+        );
+        // One name is not the start of another.
+        assert_eq!(
+            run(&entry("tests/ArchTest.php", "name = \"it a\"\n"), &[], &[]).unwrap(),
+            (7, 7, said(1, "tests/ArchTest.php (\"it a\")"))
+        );
+        // Those that this run leaves out anyway are not told.
+        let folder = entry("tests/Arch", "");
+        assert_eq!(
+            run(&folder, &paths[1..], &[]).unwrap(),
+            (4, 4, String::new())
+        );
+        assert_eq!(
+            run(&folder, &[], &["it_c".to_string()]).unwrap(),
+            (2, 4, said(2, "tests/Arch"))
+        );
+
+        for (entry, error) in [
+            (entry("tests/Gone", ""), "matches no test file"),
+            (entry("tests/Arch", "name = \"it z\"\n"), "matches no case"),
+        ] {
+            let found = run(&entry, &[], &[]).unwrap_err().to_string();
+            assert!(found.contains(error), "{found}");
+        }
+        let mut silent = entry("tests", "");
+        silent[0].reason = " ".into();
+        assert!(run(&silent, &[], &[]).is_err());
+        // The file that this run doesn't translate may have the case now: the runs that choose it say.
+        let renamed = entry("tests/Arch", "name = \"it z\"\n");
+        let apart = apart(&renamed, &all).unwrap();
+        assert!(check_apart(&apart, &files, &none, &paths[1..]).is_ok());
     }
 
     #[test]
