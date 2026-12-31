@@ -1122,6 +1122,19 @@ final class PestCompiler
         if ($this->browserPage && $x instanceof E\MethodCall && $x->name instanceof Identifier && !$x->isFirstClassCallable() &&
             in_array((string)$x->name,self::PAGE_CHECKS,true) && !($x->var instanceof E\Variable && $x->var->name==='this')) return $this->pageCheck($x);
         if ($this->browserPage && $this->ownCheck($x)) return $this->pageHelper($x);
+        // Literals need no call recognition or reference analysis.
+        if ($x instanceof E\UnaryMinus && $x->expr instanceof S\Int_) return 'Int(-'.$x->expr->value.')';
+        if ($x instanceof S\Float_ || ($x instanceof E\UnaryMinus && $x->expr instanceof S\Float_)) {
+            $v = $x instanceof S\Float_ ? $x->value : -$x->expr->value;
+            if ($this->testingApi && is_finite($v) && !($v===0.0 && fdiv(1,$v)<0)) return 'Float('.var_export($v,true).')';
+            return 'Float(f64::from_bits(0x'.bin2hex(pack('E',$v)).'))';
+        }
+        if ($x instanceof S\String_) {
+            // Lines and tabs are written as they are in a string of Rust: a script of the browser has many.
+            if (!preg_match('//u',$x->value) || preg_match('/[^\P{Cc}\t\n\r\x7f-\x{9f}]/u',$x->value)) return 'Text(vec!['.implode(',',unpack('C*',$x->value)).'])';
+            return 'text('.quoteRs($x->value).')';
+        }
+        if ($x instanceof S\Int_) return 'Int('.$x->value.')';
         if (called($x,['config']) && count($x->args)===1 && ($settings=$x->args[0]->value ?? null) instanceof E\Array_ &&
             count($settings->items)===1 && ($disk=$settings->items[0]) && $disk->key instanceof S\String_ &&
             preg_match('/^filesystems\.disks\.[a-z0-9_]+$/D',$disk->key->value) && $disk->value instanceof E\Array_) {
@@ -2993,19 +3006,7 @@ final class PestCompiler
             }
             return $this->invoke($symbol,$args);
         }
-        if ($x instanceof E\UnaryMinus && $x->expr instanceof S\Int_) return 'Int(-'.$x->expr->value.')';
-        if ($x instanceof S\Float_ || ($x instanceof E\UnaryMinus && $x->expr instanceof S\Float_)) {
-            $v = $x instanceof S\Float_ ? $x->value : -$x->expr->value;
-            if ($this->testingApi && is_finite($v) && !($v===0.0 && fdiv(1,$v)<0)) return 'Float('.var_export($v,true).')';
-            return 'Float(f64::from_bits(0x'.bin2hex(pack('E',$v)).'))';
-        }
         if ($x instanceof E\UnaryMinus) return $this->invoke('(-$args[0])',[$this->value($x->expr)]);
-        if ($x instanceof S\String_) {
-            // Lines and tabs are written as they are in a string of Rust: a script of the browser has many.
-            if (!preg_match('//u',$x->value) || preg_match('/[^\P{Cc}\t\n\r\x7f-\x{9f}]/u',$x->value)) return 'Text(vec!['.implode(',',unpack('C*',$x->value)).'])';
-            return 'text('.quoteRs($x->value).')';
-        }
-        if ($x instanceof S\Int_) return 'Int('.$x->value.')';
         if ($x instanceof E\ConstFetch && $x->name->isUnqualified()) {
             if (in_array((string)$x->name,self::BUILTIN_CONSTANTS,true) && !isset($this->constants[(string)$x->name])) {
                 return $this->invoke('\\'.$x->name,[]);
