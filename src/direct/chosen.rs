@@ -58,22 +58,24 @@ pub(super) fn note(is_quick: bool) {
 pub(super) async fn browser() -> std::result::Result<Browser, Error> {
     static STARTED: Mutex<Option<Browser>> = Mutex::const_new(None);
     let is_quick = is_quick().map_err(Error::Chrome)?;
-    note(is_quick);
     let mut started = STARTED.lock().await;
-    if let Some(browser) = started.as_ref().filter(|browser| browser.is_running()) {
-        return Ok(browser.clone());
-    }
-    let browser = if is_quick {
-        launch().await?
+    let browser = if let Some(browser) = started.as_ref().filter(|browser| browser.is_running()) {
+        browser.clone()
     } else {
-        let browser = {
-            let _alone = starting();
-            Browser::shared()?
+        let browser = if is_quick {
+            launch().await?
+        } else {
+            let browser = {
+                let _alone = starting();
+                Browser::shared()?
+            };
+            check(&browser, false).await?;
+            browser
         };
-        check(&browser, false).await?;
-        browser
+        started.insert(browser).clone()
     };
-    Ok(started.insert(browser).clone())
+    note(is_quick);
+    Ok(browser)
 }
 
 /// Start a browser of its own.

@@ -67,6 +67,15 @@ printf '[testing]\nbackend = "php"\nworkers = 1\n[php]\npath = "php"\nrouter = "
 runner() {
     LARAVEL_TEST_CONFIG="$dest/config.toml" LARAVEL_TEST_BROWSER=$1 cargo run --locked --quiet -- --suite "${prefix}_$2" --backend php "${@:3}" > "$dest/log" 2>&1
 }
+# A failed launch is a configuration error. Chrome must not turn it into a pass.
+if LARAVEL_BROWSER_BLOOD=/bin/false runner blood works --retry-on-chrome; then
+    cat "$dest/log"
+    echo "Expected the Blood Browser launch to fail without a retry"
+    exit 1
+fi
+grep -q "couldn't start Blood Browser at /bin/false" "$dest/log"
+if grep -q '^Again on Chrome:' "$dest/log"; then cat "$dest/log"; exit 1; fi
+
 runner blood chrome --retry-on-chrome || { cat "$dest/log"; exit 1; }
 grep -q "^$on_chrome tests on Blood Browser, $on_chrome of them again on Chrome" "$dest/log" || { cat "$dest/log"; exit 1; }
 if runner blood chrome; then echo "Expected the tests to fail without the retry"; exit 1; fi

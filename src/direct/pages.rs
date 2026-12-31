@@ -144,6 +144,8 @@ struct Case {
     lacks: Mutex<Option<String>>,
     /// Whether the application may have answered a page.
     has_opened: AtomicBool,
+    /// A page acquired Blood Browser. Opening the socket alone does not count.
+    used_blood: AtomicBool,
     listeners: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -175,6 +177,9 @@ pub fn run_case<E>(name: &str, run: impl Fn() -> Result<(), E>) -> Result<(), E>
     for listener in &*listeners.unwrap_or_else(PoisonError::into_inner) {
         listener.abort();
     }
+    if case.used_blood.load(Ordering::Relaxed) {
+        chosen::note(true);
+    }
     let Some(lacks) = case.lacks() else {
         return result.unwrap_or_else(|panic| resume_unwind(panic));
     };
@@ -197,7 +202,6 @@ pub fn run_case<E>(name: &str, run: impl Fn() -> Result<(), E>) -> Result<(), E>
 pub fn socket(directory: &Path) -> Option<PathBuf> {
     let case = CASE.with_borrow(Clone::clone)?;
     let host = host()?;
-    chosen::note(chosen::is_quick() == Ok(true));
     let path = directory.join("s");
     // The path of a socket has room for about a hundred bytes.
     let listener = listen(host, &path, Some(Arc::clone(&case))).ok()?;
@@ -279,6 +283,9 @@ async fn page(host: &'static Host, stream: UnixStream, case: Arc<Case>) {
                     // Who asks for Blood Browser, or for something unknown, isn't given another one.
                     _ => Failure::Failed(error.to_string()),
                 })?);
+                if chosen::is_quick() == Ok(true) {
+                    case.used_blood.store(true, Ordering::Relaxed);
+                }
             }
             let browser = browser.as_ref().map(|idle| &idle.browser);
             visit.answer(&call, browser).await
