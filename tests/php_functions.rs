@@ -1564,6 +1564,12 @@ fn laravel_answers_as_recorded() {
 }
 
 const RECORDED: &[(&str, Option<&str>)] = &[
+    // An operator reads the number of a text, and what is none throws.
+    (
+        "['5' + '1.5', '10' * 2, '10' > 9, null + 1, '7' % 4]",
+        Some(r#"[6.5,20,true,1,3]"#),
+    ),
+    ("'abc' * 1", None),
     // The numbers add up in their order.
     (
         "collect([10, 9, 2, 33, 9.99, 3])->sum()",

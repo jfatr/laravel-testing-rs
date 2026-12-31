@@ -8797,6 +8797,15 @@ pub mod rust_backend {
                         "==" | "!=" | "<" | ">" | "<=" | ">=" | "<=>" => (self.to_the_end(left_of, left), self.to_the_end(right_of, right)),
                         _ => (left, right),
                     };
+                    // PHP reads the number of a text: also to compare it with a number.
+                    let is_number = |value: &Value| matches!(value, Int(_) | Float(_));
+                    let (left, right) = match *op {
+                        "+" if matches!((&left, &right), (Array(_), _) | (_, Array(_))) => (left, right),
+                        "+" | "-" | "*" | "/" | "%" | "**" => (language::operand(left)?, language::operand(right)?),
+                        "<" | ">" | "<=" | ">=" if matches!(right, Text(_)) && is_number(&left) => (left, language::operand(right)?),
+                        "<" | ">" | "<=" | ">=" if matches!(left, Text(_)) && is_number(&right) => (language::operand(left)?, right),
+                        _ => (left, right),
+                    };
                     match *op {
                         "." if [&left, &right].iter().any(|side| language::stringable(side).is_some()) => text(&(string(&left)? + &string(&right)?)),
                         "." if made || other => {

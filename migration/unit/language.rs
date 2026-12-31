@@ -1273,6 +1273,16 @@ pub(super) fn one_order(items: &[(Value, Value)]) -> bool {
     all.clone().all(|a| all.clone().all(|b| order[a][b] == -order[b][a] && all.clone().all(|c| order[a][b] > 0 || order[b][c] > 0 || order[a][c] == order[a][b].min(order[b][c]))))
 }
 
+/// The number that an operator of PHP reads. A text with something else throws, or warns.
+pub(super) fn operand(value: Value) -> Result<Value> {
+    Ok(match value {
+        Null => Int(0),
+        Bool(flag) => Int(i64::from(flag)),
+        Text(bytes) => Number::read(&bytes).map(|number| if number.exact { Int(number.int) } else { Float(number.float) }).ok_or("the number of a text that is none")?,
+        other => other,
+    })
+}
+
 pub(super) fn power(base: &Value, exponent: &Value) -> Result<Value> {
     let number = |value: &Value| match value {
         Int(_) | Float(_) => Ok(value.clone()),
