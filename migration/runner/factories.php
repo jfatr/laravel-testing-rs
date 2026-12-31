@@ -40,6 +40,7 @@ set_exception_handler(static function (Throwable $error): never { fwrite(STDERR,
 // What starts a tenant, whose tables its models have.
 require dirname(__DIR__).'/tenant-tables.php';
 require dirname(__DIR__).'/relation-type.php';
+require_once dirname(__DIR__).'/jobs.php';
 if ($boot = (string) getenv('LARAVEL_TEST_BOOT')) {
     TenantTables::before();
     (static function () use ($boot, $app): void { require $boot; })();
@@ -211,6 +212,9 @@ final class Kept
     /** It only saves time: a run that can't write it reads everything the next time. */
     public function save(): void
     {
+        // Preloading can visit the same entries in a different order. Only changes to the entries need a write.
+        if (count($this->now) === count($this->before) && array_all(array_keys($this->now), fn (string $key): bool =>
+            array_key_exists($key, $this->before) && $this->now[$key] === $this->before[$key])) return;
         $kept = serialize($this->now);
         $new = $this->file.'.'.getmypid();
         if (@file_put_contents($new, $this->version."\n".hash('sha256', $kept)."\n".$kept) === false || !@rename($new, $this->file)) @unlink($new);
