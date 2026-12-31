@@ -2418,9 +2418,8 @@ fn finished(info: Option<&'static ModelInfo>, mut attributes: Vec<(String, Value
         }
     }
     let columns = notes_of(conditions, COLUMNS).iter().map(string).collect::<Result<Vec<_>>>()?;
-    let through = conditions.iter().find_map(|condition| note_of(condition, PIVOT)).as_ref().and_then(pivot_parts);
-    let pivot = match (&through, info) {
-        (Some((parent, relation)), Some(_)) => pivot_row(parent, relation, &attributes)?,
+    let pivot = match (pivot_relation(conditions), info) {
+        (Some((parent, relation)), Some(_)) => pivot_row(&parent, &relation, &attributes)?,
         _ => None,
     };
     if !columns.is_empty() && !columns.iter().any(|column| column == "*") && notes_of(conditions, SELECT).is_empty() {
@@ -2482,7 +2481,7 @@ fn pivot_row(parent: &Value, relation: &str, attributes: &[(String, Value)]) -> 
 
 /// The table of the pivot that a query comes through, the key of its own rows, their column there and its rows.
 fn pivot_of(conditions: &[Value]) -> Result<(&'static str, &'static str, &'static str, Value)> {
-    let (parent, relation) = conditions.iter().find_map(|condition| note_of(condition, PIVOT)).as_ref().and_then(pivot_parts).ok_or("a condition of a pivot on a query without one")?;
+    let (parent, relation) = pivot_relation(conditions).ok_or("a condition of a pivot on a query without one")?;
     let own = info(&model(&parent).ok_or("expected a model")?.class)?;
     let joined = joined(own, &relation).ok_or("a condition of a pivot that is not known")?;
     let &(_, table, _, related, _, related_key, ..) = joined.0;
@@ -2914,8 +2913,7 @@ fn keyed_query(value: &Value, name: &str) -> Result<Option<Value>> {
     let found = model(value).ok_or("expected a model")?;
     let own = info(&found.class)?;
     if let Some((_, _, key, sql, values, orders)) = crate::app_facts::NESTED.iter().find(|(owner, relation, ..)| *owner == own.class && *relation == name) {
-        let class = crate::app_facts::RELATED.iter().find(|(class, relation, _)| *class == own.class && *relation == name).map(|(_, _, related)| *related).ok_or("a relation without its model")?;
-        let related = info(class)?;
+        let related = info(related_class(own, name)?)?;
         let parent = attribute(value, key)?;
         let values = values.iter().map(|json| if *json == "parent" { Ok(parent.clone()) } else { parse_json(json.as_bytes()).ok_or("a value of a relation") }).collect::<std::result::Result<Vec<_>, _>>()?;
         let sql = format!("t.{} IN ({sql})", quote(key_name(related)?)?);
@@ -2941,10 +2939,9 @@ fn keyed_query(value: &Value, name: &str) -> Result<Option<Value>> {
     }
     if let Some(joined) = joined(own, name) {
         let &(_, table, _, related, _, related_key, ..) = joined.0;
-        let class = crate::app_facts::RELATED.iter().find(|(class, relation, _)| *class == own.class && *relation == name).map(|(_, _, related)| *related).ok_or("a relation without its model")?;
         let pivot = query_with(Null, table, of_parent(joined, value)?, Vec::new(), Null);
         let ids = query_method(&pivot, "pluck", &[text(related)])?;
-        return Ok(Some(query_method(&query_of(info(class)?)?, "whereIn", &[text(related_key), ids])?));
+        return Ok(Some(query_method(&query_of(info(related_class(own, name)?)?)?, "whereIn", &[text(related_key), ids])?));
     }
     Ok(None)
 }
@@ -3023,9 +3020,6 @@ fn written_method(factory: &Value, own: &ModelInfo, method: &str, given: &[Value
     run_written(source, given, || format!("the factory of {}, ->{method}()", short(own.class)))
 }
 
-/// `Model::factory()`: `["__factory" => [class, states, relations, count]]`. A state is
-/// `["state", name, arguments]`, `["columns", [...]]` or `["sequence", [[...], ...]]`; a relation,
-/// `["for", name, parent]` or `["has", name, factory, pivot]`.
 /// `$this` in what the factory of a model writes: its own properties, and its methods.
 pub const FACTORY_OF: &str = "the factory of ";
 
@@ -3051,6 +3045,9 @@ fn of_factory(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     php(source, Vec::new()).and_then(|function| invoke(&function, std::iter::once(target.clone()).chain(args.iter().cloned()).collect())).map(Some)
 }
 
+/// `Model::factory()`: `["__factory" => [class, states, relations, count]]`. A state is
+/// `["state", name, arguments]`, `["columns", [...]]` or `["sequence", [[...], ...]]`; a relation,
+/// `["for", name, parent]` or `["has", name, factory, pivot]`.
 pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Value> {
     let parts = items_of(factory.plain_entry(&text("__factory")).ok_or("expected a factory")?);
     let [class, states, relations, count] = parts.as_slice() else { return Err("expected a factory".into()) };
