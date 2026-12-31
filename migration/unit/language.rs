@@ -334,9 +334,9 @@ pub(super) fn declared(index: usize) -> Rc<Class> {
 
 /// Whether the file of the case is the test of this class of the application, which makes data for the others.
 fn is_tested(name: &str) -> bool {
-    let known = crate::factories::TEST_CLASSES.iter().any(|(class, _)| *class == name);
     let uses = STATE.with_borrow(|state| state.uses);
-    known && uses.iter().filter_map(|class| class.strip_prefix("$tests ")).any(|subject| short(name).strip_suffix("Service").unwrap_or(short(name)) == subject.strip_suffix("Service").unwrap_or(subject))
+    let bare = |class: &str| class.strip_suffix("Service").unwrap_or(class).to_owned();
+    uses.iter().filter_map(|class| class.strip_prefix("$tests ")).any(|subject| bare(short(name)) == bare(subject)) && crate::factories::TEST_CLASSES.iter().any(|(class, _)| *class == name)
 }
 
 /// The class of an object of the tests by its name, read from its PHP the first time.

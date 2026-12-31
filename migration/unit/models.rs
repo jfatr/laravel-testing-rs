@@ -941,11 +941,24 @@ pub fn zone() -> laravel::time::tz::TimeZone {
     ZONE.get_or_init(|| laravel::time::tz::TimeZone::get(crate::app_facts::TIMEZONE).unwrap_or_else(|_| panic!("the timezone {} of the application", crate::app_facts::TIMEZONE))).clone()
 }
 
+/// The rows of a table by their class and name, found once in a run: a project may have thousands.
+type Named = std::sync::LazyLock<HashMap<(&'static str, &'static str), &'static str>>;
+
+static CASTS: Named = Named::new(|| by_name(crate::app_facts::CASTS));
+static MODEL_METHODS: Named = Named::new(|| by_name(crate::factories::MODEL_METHODS));
+static FACTORY_METHODS: Named = Named::new(|| by_name(crate::factories::FACTORY_METHODS));
+static TEST_METHODS: Named = Named::new(|| by_name(crate::factories::TEST_METHODS));
+
+/// The first row stays when two have the same class and name.
+fn by_name(table: &'static [(&'static str, &'static str, &'static str)]) -> HashMap<(&'static str, &'static str), &'static str> {
+    table.iter().rev().map(|(class, name, value)| ((*class, *name), *value)).collect()
+}
+
 fn cast_of(info: &ModelInfo, column: &str) -> Option<&'static str> {
     if [info.created_at, info.updated_at].contains(&Some(column)) {
         return Some("datetime");
     }
-    crate::app_facts::CASTS.iter().find(|(class, name, _)| *class == info.class && *name == column).map(|(_, _, cast)| *cast)
+    CASTS.get(&(info.class, column)).copied()
 }
 
 const DATES: [&str; 6] = ["date", "datetime", "immutable_date", "immutable_datetime", "custom_datetime", "timestamp"];
@@ -957,10 +970,9 @@ pub fn cast_set(info: &ModelInfo, column: &str, value: Value) -> Result<Value> {
         return Err(format!("needs PHP (the mutator of {}->{column} has no Rust form: {why})", short(info.class)).into());
     }
     let value = plain_model(value)?;
-    if cast_of(info, column).is_none() && super::tenancy::is_virtual(info.class, column) {
-        return Ok(value);
-    }
-    let Some(cast) = cast_of(info, column) else { return if let Array(_) = value { plain(&value) } else { Ok(value) } };
+    let Some(cast) = cast_of(info, column) else {
+        return if matches!(value, Array(_)) && !super::tenancy::is_virtual(info.class, column) { plain(&value) } else { Ok(value) };
+    };
     if value == Null {
         return Ok(Null);
     }
@@ -2579,7 +2591,7 @@ pub fn to_array(value: &Value) -> Result<Value> {
 }
 
 pub fn has_own(info: &ModelInfo, name: &str) -> bool {
-    crate::factories::MODEL_METHODS.iter().any(|(class, method, _)| *class == info.class && *method == name)
+    MODEL_METHODS.contains_key(&(info.class, name))
 }
 
 /// The kind of relation that `$model->relation()` is, as its class is called.
@@ -2686,7 +2698,7 @@ pub fn own_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
         _ => {}
     }
     let info = info(&found.class)?;
-    let Some((_, _, source)) = crate::factories::MODEL_METHODS.iter().find(|(class, method, _)| *class == info.class && *method == name) else { return role_method(target, name, args) };
+    let Some(source) = MODEL_METHODS.get(&(info.class, name)) else { return role_method(target, name, args) };
     run_source(info.class, name, source, std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some)
 }
 
@@ -2864,7 +2876,7 @@ pub fn case_helper(method: &str) -> Option<Helper> {
 /// setUp() of the test case as its PHP says it, from the parent to the class, when the project has no helper for it.
 pub fn set_up() -> Result<()> {
     for class in lineage().iter().rev() {
-        let Some((_, _, source)) = crate::factories::TEST_METHODS.iter().find(|(owner, name, _)| owner == class && *name == "setUp") else { continue };
+        let Some(source) = TEST_METHODS.get(&(*class, "setUp")) else { continue };
         match run_source(class, "setUp", source, vec![Object(u64::MAX)]) {
             Err(error) if error.is::<Restart>() => return Err(error),
             // Most cases ask nothing of what it left undone: one that fails says so.
@@ -2883,7 +2895,7 @@ pub fn set_up_traits() -> Result<()> {
         let method = format!("setUp{}", short(class));
         if let Some(set_up) = helper(&format!("{}::{method}", short(class))) {
             set_up(Vec::new())?;
-        } else if let Some((_, _, source)) = crate::factories::TEST_METHODS.iter().find(|(owner, name, _)| owner == class && *name == method) {
+        } else if let Some(source) = TEST_METHODS.get(&(*class, method.as_str())) {
             match run_source(class, &method, source, vec![Object(u64::MAX)]) {
                 Ok(_) => {}
                 // Every case has the traits of its test case, whatever it asks of them.
@@ -3037,7 +3049,7 @@ const PARENT: &str = "parent_";
 
 /// A method that the application writes in a factory.
 fn written_method(factory: &Value, own: &ModelInfo, method: &str, given: &[Value]) -> Result<Value> {
-    let (_, _, source) = crate::factories::FACTORY_METHODS.iter().find(|(owner, name, _)| *owner == own.class && *name == method).ok_or("a method")?;
+    let source = FACTORY_METHODS.get(&(own.class, method)).ok_or("a method")?;
     let given = std::iter::once(factory.clone()).chain(given.iter().cloned()).collect();
     run_written(source, given, || format!("the factory of {}, ->{method}()", short(own.class)))
 }
@@ -3061,7 +3073,7 @@ fn of_factory(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     if name == "getRandomRecycledModel" {
         return Ok(Some(Null));
     }
-    let Some((_, _, source)) = crate::factories::FACTORY_METHODS.iter().find(|(owner, method, _)| *owner == class && *method == name) else {
+    let Some(source) = FACTORY_METHODS.get(&(class, name)) else {
         return factory_method(&array!["__factory" => list![class, list![], list![], Null]], name, args).map(Some);
     };
     code_of(source).and_then(|function| invoke(&function, std::iter::once(target.clone()).chain(args.iter().cloned()).collect())).map(Some)
@@ -3133,7 +3145,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
         }
         // The factory has a create() in place of Laravel's, which it calls by the other name.
         ("create", given) if given.len() <= 1 && has_method(own, "create") => {
-            let (_, _, source) = crate::factories::FACTORY_METHODS.iter().find(|(owner, method, _)| *owner == own.class && *method == "create").ok_or("a method")?;
+            let source = FACTORY_METHODS.get(&(own.class, "create")).ok_or("a method")?;
             if source.is_empty() {
                 return Err(format!("needs PHP (the factory of {} has a create() of its own)", short(own.class)).into());
             }
@@ -3280,7 +3292,7 @@ fn related_class(info: &ModelInfo, name: &str) -> Result<&'static str> {
 
 /// Whether the factory of a model has this method, other than its states.
 fn has_method(info: &ModelInfo, name: &str) -> bool {
-    crate::factories::FACTORY_METHODS.iter().any(|(class, method, _)| *class == info.class && *method == name)
+    FACTORY_METHODS.contains_key(&(info.class, name))
 }
 
 /// What a factory gives: rows, models without theirs, or only the columns.
