@@ -60,7 +60,7 @@ fn path_parts(path: &str) -> [Option<String>; 4] {
     }
     let trimmed = path.trim_end_matches('/');
     let (folder, base) = trimmed.rsplit_once('/').map_or((None, trimmed), |(folder, base)| (Some(folder), base));
-    let folder = folder.map_or(".", |folder| if folder.is_empty() { "/" } else { folder });
+    let folder = folder.map_or(".", |folder| if folder.trim_end_matches('/').is_empty() { "/" } else { folder.trim_end_matches('/') });
     let (stem, extension) = base.rsplit_once('.').map_or((base, None), |(stem, extension)| (stem, Some(extension)));
     [Some(folder.to_owned()), Some(base.to_owned()), extension.map(str::to_owned), Some(stem.to_owned())]
 }

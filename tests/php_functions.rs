@@ -1564,6 +1564,20 @@ fn laravel_answers_as_recorded() {
 }
 
 const RECORDED: &[(&str, Option<&str>)] = &[
+    // The numbers add up in their order.
+    (
+        "collect([10, 9, 2, 33, 9.99, 3])->sum()",
+        Some(r#"66.99000000000001"#),
+    ),
+    (
+        "collect(['B', 1, true, 'A', 2, false])->sort(fn ($a, $b) => $b <=> $a)->values()",
+        None,
+    ),
+    // An error within a write is no array that starts here.
+    (
+        "collect(['a' => ['b' => 1], 'd' => []])->unless(false, fn ($c) => $c->push(1))->uniqueStrict()",
+        None,
+    ),
     // The slash at the end is no name.
     (
         "[class_basename('a/b/'), class_basename('App\\\\Models\\\\User')]",

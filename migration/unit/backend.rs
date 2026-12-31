@@ -7830,9 +7830,10 @@ pub mod rust_backend {
                     Err(format!("->{name} = of {}", shown(&object)).into())
                 }
                 Expr::Append(array) => {
-                    let mut current = match self.eval(array) {
-                        Ok(Null) | Err(_) => Array(Vec::new()),
-                        Ok(current) => current,
+                    // An array that isn't there yet starts here.
+                    let mut current = match self.set_or_null(array)? {
+                        Null => Array(Vec::new()),
+                        current => current,
                     };
                     // An object stays the same one for all that have it.
                     if let Some(mut storage) = array_object(&current) {
@@ -7852,9 +7853,10 @@ pub mod rust_backend {
                 }
                 Expr::Index(array, index) => {
                     let index = self.eval(index)?;
-                    let mut current = match self.eval(array) {
-                        Ok(Null) | Err(_) => Array(Vec::new()),
-                        Ok(current) => current,
+                    // An array that isn't there yet starts here.
+                    let mut current = match self.set_or_null(array)? {
+                        Null => Array(Vec::new()),
+                        current => current,
                     };
                     if let Some(mut storage) = array_object(&current) {
                         put_key(&mut storage, index, value)?;
@@ -8637,7 +8639,7 @@ pub mod rust_backend {
                 }
                 // sort($list), array_push($list, $item): PHP changes the variable that is the first argument.
                 Expr::Call(name, args) if language::changes_first(name) && !args.is_empty() => {
-                    let before = self.eval(&args[0]).or_else(|error| if name == "data_set" { Err(error) } else { Ok(Null) })?;
+                    let before = self.set_or_null(&args[0])?;
                     let rest = self.eval_named(&args[1..], name)?;
                     if name == "array_push" && self.next_key(&args[0]) == Some(i64::MAX) {
                         return Err("the next key of an array that lost some".into());
@@ -13432,7 +13434,7 @@ pub mod rust_backend {
                 found => return Err(Box::new(Failed(format!("->sole() of a collection found {}", found.len())))),
             },
             // A collection of collections is this too, and PHP makes no number of one.
-            ("contains" | "some" | "search", [Int(_) | Float(_)]) if items.iter().any(|(_, item)| matches!(item, Array(_))) => return Err("a number and what may be a collection".into()),
+            ("contains" | "doesntContain" | "some" | "search", [Int(_) | Float(_)]) if items.iter().any(|(_, item)| matches!(item, Array(_))) => return Err("a number and what may be a collection".into()),
             ("contains" | "some", [value]) if !matches!(value, Callback(_)) => Bool(items.iter().any(|(_, item)| same(item, value))),
             ("contains" | "some", [_, ..]) => Bool(!wanted(args)?.is_empty()),
             ("doesntContain", [value]) if !matches!(value, Callback(_)) => Bool(!items.iter().any(|(_, item)| same(item, value))),
@@ -13455,20 +13457,7 @@ pub mod rust_backend {
                 Bool(keys.iter().all(|key| items.iter().any(|(found, _)| array_key(found).is_ok_and(|found| found == *key))))
             }
             ("sum", [] | [_]) => {
-                let mut whole = 0i64;
-                let mut decimal = 0f64;
-                let mut exact = true;
-                for entry in items {
-                    let value = part(chosen, entry)?;
-                    match integer(&value) {
-                        Some(number) => whole += number,
-                        None => {
-                            exact = false;
-                            decimal += value.number()?;
-                        }
-                    }
-                }
-                if exact { Int(whole) } else { Float(whole as f64 + decimal) }
+                items.iter().try_fold(Int(0), |sum, entry| sum.binary("plus", part(chosen, entry)?))?
             }
             ("max" | "min", [] | [_]) => {
                 let mut found = Null;

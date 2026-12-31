@@ -907,9 +907,9 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
             let keys: Vec<(Value, Value)> = items.iter().enumerate().map(|(index, (key, _))| (Int(index as i64), key.clone())).collect();
             keep(ordered(&keys, rest.first(), name == "krsort")?.into_iter().map(|(index, _)| items[int_of(&index).unwrap_or(0) as usize].clone()).collect())
         }
-        ("usort", [function]) => relist(sorted_with(items.clone(), &|a, b| ordering_of(call(function, vec![a.1.clone(), b.1.clone()])))?),
-        ("uasort", [function]) => keep(sorted_with(items.clone(), &|a, b| ordering_of(call(function, vec![a.1.clone(), b.1.clone()])))?),
-        ("uksort", [function]) => keep(sorted_with(items.clone(), &|a, b| ordering_of(call(function, vec![a.0.clone(), b.0.clone()])))?),
+        ("usort", [function]) => relist(sorted_by(items, function, |item| &item.1)?),
+        ("uasort", [function]) => keep(sorted_by(items, function, |item| &item.1)?),
+        ("uksort", [function]) => keep(sorted_by(items, function, |item| &item.0)?),
         ("shuffle", []) => {
             let mut items = items.clone();
             for index in (1..items.len()).rev() {
@@ -1095,6 +1095,16 @@ pub(super) fn sorted_with(mut items: Vec<(Value, Value)>, order: &dyn Fn(&(Value
     out.extend(left);
     out.extend(right);
     Ok(out)
+}
+
+/// The same by a function of the test, which gets the key or the value of each.
+fn sorted_by(items: &[(Value, Value)], function: &Value, part: fn(&(Value, Value)) -> &Value) -> Result<Vec<(Value, Value)>> {
+    let parts: Vec<(Value, Value)> = items.iter().map(|item| (Null, part(item).clone())).collect();
+    let of_one_type = parts.windows(2).all(|pair| std::mem::discriminant(&pair[0].1) == std::mem::discriminant(&pair[1].1));
+    if !of_one_type && !one_order(&parts) {
+        return Err("a sort of values whose order contradicts itself".into());
+    }
+    sorted_with(items.to_vec(), &|a, b| ordering_of(call(function, vec![part(a).clone(), part(b).clone()])))
 }
 
 /// `[$offset, $length]` of a list, of a text or of an array: where it starts and ends.
@@ -3394,7 +3404,7 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
             }
             listed([Array(passed), Array(failed)])
         }
-        ("sort", [function @ Callback(_)]) => Array(sorted_with(items.to_vec(), &|a, b| ordering_of(call(function, vec![a.1.clone(), b.1.clone()])))?),
+        ("sort", [function @ Callback(_)]) => Array(sorted_by(items, function, |item| &item.1)?),
         ("avg" | "average", [] | [_]) => {
             let mut values = Vec::new();
             for entry in items {
