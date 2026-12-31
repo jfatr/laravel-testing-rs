@@ -30,7 +30,6 @@ if (Suite::$worker) {
 }
 Suite::pointConnections($worker->application(),$slot);
 Suite::useConnector($worker->application());
-Suite::withoutLoginWait($worker->application());
 Suite::hook('application')?->__invoke($worker->application());
 // Cases of a shared batch boot from this slot's configuration, with its own databases.
 if (Suite::$sharedBatch && Suite::config()['cached_boot']) {

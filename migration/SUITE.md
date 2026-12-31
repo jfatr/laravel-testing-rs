@@ -481,12 +481,13 @@ where Pest fails. The pools run without OPcache there, also in long runs, which 
 
 When the processes do not share OPcache's memory, each pool loads the classes of Laravel and of the test tools
 that its processes loaded before, so that the next ones find them there. Their names stay in
-`.laravel-test/compiled/classes.json` for the next run. Those of the application and of its other packages are
-loaded by each process, as before.
+`.laravel-test/compiled/classes.json` for the next run, where the runner keeps PHP compiled in files. Those of the
+application and of its other packages are loaded by each process, as before. So are those that a test
+doubles by their name, as with Mockery's `overload:` and `alias:`.
 
 Laravel makes a login that fails, and each step of a password reset, last 200 ms, so that their time does not say
-whether the user exists. The runner sets `auth.timebox_duration` to 0 when the application does not set it: give it
-a value in `config/auth.php` for a test that looks at that time.
+whether the user exists. The runner does not wait there. A `Timebox` of the application waits, and `Sleep::fake()`
+and `Sleep::preventStraySleeping()` see all of them.
 
 PHP looks for unreachable cycles of objects between cases, and not during one: while a case runs, nearly
 all it could look at is in use. A case that holds half of `memory` gets PHP's own collector back at its
