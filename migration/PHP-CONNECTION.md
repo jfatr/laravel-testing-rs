@@ -30,7 +30,7 @@ Son 14 mensajes lógicos y 1.288 bytes con los delimitadores. Rust envió 182 by
 
 Las líneas llevan un identificador de operación y valores con etiquetas ASCII. Hay enteros decimales, booleanos y nulos, arrays de pares, handles de objetos, streams y callbacks, y floats codificados con sus bits. Las cadenas gráficas cortas viajan directamente. El grueso del ejemplo HTTP son cadenas en hexadecimal, entre ellas cabeceras que contienen espacios. Las cadenas largas con repeticiones exactas tienen representaciones abreviadas. Las respuestas PHP pueden solicitar callbacks de Rust antes de devolver un resultado, también durante el cierre.
 
-PHP envía `done` después del teardown y la limpieza. En un lote compartido, `ready` permite conservar el canal. En un caso aislado, Rust cierra su escritura y espera el `ok` del supervisor, que sólo se envía al comprobar el estado de salida. El supervisor puede cerrar el socket aunque un subprocesso iniciado por el caso todavía tenga un descriptor heredado. Dar por correcto un caso al recibir el resultado de la última aserción eliminaría esa comprobación.
+PHP envía `done` después del teardown y la limpieza. En un lote compartido, `ready` permite conservar el canal. En un caso aislado, Rust cierra su escritura y espera el `ok` del supervisor, que sólo se envía al comprobar el estado de salida. El supervisor puede cerrar el socket aunque un subproceso iniciado por el caso todavía tenga un descriptor heredado. Dar por correcto un caso al recibir el resultado de la última aserción eliminaría esa comprobación.
 
 ## Alojamiento
 
@@ -103,3 +103,15 @@ Con un trabajador, se editó sólo el caso seleccionado de SQLite. En tres repet
 Un pool ya iniciado ocupó **44,2 MiB de PSS** durante cinco muestras en espera, antes de admitir el primer caso. El controlador que lo acompaña ocupó otros **35,1 MiB**. Desde la entrada en el pool hasta comenzar a escuchar transcurrieron **0,177 s de reloj / 0,177 s de CPU PHP**. Esto acota la parte de arranque del pool que una segunda invocación podría evitar, cerca del 17 % de la mediana de la edición si toda esa fase estuviera en su camino crítico. Parte coincide con la compilación. La medición mantuvo abierta una espera del pool actual. La ganancia efectiva entre dos comandos requeriría su propio experimento con un proceso residente.
 
 El controlador sigue siendo responsable de validar la aplicación y sus bases por ejecución. Un pool guardado puede retener rutas y configuración construidas, clases de Composer, proveedores, callbacks y estado de servicios. El manifiesto de invalidación tendría que cubrir los archivos del código y los paquetes instalados, los symlinks y archivos generados, la configuración efectiva de PHP y sus extensiones, variables y archivos de entorno, los hooks de preparación y los datos externos que lea el arranque. Un proveedor puede leer entradas ajenas al árbol del proyecto o consultar una base o servicio al iniciar. Comprobar `composer.lock`, el estado de Git y `.env` deja fuera esas dependencias. Sin una comprobación completa, el pool residente queda fuera de la rama.
+
+## Fork por caso frente al reset actual
+
+Tres pares más compararon los mismos binarios con `shared = []` y con el valor por defecto. El orden fue fork–reset, reset–fork y fork–reset. Las dos variantes usaron el directorio de caché creado por `suite test` durante el experimento de edición. Todos los veredictos coincidieron. Las celdas indican **reloj (s) / CPU (s) / pico de PSS (MiB)**.
+
+| Suite | Fork por caso | Reset con el canal conservado |
+| --- | ---: | ---: |
+| SQLite, 4 | 0,509 / 0,723 / 150,3 | 0,490 / 0,717 / 152,4 |
+| SQLite, 2.400 | 38,549 / 135,350 / 196,9 | 7,660 / 23,121 / 199,6 |
+| PostgreSQL, 64 | 2,946 / 7,624 / 256,0 | 2,293 / 4,492 / 240,8 |
+
+La diferencia incluye el coste de preparar Laravel y la base en cada proceso nuevo, además de bifurcar. En 2.400 casos, el reset que ya trae el pool redujo el reloj en un 80 % con 2,7 MiB más de pico de PSS. Los casos con dobles que necesitan definiciones de clase exclusivas siguen necesitando su frontera de proceso.
