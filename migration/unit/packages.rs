@@ -155,6 +155,10 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
 pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let class = class.trim_start_matches('\\');
     if matches!(class, "Feature" | "Laravel\\Pennant\\Feature") && !crate::app_facts::PENNANT.is_empty() {
+        // The project may say how the application in Rust has what the test defines.
+        if name == "define" && helper("Feature::define").is_some() {
+            return Ok(None);
+        }
         return Ok(Some(match (name, args) {
             ("for", scopes) => object(SCOPED, vec![("scope".into(), list_of(scopes.to_vec()))]),
             ("flushCache" | "useMorphMap", _) => Null,

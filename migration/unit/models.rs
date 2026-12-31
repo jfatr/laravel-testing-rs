@@ -740,6 +740,7 @@ pub fn is_json(table: &str, column: &str) -> bool {
 
 /// `$n`, as a value of the column.
 fn bound(table: &str, column: &str, value: &Value, binds: &mut Vec<Value>) -> Result<String> {
+    is_value(value)?;
     let known = column_type(table, column)?;
     let value = plain(value)?;
     if driver()? != Driver::Postgres {
@@ -921,13 +922,23 @@ fn insert_plain(table: &str, row: &[(Value, Value)]) -> Result<()> {
 /// Runs this in a transaction of the database of the case, which a failure undoes.
 #[cfg(not(php_application))]
 pub fn atomically<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
-    let mut failed = None;
-    let done = wait(laravel::db::transaction(async |_| {
-        catching(work).map_err(|error| {
+    atomically_in(|work| wait(laravel::db::transaction(async |_| work())), work)
+}
+
+/// The same in a transaction that the application has a function for, which may undo more than rows: the `DB::within` of
+/// the helpers.
+#[cfg(not(php_application))]
+pub fn atomically_in<T>(transaction: impl FnOnce(&mut dyn FnMut() -> laravel::Result<()>) -> laravel::Result<()>, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let (mut failed, mut given, mut work) = (None, None, Some(work));
+    let done = transaction(&mut || {
+        let work = work.take().ok_or_else(|| laravel::Error::msg("the work of a transaction runs once"))?;
+        given = Some(catching(work).map_err(|error| {
             failed = Some(error);
             laravel::Error::msg("the work of the transaction failed")
-        })
-    }));
+        })?);
+        Ok(())
+    });
+    let done = done.and_then(|()| given.ok_or_else(|| laravel::Error::msg("the transaction did nothing")));
     match failed {
         Some(error) => Err(error),
         None => done.map_err(database_error),
@@ -940,7 +951,7 @@ pub fn atomically<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     work()
 }
 
-fn execute(sql: &str, binds: Vec<Value>) -> Result<i64> {
+pub fn execute(sql: &str, binds: Vec<Value>) -> Result<i64> {
     let done = wait(query(sql, binds)?.statement()).map_err(database_error)?;
     Ok(done.rows_affected() as i64)
 }
@@ -1012,6 +1023,15 @@ fn cast_of(info: &ModelInfo, column: &str) -> Option<&'static str> {
 }
 
 const DATES: [&str; 6] = ["date", "datetime", "immutable_date", "immutable_datetime", "custom_datetime", "timestamp"];
+
+/// The cast of a column that holds dates and that no accessor answers for.
+pub fn date_cast(info: &ModelInfo, column: &str) -> Option<&'static str> {
+    if crate::app_facts::ACCESSORS.contains(&(info.class, column)) {
+        return None;
+    }
+    let cast = cast_of(info, column)?;
+    DATES[..5].contains(&cast.split(':').next()?).then_some(cast)
+}
 
 /// What the column stores for a value that a test sets: `Model::setAttribute()`.
 pub fn cast_set(info: &ModelInfo, column: &str, value: Value, row: &[(String, Value)]) -> Result<Value> {
@@ -1659,6 +1679,22 @@ fn scoped(info: &ModelInfo, scope: &str, query: &Value, args: &[Value]) -> Resul
     Ok(Some(made))
 }
 
+/// The SQL of a `DB::raw()`.
+fn raw(value: &Value) -> Option<Value> {
+    let (class, properties) = plain_object(value)?;
+    (class == EXPRESSION).then(|| properties.into_iter().next().map(|(_, sql)| sql))?
+}
+
+/// Whether a column can take it: the SQL of a `DB::raw()` is only read by an update of a query.
+pub fn is_value(value: &Value) -> Result<()> {
+    match raw(value) {
+        Some(_) => Err("needs PHP (DB::raw() here)".into()),
+        None => Ok(()),
+    }
+}
+
+pub const EXPRESSION: &str = "Illuminate\\Database\\Query\\Expression";
+
 fn update_rows(table: &str, changes: &[(Value, Value)], conditions: &[Value]) -> Result<i64> {
     let mut binds = Vec::new();
     let mut assignments = Vec::new();
@@ -1674,6 +1710,11 @@ fn update_rows(table: &str, changes: &[(Value, Value)], conditions: &[Value]) ->
             encode_json(value, &mut json)?;
             binds.push(text(&json));
             assignments.push(format!("{column} = jsonb_set({column}::jsonb, '{{{path}}}', ${}::text::jsonb)", binds.len()));
+            continue;
+        }
+        // DB::raw('...'): its SQL, which reads the row that it changes.
+        if let Some(sql) = raw(value) {
+            assignments.push(format!("{} = {}", quoted(&column)?, raw_sql(table, &string(&sql)?, &list![])?));
             continue;
         }
         assignments.push(format!("{} = {}", quoted(&column)?, bound(table, &column, value, &mut binds)?));
@@ -1975,10 +2016,15 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             let made = insert(&table, &row)?;
             return Ok(made.into_iter().find(|(column, _)| column == "id").map_or(Null, |(_, id)| id));
         }
+        // rennokki/laravel-eloquent-query-cache: whether an answer may be an earlier one. Here none is.
+        ("dontCache" | "doNotCache", [] | [Bool(_)]) => {}
         ("withoutGlobalScopes", []) => {
             let trashed = list!["deleted_at", "=", Null];
             let soft = model_info.is_some_and(soft_deletes);
             conditions.retain(|condition| scope_of(condition).is_none() && !(soft && *condition == trashed));
+        }
+        ("withoutGlobalScopes", [Array(scopes)]) => {
+            return scopes.iter().try_fold(query.clone(), |query, (_, scope)| query_method(&query, "withoutGlobalScope", std::slice::from_ref(scope)));
         }
         ("withoutGlobalScope", [scope]) => {
             let scope = string(scope)?;
@@ -2886,6 +2932,11 @@ pub fn own_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
             _ => {}
         },
         ("getTable", []) => return Ok(Some(text(info(&found.class)?.table))),
+        #[cfg(not(php_application))]
+        ("getConnection", []) => {
+            let named = super::connections::of(info(&found.class)?.table).map(|(name, _)| ("name".to_owned(), text(name)));
+            return Ok(Some(object(super::facades::CONNECTION, named.into_iter().collect())));
+        }
         ("getCasts", []) if !has_own(info(&found.class)?, name) => {
             let class = info(&found.class)?.class;
             let casts = crate::app_facts::CASTS.iter().filter(|(owner, ..)| *owner == class);
@@ -2977,6 +3028,32 @@ pub fn own_static(class: &str, name: &str, args: &[Value]) -> Result<Option<Valu
     let written = crate::factories::MODEL_METHODS.iter().chain(crate::factories::TEST_METHODS).chain(crate::factories::OBSERVER_METHODS).find(|(owner, method, _)| *owner == class && method.strip_prefix("::") == Some(name));
     let Some((_, _, source)) = written else { return Ok(None) };
     run_source(class, name, source, args.to_vec()).map(Some)
+}
+
+/// The parameters of that method, for its named arguments: the first of its PHP is the case.
+pub fn enum_parameters(case: &Value, name: &str, class: Option<&str>) -> Result<Option<Closure>> {
+    let Some((_, source)) = enum_source(case, name, class)? else { return Ok(None) };
+    Ok(closure_of(&code_of(source)?).map(|mut function| {
+        function.params.remove(0);
+        function
+    }))
+}
+
+/// A method of an enum on one of its cases, run from its PHP: of the enum that the expression names or, as a case is
+/// its value here, of the only one that has the case and the method.
+pub fn enum_written(case: &Value, name: &str, class: Option<&str>, args: &[Value]) -> Result<Option<Value>> {
+    let Some((owner, source)) = enum_source(case, name, class)? else { return Ok(None) };
+    run_source(owner, name, source, std::iter::once(case.clone()).chain(args.iter().cloned()).collect()).map(Some)
+}
+
+fn enum_source(case: &Value, name: &str, class: Option<&str>) -> Result<Option<(&'static str, &'static str)>> {
+    let has = |owner: &str| crate::factories::ENUMS.iter().any(|(of, _, value)| *of == owner && parse_json(value.as_bytes()).as_ref() == Some(case)) && !crate::factories::CONSTANTS.contains(&owner);
+    let mut written = crate::factories::MODEL_METHODS.iter().filter(|(owner, method, _)| *method == name && class.is_none_or(|class| *owner == class) && has(owner));
+    let Some((owner, _, source)) = written.next() else { return Ok(None) };
+    if written.next().is_some() {
+        return Err(format!("needs PHP (->{name}() of two enums that have the case {})", shown(case)).into());
+    }
+    Ok(Some((owner, source)))
 }
 
 /// The function that the application or the tests write in this PHP, made anew for each call and read only once in a
@@ -3944,6 +4021,14 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             Some(attributes) => events::retrieved(vec![remember(kept(&found.class, attributes))])?.remove(0),
             None => Null,
         },
+        // `fresh(['quote'])`, `fresh('lines', 'tax')`: the row again with these relations.
+        ("fresh", _) => {
+            let again = method(target, "fresh", &[])?.unwrap_or(Null);
+            if again != Null {
+                method(&again, "load", args)?;
+            }
+            again
+        }
         ("updateQuietly", [Array(changes)]) => {
             fill(target, changes)?;
             Bool(save(target, false)?)
@@ -4492,7 +4577,7 @@ pub mod objects {
         "format", "isoFormat", "translatedFormat", "toDateString", "toDateTimeString", "toTimeString", "toIso8601String", "toISOString", "toIsoString", "toJSON", "toString", "diffForHumans", "getTimestamp", "timestamp", "value",
         "name", "implode", "join", "getKey", "getRouteKey",
     ];
-    const ARRAYS: &[&str] = &["files", "allFiles", "directories", "allDirectories", "first", "firstWhere", "last", "sole", "all", "toArray", "getAttributes", "getOriginal", "getChanges", "getDirty", "modelKeys", "json", "attributesToArray", "validated", "getTo", "getCc", "getArrayCopy"];
+    const ARRAYS: &[&str] = &["getBindings", "files", "allFiles", "directories", "allDirectories", "first", "firstWhere", "last", "sole", "all", "toArray", "getAttributes", "getOriginal", "getChanges", "getDirty", "modelKeys", "json", "attributesToArray", "validated", "getTo", "getCc", "getArrayCopy", "errors"];
 
     fn returned(class: &str, name: &str) -> Option<Kind> {
         let method = format!("{}::{name}", class.trim_start_matches('\\'));
@@ -4594,7 +4679,7 @@ pub mod objects {
             Expr::Method(_, name, ..) if fits(of_service(None, name)) => of_service(None, name)?,
             Expr::Method(_, name, ..) if TEXTS.contains(&name.as_str()) => Kind::Plain,
             Expr::Method(_, name, ..) if date(name) => Kind::Date,
-            Expr::Static(class, name, _) if matches!(short(class), "Carbon" | "CarbonImmutable" | "Date") && matches!(name.as_str(), "parse" | "now" | "today" | "create" | "createFromFormat" | "createFromTimestamp") => Kind::Date,
+            Expr::Static(class, name, _) if matches!(short(class), "Carbon" | "CarbonImmutable" | "Date") && matches!(name.as_str(), "parse" | "now" | "today" | "create" | "createFromDate" | "createFromFormat" | "createFromTimestamp") => Kind::Date,
             Expr::Static(class, name, _) if short(class) == "Collection" && matches!(name.as_str(), "times" | "make" | "range" | "wrap" | "empty") => Kind::Collection,
             // What a fake recorded.
             Expr::Static(class, name, _) if is_array && matches!(short(class), "Notification" | "Mail" | "Queue" | "Bus" | "Event") && matches!(name.as_str(), "sent" | "queued" | "pushed" | "dispatched" | "dispatchedSync" | "dispatchedAfterResponse") => Kind::Collection,

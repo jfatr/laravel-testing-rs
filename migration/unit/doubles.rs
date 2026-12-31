@@ -219,7 +219,8 @@ pub fn bound(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>
             value.clone()
         }
         // What the function makes, once: the place asks the same object each time.
-        ("bind" | "singleton" | "scoped", [class @ Text(_), make @ Callback(_)]) if !test && place(&string(class)?).is_some() => {
+        // Without a place, what the application is then asked goes on or needs PHP as with any other double.
+        ("bind" | "singleton" | "scoped", [class @ Text(_), make @ Callback(_)]) if !test => {
             let value = invoke(make, vec![target.clone()])?;
             bind(class, &value)?;
             Null

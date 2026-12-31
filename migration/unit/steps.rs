@@ -246,6 +246,15 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             super::rust_backend::set_property(target, "storage", storage);
             target.clone()
         }
+        ("withItem", [items, Array(keys), value]) => {
+            let keys: Vec<Value> = keys.iter().map(|(_, key)| key.clone()).collect();
+            let mut list = keys.iter().try_fold(items.clone(), |items, key| -> Result<Value> { if items == Null { Ok(Null) } else { Ok(entry(&items, key)?.cloned().unwrap_or(Null)) } })?;
+            if list == Null {
+                list = Array(Vec::new());
+            }
+            append(&mut list, value.clone())?;
+            if keys.is_empty() { list } else { with_entry(items, &keys, Some(&list))? }
+        }
         ("offsetValue", [target @ Array(_), key]) => target.plain_entry(key).cloned().unwrap_or(Null),
         // $this->app['auth'], the same as auth().
         ("offsetValue", [target @ Object(_), Text(key)]) if *key == b"auth" && plain_object(target).is_some_and(|(class, _)| class == APPLICATION) => object(AUTH, Vec::new()),
@@ -828,6 +837,7 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
         ("UploadedFile" | "File", "image", args) => factory("image", args)?,
         ("File", "create", args) => factory("create", args)?,
         ("App", "setLocale" | "getLocale" | "currentLocale" | "isLocale", args) => return locale(name, args),
+        ("App", "environment" | "runningUnitTests", args) => super::rust_backend::call_method(&application(), name, args.to_vec())?,
         ("Auth", name, args) => who(name, args)?,
         ("Artisan", "call", [command, rest @ ..]) if rest.len() <= 1 => Int(run_command(command, rest.first().unwrap_or(&list![]), &[])?.0),
         ("Artisan", "output", []) => text(&STATE.with_borrow(|state| state.output.clone())),
@@ -1195,6 +1205,32 @@ pub fn own_query(location: &std::panic::Location) -> bool {
     ["backend.rs", "language.rs", "models.rs", "steps.rs", "events.rs", "jobs.rs", "facades.rs", "forms.rs", "mailer.rs", "disks.rs", "doubles.rs", "connections.rs", "bindings.rs", "fixtures.rs", "cases.rs", "helpers.rs"].iter().any(|own| location.file().ends_with(own))
 }
 
+thread_local! {
+    /// The query of the application, by its place among them, whose listeners run before it and not after: one that
+    /// throws after the last query of a transaction has none left to fail. The case runs again for it.
+    static AHEAD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The query for which a listener threw, and whether it was in a transaction of the application.
+    static THREW_AT: std::cell::RefCell<std::sync::Arc<std::sync::Mutex<Option<(usize, bool)>>>> = std::cell::RefCell::default();
+    static AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A case begins, which is not one that runs again.
+pub fn no_listener_ahead() {
+    AHEAD.set(None);
+    AGAIN.set(false);
+}
+
+/// Whether the case runs again with that listener before its query, whatever the step made of the error.
+pub fn runs_ahead() -> bool {
+    AGAIN.take()
+}
+
+/// The process of PostgreSQL that serves the case, whose messages the relay sees. None: another database.
+pub fn server_process() -> Option<u32> {
+    let connection = laravel::db::default_connection().ok()?;
+    wait(connection.query("SELECT pg_backend_pid()").scalar::<i32>()).ok().flatten().and_then(|process| u32::try_from(process).ok())
+}
+
 fn listen() -> Result<()> {
     if STATE.with_borrow_mut(|state| std::mem::replace(&mut state.listening, true)) {
         return Ok(());
@@ -1208,9 +1244,15 @@ fn listen() -> Result<()> {
     let heard = Heard::default();
     STATE.with_borrow_mut(|state| state.queries = Some(heard.clone()));
     let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
+    super::bindings::watch(server_process());
     let (listened, threw) = STATE.with_borrow(|state| state.listened.clone());
     let (case, asked) = (std::thread::current().id(), super::asks::sender());
     let throws = threw.clone();
+    let (ahead, made) = (AHEAD.get(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let threw_at = std::sync::Arc::new(std::sync::Mutex::new(None));
+    THREW_AT.set(threw_at.clone());
+    let transactions = super::facades::transaction_counter();
+    let (now, asking, hears) = (made.clone(), asked.clone(), listened.clone());
     connection.listen(move |query| {
         // Those of the application: the evaluator's own have no place in PHP's.
         if own_query(query.location) {
@@ -1219,13 +1261,15 @@ fn listen() -> Result<()> {
         let (sql, time, connection) = (query.sql.clone(), query.elapsed.as_secs_f64() * 1000.0, query.connection.clone());
         let bindings = query.bindings.clone();
         locked(&heard).push((sql.clone(), time));
-        if !listened.load(std::sync::atomic::Ordering::Relaxed) {
+        let place = now.load(std::sync::atomic::Ordering::SeqCst);
+        if !listened.load(std::sync::atomic::Ordering::Relaxed) || ahead == Some(place) && !super::facades::is_of_transaction(&sql) {
             return;
         }
         // They run now, in the transaction of the query: what they write is there for the next one.
-        let work = move || super::data::objects::aside(|| tell_listeners(&sql, &bindings, time, &connection));
+        let work = move || super::data::objects::aside(|| tell_listeners(&sql, &bindings, Some(time), &connection));
         let told = if std::thread::current().id() == case { work() } else { super::asks::on_case(&asked, "DB::listen()", work) };
         if let Err(why) = told {
+            *locked(&threw_at) = Some((place, transactions() > 0));
             locked(&throws).get_or_insert(why);
         }
     });
@@ -1233,6 +1277,15 @@ fn listen() -> Result<()> {
     connection.before_executing(move |query| {
         if own_query(query.location) {
             return Ok(());
+        }
+        let is_ahead = ahead == Some(made.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1) && hears.load(std::sync::atomic::Ordering::Relaxed);
+        if is_ahead {
+            let (sql, bindings, connection) = (query.sql.clone(), query.bindings.clone(), query.connection.clone());
+            let work = move || super::data::objects::aside(|| tell_listeners(&sql, &bindings, None, &connection));
+            let told = if std::thread::current().id() == case { work() } else { super::asks::on_case(&asking, "DB::listen()", work) };
+            if let Err(why) = told {
+                locked(&threw).get_or_insert(why);
+            }
         }
         match locked(&threw).take() {
             Some(why) => Err(match why.strip_prefix('\0') {
@@ -1301,20 +1354,29 @@ fn as_php(sql: &str) -> std::result::Result<String, String> {
 }
 
 /// Runs the listeners of the test for a query. What one throws starts with a zero byte, the reasons don't.
-fn tell_listeners(sql: &str, bindings: &[laravel::db::Binding], time: f64, connection: &str) -> std::result::Result<(), String> {
-    if of_sign_in(sql) {
+fn tell_listeners(ran: &str, bindings: &[laravel::db::Binding], time: Option<f64>, connection: &str) -> std::result::Result<(), String> {
+    if of_sign_in(ran) {
         return Ok(());
     }
-    let sql = as_php(sql)?;
+    let sql = as_php(ran)?;
     for listener in STATE.with_borrow(|state| state.query_listeners.clone()) {
-        let event = vec![("sql".into(), text(&sql)), ("bindings".into(), super::bindings::list(bindings)), ("time".into(), Float(time)), ("connectionName".into(), text(connection))];
+        let event = vec![("sql".into(), text(&sql)), ("bindings".into(), super::bindings::list(bindings, time.map(|_| ran))), ("time".into(), Float(time.unwrap_or_default())), ("connectionName".into(), text(connection))];
         let event = object("Illuminate\\Database\\Events\\QueryExecuted", event);
         catching(|| invoke(&listener, vec![event]).and_then(|_| super::bindings::ended())).map_err(|error| match error.downcast_ref::<ServiceException>() {
-            Some(thrown) => format!("\0{}", string(&thrown.message).unwrap_or_default()),
+            Some(thrown) => {
+                super::remember_thrown(thrown);
+                format!("\0{}", string(&thrown.message).unwrap_or_default())
+            }
             None => error.to_string(),
         })?;
     }
     Ok(())
+}
+
+fn threw_in_transaction() -> Option<usize> {
+    let threw_at = THREW_AT.with_borrow(Clone::clone);
+    let found = *threw_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    found.filter(|(_, in_transaction)| *in_transaction).map(|(place, _)| place)
 }
 
 /// The log has the queries that the application made since the last step.
@@ -1330,6 +1392,12 @@ pub fn queries() -> Result<()> {
     match STATE.with_borrow(|state| locked(&state.listened.1).take()) {
         None => Ok(()),
         Some(why) => Err(match why.strip_prefix('\0') {
+            // The rows that the query wrote are undone with its transaction, as if it had failed.
+            Some(_) if AHEAD.get().is_none() && threw_in_transaction().is_some() => {
+                AHEAD.set(threw_in_transaction());
+                AGAIN.set(true);
+                "the case runs again".into()
+            }
             Some(message) => format!("needs PHP (DB::listen(): its function throws {message:?} after the last query, and laravel-rust can't fail it)").into(),
             None => why.into(),
         }),

@@ -1010,10 +1010,10 @@ $rust .= "];\n\n/// The other methods of the factories: model, method and what i
 $rust .= "];\n\n/// The static properties of the factories, `CountryFactory::\$ids`, with their first values as JSON.\npub static FACTORY_STATICS: &[(&str, &str)] = &[\n$factoryStatics";
 $rust .= "];\n\n/// The factories, by class, and the model of each one.\npub static FACTORY_CLASSES: &[(&str, &str)] = &[\n";
 foreach ($factories as $class => [$factoryClass]) if (isset($models[$class])) $rust .= '    '.rustTuple($factoryClass, $class).",\n";
-$rust .= "];\n\n/// The other methods of the models (`::` before the static ones), in PHP, with the model as their first argument.\npub static MODEL_METHODS: &[(&str, &str, &str)] = &[\n";
+$rust .= "];\n\n/// The other methods of the models and those of the enums (`::` before the static ones), in PHP, with the model or the case as their first argument.\npub static MODEL_METHODS: &[(&str, &str, &str)] = &[\n";
 foreach (array_keys($models) as $class) foreach (modelMethods($class, $parser, $translator, $kept) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
 foreach ($classes as $class) if (enum_exists($class) && is_subclass_of($class, BackedEnum::class)) {
-    foreach (modelMethods($class, $parser, $translator, $kept) as $name => $source) if (str_starts_with((string) $name, '::')) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
+    foreach (modelMethods($class, $parser, $translator, $kept) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
 }
 $rust .= "];\n\n/// What the methods of the models and the enums say that they give, a case of an enum or an array: class, method (`::` before a static one) and the enum or `array`.\npub static RETURNS: &[(&str, &str, &str)] = &[\n";
 foreach (array_unique([...array_keys($models), ...array_filter($classes, enum_exists(...))]) as $class) foreach (returned($class) as $name => $type) $rust .= '    '.rustTuple($class, (string) $name, $type).",\n";
@@ -1596,7 +1596,7 @@ function dataMakers(string $root, PhpParser\Parser $parser, Kept $kept): array
     foreach ([...$files('database', '#^/(factories|migrations)/#'), ...array_merge([], ...array_map($files, $folders))] as $file) {
         $source = (string) file_get_contents($file);
         if (preg_match('/^namespace\s+([^;]+);/m', $source, $namespace) &&
-            preg_match('/^(?:final\s+|abstract\s+|readonly\s+)*class\s+(\w+)/m', $source, $declared)) $known[$namespace[1].'\\'.$declared[1]] = $file;
+            preg_match_all('/^(?:final\s+|abstract\s+|readonly\s+)*class\s+(\w+)/m', $source, $declared)) foreach ($declared[1] as $class) $known[$namespace[1].'\\'.$class] = $file;
     }
     $named = static fn (string $file): array => array_intersect_key($known, array_flip(said($file, $parser, $kept)['names'] ?? []));
     $found = [];

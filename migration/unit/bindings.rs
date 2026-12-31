@@ -1,6 +1,6 @@
 // What a test that listens to the queries gets of their bindings. laravel-rust tells the type of each one, and its value
-// only when the application binds it with `bind_visible()`. For another one the test gets a stand-in that it may keep
-// and ask for its type: whatever reads its value needs PHP.
+// only when the application binds it with `bind_visible()`: the others are what the relay saw pass to PostgreSQL. For one
+// that neither tells the test gets a stand-in that it may keep and ask for its type: whatever reads its value needs PHP.
 
 use laravel::db::Binding;
 
@@ -11,6 +11,8 @@ thread_local! {
     static GIVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether something that can't fail looked at one.
     static READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The process of PostgreSQL that the relay keeps the queries of for this case.
+    static PROCESS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// The types that a value may have in PHP: `s`, `i`, `f` and `b`, and `?` after one that may be null too.
@@ -56,16 +58,34 @@ fn stand_in(kind: &str) -> Value {
     text(&format!("{HIDDEN}{kind}\u{1}"))
 }
 
-/// `$query->bindings`.
-pub fn list(bindings: &[Binding]) -> Value {
-    let one = |binding: &Binding| {
+/// From now on the relay keeps what the queries of the case are bound with.
+pub fn watch(process: Option<u32>) {
+    process.into_iter().for_each(super::relay::wire::watch);
+    PROCESS.set(process);
+}
+
+/// The value of a binding that went to PostgreSQL as one of its own types.
+fn sent_value(kind: &str, value: Option<String>) -> Option<Value> {
+    let Some(value) = value else { return kind.ends_with('?').then_some(Null) };
+    match kind.trim_end_matches('?') {
+        "i" => value.parse().ok().map(Int),
+        "b" => value.parse().ok().map(Bool),
+        "s" => Some(text(&value)),
+        _ => None,
+    }
+}
+
+/// `$query->bindings` of the query that just ran with this SQL, or of one that is about to.
+pub fn list(bindings: &[Binding], ran: Option<&str>) -> Value {
+    let one = |index: usize, binding: &Binding| {
         let kind = kind(binding.type_name);
-        binding.value.as_deref().and_then(|debug| shown_value(kind, debug)).unwrap_or_else(|| {
+        let sent = || sent_value(kind, super::relay::wire::given_to(PROCESS.get()?, ran?, index + 1)?);
+        binding.value.as_deref().and_then(|debug| shown_value(kind, debug)).or_else(sent).unwrap_or_else(|| {
             GIVEN.set(true);
             stand_in(kind)
         })
     };
-    Array(bindings.iter().enumerate().map(|(index, binding)| (Int(index as i64), one(binding))).collect())
+    Array(bindings.iter().enumerate().map(|(index, binding)| (Int(index as i64), one(index, binding))).collect())
 }
 
 /// The kind of a stand-in, when the value is one.
@@ -87,6 +107,7 @@ pub fn is_in(value: &Value) -> bool {
 pub fn begin() {
     GIVEN.set(false);
     READ.set(false);
+    PROCESS.set(None);
 }
 
 fn needs(what: &str) -> Box<dyn std::error::Error> {

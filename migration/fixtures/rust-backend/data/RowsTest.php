@@ -183,3 +183,17 @@ it('loads a relation once, and with what its function asks for', function () {
         ->and($team->users->count())->toBe(1)
         ->and($team->load(['users' => fn ($query) => $query->where('name', 'Grace')])->users->pluck('name')->all())->toBe(['Grace']);
 });
+
+it('reads a row again with its relations, and writes what the database works out', function () {
+    $team = Team::factory()->create(['name' => 'Red', 'price' => 10]);
+    User::factory()->create(['team_id' => $team->id, 'name' => 'Ada']);
+    Team::query()->whereKey($team->id)->update(['price' => DB::raw('price * 2 + 1'), 'name' => 'Blue']);
+    $again = $team->fresh(['users']);
+    User::query()->where('team_id', $team->id)->delete();
+
+    expect($again->price)->toBe('21.00')
+        ->and($again->name)->toBe('Blue')
+        ->and($again->users->pluck('name')->all())->toBe(['Ada'])
+        ->and($team->relationLoaded('users'))->toBeFalse()
+        ->and($team->fresh('users')->users)->toHaveCount(0);
+});

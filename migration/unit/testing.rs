@@ -1791,6 +1791,15 @@ macro_rules! expectations {
             fn unary(matcher: &str) -> bool {
                 matches!(matcher, $($php)|*)
             }
+            /// How many values a matcher compares with; None for one that isn't here.
+            pub fn takes(matcher: &str) -> Option<usize> {
+                match matcher {
+                    $($php)|* => Some(0),
+                    $($php_with)|* => Some(1),
+                    $($php_two)|* => Some(2),
+                    _ => None,
+                }
+            }
             $(#[track_caller]
             pub fn $name(self) -> Result<()> {
                 self.matches($php, Null)
@@ -1831,14 +1840,18 @@ impl Expectation {
     }
     #[track_caller]
     pub fn matches(self, matcher: &str, want: Value) -> Result<()> {
+        match self.missed(matcher, &want)? {
+            Some(why) => panic!("{why}"),
+            None => Ok(()),
+        }
+    }
+    /// Why it doesn't hold, if so.
+    pub fn missed(&self, matcher: &str, want: &Value) -> Result<Option<String>> {
         // Pest counts these as two assertions.
         if matches!(matcher, "toBeGreaterThanOrEqual" | "toBeLessThanOrEqual") {
             asserted();
         }
-        if self.value.holds(matcher, &want)? == self.negated {
-            panic!("{}", self.failure(matcher, &want));
-        }
-        Ok(())
+        Ok((self.value.holds(matcher, want)? == self.negated).then(|| self.failure(matcher, want)))
     }
     // Null is a placeholder for a missing operand, not the expected value of a predicate.
     #[cold]

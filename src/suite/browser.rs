@@ -64,7 +64,9 @@ const EVALUATOR: &[&str] = &[
     "disks.rs",
     "connections.rs",
     "bindings.rs",
+    "wire.rs",
     "fixtures.rs",
+    "spreadsheets.rs",
     "events.rs",
     "tenancy.rs",
     "packages.rs",
@@ -1133,7 +1135,7 @@ impl<'a> Project<'a> {
             }
         };
         let cargo = format!(
-            "# Written by `cargo laravel-test suite browser`.\n[package]\nname = \"laravel-test-browser-{side}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[features]\ndefault = [{default}]\nphp = []\ndirect = []\n\n[dependencies]\n{jobs}{application}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false, features = [\"{feature}\"] }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nlaravel_queue = {{ package = \"laravel-rust-queue\", version = \"*\", default-features = false }}\nlaravel-testing-rs = {{ {testing} }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n\n[lib]\npath = \"src/lib.rs\"\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The browser takes nearly all the time of a case: more than this only makes the first build longer.\n[profile.dev.package.\"*\"]\nopt-level = 1\n\n# They are most of what is compiled, and wait for the database.\n{large}{jobs_profile}[workspace]\n",
+            "# Written by `cargo laravel-test suite browser`.\n[package]\nname = \"laravel-test-browser-{side}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[features]\ndefault = [{default}]\nphp = []\ndirect = []\n\n[dependencies]\n{jobs}{application}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false, features = [\"{feature}\"] }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nlaravel_queue = {{ package = \"laravel-rust-queue\", version = \"*\", default-features = false }}\nlaravel_core = {{ package = \"laravel-rust-core\", version = \"*\" }}\nlaravel-testing-rs = {{ {testing} }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n\n[lib]\npath = \"src/lib.rs\"\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The browser takes nearly all the time of a case: more than this only makes the first build longer.\n[profile.dev.package.\"*\"]\nopt-level = 1\n\n# They are most of what is compiled, and wait for the database.\n{large}{jobs_profile}[workspace]\n",
             large = large
                 .iter()
                 .map(|package| format!(
@@ -1233,7 +1235,7 @@ impl<'a> Project<'a> {
         let models = self.home.join("models").display().to_string();
         write_if_changed(
             &home.join("Cargo.toml"),
-            format!("# Written by `cargo laravel-test suite`.\n[package]\nname = \"laravel-test-data\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[features]\ndefault = [\"php\", \"events\"]\nphp = []\ndirect = []\nevents = []\n\n[dependencies]\napp = {{ package = \"laravel-test-models\", path = {models:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false, features = [\"{feature}\"] }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nlaravel_queue = {{ package = \"laravel-rust-queue\", version = \"*\", default-features = false }}\nrustix = {{ version = \"1\", features = [\"net\"] }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n\n[profile.dev]\ndebug = \"line-tables-only\"\nopt-level = 1\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n\n# They are most of what is compiled, and wait for the database.\n[profile.dev.package.laravel-test-models]\nopt-level = 0\ndebug = false\n\n[workspace]\n").as_bytes(),
+            format!("# Written by `cargo laravel-test suite`.\n[package]\nname = \"laravel-test-data\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[features]\ndefault = [\"php\", \"events\"]\nphp = []\ndirect = []\nevents = []\n\n[dependencies]\napp = {{ package = \"laravel-test-models\", path = {models:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false, features = [\"{feature}\"] }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nlaravel_queue = {{ package = \"laravel-rust-queue\", version = \"*\", default-features = false }}\nlaravel_core = {{ package = \"laravel-rust-core\", version = \"*\" }}\nrustix = {{ version = \"1\", features = [\"net\"] }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n\n[profile.dev]\ndebug = \"line-tables-only\"\nopt-level = 1\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n\n# They are most of what is compiled, and wait for the database.\n[profile.dev.package.laravel-test-models]\nopt-level = 0\ndebug = false\n\n[workspace]\n").as_bytes(),
         )
     }
 

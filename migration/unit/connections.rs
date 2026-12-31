@@ -109,6 +109,11 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         }
         ("DB", "select", [sql]) => super::steps::list_of(selected(&string(sql)?, &[])?),
         ("DB", "select", [sql, Array(bindings)]) => super::steps::list_of(selected(&string(sql)?, bindings)?),
+        ("DB", "update" | "delete" | "affectingStatement", [sql, rest @ ..]) if matches!(rest, [] | [Array(_)]) => {
+            let bindings = array_items(rest.first().cloned().unwrap_or(Null));
+            let written = numbered(&string(sql)?, &bindings)?;
+            Int(super::data::execute(&written, bindings.into_iter().map(|(_, value)| value).collect())?)
+        }
         ("DB", "scalar", [sql]) => scalar(&string(sql)?, &[])?,
         ("DB", "scalar", [sql, Array(bindings)]) => scalar(&string(sql)?, bindings)?,
         _ => return Ok(None),
@@ -136,7 +141,7 @@ fn selected(sql: &str, bindings: &[(Value, Value)]) -> Result<Vec<Value>> {
 }
 
 /// The rows of a query, as objects.
-fn rows(sql: &str, bindings: &[(Value, Value)]) -> Result<Vec<Value>> {
+fn numbered(sql: &str, bindings: &[(Value, Value)]) -> Result<String> {
     if sql.matches('?').count() != bindings.len() {
         return Err("needs PHP (a query whose marks aren't its values)".into());
     }
@@ -145,6 +150,11 @@ fn rows(sql: &str, bindings: &[(Value, Value)]) -> Result<Vec<Value>> {
     for (index, part) in parts.enumerate() {
         written += &format!("${}{part}", index + 1);
     }
+    Ok(written)
+}
+
+fn rows(sql: &str, bindings: &[(Value, Value)]) -> Result<Vec<Value>> {
+    let written = numbered(sql, bindings)?;
     let bindings = bindings.iter().map(|(_, value)| string(value)).collect::<Result<_>>()?;
     let rows = query_json(&format!("SELECT to_json(row_to_json(t))::text FROM ({written}) AS t"), bindings)?;
     rows.into_iter()

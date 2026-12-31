@@ -18,7 +18,7 @@ pub fn outbox<T>(read: impl FnOnce(&laravel::mail::MailFake) -> T) -> Result<T> 
         return Ok(read(&kept));
     }
     if FAKES.with_borrow(|fakes| fakes.mail.is_none() && fakes.outbox.is_none()) {
-        let fake = laravel::mail::fake();
+        let fake = here(laravel::mail::fake);
         FAKES.with_borrow_mut(|fakes| fakes.outbox = Some(fake));
     }
     FAKES.with_borrow(|fakes| fakes.mail.as_deref().or(fakes.outbox.as_ref()).map(read)).ok_or_else(|| "a mail fake".into())

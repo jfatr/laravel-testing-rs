@@ -434,6 +434,94 @@ pub fn as_built(sql: &str) -> String {
             table = table && part == ".";
         }
     }
+    named_as_built(&out)
+}
+
+/// Whether the select list ends in `null::text as ` or `'' as `, whose name is of no column: the query reads none there.
+fn names_a_literal(sql: &str) -> bool {
+    let Some(sql) = sql.trim_end().strip_suffix("as") else { return false };
+    let value = sql.trim_end().rsplit([',', '(']).next().unwrap_or_default().trim();
+    let value = value.strip_prefix("select ").unwrap_or(value);
+    let value = value.split_once("::").map_or(value, |(value, _)| value);
+    value.eq_ignore_ascii_case("null") || value.len() > 1 && value.starts_with('\'') && value.ends_with('\'') || value.parse::<f64>().is_ok()
+}
+
+/// The columns and the bindings as the builder writes them: `"id" = ?` of an `id = CAST($1 AS uuid)`. An expression
+/// that the application wrote stays, with its names quoted.
+fn named_as_built(sql: &str) -> String {
+    // Those of a query that are no names. The ones that may be a column too are told by the word before them.
+    const WORDS: [&str; 87] = [
+        "select", "from", "where", "insert", "into", "values", "update", "set", "delete", "join", "inner", "left", "right", "on", "and", "or", "not", "in", "is", "null", "exists", "order", "group", "by", "having", "limit", "offset", "asc",
+        "desc", "as", "returning", "for", "share", "skip", "locked", "nowait", "between", "like", "ilike", "union", "all", "distinct", "conflict", "do", "nothing", "using", "case", "when", "then", "else", "end", "with", "recursive", "true",
+        "false", "interval", "over", "partition", "filter", "lateral", "nulls", "cross", "full", "outer", "only", "of", "no", "default", "any", "some", "rows", "preceding", "following", "unbounded", "current", "current_timestamp",
+        "current_date", "at", "zone", "escape", "within", "ordinality", "except", "intersect", "similar", "epoch", "array",
+    ];
+    if !["select ", "insert ", "update ", "delete ", "with "].iter().any(|start| sql.get(..start.len()).is_some_and(|head| head.eq_ignore_ascii_case(start))) {
+        return sql.to_owned();
+    }
+    let mut out = String::new();
+    let mut rest = sql;
+    // The word before, and whether each open parenthesis is the one of a cast.
+    let (mut before, mut casts) = (String::new(), Vec::new());
+    while let Some(first) = rest.chars().next() {
+        let binding = |text: &str| text.strip_prefix('$').map(|number| 1 + number.len() - number.trim_start_matches(|digit: char| digit.is_ascii_digit()).len()).filter(|length| *length > 1);
+        if let Some(length) = binding(rest) {
+            out.push('?');
+            rest = &rest[length..];
+            before.clear();
+            continue;
+        }
+        if matches!(first, '"' | '\'') {
+            let end = rest[1..].find(first).map_or(rest.len(), |end| end + 2);
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            before.clear();
+            continue;
+        }
+        if !(first.is_alphabetic() || first == '_') {
+            match first {
+                '(' => casts.push(before == "cast"),
+                ')' => drop(casts.pop()),
+                _ => {}
+            }
+            if first != ' ' {
+                before.clear();
+            }
+            // A number has no name in it.
+            let end = if first.is_numeric() { rest.find(|letter: char| !(letter.is_alphanumeric() || letter == '_')).unwrap_or(rest.len()) } else { first.len_utf8() };
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
+        let end = rest.find(|letter: char| !(letter.is_alphanumeric() || letter == '_')).unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end);
+        let lower = word.to_ascii_lowercase();
+        rest = after;
+        // The cast of a whole binding, which the builder leaves to the database.
+        let of_binding = after.strip_prefix('(').filter(|_| lower == "cast").and_then(|inside| {
+            let (kind, after) = inside[binding(inside)?..].strip_prefix(" as ")?.split_once(')')?;
+            (!kind.contains('(')).then_some(after)
+        });
+        if let Some(after) = of_binding {
+            out.push('?');
+            rest = after;
+            before.clear();
+            continue;
+        }
+        let dotted = out.ends_with('.') || after.starts_with('.');
+        let is_word = WORDS.contains(&lower.as_str()) || matches!((before.as_str(), lower.as_str()), ("no", "key") | ("nulls", "first" | "last") | ("at", "time") | ("current", "row"));
+        let is_type = out.ends_with("::") || before == "as" && casts.last() == Some(&true) || after.trim_start().starts_with('\'');
+        if before == "no" && lower == "key" {
+            // `for no key update` is one of the builder's locks.
+            out.truncate(out.len() - "no ".len());
+            out.push_str("no key");
+        } else if after.starts_with('(') || !dotted && is_word || is_type || before == "as" && names_a_literal(&out) {
+            out.push_str(word);
+        } else {
+            out.push_str(&format!("\"{word}\""));
+        }
+        before = lower;
+    }
     out
 }
 

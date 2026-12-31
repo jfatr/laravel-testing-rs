@@ -87,7 +87,7 @@ pub fn construct(class: &str, args: &[Value]) -> Option<Value> {
             let cipher = args.get(1).cloned().unwrap_or_else(|| text("aes-128-cbc"));
             Some(object(ENCRYPTER, vec![("key".into(), args[0].clone()), ("cipher".into(), cipher)]))
         }
-        ZIP if args.is_empty() => Some(object(ZIP, vec![("path".into(), Null), ("entries".into(), list![])])),
+        ZIP if args.is_empty() => Some(object(ZIP, vec![("path".into(), Null), ("entries".into(), Null)])),
         _ => None,
     }
 }
@@ -189,14 +189,24 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
                 ("open", [path, flags @ ..]) if flags.len() <= 1 => {
                     let flags = flags.first().map_or(Ok(0), int_of)?;
                     let there = std::fs::metadata(string(path)?).is_ok_and(|file| file.len() > 0);
-                    if !matches!(flags, 1 | 8 | 9) || there && flags & 8 == 0 {
-                        return Err("needs PHP (ZipArchive::open() of a file to read or to add to)".into());
+                    let reads = there && matches!(flags, 0 | 16);
+                    if reads {
+                        super::spreadsheets::Zip::open(&string(path)?)?;
+                    } else if !matches!(flags, 1 | 8 | 9) || there && flags & 8 == 0 {
+                        return Err("needs PHP (ZipArchive::open() of a file to add to)".into());
                     }
                     set_property(target, "path", path.clone());
-                    set_property(target, "entries", list![]);
+                    set_property(target, "entries", if reads { Null } else { list![] });
                     Bool(true)
                 }
-                ("addFromString", [name @ Text(_), content @ Text(_)]) if *property(properties, "path") != Null => {
+                ("getFromName", [name]) if *property(properties, "path") != Null && *property(properties, "entries") == Null => {
+                    super::spreadsheets::Zip::open(&string(property(properties, "path"))?)?.read(&string(name)?)?.map_or(Bool(false), Text)
+                }
+                ("close", []) if *property(properties, "path") != Null && *property(properties, "entries") == Null => {
+                    set_property(target, "path", Null);
+                    Bool(true)
+                }
+                ("addFromString", [name @ Text(_), content @ Text(_)]) if *property(properties, "path") != Null && *property(properties, "entries") != Null => {
                     let mut entries = property(properties, "entries").clone();
                     entries.push_item(list![name.clone(), content.clone()])?;
                     set_property(target, "entries", entries);

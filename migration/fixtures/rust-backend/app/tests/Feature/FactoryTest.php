@@ -1,5 +1,7 @@
 <?php
 
+use App\Enums\Plan;
+use App\Enums\Seat;
 use App\Models\User;
 
 it('goes through the create() of the factory', function () {
@@ -24,4 +26,25 @@ it('gives a state the attributes before it', function () {
 
 it('begins with what Pest.php does before each case', function () {
     expect($this->opened)->toBe(['Feature']);
+});
+
+it('asks a case of an enum with arguments', function () {
+    expect(Plan::Team->allows('invite'))->toBe('invite.members.1')
+        ->and(Plan::Team->allows('invite', seats: 3))->toBe('invite.members.3')
+        ->and(Plan::Free->allows('invite'))->toBeNull()
+        ->and(Seat::Team->allows('invite'))->toBe('a seat to invite');
+});
+
+it('takes in a loop the enum that the file imports, and not another of its name', function () {
+    $found = [];
+    foreach ([1, 2] as $turn) {
+        if ($turn === 2) {
+            continue;
+        }
+        $found[] = Plan::Free->value;
+        $found[] = Plan::Team->value;
+        $found[] = Plan::Team->allows('invite');
+    }
+
+    expect($found)->toBe(['free', 'team', 'invite.members.1']);
 });

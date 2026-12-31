@@ -408,7 +408,7 @@ pub fn with_error<T>(read: impl FnOnce(&laravel::Error) -> T) -> Option<T> {
 pub fn without_jobs<T>(of: impl FnOnce(QueueFake) -> QueueFake, work: impl FnOnce() -> T) -> T {
     // laravel-rust asks only the last fake: one of the test keeps its place.
     let is_faked = FAKES.with_borrow(|fakes| fakes.queue.is_some());
-    let _dropped = (!is_faked).then(|| of(laravel::queue::fake()));
+    let _dropped = (!is_faked).then(|| of(here(laravel::queue::fake)));
     work()
 }
 

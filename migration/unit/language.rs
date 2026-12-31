@@ -228,6 +228,9 @@ pub(super) fn exception(class: &str, args: &[Value]) -> Option<Result<Value>> {
     if class == "Illuminate\\Database\\QueryException" {
         return failed_query(class, args).map(Ok);
     }
+    if let Some(name) = class.strip_prefix("Symfony\\Component\\HttpKernel\\Exception\\") {
+        return http_exception(class, name, args).map(Ok);
+    }
     let plain = EXCEPTIONS.iter().any(|(name, _)| *name == class && *name != "ErrorException") || crate::factories::EXCEPTIONS.iter().any(|(name, _, plain)| *name == class && *plain);
     // PHP makes a text and a number of others, or throws, as the file declares strict types or not.
     let typed = matches!(args.first(), None | Some(Text(_))) && matches!(args.get(1), None | Some(Int(_)));
@@ -239,6 +242,57 @@ pub(super) fn exception(class: &str, args: &[Value]) -> Option<Result<Value>> {
     }
     let given = |at: usize, other: Value| args.get(at).cloned().unwrap_or(other);
     Some(Ok(object(class, vec![("message".into(), given(0, text(""))), ("code".into(), given(1, Int(0))), ("previous".into(), given(2, Null))])))
+}
+
+/// `new HttpException(422, 'No.')`: those of Symfony, where the status or a header may come before the message.
+fn http_exception(class: &str, name: &str, args: &[Value]) -> Option<Value> {
+    let status = match name {
+        "HttpException" => None,
+        "BadRequestHttpException" => Some(400),
+        "UnauthorizedHttpException" => Some(401),
+        "AccessDeniedHttpException" => Some(403),
+        "NotFoundHttpException" => Some(404),
+        "MethodNotAllowedHttpException" => Some(405),
+        "NotAcceptableHttpException" => Some(406),
+        "ConflictHttpException" => Some(409),
+        "GoneHttpException" => Some(410),
+        "LengthRequiredHttpException" => Some(411),
+        "PreconditionFailedHttpException" => Some(412),
+        "UnsupportedMediaTypeHttpException" => Some(415),
+        "UnprocessableEntityHttpException" => Some(422),
+        "LockedHttpException" => Some(423),
+        "PreconditionRequiredHttpException" => Some(428),
+        "TooManyRequestsHttpException" => Some(429),
+        "ServiceUnavailableHttpException" => Some(503),
+        _ => return None,
+    };
+    let (header, rest) = match name {
+        "UnauthorizedHttpException" => (Some("WWW-Authenticate"), args.get(1..)?),
+        "MethodNotAllowedHttpException" => (Some("Allow"), args.get(1..)?),
+        "TooManyRequestsHttpException" | "ServiceUnavailableHttpException" => (Some("Retry-After"), args.get(1..).unwrap_or_default()),
+        "HttpException" => (None, args.get(1..)?),
+        _ => (None, args),
+    };
+    let given = |at: usize, other: Value| rest.get(at).cloned().unwrap_or(other);
+    // Only the first of them has its headers before its code.
+    let (code, headers) = if status.is_none() { (given(3, Int(0)), given(2, list![])) } else { (given(2, Int(0)), given(3, list![])) };
+    let mut headers = array_items(headers);
+    if let Some((header, value)) = header.zip(args.first()) {
+        let value = match value {
+            Array(methods) => Some(text(&methods.iter().map(|(_, method)| string(method).ok()).collect::<Option<Vec<_>>>()?.join(", ").to_uppercase())),
+            value => (value.truthy() || name == "UnauthorizedHttpException").then(|| value.clone()),
+        };
+        if let Some(value) = value {
+            headers.retain(|(key, _)| *key != text(header));
+            headers.push((text(header), value));
+        }
+    }
+    let message = given(0, text(""));
+    let status = status.map_or_else(|| args[0].clone(), Int);
+    if !matches!((&message, &status), (Text(_), Int(_))) {
+        return None;
+    }
+    Some(object(class, vec![("message".into(), message), ("code".into(), code), ("previous".into(), given(1, Null)), ("statusCode".into(), status), ("headers".into(), Array(headers))]))
 }
 
 /// `new QueryException($connection, $sql, $bindings, $previous)`, whose message is the previous one with the query.
@@ -447,7 +501,8 @@ pub(super) fn instance(class: &Arc<Class>, args: Vec<Value>, _outside: &[(String
         }
         // The double of a class that the application in Rust has a place for: `Converter::double`, `Converter::instance`.
         let doubled = super::doubles::place(parent).is_some();
-        if !doubled && !super::seeders::is_framework(parent) {
+        let extended = extended(parent);
+        if !doubled && extended.is_none() && !super::seeders::is_framework(parent) {
             // The project may make it: a double that stands for something the application in Rust has too.
             #[cfg(rust_data)]
             if let Some(helper) = helper(&format!("{}::__construct", short(&class.name))) {
@@ -455,12 +510,38 @@ pub(super) fn instance(class: &Arc<Class>, args: Vec<Value>, _outside: &[(String
             }
             return Err(format!("a class of the test that is a {}: a PHP class", short(parent)).into());
         }
+        if let Some(extended) = extended {
+            let own = lineage.iter().find(|class| class.method("__construct").is_some());
+            // A constructor of its own says what goes to that of the parent, if anything does.
+            let arguments = if own.is_some() { list![] } else { listed(args.iter().cloned()) };
+            let this = object(&class.name, std::iter::once(("arguments".to_owned(), arguments)).chain(property_values(class)?).collect());
+            if let Some(own) = own {
+                construct(own, &this, args)?;
+            }
+            extended(vec![this.clone()])?;
+            return Ok(this);
+        }
     }
     let this = object(&class.name, property_values(class)?);
     if let Some(class) = lineage.iter().find(|class| class.method("__construct").is_some()) {
         construct(class, &this, args)?;
     }
     Ok(this)
+}
+
+/// The helper `Scoring::extended` of a project, which gets each object of a class of the tests that extends its
+/// Scoring. The methods that the class writes are the ones of the test, and the rest is answered by the helpers of
+/// Scoring. The project has to say it: a helper that calls the application in Rust and doesn't look at what the class
+/// writes instead (`overrides()`) would answer for a method that the test replaced.
+fn extended(parent: &str) -> Option<super::rust_backend::Helper> {
+    helper(&format!("{}::extended", short(parent)))
+}
+
+/// Whether the class of this object, one of the tests, writes the method itself.
+pub fn overrides(target: &Value, name: &str) -> Result<bool> {
+    let Some((class, _)) = plain_object(target) else { return Ok(false) };
+    let Some(class) = class_of(&class)? else { return Ok(false) };
+    Ok(lineage(&class)?.iter().any(|class| class.method(name).is_some()))
 }
 
 /// The constructor that this class writes, on an object of it or of one that extends it.
@@ -483,7 +564,16 @@ pub(super) fn of_parent(this: &Value, class: &str, name: &str, args: &[Value]) -
     if !is_kind(&actual, class) && actual != class.trim_start_matches('\\') {
         return Ok(None);
     }
-    let Some(class) = class_of(class)? else { return Ok(None) };
+    let Some(class) = class_of(class)? else {
+        if extended(class).is_none() {
+            return Ok(None);
+        }
+        if name.eq_ignore_ascii_case("__construct") {
+            set_property(this, "arguments", listed(args.iter().cloned()));
+            return Ok(Some(Null));
+        }
+        return of_extended(this, class, name, args);
+    };
     for class in lineage(&class)? {
         if let Some((shared, function)) = class.method(name) {
             return match (shared, name.eq_ignore_ascii_case("__construct")) {
@@ -494,6 +584,14 @@ pub(super) fn of_parent(this: &Value, class: &str, name: &str, args: &[Value]) -
         }
     }
     Ok(None)
+}
+
+/// What the helper of the project for a method of the application's class answers of an object that extends it.
+fn of_extended(this: &Value, parent: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    match helper(&format!("{}->{name}", short(parent))).filter(|_| extended(parent).is_some()) {
+        Some(helper) => helper(std::iter::once(this.clone()).chain(args.iter().cloned()).collect()).map(Some),
+        None => Ok(None),
+    }
 }
 
 fn bound(mut function: Closure, this: &Value, args: Vec<Value>) -> Result<Value> {
@@ -648,14 +746,29 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
         let property = name[3..].to_ascii_lowercase();
         return Ok(properties.into_iter().find(|(key, _)| *key == property).map(|(_, value)| value));
     }
+    // The messages by field, which a helper gives as the property of the same name.
+    if class.trim_start_matches('\\') == "Illuminate\\Validation\\ValidationException" && name == "errors" && args.is_empty() {
+        return Ok(properties.into_iter().find(|(key, _)| key == "errors").map(|(_, value)| value));
+    }
+    // Of an exception of Symfony that the test made.
+    if let ("getStatusCode" | "getHeaders", [], true) = (name, args, class.starts_with("Symfony\\Component\\HttpKernel\\Exception\\")) {
+        let property = if name == "getHeaders" { "headers" } else { "statusCode" };
+        return Ok(properties.into_iter().find(|(key, _)| key == property).map(|(_, value)| value));
+    }
     let name_of = class;
     let Some(class) = class_of(&name_of)? else { return super::seeders::method(target, &name_of, name, args) };
-    for class in lineage(&class)? {
+    let lineage = lineage(&class)?;
+    for class in &lineage {
         if let Some((shared, function)) = class.method(name) {
             return if shared { static_method(&class.name, name, args) } else { bound(function.clone(), target, args.to_vec()).map(Some) };
         }
         if let Some(helper) = class.traits.iter().find_map(|used| helper(&format!("{}->{name}", short(used)))) {
             return helper(std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some);
+        }
+    }
+    if let Some(parent) = lineage.last().and_then(|last| last.parents.first()) {
+        if let Some(value) = of_extended(target, parent, name, args)? {
+            return Ok(Some(value));
         }
     }
     if makes_requests(&class) {
@@ -668,12 +781,23 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
 pub(super) fn static_method(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let Some(found) = class_of(class)? else {
         // FormRequest::factory(), which the package adds: the factory of the tests has the name of the request.
-        let own = format!("\\{}Factory", class.trim_start_matches('\\'));
-        let factory = crate::factories::TEST_CLASSES.iter().find(|(known, _)| name == "factory" && args.is_empty() && known.ends_with(&own));
-        return match factory {
-            Some((factory, _)) if class_of(factory)?.is_some_and(|factory| makes_requests(&factory)) => static_method(factory, "new", &[]),
-            _ => Ok(None),
-        };
+        // The package leaves out `App\Http\Requests`, where the requests are.
+        if name != "factory" || !args.is_empty() {
+            return Ok(None);
+        }
+        let class = class.trim_start_matches('\\');
+        for own in [class, class.strip_prefix("App\\Http\\Requests\\").unwrap_or(class)] {
+            let own = format!("\\{own}Factory");
+            // The nearest to the root of the factories, when a folder deeper has the same names.
+            let mut factories: Vec<_> = crate::factories::TEST_CLASSES.iter().filter(|(known, _)| known.ends_with(&own)).collect();
+            factories.sort_by_key(|(known, _)| known.len());
+            for (factory, _) in factories {
+                if class_of(factory)?.is_some_and(|factory| makes_requests(&factory)) {
+                    return static_method(factory, "new", &[]);
+                }
+            }
+        }
+        return Ok(None);
     };
     if let Some((_, function)) = lineage(&found)?.iter().find_map(|class| class.method(name).filter(|(shared, _)| *shared)) {
         return invoke(&kept(function.clone()), args.to_vec()).map(Some);
@@ -1902,6 +2026,78 @@ fn url_decoded(value: &[u8], plus: bool) -> Vec<u8> {
     out
 }
 
+// --- expect() ----------------------------------------------------------------------
+
+/// What `expect($value)` gives where the evaluator reads it: in a function or a class of the tests.
+const EXPECTATION: &str = "Pest\\Expectation";
+
+fn expect(value: &Value, negated: bool) -> Value {
+    object(EXPECTATION, vec![("value".into(), value.clone()), ("negated".into(), Bool(negated))])
+}
+
+/// The value of an expectation, and whether `not` came before.
+fn expected(target: &Value) -> Option<(Value, bool)> {
+    let (_, properties) = plain_object(target).filter(|(class, _)| class == EXPECTATION)?;
+    let of = |name: &str| properties.iter().find(|(own, _)| own == name).map(|(_, value)| value.clone());
+    Some((of("value")?, of("negated")? == Bool(true)))
+}
+
+/// `expect($value)->not`, and `expect($value)->name`, which is what `$value->name` gives to it.
+pub(super) fn expectation_property(target: &Value, name: &str) -> Result<Option<Value>> {
+    let Some((value, negated)) = expected(target) else { return Ok(None) };
+    match name {
+        "not" => Ok(Some(expect(&value, !negated))),
+        "value" => Ok(Some(value)),
+        _ => Err(format!("needs PHP (->{name} of an expectation)").into()),
+    }
+}
+
+pub(super) fn expectation_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let Some((value, negated)) = expected(target) else { return Ok(None) };
+    let wants: Vec<(&str, Value)> = match (name, args) {
+        ("not", []) => return Ok(Some(expect(&value, !negated))),
+        ("and", [other]) => return Ok(Some(expect(other, false))),
+        // Each text that follows is one more that it has to contain, and not a message.
+        ("toContain", [_, ..]) => {
+            if negated && args.len() > 1 {
+                return Err("needs PHP (not->toContain() of several)".into());
+            }
+            args.iter().map(|want| (name, want.clone())).collect()
+        }
+        // The key, and then what is in it, which `==` compares.
+        ("toHaveKey", [key, want, ..]) => {
+            let Array(items) = &value else { return Err("needs PHP (a key of an object)".into()) };
+            super::super::asserted();
+            let same = match items.iter().find(|(own, _)| own == key) {
+                Some((_, found)) => loosely_equal(want, found).ok_or("needs PHP (a key with a value that PHP compares)")?,
+                None if matches!(key, Text(key) if key.contains(&b'.')) => return Err("needs PHP (a key with dots)".into()),
+                None => false,
+            };
+            if same == negated {
+                let not = if negated { "not " } else { "" };
+                return Err(Box::new(super::Failed(format!("{not}toHaveKey({}, {}): got {}", shown(key), shown(want), shown(&value)))));
+            }
+            return Ok(Some(expect(&value, false)));
+        }
+        ("toEqualWithDelta", [want, delta, ..]) => vec![(name, listed([want.clone(), delta.clone()]))],
+        // What is left of the arguments is a message.
+        _ => match super::super::Expectation::takes(name) {
+            Some(0) => vec![(name, Null)],
+            Some(1) if !args.is_empty() => vec![(name, args[0].clone())],
+            _ => return Err(format!("needs PHP (expect()->{name}())").into()),
+        },
+    };
+    for (matcher, want) in wants {
+        super::super::asserted();
+        let expectation = super::super::Expectation { value: value.clone(), negated };
+        if let Some(why) = expectation.missed(matcher, &want)? {
+            return Err(Box::new(super::Failed(why)));
+        }
+    }
+    // The next matcher is of the same value, without the `not`.
+    Ok(Some(expect(&value, false)))
+}
+
 // --- Functions ---------------------------------------------------------------------
 
 /// A function of PHP; None for one that isn't here.
@@ -1909,6 +2105,7 @@ pub(super) fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
     let name = name.trim_start_matches('\\');
     match (name, args) {
         ("strtotime", [value]) => return Ok(Some(Int(parse_time(string(value)?.trim_end_matches(" UTC"))?.as_second()))),
+        ("expect", [value]) => return Ok(Some(expect(value, false))),
         ("html_entity_decode", [value]) => return Ok(Some(text(&super::answers::entities_decoded(&string(value)?)?))),
         _ => {}
     }
@@ -3377,9 +3574,6 @@ pub(super) fn in_php(class: &str, name: &str) -> Option<&'static str> {
             "function ($date, int $days = 1) { $date = $date->copy()->startOfSecond(); if ($days < 0) { return $date->addWeekdays(-$days); } while ($days > 0) { $date = $date->copy()->subDays(1); $days -= $date->isWeekend() ? 0 : 1; } return $date; }"
         }
         ("Date", "age") => "fn ($date) => (int) $date->diffInYears()",
-        ("Date", "create") => {
-            "fn (int $year = 0, int $month = 1, int $day = 1, int $hour = 0, int $minute = 0, int $second = 0) => \\Carbon\\Carbon::parse('2000-01-01')->setDate($year, $month, $day)->setTime($hour, $minute, $second)"
-        }
         // In English: call_in_php() asks for the language.
         ("Date", "dayName" | "englishDayOfWeek") => "fn ($date) => $date->format('l')",
         ("Date", "shortDayName") => "fn ($date) => $date->format('D')",

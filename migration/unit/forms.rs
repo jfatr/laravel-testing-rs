@@ -562,11 +562,11 @@ pub fn fake_notices() -> Result<()> {
     let own = mail.is_some();
     let mail = match mail {
         Some(mail) => mail,
-        None => std::rc::Rc::new(laravel::mail::fake()),
+        None => std::rc::Rc::new(here(laravel::mail::fake)),
     };
     match faked {
         [None, None] => {
-            let fake = jobs.into_iter().fold(laravel::queue::fake(), |fake, job| (job.only)(fake));
+            let fake = jobs.into_iter().fold(here(laravel::queue::fake), |fake, job| (job.only)(fake));
             FAKES.with_borrow_mut(|fakes| fakes.queue = Some(fake));
         }
         // The one that is there takes every job, or all but some.

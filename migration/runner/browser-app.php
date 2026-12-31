@@ -106,6 +106,9 @@ foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/te
 function changes(ReflectionMethod $method): bool
 {
     $code = implode('', array_slice((array) file((string) $method->getFileName()), $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1));
+    // The users of a role of laravel-permission are of its guard, which says nothing when all the guards have one model.
+    if (str_contains($code, 'getModelForGuard(') && function_exists('getModelForGuard') && count(array_unique(array_filter(array_map(getModelForGuard(...), array_keys((array) config('auth.guards')))))) === 1)
+        $code = str_replace("\$this->attributes['guard_name'] ?? config('auth.defaults.guard')", '', $code);
     return (bool) preg_match('/\$this->\w+\b(?!\s*\()|\b(?:now|today|date|time|strtotime|auth|request|session)\(|\b(?:Carbon|DateTime)|\b(?:Auth|Date|Request|Session)::|where\w*\([^;]*?\b(?:app|config|resolve)\(|\bwhere\w*\([^;]*?\bConfig::/i', $code);
 }
 

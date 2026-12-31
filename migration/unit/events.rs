@@ -431,11 +431,21 @@ pub fn heard_by_service() {
     }
 }
 
+/// The rows that a query of the application read.
+#[cfg(all(rust_data, not(php_application)))]
+enum Rows {
+    Of(Vec<String>),
+    /// The only one that the table had.
+    Only,
+    /// Without their keys, which is enough for a listener that doesn't look at its model.
+    Some(usize, String),
+}
+
 /// The classes that the application read since their listeners ran, and the reason why one can't.
 #[cfg(all(rust_data, not(php_application)))]
 #[derive(Default)]
 struct Reads {
-    classes: Vec<String>,
+    classes: Vec<(String, Rows)>,
     untold: Option<String>,
 }
 
@@ -449,26 +459,46 @@ fn known(read: &Read) -> std::sync::MutexGuard<'_, Reads> {
 
 /// The listeners that the test gives to the reads of a model hear those of the application in Rust: they run once
 /// the query that reads the row is done, as those of Eloquent do. laravel-rust tells the SQL of a query and
-/// not its rows, so the table has to have a single one.
+/// not its rows, which the relay sees when the query reads the key of the model; the table has to have a single row for
+/// another query.
 #[cfg(all(rust_data, not(php_application)))]
 fn reads(class: &str) -> Result<()> {
     let info = info(class)?;
     if memory(|memory| memory.reads.iter().any(|(listened, _)| listened == class)) {
         return Ok(());
     }
-    if wait(laravel::db::table(info.table).count()).map_err(|error| error.to_string())? != 1 {
-        return Err(format!("{}: laravel-rust doesn't tell which rows of {} it read", untold(class, "retrieved"), info.table).into());
+    let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
+    let is_alone = wait(laravel::db::table(info.table).count()).map_err(|error| error.to_string())? == 1;
+    let process = steps::server_process();
+    if let Some(process) = process {
+        super::relay::wire::watch(process);
     }
+    let key = key_name(info)?;
     let read = Read::default();
     memory(|memory| memory.reads.push((class.to_owned(), read.clone())));
-    let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
     let (listened, case, asked) = (class.to_owned(), std::thread::current().id(), super::asks::sender());
     connection.listen(move |query| {
         if steps::own_query(query.location) || !reads_rows(&query.sql, info.table) {
             return;
         }
+        use super::relay::wire;
+        let keys = process.and_then(|process| {
+            wire::column_read(process, &query.sql, key).or_else(|| {
+                let key = wire::given_to(process, &query.sql, wire::keyed_by(&query.sql, info.table, key)?)??;
+                Some(vec![key; wire::rows_read(process, &query.sql)?])
+            })
+        });
+        let rows = match (keys, process.and_then(|process| wire::rows_read(process, &query.sql))) {
+            (Some(keys), _) => Rows::Of(keys),
+            (None, _) if is_alone => Rows::Only,
+            (None, Some(count)) => Rows::Some(count, query.sql.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()),
+            (None, None) => {
+                known(&read).untold.get_or_insert(format!("{}: laravel-rust doesn't tell which rows of {} it read", untold(&listened, "retrieved"), info.table));
+                return;
+            }
+        };
         // Now, as Eloquent does: what they write is no part of a transaction that the application begins later.
-        known(&read).classes.push(listened.clone());
+        known(&read).classes.push((listened.clone(), rows));
         let asking = read.clone();
         let work = move || super::data::objects::aside(|| Ok::<(), String>(tell(&asking)));
         let told = if std::thread::current().id() == case { work() } else { super::asks::on_case(&asked, "retrieved()", work) };
@@ -480,14 +510,62 @@ fn reads(class: &str) -> Result<()> {
 }
 
 #[cfg(all(rust_data, not(php_application)))]
-const WRITES: &[&str] = &["creating", "created", "updating", "updated", "saving", "saved"];
+const WRITES: &[&str] = &["creating", "created", "updating", "updated", "saving", "saved", "deleting", "deleted"];
 
-/// The rows that the table had before an insert of the application, and what a listener after it threw.
+/// The keys that the table had before an insert of the application, its rows before an update or a delete, and what a
+/// listener after it threw.
 #[cfg(all(rust_data, not(php_application)))]
 #[derive(Default)]
 struct Written {
     keys: Option<Vec<Value>>,
+    rows: Option<Vec<Value>>,
     threw: Option<laravel::Error>,
+    /// How many inserts of the application there were.
+    inserts: usize,
+}
+
+/// An insert whose listener threw after it, which laravel-rust can't fail: its class, its place among those of the
+/// class, the row that it left and whether the listener is one of before the write.
+#[cfg(all(rust_data, not(php_application)))]
+#[derive(Clone)]
+struct Late {
+    class: &'static str,
+    place: usize,
+    row: Model,
+    is_before: bool,
+}
+
+#[cfg(all(rust_data, not(php_application)))]
+thread_local! {
+    /// The insert that threw late in this run of the case.
+    static LATE: RefCell<Option<Late>> = const { RefCell::new(None) };
+    /// That of the run before, whose listener now runs before the insert.
+    static AHEAD: RefCell<Option<Late>> = const { RefCell::new(None) };
+}
+
+/// A case begins.
+pub fn none_late() {
+    #[cfg(all(rust_data, not(php_application)))]
+    {
+        LATE.take();
+        AHEAD.take();
+    }
+}
+
+/// Whether a case that failed has to run again: an insert was the last query of its transaction, so what its listener
+/// threw failed another query, or none. The listener then runs before that insert, with the row that it left.
+pub fn runs_ahead() -> bool {
+    #[cfg(all(rust_data, not(php_application)))]
+    {
+        let late = LATE.take();
+        if late.is_none() || AHEAD.with_borrow(Option::is_some) {
+            return false;
+        }
+        AHEAD.set(late);
+        true
+    }
+    #[cfg(not(all(rust_data, not(php_application))))]
+    false
 }
 
 #[cfg(all(rust_data, not(php_application)))]
@@ -499,9 +577,9 @@ fn noted(write: &Write) -> std::sync::MutexGuard<'_, Written> {
 }
 
 /// The listeners that the test gives to the writes of a model hear those of the application in Rust: `creating` and
-/// `updating` right before the query, which what they throw stops, and `created` right after it. laravel-rust tells
-/// the SQL of a query and not its values: a listener that looks at the model of an insert runs right after it, with the
-/// row that it left, and one that looks at a value of an update needs PHP.
+/// `updating` right before the query, which what they throw stops, and `created` and `updated` right after it.
+/// laravel-rust tells the SQL of a query and not its values: a listener that looks at the model of an insert runs right
+/// after it, with the row that it left, and one of before an update that looks at a value of it needs PHP.
 #[cfg(all(rust_data, not(php_application)))]
 fn writes(class: &str) -> Result<()> {
     let info = info(class)?;
@@ -534,11 +612,24 @@ fn writes(class: &str) -> Result<()> {
         ask(Box::new(move || super::doubles::for_application(|| about_to_write(info, &wrote, &note))))
     });
     connection.listen(move |query| {
-        if steps::own_query(query.location) || writes_model(&query.sql, info) != Some(Wrote::Insert) {
+        if steps::own_query(query.location) {
             return;
         }
-        let Some(before) = noted(&write).keys.take() else { return };
-        if let Err(error) = on_case(Box::new(move || super::doubles::for_application(|| inserted(info, &before)))) {
+        let Some(wrote) = writes_model(&query.sql, info) else { return };
+        let (keys, rows) = {
+            let mut noted = noted(&write);
+            (noted.keys.take(), noted.rows.take())
+        };
+        let done: Box<dyn FnOnce() -> laravel::Result<()> + Send> = match (wrote, keys, rows) {
+            (Wrote::Insert, Some(before), _) => {
+                let place = noted(&write).inserts;
+                Box::new(move || super::doubles::for_application(|| inserted(info, &before, place)))
+            }
+            (Wrote::Update(_), _, Some(before)) => Box::new(move || super::doubles::for_application(|| updated(info, &before))),
+            (Wrote::Delete, _, Some(before)) => Box::new(move || super::doubles::for_application(|| deleted(info, &before))),
+            _ => return,
+        };
+        if let Err(error) = on_case(done) {
             noted(&write).threw.get_or_insert(error);
         }
     });
@@ -552,6 +643,7 @@ enum Wrote {
     Insert,
     /// The columns that it sets.
     Update(Vec<String>),
+    Delete,
 }
 
 /// Eloquent fires nothing for a write through a query, whose SQL has another form: an insert that doesn't give its
@@ -562,13 +654,20 @@ fn writes_model(sql: &str, info: &ModelInfo) -> Option<Wrote> {
     if let Some(rest) = sql.strip_prefix("insert into ") {
         return (rest.split([' ', '(']).next() == Some(info.table) && rest.contains(" returning ") && !rest.contains(" on conflict ")).then_some(Wrote::Insert);
     }
-    let (columns, condition) = sql.strip_prefix(&format!("update {} set ", info.table))?.rsplit_once(" where ")?;
+    let (columns, condition) = match sql.strip_prefix(&format!("delete from {} where ", info.table)) {
+        Some(condition) => (None, condition),
+        None => sql.strip_prefix(&format!("update {} set ", info.table))?.rsplit_once(" where ").map(|(columns, condition)| (Some(columns), condition))?,
+    };
     let key = key_name(info).ok()?;
     let condition = condition.strip_prefix(&format!("{}.", info.table)).unwrap_or(condition);
-    let number = condition.strip_prefix(key)?.trim_start().strip_prefix('=')?.trim_start().strip_prefix('$')?;
+    let value = condition.strip_prefix(key)?.trim_start().strip_prefix('=')?.trim_start();
+    // `cast($1 as uuid)`, which SQL written by hand gives a key that is text in Rust.
+    let value = value.strip_prefix("cast(").and_then(|cast| cast.strip_suffix(')')?.split_once(" as ")).map_or(value, |(value, _)| value);
+    let number = value.strip_prefix('$')?;
     if number.is_empty() || !number.chars().all(|letter| letter.is_ascii_digit()) {
         return None;
     }
+    let Some(columns) = columns else { return Some(Wrote::Delete) };
     // Each `column = value`: a comma inside of a value is not followed by a name and its `=`.
     Some(Wrote::Update(columns.split(", ").filter_map(|set| set.split_once(" = ").map(|(column, _)| column.to_owned())).collect()))
 }
@@ -581,12 +680,16 @@ fn rows(info: &ModelInfo) -> Result<Vec<Value>> {
 
 /// The events of a write before it and after it, in the order of Eloquent.
 #[cfg(all(rust_data, not(php_application)))]
-fn events_of(wrote: &Wrote) -> ([&'static str; 2], [&'static str; 2]) {
-    if *wrote == Wrote::Insert { (["saving", "creating"], ["created", "saved"]) } else { (["saving", "updating"], ["updated", "saved"]) }
+fn events_of(wrote: &Wrote) -> (&'static [&'static str], &'static [&'static str]) {
+    match wrote {
+        Wrote::Insert => (&["saving", "creating"], &["created", "saved"]),
+        Wrote::Update(_) => (&["saving", "updating"], &["updated", "saved"]),
+        Wrote::Delete => (&["deleting"], &["deleted"]),
+    }
 }
 
 #[cfg(all(rust_data, not(php_application)))]
-fn listeners(info: &ModelInfo, events: [&str; 2]) -> Vec<Value> {
+fn listeners(info: &ModelInfo, events: &[&str]) -> Vec<Value> {
     if quiet() { Vec::new() } else { events.iter().flat_map(|event| of_test(info.class, event)).collect() }
 }
 
@@ -597,13 +700,16 @@ fn about_to_write(info: &ModelInfo, wrote: &Wrote, note: &Write) -> Result<()> {
     let (throws, later): (Vec<Value>, Vec<Value>) = listeners(info, after).into_iter().partition(only_throws);
     let (looks, plain): (Vec<Value>, Vec<Value>) = listeners(info, before).into_iter().partition(looks_at_its_model);
     let mut value = Null;
-    if let Wrote::Update(columns) = wrote {
+    // The last event of before the write, which names them all.
+    let first = before[before.len() - 1];
+    if *wrote != Wrote::Insert {
+        let columns: &[String] = if let Wrote::Update(columns) = wrote { columns } else { &[] };
         if !later.is_empty() {
-            return Err(untold(info.class, after[0]).into());
+            noted(note).rows = Some(rows(info)?);
         }
         if !looks.is_empty() {
             let rows = rows(info)?;
-            let [row] = rows.as_slice() else { return Err(format!("{}: laravel-rust doesn't tell which row of {} it writes", untold(info.class, before[1]), info.table).into()) };
+            let [row] = rows.as_slice() else { return Err(format!("{}: laravel-rust doesn't tell which row of {} it writes", untold(info.class, first), info.table).into()) };
             let mut found = model(row).ok_or("expected a model")?;
             for column in columns.iter().filter(|column| *column != "updated_at") {
                 put(&mut found.attributes, column, object("a value that laravel-rust doesn't tell", Vec::new()));
@@ -618,7 +724,63 @@ fn about_to_write(info: &ModelInfo, wrote: &Wrote, note: &Write) -> Result<()> {
     let now = if *wrote == Wrote::Insert { plain } else { listeners(info, before) };
     for function in now.into_iter().chain(throws) {
         if invoke(&function, vec![value.clone()])? == Bool(false) {
-            return Err(format!("{}: it stops the write without an error", untold(info.class, before[1])).into());
+            return Err(format!("{}: it stops the write without an error", untold(info.class, first)).into());
+        }
+    }
+    if *wrote != Wrote::Insert {
+        return Ok(());
+    }
+    let place = {
+        let mut noted = noted(note);
+        noted.inserts += 1;
+        noted.inserts
+    };
+    let Some(late) = AHEAD.with_borrow(Clone::clone).filter(|late| late.class == info.class && late.place == place) else { return Ok(()) };
+    let row = super::remember(late.row);
+    let after = if late.is_before { Vec::new() } else { listeners(info, after) };
+    for function in listeners(info, before).into_iter().filter(looks_at_its_model).chain(after.into_iter().filter(|function| !only_throws(function))) {
+        invoke(&function, vec![row.clone()])?;
+    }
+    Err(format!("{}, which threw only the first time", untold(info.class, first)).into())
+}
+
+/// The listeners of after an update that look at its row, the one that is not as it was. An update that changed nothing
+/// fires no event, as Eloquent makes none.
+#[cfg(all(rust_data, not(php_application)))]
+fn updated(info: &ModelInfo, had: &[Value]) -> Result<()> {
+    let (_, after) = events_of(&Wrote::Update(Vec::new()));
+    for row in rows(info)? {
+        let now = model(&row).ok_or("expected a model")?;
+        let key = key(&row)?;
+        let mut before = None;
+        for old in had {
+            if self::key(old)? == key {
+                before = model(old);
+            }
+        }
+        let Some(before) = before.filter(|before| before.attributes != now.attributes) else { continue };
+        changed(&row, &before);
+        for function in listeners(info, after).into_iter().filter(|function| !only_throws(function)) {
+            invoke(&function, vec![row.clone()])?;
+        }
+    }
+    Ok(())
+}
+
+/// The listeners of after a delete, with the model that the row was.
+#[cfg(all(rust_data, not(php_application)))]
+fn deleted(info: &ModelInfo, had: &[Value]) -> Result<()> {
+    let left = rows(info)?.iter().map(key).collect::<Result<Vec<_>>>()?;
+    let (_, after) = events_of(&Wrote::Delete);
+    for row in had {
+        if left.contains(&key(row)?) {
+            continue;
+        }
+        let mut gone = model(row).ok_or("expected a model")?;
+        gone.exists = false;
+        replace(row, gone);
+        for function in listeners(info, after).into_iter().filter(|function| !only_throws(function)) {
+            invoke(&function, vec![row.clone()])?;
         }
     }
     Ok(())
@@ -627,7 +789,7 @@ fn about_to_write(info: &ModelInfo, wrote: &Wrote, note: &Write) -> Result<()> {
 /// The row that the application inserted, the one that was not there before, for the listeners that look at it. One of
 /// before the write that throws leaves no row, as PHP would have written none.
 #[cfg(all(rust_data, not(php_application)))]
-fn inserted(info: &ModelInfo, had: &[Value]) -> Result<()> {
+fn inserted(info: &ModelInfo, had: &[Value], place: usize) -> Result<()> {
     let (before, after) = events_of(&Wrote::Insert);
     for row in rows(info)? {
         if had.contains(&key(&row)?) {
@@ -635,15 +797,26 @@ fn inserted(info: &ModelInfo, had: &[Value]) -> Result<()> {
         }
         memory(|memory| memory.created.insert(id_of(&row)));
         for function in listeners(info, before).into_iter().filter(looks_at_its_model) {
-            let left = invoke(&function, vec![row.clone()]);
+            let made = model(&row).ok_or("expected a model")?;
+            let left = catching(|| invoke(&function, vec![row.clone()]));
+            if left.is_err() {
+                LATE.set(Some(Late { class: info.class, place, row: Model { exists: false, original: Vec::new(), ..made }, is_before: true }));
+            }
             if !matches!(left, Ok(ref answer) if *answer != Bool(false)) {
                 without(&["deleting", "deleted"], || php(&format!("\\{}::query()->withoutGlobalScopes()->whereKey($key)->toBase()->delete()", info.class), vec![key(&row)?]))?;
                 left?;
-                return Err(untold(info.class, before[1]).into());
+                return Err(untold(info.class, before[before.len() - 1]).into());
             }
         }
         for function in listeners(info, after).into_iter().filter(|function| !only_throws(function)) {
-            invoke(&function, vec![row.clone()])?;
+            let made = model(&row).ok_or("expected a model")?;
+            if let Err(error) = catching(|| invoke(&function, vec![row.clone()])) {
+                // Outside of a transaction the row stays.
+                if super::facades::open_transactions() > 0 {
+                    LATE.set(Some(Late { class: info.class, place, row: made, is_before: false }));
+                }
+                return Err(error);
+            }
         }
     }
     Ok(())
@@ -654,11 +827,40 @@ fn inserted(info: &ModelInfo, had: &[Value]) -> Result<()> {
 #[cfg(all(rust_data, not(php_application)))]
 fn tell(read: &Read) {
     let classes = std::mem::take(&mut known(read).classes);
-    for class in classes {
+    for (class, rows) in classes {
         let told = info(&class).and_then(|info| {
-            let rows = without(&["retrieved"], || php(&format!("\\{class}::query()->withoutGlobalScopes()->get()"), Vec::new()))?;
-            for (_, row) in array_items(rows) {
-                fire(info, "retrieved", &row, false)?;
+            let keys = match rows {
+                Rows::Of(keys) => Some(keys),
+                Rows::Only => None,
+                Rows::Some(0, _) => return Ok(()),
+                Rows::Some(count, sql) => {
+                    let functions = listeners(info, &["retrieved"]);
+                    if functions.iter().any(looks_at_its_model) {
+                        return Err(format!("{}: laravel-rust doesn't tell which rows of {} it read with {sql}", untold(&class, "retrieved"), info.table).into());
+                    }
+                    for function in std::iter::repeat_n(&functions, count).flatten() {
+                        invoke(function, vec![Null])?;
+                    }
+                    return Ok(());
+                }
+            };
+            let wanted = keys.as_ref().map_or(String::new(), |_| "->whereKey($keys)".to_owned());
+            let given = keys.iter().map(|keys| Array(keys.iter().enumerate().map(|(at, key)| (Int(at as i64), text(key))).collect())).collect();
+            let rows = without(&["retrieved"], || php(&format!("\\{class}::query()->withoutGlobalScopes(){wanted}->get()"), given))?;
+            let rows: Vec<Value> = array_items(rows).into_iter().map(|(_, row)| row).collect();
+            // Each time that the query gave the row, in its order.
+            let Some(keys) = keys else {
+                for row in rows {
+                    fire(info, "retrieved", &row, false)?;
+                }
+                return Ok(());
+            };
+            for wanted in keys {
+                for row in &rows {
+                    if string(&key(row)?)? == wanted {
+                        fire(info, "retrieved", row, false)?;
+                    }
+                }
             }
             Ok(())
         });
@@ -730,7 +932,14 @@ fn reads_rows(sql: &str, table: &str) -> bool {
     let Some((at, _)) = from else { return false };
     let (columns, rest) = (&columns[..at], &columns[at + " from ".len()..]);
     let one = columns.parse::<i64>().is_ok() || ["count(", "exists(", "exists (", "sum(", "min(", "max("].iter().any(|start| columns.starts_with(start));
-    !one && rest.split([' ', ',']).next() == Some(table)
+    // What a group or an aggregate gives is no model.
+    let mut depth = 0;
+    let groups = rest.char_indices().any(|(at, letter)| {
+        depth += i32::from(letter == '(') - i32::from(letter == ')');
+        depth == 0 && rest[at..].starts_with(" group by ")
+    });
+    let adds = ["count(", "sum(", "min(", "max(", "avg("].iter().any(|function| columns.contains(function)) && !columns.contains("select ") && !columns.contains(" over ");
+    !one && !groups && !adds && rest.split([' ', ',']).next() == Some(table)
 }
 
 /// `Event::fake()`: the steps dispatch no event but those of the models, which a fake of all of them keeps. What the

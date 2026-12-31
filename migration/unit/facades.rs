@@ -28,6 +28,8 @@ pub struct Held {
     pub untold: Option<String>,
     /// The values of the session, as the last request left them.
     session: Vec<(Value, Value)>,
+    /// `$this->withSession()`, until the application opens a session.
+    given: Vec<(Value, Value)>,
     /// The cookies of the session that signs in: PHP's test keeps the session itself from one request to the next.
     jar: Vec<(String, String)>,
     /// `$this->withCookie()` and `$this->withUnencryptedCookie()`, as they are sent.
@@ -159,6 +161,7 @@ pub fn answered(headers: &[(Value, Value)], native: Option<&serde_json::Value>, 
         let tells = user.is_some() || values.iter().any(|(name, _)| !["_token", "_flash", "_previous"].iter().any(|own| *name == text(own)));
         held(|held| {
             held.session = values;
+            held.given.clear();
             held.jar = opened.iter().filter(|(other, id)| tells && (other.name == cookie.name || *id == cookie.name)).map(|(cookie, _)| (cookie.name.clone(), cookie.raw.clone())).collect();
         });
         return known(user, sent);
@@ -247,6 +250,11 @@ pub fn log_out() -> Result<()> {
     signs_out()
 }
 
+/// What `$this->withSession()` put in a session that no answer of the application has opened yet.
+pub fn unopened_session() -> Vec<(Value, Value)> {
+    held(|held| held.given.clone())
+}
+
 fn session(name: &str, args: &[Value]) -> Result<Value> {
     if let ("get" | "has" | "exists" | "missing" | "pull" | "all" | "token", Some(why)) = (name, held(|held| held.untold.clone())) {
         return Err(format!("needs PHP (session()->{name}(): {why})").into());
@@ -296,7 +304,7 @@ fn session(name: &str, args: &[Value]) -> Result<Value> {
             Null
         }
         ("flush" | "invalidate", []) => {
-            held(|held| (held.session, held.jar, held.user) = (Vec::new(), Vec::new(), None));
+            held(|held| (held.session, held.given, held.jar, held.user) = (Vec::new(), Vec::new(), Vec::new(), None));
             Null
         }
         _ => return Err(format!("needs PHP (session()->{name}())").into()),
@@ -318,6 +326,15 @@ fn test_case(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>
         // The guards keep the user that they found: only a new one asks the session.
         ("flushSession", []) => {
             session("flush", &[])?;
+        }
+        ("withSession", [Array(values)]) => {
+            for (key, value) in values {
+                session("put", &[key.clone(), value.clone()])?;
+                held(|held| {
+                    held.given.retain(|(name, _)| name != key);
+                    held.given.push((key.clone(), value.clone()));
+                });
+            }
         }
         ("withCredentials", []) => held(|held| held.credentials = true),
         ("withCookie" | "withUnencryptedCookie", [key, value]) => cookie(&string(key)?, value, name == "withCookie")?,
@@ -562,7 +579,11 @@ fn reported(name: &str, args: &[Value]) -> Result<Value> {
             };
             let (mut found, mut unclear) = (false, None);
             for (kind, message) in &all {
-                let is = is_exception(kind, &class);
+                // What the test itself threw into the application has the classes that it has in PHP.
+                let is = match super::classes_thrown(message) {
+                    Some(classes) => Some(array_items(classes).iter().any(|(_, own)| string(own).is_ok_and(|own| own.trim_start_matches('\\') == class.trim_start_matches('\\')))),
+                    None => is_exception(kind, &class),
+                };
                 if is == Some(false) {
                     continue;
                 }
@@ -573,7 +594,7 @@ fn reported(name: &str, args: &[Value]) -> Result<Value> {
                 match is {
                     // PHP's plain exceptions are what Rust has no type for: the message tells them apart.
                     None if passes && matches!(wanted, Callback(_)) && matches!(short(&class), "RuntimeException" | "Exception") => found = true,
-                    None if passes => unclear = Some(kind.clone()),
+                    None if passes => unclear = Some(format!("{kind} ({message})")),
                     _ => found |= passes,
                 }
             }
@@ -767,7 +788,7 @@ fn fake_events(except: bool, classes: Option<&Value>) -> Result<()> {
     if !STATE.with_borrow(|state| state.config.iter().any(|(key, _)| key == RECORDS_EVENTS)) {
         return Err(super::rust_backend::again_with(RECORDS_EVENTS, Bool(true)));
     }
-    let fake = laravel::broadcast::fake();
+    let fake = here(laravel::broadcast::fake);
     EVENTS.with_borrow_mut(|events| *events = Some(Events { fake, except, classes }));
     Ok(())
 }
@@ -901,7 +922,7 @@ fn before_executing(function: &Value) -> Result<()> {
         let work = move || -> std::result::Result<(), String> {
             let connection = object(CONNECTION, vec![("getName()".into(), text(&connection))]);
             let sql = text(&as_built(&sql));
-            data::objects::aside(|| catching(|| invoke(&Callback(id), vec![sql, super::bindings::list(&bindings), connection]).and_then(|_| super::bindings::ended()))).map(|_| ()).map_err(|error| match error.downcast_ref::<ServiceException>() {
+            data::objects::aside(|| catching(|| invoke(&Callback(id), vec![sql, super::bindings::list(&bindings, None), connection]).and_then(|_| super::bindings::ended()))).map(|_| ()).map_err(|error| match error.downcast_ref::<ServiceException>() {
                 Some(thrown) => {
                     super::remember_thrown(thrown);
                     format!("\0{}", string(&thrown.message).unwrap_or_default())
@@ -1045,6 +1066,17 @@ pub fn open_transactions() -> i64 {
 /// From now on, `mailer::sent_until_now` knows of each transaction that begins or ends.
 pub fn tell_mailer() {
     TRANSACTIONS.with_borrow(|(transactions, _)| transactions.has_emails_told.store(true, std::sync::atomic::Ordering::SeqCst));
+}
+
+/// How many transactions of the application and of the test are open, for a listener that runs in another thread.
+pub fn transaction_counter() -> impl Fn() -> i64 + Send + Sync {
+    let transactions = TRANSACTIONS.with_borrow(|(transactions, _)| transactions.clone());
+    move || transactions.open.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// `BEGIN`, `COMMIT` and those of the savepoints.
+pub fn is_of_transaction(sql: &str) -> bool {
+    transaction_event(sql).is_some()
 }
 
 pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {

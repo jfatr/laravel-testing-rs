@@ -468,7 +468,7 @@ impl Value {
 
     pub fn put(&mut self, key: Value, value: Value) -> Result<()> {
         let Array(items) = self else {
-            return Err("expected array for keyed write".into());
+            return Err(format!("expected array for keyed write, not {self:?}").into());
         };
         if let Some((_, current)) = items.iter_mut().find(|(k, _)| k == &key) {
             *current = value;

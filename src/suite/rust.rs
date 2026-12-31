@@ -387,7 +387,7 @@ pub(super) fn run(
     fs::create_dir_all(home.join("tests"))?;
 
     // The runtime, as each batch has it, and the backend that answers its steps.
-    for name in ["runtime.rs", "testing.rs", "language.rs"] {
+    for name in ["runtime.rs", "testing.rs", "language.rs", "spreadsheets.rs"] {
         write_if_changed(
             &home.join(name),
             &fs::read(suite.asset(&format!("unit/{name}")))?,

@@ -19,8 +19,14 @@ mod helpers {
             // Each one gives back what it got, the object among it.
             ("Scoring->score", |args| {
                 let (_, kept) = rust_backend::plain_object(&args[0]).ok_or("no object")?;
+                // What a class of the tests that extends it writes instead.
+                if rust_backend::language::overrides(&args[0], "rates")? {
+                    let rates = rust_backend::php("$value0->rates()", vec![args[0].clone()])?;
+                    return Ok(list![kept[0].1.clone(), args[1].clone(), rates]);
+                }
                 Ok(list![kept[0].1.clone(), args[1].clone()])
             }),
+            ("Scoring::extended", |_| Ok(Null)),
             ("Scales->weigh", |args| Ok(args[1].clone())),
             // `split(&$rate, &$rest)`
             ("Rates->split", |args| {
@@ -240,6 +246,19 @@ mod factories {
          public function __construct(private readonly string $name = 'basket') {} \
          public function add(string $item, int $times = 1): static { for ($i = 0; $i < $times; $i++) { $this->items[] = $item; } return $this; } \
          public function shown(): string { return $this->name . ':' . implode(',', $this->items); } }",
+        ),
+        (
+            "Tests\\RequestFactories\\Desk\\CloseRequestFactory",
+            "extends \\Worksome\\RequestFactories\\RequestFactory { public function definition(): array { return ['reason' => 'done']; } }",
+        ),
+        // Over a class of the application that the project has helpers for, with and without leave to extend it.
+        (
+            "Tests\\Support\\FixedScoring",
+            "extends \\App\\Services\\Scoring { public $rates = [2]; public function rates(): array { return $this->rates; } }",
+        ),
+        (
+            "Tests\\Support\\FixedStock",
+            "extends \\App\\Services\\Stock { public function count(): int { return 1; } }",
         ),
         // `static`, `self` and `parent` come as the names of their classes (classBody() of factories.php).
         (
@@ -1252,6 +1271,26 @@ fn a_class_of_the_tests_runs() {
     assert_eq!(run(kept).unwrap(), list![7, array!["es" => "7"]]);
     let found = "(function () { if (!$one = '') { return [$one]; } return 1; })()";
     assert_eq!(run(found).unwrap(), list![""]);
+    // The factory of a request, which the package finds by the name of the request.
+    let sent =
+        run(r"\App\Http\Requests\Desk\CloseRequest::factory()->state(['by' => 1])->create()");
+    assert_eq!(sent.unwrap(), array!["reason" => "done", "by" => 1]);
+    // The methods that a class of the tests doesn't write are those that the project has for its parent.
+    let fixed = r"(new \Tests\Support\FixedScoring('fast'))";
+    assert_eq!(
+        run(&format!("{fixed}->score(3)")).unwrap(),
+        list![list!["fast"], 3, list![2]]
+    );
+    assert_eq!(run(&format!("{fixed}->rates()")).unwrap(), list![2]);
+    let own = run(&format!("{fixed} instanceof \\App\\Services\\Scoring"));
+    assert_eq!(own.unwrap(), Bool(true));
+    let closed = run(r"(new \Tests\Support\FixedStock)->count()").unwrap_err();
+    assert!(
+        closed
+            .to_string()
+            .contains("a class of the test that is a Stock"),
+        "{closed}"
+    );
     // A class of the application that the project has helpers for, and one of its traits.
     let scored = list![list!["fast"], 3];
     assert_eq!(
@@ -2008,6 +2047,24 @@ const RECORDED: &[(&str, Option<&str>)] = &[
         Some(r#"[3,null,"x"]"#),
     ),
     ("collect(['a', '0', false, '9', null])->unique()", None),
+    // A `?->` of null leaves the rest of its chain, with the arguments.
+    (
+        "(function () { $a = null; return [$a?->b()->c()->d, $a?->b->c['d']->e(), $a?->each(fn ($one) => $one)->all()]; })()",
+        Some("[null,null,null]"),
+    ),
+    (
+        "(function () { $a = null; $b = new \\Tests\\Support\\Basket('mine'); $a?->first()->second($b->add('a')); return $b->shown(); })()",
+        Some(r#""mine:""#),
+    ),
+    (
+        "(function () { $b = new \\Tests\\Support\\Basket('mine'); return $b?->add('a')->shown(); })()",
+        Some(r#""mine:a""#),
+    ),
+    // PHP's own dates.
+    (
+        "(new \\DateTime('2026-01-31 10:20:30', new \\DateTimeZone('Asia/Tokyo')))->getTimestamp()",
+        Some("1769822430"),
+    ),
     // A date of Carbon changes with its methods, and one of CarbonImmutable gives another.
     (
         "(function () { $a = \\Carbon\\CarbonImmutable::parse('2026-01-31'); $b = $a->addDay(); return $a->toDateString() . $b->toDateString(); })()",
@@ -2089,6 +2146,19 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ),
     (
         "\\Carbon\\Carbon::parse('2026-07-12') instanceof \\DateTimeInterface",
+        Some("true"),
+    ),
+    // A parameter that is a `string` has no date, until the function writes one in it.
+    (
+        "(function (string $day) { return $day instanceof \\DateTimeInterface; })('2026-07-12')",
+        Some("false"),
+    ),
+    (
+        "(function (string $day) { return (fn ($d) => $d instanceof \\DateTimeInterface)($day); })('2026-07-12')",
+        Some("false"),
+    ),
+    (
+        "(function (string $day) { $day = \\Carbon\\Carbon::parse($day); return $day instanceof \\DateTimeInterface; })('2026-07-12')",
         Some("true"),
     ),
     (
@@ -3579,22 +3649,37 @@ fn a_query_reads_as_laravels_builder_writes_it() {
     for (sql, built) in [
         (
             "INSERT INTO posts (title) VALUES ($1)",
-            "insert into \"posts\" (title) values ($1)",
+            "insert into \"posts\" (\"title\") values (?)",
         ),
         (
             "SELECT id\n  FROM tenant.posts WHERE a = 'FROM x'",
-            "select id from \"tenant\".\"posts\" where a = 'FROM x'",
+            "select \"id\" from \"tenant\".\"posts\" where \"a\" = 'FROM x'",
         ),
         ("select * from \"posts\"", "select * from \"posts\""),
         (
             "UPDATE posts SET title = $1",
-            "update \"posts\" set title = $1",
+            "update \"posts\" set \"title\" = ?",
         ),
         (
             "SELECT 1 FROM posts FOR UPDATE SKIP LOCKED",
             "select 1 from \"posts\" for update skip locked",
         ),
         ("DELETE FROM `posts`", "delete from \"posts\""),
+        (
+            "SELECT p.id FROM posts AS p WHERE p.id = CAST($1 AS uuid) AND deleted_at IS NULL FOR NO KEY UPDATE",
+            "select \"p\".\"id\" from \"posts\" as \"p\" where \"p\".\"id\" = ? and \"deleted_at\" is null for no key update",
+        ),
+        // What is an expression of the application stays one.
+        (
+            "SELECT count(*), CAST(key AS text), id::text, date '2026-01-01' FROM posts ORDER BY key NULLS LAST LIMIT 10",
+            "select count(*), CAST(\"key\" as text), \"id\"::text, date '2026-01-01' from \"posts\" order by \"key\" NULLS LAST limit 10",
+        ),
+        // The name of a literal is of no column.
+        (
+            "SELECT id, null::text AS output, '' AS body, title AS name FROM posts",
+            "select \"id\", null::text as output, '' as body, \"title\" as \"name\" from \"posts\"",
+        ),
+        ("CREATE TABLE posts (id int)", "CREATE TABLE posts (id int)"),
     ] {
         assert_eq!(rust_backend::answers::as_built(sql), built);
     }
@@ -4150,6 +4235,98 @@ fn carbon_makes_the_days_that_exist() {
 }
 
 #[test]
+fn an_exception_of_symfony_has_its_status_apart_from_its_message() {
+    let run =
+        |code: &str| rust_backend::evaluated(code, Vec::new()).map_err(|error| error.to_string());
+    // What PHP gives for each of them.
+    for (made, message, status, headers) in [
+        ("HttpException(422, 'No.')", "No.", 422, "[]"),
+        (
+            "HttpException(503, 'No.', null, ['X-A' => '1'], 7)",
+            "No.",
+            503,
+            r#"{"X-A":"1"}"#,
+        ),
+        ("HttpException(404)", "", 404, "[]"),
+        ("NotFoundHttpException('Gone.')", "Gone.", 404, "[]"),
+        (
+            "TooManyRequestsHttpException(60, 'Wait.')",
+            "Wait.",
+            429,
+            r#"{"Retry-After":60}"#,
+        ),
+        ("TooManyRequestsHttpException()", "", 429, "[]"),
+        (
+            "MethodNotAllowedHttpException(['get', 'post'], 'No.')",
+            "No.",
+            405,
+            r#"{"Allow":"GET, POST"}"#,
+        ),
+        (
+            "UnauthorizedHttpException('Basic', 'Who?')",
+            "Who?",
+            401,
+            r#"{"WWW-Authenticate":"Basic"}"#,
+        ),
+    ] {
+        let made = format!("new \\Symfony\\Component\\HttpKernel\\Exception\\{made}");
+        for got in [
+            format!(
+                "(function () {{ $e = {made}; return [$e->getMessage(), $e->getStatusCode(), json_encode($e->getHeaders())]; }})()"
+            ),
+            format!(
+                "(function () {{ try {{ throw {made}; }} catch (\\Exception $e) {{ return [$e->getMessage(), $e->getStatusCode(), json_encode($e->getHeaders())]; }} }})()"
+            ),
+        ] {
+            let expected = run(&format!("['{message}', {status}, '{headers}']")).unwrap();
+            assert_eq!(run(&got).unwrap(), expected, "{got}");
+        }
+    }
+}
+
+#[test]
+fn carbon_creates_a_date_of_its_parts() {
+    // One that is null is that of now, which is the application's.
+    let app = laravel::Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .create();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(app.scope(async || {
+        let run = |code: &str| {
+            rust_backend::evaluated(code, Vec::new()).map_err(|error| error.to_string())
+        };
+        // As Carbon answers with these on PHP.
+        for (parts, expected) in [
+            ("2026", "2026-01-01 00:00:00"),
+            ("2026, 6, 15, 12", "2026-06-15 12:00:00"),
+            ("2026, '3', 1", "2026-03-01 00:00:00"),
+            ("2023, 2, 29", "2023-03-01 00:00:00"),
+            ("2024, 2, 29", "2024-02-29 00:00:00"),
+            ("2026, 13, 1", "2027-01-01 00:00:00"),
+            ("2026, 0, 1", "2025-12-01 00:00:00"),
+            ("2026, 1, 0", "2025-12-31 00:00:00"),
+            ("2026, 1, 1, 25, 61, 61", "2026-01-02 02:02:01"),
+            ("2026, 99, 99", "2034-06-07 00:00:00"),
+            ("'2026-03-04'", "2026-03-04 00:00:00"),
+        ] {
+            let code = format!("\\Carbon\\Carbon::create({parts})->toDateTimeString()");
+            assert_eq!(run(&code).unwrap(), text(expected), "{code}");
+        }
+        for same in [
+            "\\Carbon\\Carbon::create(null, null, 1)->toDateTimeString() === now()->startOfMonth()->toDateTimeString()",
+            "\\Carbon\\CarbonImmutable::create(2026, 1, 31)->addMonthsNoOverflow(1)->day === 28",
+        ] {
+            assert!(matches!(run(same), Ok(Value::Bool(true))), "{same}");
+        }
+        // Carbon refuses the first two; the others have no place in the text of a date.
+        for other in ["2026, 100, 1", "2026, -1, 1", "", "2026, 1, 1, 0, 0, 59.5", "2026, 1, 1, 0, 0, 0, 'Asia/Tokyo'"] {
+            let said = run(&format!("\\Carbon\\Carbon::create({other})")).unwrap_err();
+            assert!(said.contains("needs PHP"), "{other}: {said}");
+        }
+    }));
+}
+
+#[test]
 fn reflection_reads_a_property_of_an_object_and_no_declaration() {
     let job = rust_backend::object("App\\Jobs\\Send", vec![("event".into(), text("sent"))]);
     let run = |code: &str| {
@@ -4537,6 +4714,16 @@ fn a_text_is_the_one_of_its_language_or_of_another() {
 
 /// A helper finds the name that the test gave to Laravel hashed, and none of another case.
 #[test]
+fn the_ids_of_a_test_grow_within_a_millisecond() {
+    let ids: Vec<String> = (0..5_000).map(|_| rust_backend::uuid7()).collect();
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(
+        ids.iter()
+            .all(|id| id.as_bytes()[14] == b'7' && b"89ab".contains(&id.as_bytes()[19]))
+    );
+}
+
+#[test]
 fn a_hash_leads_to_the_text_that_the_case_hashed() {
     use rust_backend::language::{forget_hashes, text_of_md5};
     let hash = rust_backend::php("md5('uploads'.7)", vec![]).unwrap();
@@ -4585,4 +4772,116 @@ fn a_value_that_after_each_sets_back_is_for_the_next_case() {
         assert!(rust_backend::reconfigured().is_err());
         Ok(())
     });
+}
+
+/// Unlike assertIncluded(), it lets the document have others, and the type is the one that the check says.
+#[test]
+fn a_document_is_told_to_have_one_included_resource() {
+    let application = |_: &[(String, Value)]| {
+        laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_routing(|routing, _| {
+                routing.routes(|route| {
+                    route.get("/posts/1", async || {
+                        laravel::http::Json(serde_json::json!({
+                            "data": {"type": "posts", "id": "1"},
+                            "included": [
+                                {"type": "people", "id": "7", "attributes": {"name": "Ana"}},
+                                {"type": "tags", "id": "9"},
+                            ],
+                        }))
+                    });
+                });
+            })
+            .create()
+    };
+    rust_backend::run("one included resource", application, &[], || {
+        let php = |check: &str| {
+            let request = "$this->jsonApi()->expects('posts')->get('/posts/1')";
+            rust_backend::php(&format!("{request}->{check}"), vec![])
+        };
+        php("assertIsIncluded('people', '7')")?;
+        php("assertIsIncluded('tags', 9)")?;
+        for absent in ["'people', '9'", "'people', '8'", "'posts', '1'"] {
+            let error = php(&format!("assertIsIncluded({absent})")).unwrap_err();
+            assert!(error.to_string().contains("/included has no"), "{error}");
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn a_query_string_is_read_as_parse_str_does() {
+    let php = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    assert_eq!(
+        php("queryParams('a=1&b[]=x&b[]=y&c[d]=z+1&e')"),
+        array!["a" => "1", "b" => list!["x", "y"], "c" => array!["d" => "z 1"], "e" => ""]
+    );
+}
+
+#[test]
+fn a_function_of_the_tests_expects_as_a_test_does() {
+    let run = |code: &str| rust_backend::php(&format!("(function () {{ {code} }})()"), Vec::new());
+    for holds in [
+        "expect([1, 2])->toHaveCount(2, 'a message')->toContain(1, 2)->not->toContain(3)->toBeArray();",
+        "expect(null)->toBeNull()->and('Ada')->not->toBe('Bob')->toStartWith('A');",
+        "expect(['a' => 1])->toHaveKey('a')->toHaveKey('a', 1);",
+        "expect(200)->toBeGreaterThanOrEqual(200)->toBeLessThan(300)->toBeIn([200, 201]);",
+    ] {
+        run(holds).unwrap_or_else(|error| panic!("{holds}: {error}"));
+    }
+    // A failure says no need of PHP; what isn't known does.
+    for fails in [
+        "expect([1])->toHaveCount(2);",
+        "expect([1])->toContain(1, 2);",
+        "expect('Ada')->not->toBe('Ada');",
+        "expect(1)->not->toBeNull()->toBeNull();",
+        "expect(['a' => 1])->toHaveKey('a', 2);",
+    ] {
+        let error = run(fails).unwrap_err();
+        assert!(
+            error.downcast_ref::<rust_backend::Failed>().is_some(),
+            "{fails}: {error}"
+        );
+    }
+    let error = run("expect([1])->toBeSomethingOfTheProject();").unwrap_err();
+    assert!(error.to_string().contains("needs PHP"), "{error}");
+}
+
+/// The answers are those of OpenSpout 5 for the same file, which has texts in both ways, formats of dates and of numbers,
+/// rows without cells and a sheet of 400 rows.
+#[test]
+fn a_spreadsheet_has_the_rows_that_openspout_reads() {
+    let read = |code: &str| {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/spreadsheets/book.xlsx");
+        let code = format!(
+            "(function (string $file) {{ $reader = new \\OpenSpout\\Reader\\XLSX\\Reader; $reader->open($file); {code} }})($file)"
+        );
+        match rust_backend::php(&code, vec![Value::from(file)]).unwrap() {
+            Value::Text(text) => String::from_utf8(text).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        read(
+            "$all = []; foreach ($reader->getSheetIterator() as $at => $sheet) { $all[] = [$at, $sheet->getName(), $sheet->isVisible()]; } return json_encode($all);"
+        ),
+        r#"[[1,"Sales & more",true],[2,"Hidden",false]]"#
+    );
+    assert_eq!(
+        read(
+            "$all = []; foreach ($reader->getSheetIterator() as $sheet) { foreach ($sheet->getRowIterator() as $row) { $all[] = $row->toArray(); } break; } return json_encode($all, JSON_UNESCAPED_UNICODE);"
+        ),
+        concat!(
+            r#"[["trimmed"," kept ","twoparts","Ñandú <3 € \u0007 _x0007_"],[12,12.5,1000,-0.1],"#,
+            r#"["2026-01-01 00:00:00","2026-01-01 18:00:00",46023.5,46023],["",true,false,"in line"],"#,
+            r#"{"0":"=A1&\"x\"","1":"","3":"text"},[1,"=no formula",7.25]]"#
+        )
+    );
+    assert_eq!(
+        read(
+            "$sum = ''; foreach ($reader->getSheetIterator() as $sheet) { $sum = ''; foreach ($sheet->getRowIterator() as $row) { $sum = md5($sum.json_encode($row->toArray())); } } return $sum;"
+        ),
+        "4a5f5a69dfbcc16f76d5b4615a78cf2e"
+    );
 }

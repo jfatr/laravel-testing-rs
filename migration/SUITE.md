@@ -1129,9 +1129,12 @@ test application (`laravel::Application::scope`): a request step goes through
   `Updated` and `Deleted`, and those of PHP only for the events that it doesn't hear. What the
   application itself writes has only its own. A listener that the test adds
   (`Task::creating(fn ...)`) hears the writes of the steps, and those of the application for
-  `creating`, `created`, `updating` and `retrieved`: what it throws before a write stops the write.
-  laravel-rust tells the SQL of a query and not its values, so a listener that reads a value that is
-  being written needs PHP, and so does one of another event once the application is entered.
+  `creating`, `created`, `updating`, `updated`, `deleting`, `deleted` and `retrieved`, for a write by
+  the key of one row: what it throws before a write stops the write. laravel-rust tells the SQL of a
+  query and not its values, so a listener that reads a value that is being written needs PHP, and so
+  does one of another event once the application is entered. The rows that a query read and the values
+  that it was bound with are those that the relay in front of PostgreSQL saw pass. A listener that throws
+  after the last query of a transaction has none left to fail: the case runs again with it before that query.
 - **Named arguments.** `makeUser(role: 'admin')`, `new Request(uri: ...)`, `->postJson(data: ...)`
   reorder by the PHP signature: `suite rust` reads the functions and methods of the application's
   `tests/` into `signatures.rs` (names and PHP defaults), and the request methods of the test case
@@ -1278,8 +1281,9 @@ test application (`laravel::Application::scope`): a request step goes through
   null: it has to read there what the test asks about, such as the lock, so that a query without it isn't taken for PHP's.
   `Notification::assert...` needs an application that sends through `laravel::notification`: with another one the
   fake records nothing, so the step needs PHP instead of passing.
-- **What the project says.** Three optional helpers tell what the names don't: `Session::headers`, given the user and
-  the address, is what the application reads of the user before the guard; `App::getLocale`, given the headers, is
+- **What the project says.** Four optional helpers tell what the names don't: `Session::headers`, given the user and
+  the address, is what the application reads of the user before the guard; `Session::cookies`, given the values of
+  `withSession()`, is the header of an application that keeps its own sessions; `App::getLocale`, given the headers, is
   the language of a request; `Server::abilities` is what a token of an MCP server may do.
 - **Schedule.** `resolve(Schedule::class)->events()` has the tasks that the application in Rust lists with
   `schedule:list --json`: their `expression`, `command`, `description`, `timezone` and `onOneServer`. The list doesn't
