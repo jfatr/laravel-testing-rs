@@ -1564,6 +1564,23 @@ fn laravel_answers_as_recorded() {
 }
 
 const RECORDED: &[(&str, Option<&str>)] = &[
+    // The second of a time before 1970, and what is no collection among collections.
+    (
+        "\\Carbon\\Carbon::parse('1960-01-01 00:00:00.5')->timestamp",
+        Some(r#"-315619200"#),
+    ),
+    (
+        "collect([1])->zip([5])->put('z', null)->filter()->count()",
+        Some(r#"1"#),
+    ),
+    (
+        "collect(['a' => ['id' => 1], 'b' => ['id' => 2]])->groupBy('id')->transform(fn ($all) => gettype($all))",
+        None,
+    ),
+    (
+        "collect([1, 2])->chunk(1)->put('z', 1)->doesntContain(1)",
+        None,
+    ),
     // What Laravel does in a few words of PHP, which the evaluator reads.
     (
         "[str('fooBar baz')->snake(), str('foo_bar')->studly(), str('foo-bar')->camel(), str('HelloWorld')->kebab(), str('emailVerifiedAt')->headline(), str(\"o'neil mc-gee\")->title()]",

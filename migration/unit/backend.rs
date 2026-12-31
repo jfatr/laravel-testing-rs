@@ -7376,9 +7376,8 @@ pub mod rust_backend {
 
         /// Whether the items of a collection are collections, which are arrays here.
         fn holds_collections(&self, expression: &Expr) -> bool {
-            const KEEPS: [&str; 26] = [
-                "concat", "each", "except", "filter", "forPage", "keyBy", "merge", "only", "prepend", "push", "put", "reject", "replace", "reverse", "skip", "slice", "sort", "sortBy",
-                "sortByDesc", "sortDesc", "sortKeys", "sortKeysDesc", "take", "union", "values", "where",
+            const KEEPS: [&str; 34] = [
+"concat", "each", "except", "filter", "forPage", "keyBy", "merge", "nth", "only", "pad", "prepend", "push", "put", "reject", "replace", "reverse", "skip", "skipUntil", "skipWhile", "slice", "sort", "sortBy", "sortByDesc", "sortDesc", "sortKeys", "sortKeysDesc", "take", "takeUntil", "takeWhile", "union", "unique", "values", "where", "whereNotNull"
             ];
             let Expr::Method(object, name, ..) = expression else { return false };
             matches!(name.as_str(), "chunk" | "chunkWhile" | "groupBy" | "mapToGroups" | "partition" | "sliding" | "split" | "splitIn" | "zip") && self.made(object) == Some(Made::Collection)
@@ -8449,7 +8448,8 @@ pub mod rust_backend {
                     }
                     // An empty collection is true.
                     if name == "filter" && args.is_empty() && self.holds_collections(object) {
-                        return Ok(target);
+                        let Array(items) = target else { return Ok(target) };
+                        return Ok(Array(items.into_iter().filter(|(_, item)| matches!(item, Array(_)) || item.truthy()).collect()));
                     }
                     let own = plain_object(&target).and_then(|(class, _)| language::parameters(&class, name));
                     let sources = args;
@@ -12445,7 +12445,7 @@ pub mod rust_backend {
             return Ok(value);
         }
         match (name, args) {
-            ("getTimestamp", []) => return Ok(Int(parsed.as_second())),
+            ("getTimestamp", []) => return Ok(Int(whole_second(parsed))),
             ("toIso8601ZuluString", [precision @ ..]) => {
                 let digits = match precision {
                     [] => 0,
@@ -12543,10 +12543,15 @@ pub mod rust_backend {
         Ok(text(&format_time(moved)))
     }
 
+    /// The second that a time is in, also before 1970.
+    fn whole_second(time: laravel::time::Timestamp) -> i64 {
+        time.as_microsecond().div_euclid(1_000_000)
+    }
+
     fn time_property(time: &str, name: &str) -> Result<Value> {
         let parsed = parse_time(time)?;
         Ok(match name {
-            "timestamp" => Int(parsed.as_second()),
+            "timestamp" => Int(whole_second(parsed)),
             _ => match language::part_of_time(parsed, name) {
                 Some(part) => part,
                 None => call_in_php("Date", name, vec![text(time)])?.ok_or_else(|| format!("->{name} of a date"))?,
