@@ -1466,6 +1466,14 @@ cargo laravel-test suite browser compare --report comparison.json
 LARAVEL_TEST_BROWSER_ENGINE=direct cargo laravel-test suite browser compare
 ```
 
+To reproduce one case, copy its exact `case` name from the report, including
+`it` or the dataset label when present. Give its source file if more than one
+file uses that name.
+
+```bash
+cargo laravel-test suite browser compare tests/Browser/MistakesTest.php --case 'it expects another text'
+```
+
 `compare` runs each case on both, one application after the other, and says one of these with both times:
 
 | Verdict | Meaning |

@@ -115,6 +115,18 @@ grep -q "^didn't run\|^only " playwright.txt && die "$(cat playwright.log)"
 [[ -z $(comm -13 pest.txt ours.txt) ]] || die "Pest says otherwise of: $(comm -13 pest.txt ours.txt)"
 [[ $(grep -c '^passes' ours.txt) == 19 && $(grep -c '^fails' ours.txt) == 14 && $(grep -c "^can't" playwright.txt) == 7 ]] || die "$(cat playwright.txt)"
 
+# The reported Pest name reruns the same failed case, alone on each side.
+compare one tests/Browser/MistakesTest.php --case 'it expects another text'
+grep -Fxq 'fails on both: it expects another text' "$work/one.txt"
+[[ $(wc -l < "$work/one.txt") -eq 1 ]] || die 'The exact case selected other tests'
+for side in php rust; do
+    [[ $(wc -l < "$home/results-$side.jsonl") -eq 1 ]] || die "Another case ran on $side"
+done
+if browser compare --case 'expects another text' > "$work/unknown-case.log" 2>&1; then
+    die 'A partial browser case name was accepted'
+fi
+grep -Fq 'No browser case named' "$work/unknown-case.log"
+
 echo '3. The rows that Rust writes for the application in PHP'
 case $driver in sqlite) lane=$home/1.sqlite ;; *) lane=desk_testing_browser_1 ;; esac
 browser php > php.log 2>&1 || true

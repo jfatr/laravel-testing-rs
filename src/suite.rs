@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const USAGE: &str = "Usage: cargo laravel-test suite init|doctor|test|translate|contexts|impact|build|run|pipeline|bisect|rust|browser|data [TEST_FILE_OR_FOLDER]... \
-[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--timeout SECONDS] [--failed] [--retries N] [--shuffle] [--seed N] [--order FILE] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
+[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--case NAME] [--timeout SECONDS] [--failed] [--retries N] [--shuffle] [--seed N] [--order FILE] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -280,6 +280,8 @@ struct Options {
     report: Option<PathBuf>,
     /// Test files and folders. Empty: the whole suite.
     only: Vec<String>,
+    /// An exact Pest case name for `suite browser`.
+    browser_case: Option<String>,
     /// Only the cases that failed the last time they ran.
     failed: bool,
     /// Where `test` keeps the cases that failed.
@@ -373,6 +375,10 @@ fn options(args: &[String]) -> Result<Options> {
             "--cache" => o.cache = Some(value.into()),
             "--timings" => o.timings = Some(value.into()),
             "--report" => o.report = Some(value.into()),
+            "--case" if o.phase == "browser" => {
+                ensure!(o.browser_case.is_none(), "suite browser takes one --case");
+                o.browser_case = Some(value.clone());
+            }
             "--timeout" => o.timeout = Some(value.parse()?),
             "--retries" => o.retries = value.parse()?,
             "--seed" => o.seed = Some(value.parse()?),
@@ -4609,7 +4615,13 @@ pub fn main(args: &[String]) -> Result<()> {
         }
         "browser" => {
             ensure!(
-                browser::run(&suite, &o.only, o.workers, o.report.clone())?,
+                browser::run(
+                    &suite,
+                    &o.only,
+                    o.browser_case.as_deref(),
+                    o.workers,
+                    o.report.clone()
+                )?,
                 "Browser tests failed, or the two applications differ"
             );
             return Ok(());

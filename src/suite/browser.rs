@@ -187,6 +187,7 @@ impl RunFiles {
 pub(super) fn run(
     suite: &Suite,
     given: &[String],
+    case_name: Option<&str>,
     threads: Option<usize>,
     report: Option<PathBuf>,
 ) -> Result<bool> {
@@ -208,9 +209,10 @@ pub(super) fn run(
     let _lock = rust::lock(suite, "browser")?;
     let project = Project::new(suite, browser.clone(), home.clone(), "browser")?;
     project.models()?;
-    let cases = project.translate(&suite.select(&browser.tests)?, &suite.select(only)?)?;
-    summary(&cases);
-    let files = project.translated(&cases)?;
+    let compiled = project.translate(&suite.select(&browser.tests)?, &suite.select(only)?)?;
+    let cases = select_case(&compiled, case_name)?;
+    summary(cases);
+    let files = project.translated(&compiled)?;
     let chosen: Vec<&Case> = cases
         .iter()
         .filter(|case| case.kind == Kind::Rust)
@@ -222,7 +224,8 @@ pub(super) fn run(
         .max(1);
     // Both are built before any runs: a build takes the processor that the times would need.
     for &side in sides {
-        project.write_crate(side, &cases)?;
+        // Keep the compiled suite for the selected files reusable when only the case name changes.
+        project.write_crate(side, &compiled)?;
         if !chosen.is_empty() {
             project.build(side)?;
         }
@@ -288,7 +291,7 @@ pub(super) fn run(
         println!("{} cases: {}", rows.len(), line.join(", "));
     }
     ensure!(
-        project.translated(&cases)? == files,
+        project.translated(&compiled)? == files,
         "A translated file changed while it ran: the results are not of one test"
     );
     // Only a case that passed everywhere it had to is a pass; what can't be compared was said, and isn't one.
@@ -481,6 +484,27 @@ fn table(rows: &[Row]) {
             println!("  {:<18} {}", "", first_lines(&row.message));
         }
     }
+}
+
+fn select_case<'a>(cases: &'a [Case], name: Option<&str>) -> Result<&'a [Case]> {
+    let Some(name) = name else {
+        return Ok(cases);
+    };
+    let mut matching = cases
+        .iter()
+        .enumerate()
+        .filter(|(_, case)| case.name == name);
+    let (index, first) = matching
+        .next()
+        .with_context(|| format!("No browser case named {name:?} in the selected files"))?;
+    if let Some((_, other)) = matching.next() {
+        bail!(
+            "Browser case {name:?} is ambiguous in {} and {}",
+            first.file,
+            other.file
+        );
+    }
+    Ok(&cases[index..=index])
 }
 
 fn summary(cases: &[Case]) {
@@ -2284,6 +2308,29 @@ mod tests {
         assert_eq!(heard("Order", source), ["creating", "deleted"].into());
         assert_eq!(heard("OrderLine", source), ["updating"].into());
         assert_eq!(heard("Line", source), BTreeSet::new());
+    }
+
+    #[test]
+    fn a_browser_case_name_is_exact_and_unique() {
+        let case = |file: &str, name: &str| Case {
+            file: file.into(),
+            name: name.into(),
+            test: None,
+            reason: None,
+            kind: Kind::Review,
+            engine: String::new(),
+        };
+        let cases = [
+            case("OrdersTest.php", "it checks an order"),
+            case("OrdersTest.php", "it checks an order with (closed)"),
+            case("StockTest.php", "it checks an order"),
+        ];
+        assert_eq!(select_case(&cases, None).unwrap().len(), 3);
+        let selected = select_case(&cases, Some("it checks an order with (closed)")).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert!(std::ptr::eq(&selected[0], &cases[1]));
+        assert!(select_case(&cases, Some("checks an order")).is_err());
+        assert!(select_case(&cases, Some("it checks an order")).is_err());
     }
 
     #[test]
