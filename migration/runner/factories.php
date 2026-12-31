@@ -187,8 +187,13 @@ final class Kept
             $key = $what.' '.$this->content($file);
             if (!array_key_exists($key, $this->now) && !array_key_exists($key, $this->before)) $missing[$key] ??= $file;
         }
-        if (count($missing) < 2) return;
-        $answer = doneApart(array_values($missing), fn (string $file): array => [$read($file, $this->content($file))]);
+        if (count($missing) < 2 || !is_writable(sys_get_temp_dir())) return;
+        try {
+            $answer = doneApart(array_values($missing), fn (string $file): array => [$read($file, $this->content($file))]);
+        } catch (RuntimeException) {
+            // of() still reads every missing entry if the workers cannot start.
+            return;
+        }
         foreach ($missing as $key => $file) if ($result = $answer($file)) $this->now[$key] = $result[0];
     }
 
