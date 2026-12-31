@@ -5,6 +5,7 @@ namespace PestRustUnit;
 
 require_once __DIR__.'/crash.php';
 require_once __DIR__.'/clock.php';
+require_once __DIR__.'/classes-kept.php';
 
 // One parent watches idle sockets. An active child owns the only reader for
 // its slot. A notification socket reaches EOF on both normal and fatal exits, unless
@@ -201,6 +202,7 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
             if (getmypid()===$process) caseClock('exit');
         });
         $reuse = $reuse && !isset($batch['alone'][$match[1]]);
+        if ($reuse) KeptClasses::watch((string)getenv('UNIT_SUITE_QUEUE'));
         $temp = Suite::useOwnTemporaryDirectory();
         Suite::$sharedBatch = $reuse;
         putenv("UNIT_OCTANE_SLOT=$slot");

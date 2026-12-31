@@ -1224,6 +1224,14 @@ final class Suite
         });
     }
 
+    // Laravel makes a login that fails, and each step of a password reset, last 200 ms, so that their time does not
+    // say whether the user exists. No case looks at that, and each one would wait. A project's own duration stays.
+    public static function withoutLoginWait(Application $app): void
+    {
+        $config = $app['config'];
+        if (!$config->has('auth.timebox_duration')) $config->set('auth.timebox_duration',0);
+    }
+
     // Boot the next application from the configuration and routes compiled once by the pool.
     // Laravel asks for the configuration first, before any provider can open a connection.
     private static ?array $bootConfig = null;

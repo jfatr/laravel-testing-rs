@@ -479,6 +479,15 @@ OPcache misses the warnings of the compiler, which Laravel turns into exceptions
 where Pest fails. The pools run without OPcache there, also in long runs, which can take longer.
 `"opcache.enable_cli" = "1"` in `[ini]` turns it on, with that risk.
 
+When the processes do not share OPcache's memory, each pool loads the classes of Laravel and of the test tools
+that its processes loaded before, so that the next ones find them there. Their names stay in
+`.laravel-test/compiled/classes.json` for the next run. Those of the application and of its other packages are
+loaded by each process, as before.
+
+Laravel makes a login that fails, and each step of a password reset, last 200 ms, so that their time does not say
+whether the user exists. The runner sets `auth.timebox_duration` to 0 when the application does not set it: give it
+a value in `config/auth.php` for a test that looks at that time.
+
 PHP looks for unreachable cycles of objects between cases, and not during one: while a case runs, nearly
 all it could look at is in use. A case that holds half of `memory` gets PHP's own collector back at its
 next step. One that fills the rest of it in a single step fails with PHP's `Allowed memory size`: raise

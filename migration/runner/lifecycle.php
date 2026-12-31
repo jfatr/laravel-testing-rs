@@ -42,6 +42,7 @@ trait BootsFromSuite
             }
         }
         Suite::useConnector($app);
+        Suite::withoutLoginWait($app);
         Suite::hook('application')?->__invoke($app);
         Suite::noteReads(true);
         return $app;
