@@ -2,7 +2,7 @@
 
 ## Base
 
-La rama parte de `b682abd` (PR #54), que seguía abierto sobre `8d5b8f5` de `main`. Los PR #49, #50, #51 y #53 cubren traducción y compilación, datos SQLite, ejecución en Rust y arranque de suites pequeñas, respectivamente. El inventario de la aplicación compartida pertenece a `codex/one-application`.
+La rama parte de `b682abd` (PR #54), que seguía abierto sobre `8d5b8f5` de `main`. Los PR #49, #50, #51 y #53 cubren traducción y compilación, datos SQLite, ejecución en Rust y arranque de suites pequeñas, respectivamente. El inventario de la aplicación compartida pertenece a `codex/one-application`. Durante las mediciones, #54 entró a `main` como `4610ce3`, con el mismo árbol que la base medida.
 
 El recorrido de `suite test` y `suite run` es `runner/run.php → runner/pool.php → runner/dispatch.php → runner/worker.php → unit/octane-task.php → unit/adapter.php`. El controlador comprueba la configuración y prepara las bases. El pool arranca otro Laravel, cierra las conexiones antes del fork y publica un socket Unix por slot y por lote. El Rust generado reserva un slot mediante un lock de archivo y abre el socket. En un lote compartido, conserva el socket y el proceso PHP después de un cierre correcto. Un caso aislado usa un proceso propio, y los casos marcados como frescos vuelven a arrancar PHP. `migration/octane.php` también sirve el modo manual con FIFOs. `src/octane.rs` y `src/pool.rs` gestionan otro recorrido por HTTP, con procesos y reservas propios.
 
@@ -55,10 +55,43 @@ Se hicieron dos prototipos que comprueban las mismas filas y la misma respuesta 
 | Garantía | Pool con fork y reutilización | Octane y FrankenPHP | PHP embebido con ZTS |
 | --- | --- | --- | --- |
 | Estado estático | Un hijo aislado hereda el estado del padre y sus cambios mueren con él. Un lote compartido conserva las definiciones y aplica el teardown de la fixture. | Una variable estática del probe aumentó entre peticiones del mismo worker. El sandbox de Octane comparte esa tabla de PHP. | El probe de peticiones SAPI completas reinició una variable estática y liberó un alias de clase. El entorno del proceso sigue compartido. |
-| `exit()` y fatal | El supervisor exige el cierre del protocolo y el éxito del proceso. Conserva el pool tras la pérdida de un hijo. | `exit(7)` reinició el worker y la petición devolvió HTTP 200 vacío. Un error elevado a excepción por Laravel devolvió HTTP 500. Hace falta un protocolo de resultado del caso. | El prototipo registró como fallidos `exit(0)`, `exit(7)` y un fatal de PHP. Un fallo nativo puede terminar también el proceso de pruebas entero. |
-| Límite | El supervisor mide tiempo de pared y puede terminar el proceso de la prueba y sus descendientes. | El límite de ejecución de PHP y el timeout del cliente no garantizan la cancelación de una llamada bloqueada. Matar el servidor termina a los demás workers del proceso. | Un timeout del llamador no permite terminar arbitrariamente un hilo PHP y seguir usando sus extensiones con garantías. |
+| `exit()` y fatal | El supervisor exige el cierre del protocolo y el éxito del proceso. Conserva el pool tras la pérdida de un hijo. | `exit(7)` reinició el worker y la petición devolvió HTTP 200 vacío. El fatal del motor reinició el worker con estado 255 y dejó HTTP 200 con una respuesta parcial. Hace falta un acuse explícito del caso. | El prototipo registró como fallidos `exit(0)`, `exit(7)` y un fatal de PHP. Un fallo nativo puede terminar también el proceso de pruebas entero. |
+| Límite | El supervisor mide tiempo de pared y puede terminar el proceso de la prueba y sus descendientes. | El límite de un segundo reinició al worker durante el probe con `sleep(2)` y devolvió HTTP 500. Falta demostrar la cancelación de extensiones bloqueadas con el resto de workers activo. | Un timeout del llamador no permite terminar arbitrariamente un hilo PHP y seguir usando sus extensiones con garantías. |
 | Transacción | El caso usa el PDO de su slot para fixtures y peticiones. El controlador y el pool purgan sus conexiones antes de bifurcar. | El probe pasó porque la escritura y la petición interna usaron el mismo PDO. Una petición independiente de un test que tenga una transacción abierta puede caer en otro worker y no ver sus filas. | El probe usó la conexión de su propia petición y pasó la comprobación de visibilidad y rollback. |
 | Dobles y tiempo falso | La selección de procesos aísla los dobles `alias:` y `overload:`. Los hooks y el mantenimiento de `Sleep::fake()` se ejecutan en el PHP del caso. | El alias creado por Mockery seguía definido después de `Mockery::close()`. El estado falso del cliente no acompaña a otra petición o a otro worker. | Una petición completa libera las definiciones. Una máquina compartida entre casos dentro de la misma petición conserva las clases. El prototipo no ejecutó la matriz de Mockery y `Sleep::fake()` de Pest. |
 | Instalación | PHP CLI con `pcntl`, `posix`, las extensiones del proyecto y `laravel/octane`. | Binario FrankenPHP ZTS con las extensiones adecuadas, Laravel Octane y configuración del servidor. | Biblioteca y cabeceras PHP ZTS para la plataforma, extensiones ZTS y compilador C para el prototipo. |
 
 Pest en serie gana en las dos suites pequeñas. El pool repite la suite grande más rápido que Pest paralelo, con menos CPU y PSS. El prototipo HTTP gana tiempo sobre el pool caliente en la carga grande, con más PSS y sin paridad de aislamiento. La integración de una opción requiere demostrar que mantiene el resultado del caso, sus callbacks, su transacción y sus dobles.
+
+## Coste del transporte
+
+Cinco perfiles adicionales usaron un trabajador y los cuatro casos SQLite ya compilados. Las marcas se tomaron con `hrtime()` y `getrusage()`. En esta tabla, cada par indica **reloj / CPU PHP en ms**. PSS es el pico de toda la corrida, que tuvo una mediana de 125 MiB. El inicio más lento incluye carga de clases y la primera migración SQLite. Las medianas de las fases se calculan por separado.
+
+| Fase | Primer caso del slot | Siguiente caso con el socket conservado |
+| --- | ---: | ---: |
+| Laravel del controlador | 93,94 / 93,94 | — |
+| Laravel del pool | 126,42 / 126,21 | — |
+| Configurar el slot después del fork | 1,44 / 1,44 | — |
+| Preparar la fixture y su aplicación | 127,78 / 127,04 | 2,79 / 2,79 |
+| Consultar el recuento y crear el modelo | 21,52 / 21,52 | 0,86 / 0,86 |
+| Petición HTTP dentro de Laravel | 18,57 / 18,57 | 1,40 / 1,40 |
+| Desde la respuesta de Laravel hasta la orden de teardown | 0,38 / 0,16 | 0,22 / 0,11 |
+| Teardown hasta recibir la orden de fin | 12,75 / 12,46 | 0,33 / 0,29 |
+| Limpiar la sesión y publicar disponibilidad | 0,78 / 0,78 | 0,17 / 0,17 |
+| Desde la orden de caso hasta `ready`, o entre dos `ready` | 208,87 / 204,53 | 7,31 / 6,11 |
+
+El fork tardó 2,62 ms de reloj entre la marca del padre y la primera del hijo. En el caso reutilizado, la preparación de la fixture, Laravel, las consultas y el teardown ocuparon en conjunto una mediana de 5,89 ms de reloj y 5,20 ms de CPU PHP. El resto por caso fue 1,44 ms de reloj y 0,90 ms de CPU PHP. Ese resto incluye el cambio de caso de Octane, el puente, el trabajo de Rust y esperas. Acota el coste de sustituir el transporte. La diferencia entre la petición y la orden de teardown incluye serialización, transferencia y las aserciones de Rust.
+
+Se probó una sola escritura por orden de caso, una orden que une teardown y final, y ASCII compacto para las cadenas de cabecera que contienen espacios. La orden combinada conserva el intercambio de callbacks de PHP durante el teardown. La traza del prototipo bajó de 14 a 13 mensajes, de 17 a 12 escrituras y de 1.288 a 814 bytes. La respuesta de Laravel bajó de 1.059 a 585 bytes. Se dejaron el acuse del supervisor y el socket reutilizable.
+
+Tres parejas alternadas base–prototipo, prototipo–base, base–prototipo. Se mantuvieron los cuatro trabajadores y dos compiladores, los mismos casos y las traducciones guardadas. Se verificaron los veredictos de todos los casos por archivo y nombre. Cada celda indica **reloj (s) / CPU (s) / pico de PSS (MiB)**.
+
+| Suite | Base, primera | Prototipo, primera | Base, repetición | Prototipo, repetición |
+| --- | ---: | ---: | ---: | ---: |
+| SQLite, 4 | 2,157 / 3,868 / 364,4 | 2,212 / 3,925 / 367,6 | 0,882 / 1,501 / 201,9 | 0,832 / 1,351 / 191,8 |
+| SQLite, 2.400 | 10,372 / 29,971 / 393,6 | 10,551 / 28,966 / 394,9 | 6,443 / 19,401 / 201,3 | 6,286 / 19,078 / 200,4 |
+| PostgreSQL, 64 | 3,168 / 6,813 / 443,0 | 3,347 / 6,833 / 447,2 | 1,787 / 3,815 / 238,7 | 1,756 / 3,750 / 234,8 |
+
+Las repeticiones de SQLite con cuatro casos fluctuaron entre 0,768 y 1,170 s en la base y entre 0,764 y 0,899 s en el prototipo. En la suite grande, se ahorraron 157 ms en la mediana caliente y la mediana de primera ejecución subió 179 ms. Retiré las tres variantes de transporte por el coste de mantener el protocolo y la falta de una mejora clara de extremo a extremo.
+
+La traza del lote compartido ya muestra lecturas bloqueantes en el socket de cada caso. El supervisor intercala avisos de actividad con sondeos para la publicación de bases y lotes, la muerte del proceso y su límite. Un caso puede dejar un programa con un descriptor del slot abierto. Quitar el sondeo de salida sin otra notificación impediría distinguir ese caso de uno que sigue vivo. No probé una sustitución completa de esas notificaciones.
