@@ -7,7 +7,7 @@
 use super::{Suite, rust, workers};
 use crate::source;
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -551,6 +551,13 @@ fn engine() -> Result<&'static str> {
     )
 }
 
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+struct TemplateLocation {
+    name: String,
+    host: String,
+    port: String,
+}
+
 pub(super) struct Project<'a> {
     suite: &'a Suite,
     browser: Browser,
@@ -558,6 +565,7 @@ pub(super) struct Project<'a> {
     home: PathBuf,
     /// The common template and factory output for these PHP settings.
     application: PathBuf,
+    old_application: PathBuf,
     /// The models and the facts that depend on which tests and events they support.
     generated: PathBuf,
     other_variant: PathBuf,
@@ -596,28 +604,47 @@ impl<'a> Project<'a> {
         let relative = |path: &Path| path.strip_prefix(&suite.base).unwrap_or(path).to_owned();
         // migrate() gives [browser] database precedence over [rust] schema.
         let schema = schema.filter(|_| browser.database.is_none());
-        let database = &suite.config.database;
+        let root = relative(&suite.root);
+        let schema_path = schema.as_deref().map(relative);
+        let boot = browser
+            .boot
+            .as_ref()
+            .map(|boot| relative(&suite.resolve(boot)));
+        let template = suite
+            .config
+            .template
+            .as_ref()
+            .map(|template| (&template.seeder, template.seed));
+        let data = suite.config.rust.as_ref().map(|backend| &backend.data);
         let key = super::digest_text(&format!(
             "{:?}",
             (
-                relative(&suite.root),
-                database,
-                &env,
+                &root,
+                &suite.config.database,
+                &driver,
                 &browser.database,
-                schema.as_deref().map(relative),
-                browser
-                    .boot
-                    .as_ref()
-                    .map(|boot| relative(&suite.resolve(boot))),
-                suite
-                    .config
-                    .template
-                    .as_ref()
-                    .map(|template| (&template.seeder, template.seed)),
-                suite.config.rust.as_ref().map(|backend| &backend.data),
+                &schema_path,
+                &boot,
+                template,
+                data
             )
         ));
-        let application = suite.base.join(".laravel-test/application").join(&key);
+        let old_key = super::digest_text(&format!(
+            "{:?}",
+            (
+                &root,
+                &suite.config.database,
+                &env,
+                &browser.database,
+                &schema_path,
+                &boot,
+                template,
+                data
+            )
+        ));
+        let cache = suite.base.join(".laravel-test/application");
+        let application = cache.join(&key);
+        let old_application = cache.join(old_key);
         let template = if driver == "sqlite" {
             application.join("template.sqlite").display().to_string()
         } else {
@@ -659,6 +686,7 @@ impl<'a> Project<'a> {
             browser,
             home,
             application,
+            old_application,
             generated,
             other_variant,
             model_tests,
@@ -769,7 +797,8 @@ impl<'a> Project<'a> {
             .env("DB_CONNECTION", &self.driver)
             .env("DB_DATABASE", &self.template)
             .env("DB_URL", "")
-            .env("DATABASE_URL", "");
+            .env("DATABASE_URL", "")
+            .envs(self.database_environment());
         command.env("LARAVEL_TEST_DATA_FOLDERS", self.data_folders());
         command
     }
@@ -852,6 +881,7 @@ impl<'a> Project<'a> {
         };
         let model_version = super::digest_text(&format!("{template}\n{model_sources}"));
         let read_models = fs::read_to_string(&mark).ok().as_deref() != Some(&model_version)
+            || !record.is_file()
             || !self.generated.join("facts-revision.rs").is_file()
             || self.keeps_models() && !self.generated.join("models/src/lib.rs").is_file()
             || ["app.rs", "typed.rs", "facts.json"]
@@ -939,8 +969,13 @@ impl<'a> Project<'a> {
             .as_ref()
             .map(|schema| super::digest(schema))
             .transpose()?;
+        let env = rust::php_env(self.suite);
+        ensure!(
+            env == self.env,
+            "The environment of the application in PHP changed: run the command again"
+        );
         Ok(format!(
-            "{} {:?} {} {boot:?} {schema:?}",
+            "{} {:?} {} {boot:?} {schema:?} {env:?}",
             env!("CARGO_PKG_VERSION"),
             self.suite.root,
             runner_digest(self.suite)?,
@@ -949,6 +984,9 @@ impl<'a> Project<'a> {
 
     /// Retire the caches with the old inputs stamp. Leave the runner's crates, evidence and locks.
     fn clean_legacy(&self) -> Result<()> {
+        if self.old_application.join("template.version").is_file() {
+            remove_dir(&self.old_application)?;
+        }
         let root = self.suite.base.join(".laravel-test");
         for name in ["data", "browser", "rust/data"] {
             let folder = root.join(name);
@@ -986,7 +1024,11 @@ impl<'a> Project<'a> {
 
     /// The database of the application, and its schema.
     fn make_template(&self) -> Result<()> {
-        self.migrate()?;
+        if self.driver == "sqlite" {
+            self.migrate()?;
+        } else {
+            self.replace_template()?;
+        }
         let schema = self.schema()?;
         // After its schema is read: what goes back between two cases is of the copies, and not of the application.
         if self.driver == "pgsql" {
@@ -996,6 +1038,67 @@ impl<'a> Project<'a> {
             )?;
         }
         write_if_changed(&self.application.join("schema.sql"), &schema)
+    }
+
+    fn database_environment(&self) -> impl Iterator<Item = (&'static str, &String)> {
+        ["DB_HOST", "DB_PORT", "DB_USERNAME", "DB_PASSWORD"]
+            .into_iter()
+            .filter_map(|name| self.env.get(name).map(|value| (name, value)))
+    }
+
+    /// Retire the previously recorded templates of this cache if its server changed.
+    /// Drop them before rebuilding, since two addresses may reach the same server.
+    fn replace_template(&self) -> Result<()> {
+        let path = self.application.join("templates.json");
+        let mut recorded: Vec<TemplateLocation> = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .context("Cannot read the template database record")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let endpoint = |key, default| {
+            self.env
+                .get(key)
+                .filter(|value| !value.is_empty())
+                .map_or(default, String::as_str)
+                .to_owned()
+        };
+        let current = TemplateLocation {
+            name: self.template.clone(),
+            host: endpoint("DB_HOST", "127.0.0.1"),
+            port: endpoint(
+                "DB_PORT",
+                if self.driver == "pgsql" {
+                    "5432"
+                } else {
+                    "3306"
+                },
+            ),
+        };
+        recorded.retain(|old| {
+            if old == &current || old.name != self.template {
+                return old.name == self.template;
+            }
+            let removed = Command::new("php")
+                .arg(self.suite.asset("runner/databases.php"))
+                .args([&self.driver, &old.name, "--drop-template"])
+                .envs(self.database_environment())
+                .env("DB_HOST", &old.host)
+                .env("DB_PORT", &old.port)
+                .output()
+                .is_ok_and(|output| output.status.success());
+            if !removed {
+                eprintln!(
+                    "Could not retire a previous template database; it remains in the cache record."
+                );
+            }
+            !removed
+        });
+        self.migrate()?;
+        if !recorded.contains(&current) {
+            recorded.push(current);
+        }
+        super::write_report(&path, &serde_json::to_value(recorded)?)
     }
 
     fn read_factories(&self) -> Result<()> {
@@ -1102,11 +1205,7 @@ impl<'a> Project<'a> {
         if self.suite_tables {
             command.arg(suite);
         }
-        for name in ["DB_HOST", "DB_PORT", "DB_USERNAME", "DB_PASSWORD"] {
-            if let Some(value) = self.env.get(name) {
-                command.env(name, value);
-            }
-        }
+        command.envs(self.database_environment());
         let output = command
             .stderr(Stdio::inherit())
             .output()

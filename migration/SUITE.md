@@ -1585,7 +1585,10 @@ union of the configured test folders. `suite rust` reads its facts and compiles 
 own `src/models`. With no `[browser]` section, it can discard the temporary Rust events models once it has
 read their facts.
 
-Configurations with different template databases, schema files or PHP settings have distinct cache entries.
+Configurations with different drivers, databases, schema files, boot files, template options or `[rust] data`
+have distinct cache entries. Other PHP environment changes refresh the same entry. If the server address changes,
+the command tries to retire the former template using the recorded address and name and the current credentials.
+An unreachable template stays in the record.
 The generated browser crates in `.laravel-test/browser/` and the data process include their shared sources
 by relative path. The browser case databases, translated tests and run reports still belong to their run
 directories. A project lock protects the template and shared files while a suite command uses them.
