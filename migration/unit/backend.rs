@@ -7376,9 +7376,7 @@ pub mod rust_backend {
 
         /// Whether the items of a collection are collections, which are arrays here.
         fn holds_collections(&self, expression: &Expr) -> bool {
-            const KEEPS: [&str; 34] = [
-"concat", "each", "except", "filter", "forPage", "keyBy", "merge", "nth", "only", "pad", "prepend", "push", "put", "reject", "replace", "reverse", "skip", "skipUntil", "skipWhile", "slice", "sort", "sortBy", "sortByDesc", "sortDesc", "sortKeys", "sortKeysDesc", "take", "takeUntil", "takeWhile", "union", "unique", "values", "where", "whereNotNull"
-            ];
+            const KEEPS: [&str; 43] = ["collect", "concat", "diff", "diffAssoc", "diffKeys", "each", "except", "filter", "forPage", "intersect", "intersectByKeys", "keyBy", "merge", "nth", "only", "pad", "prepend", "push", "put", "reject", "replace", "reverse", "shuffle", "skip", "skipUntil", "skipWhile", "slice", "sort", "sortBy", "sortByDesc", "sortDesc", "sortKeys", "sortKeysDesc", "take", "takeUntil", "takeWhile", "union", "unique", "uniqueStrict", "values", "where", "whereNotNull", "whereNull"];
             let Expr::Method(object, name, ..) = expression else { return false };
             matches!(name.as_str(), "chunk" | "chunkWhile" | "groupBy" | "mapToGroups" | "partition" | "sliding" | "split" | "splitIn" | "zip") && self.made(object) == Some(Made::Collection)
                 || KEEPS.contains(&name.as_str()) && self.holds_collections(object)

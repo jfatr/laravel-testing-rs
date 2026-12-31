@@ -1572,6 +1572,15 @@ const RECORDED: &[(&str, Option<&str>)] = &[
         "[isset(['a' => 1]['a']['b']), ['a' => 1]['a']['b'] ?? 'none']",
         Some(r#"[false,"none"]"#),
     ),
+    // PHP throws for a collection that a number is compared with.
+    (
+        "collect([1, 2])->chunk(1)->push(1.5)->sort(fn ($a, $b) => $b <=> $a)->values()",
+        None,
+    ),
+    (
+        "collect([1, 2])->chunk(2)->diffAssoc(['a' => 1])->reject(-1)",
+        None,
+    ),
     // The second of a time before 1970, and what is no collection among collections.
     (
         "\\Carbon\\Carbon::parse('1960-01-01 00:00:00.5')->timestamp",
