@@ -1768,7 +1768,7 @@ pub(super) fn models_module(krate: &Path, uses: &str) -> Result<String> {
     } else {
         ""
     };
-    Ok(format!("mod models {{\n{all}{uses}}}\n"))
+    Ok(format!("pub mod models {{\n{all}{uses}}}\n"))
 }
 
 /// The models of `src/models` that the crate shows, in its folders too: `models::shop::Order`.

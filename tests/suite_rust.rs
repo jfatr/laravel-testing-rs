@@ -151,10 +151,16 @@ fn the_crate_has_the_rows_and_the_dependencies_of_the_configuration() {
         made("schema.sql"),
         "create table roles (name text);\ninsert into roles values ('admin');"
     );
-    let manifest: toml::Table = made("Cargo.toml").parse().unwrap();
+    let workspace: toml::Table = made("Cargo.toml").parse().unwrap();
     assert_eq!(
-        manifest["dependencies"]["hex"]["version"].as_str(),
+        workspace["workspace"]["dependencies"]["hex"]["version"].as_str(),
         Some("0.4")
+    );
+    // The helpers are compiled in this one.
+    let manifest: toml::Table = made("evaluator/Cargo.toml").parse().unwrap();
+    assert_eq!(
+        manifest["dependencies"]["hex"]["workspace"].as_bool(),
+        Some(true)
     );
     assert_eq!(manifest["dependencies"]["serde_json"].as_str(), Some("1"));
 }
@@ -211,4 +217,34 @@ fn a_change_of_what_the_facts_come_from_reads_them_again() {
     let text = std::fs::read_to_string(&config).unwrap() + "\n[env]\nAPP_LOCALE = \"es\"\n";
     write(&config, &text);
     assert!(read(&scripts("[env]")));
+}
+
+/// A change of a helper reaches the program, and not the code that every test is compiled against.
+#[test]
+fn a_change_of_a_helper_writes_the_tables_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let home = base.join(".laravel-test/rust");
+    let made = |name: &str| std::fs::read_to_string(home.join(name)).unwrap();
+    let run = |text: &str| {
+        write(&base.join("app/tests/Helpers.php"), text);
+        let output = suite_rust(base, "tests/Alpha.php").output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let evaluator = ["lib", "signatures", "app", "factories"].map(|name| {
+            let folder = if name == "lib" { "src/" } else { "" };
+            made(&format!("evaluator/{folder}{name}.rs"))
+        });
+        (evaluator, made("facts.rs"))
+    };
+
+    let (evaluator, facts) = run("<?php function total($tax = 1) {}\n");
+    assert!(facts.contains(r#"("total", &[("tax", "1")])"#), "{facts}");
+    let (same, facts) = run("<?php function total($tax = 2) {}\n");
+    assert!(facts.contains(r#"("total", &[("tax", "2")])"#), "{facts}");
+    assert_eq!(evaluator, same);
 }
