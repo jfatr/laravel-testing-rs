@@ -502,19 +502,24 @@ pub(super) fn injected(class: &str, given: &[(Value, Value)]) -> Result<Option<V
     if class_of(class)?.is_none() {
         return Ok(None);
     }
-    let mut args = Vec::new();
-    for param in parameters(class, "__construct").map(|made| made.params).unwrap_or_default() {
-        args.push(match (given.iter().find(|(name, _)| *name == text(&param.name)), &param.default) {
-            (Some((_, value)), _) => value.clone(),
-            (None, Some(default)) => Scope { locals: Vec::new() }.eval(default)?,
-            (None, None) => of_container(&param.kind)?.ok_or_else(|| format!("{} needs ${}", short(class), param.name))?,
-        });
-    }
-    new_of_test(class, &args)
+    let params = parameters(class, "__construct").map(|made| made.params).unwrap_or_default();
+    let given = |_, name: &str| given.iter().find(|(known, _)| *known == text(name)).map(|(_, value)| value.clone());
+    new_of_test(class, &container_args(&params, &given, short(class))?)
+}
+
+/// The arguments with which the container calls `what`: those that `given` has by their place and name, the default of
+/// the rest, and a service for each class.
+pub(super) fn container_args(params: &[Param], given: &dyn Fn(usize, &str) -> Option<Value>, what: &str) -> Result<Vec<Value>> {
+    let arg = |(index, param): (usize, &Param)| match (given(index, &param.name), &param.default) {
+        (Some(value), _) => Ok(value),
+        (None, Some(default)) => Scope { locals: Vec::new() }.eval(default),
+        (None, None) => of_container(&param.kind)?.ok_or_else(|| format!("{what} needs ${}", param.name).into()),
+    };
+    params.iter().enumerate().map(arg).collect()
 }
 
 /// What the container gives to a parameter of this type: nothing for one that is no class.
-pub(super) fn of_container(kind: &str) -> Result<Option<Value>> {
+fn of_container(kind: &str) -> Result<Option<Value>> {
     let kind = kind.trim_start_matches('\\');
     if !kind.contains('\\') {
         return Ok(None);
