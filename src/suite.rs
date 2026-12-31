@@ -1940,11 +1940,15 @@ fn compress(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn decompress(from: &Path, to: &Path) -> Result<()> {
+fn restore_library(from: &Path, to: &Path, expected: &str) -> Result<bool> {
     let mut bytes = Vec::new();
     flate2::read::GzDecoder::new(fs::File::open(from)?).read_to_end(&mut bytes)?;
-    fs::write(to, bytes)?;
-    Ok(())
+    // These are the bytes written to the private build artifact. Check them before creating it.
+    if hex(&Sha256::digest(&bytes)) != expected {
+        return Ok(false);
+    }
+    fs::File::create_new(to)?.write_all(&bytes)?;
+    Ok(true)
 }
 
 // Put the artifact of a cache entry in `binary` and give its digest. Without a whole entry
@@ -1962,15 +1966,12 @@ pub(crate) fn reuse(entry: &Path, key: &str, binary: &Path) -> Option<String> {
             return false;
         }
         let _ = fs::remove_file(binary);
+        if name == COMPRESSED {
+            return restore_library(&artifact, binary, saved[1]).unwrap_or(false);
+        }
         // Keep the inode when possible: macOS repeats first-launch checks on copies.
-        let put = if name == COMPRESSED {
-            decompress(&artifact, binary)
-        } else {
-            link_or_copy(&artifact, binary)
-        };
-        // A concurrent publisher can replace the cache entry between checking it
-        // and taking it. Check the bytes that this build actually took.
-        put.is_ok() && digest(binary).is_ok_and(|sum| sum == saved[1])
+        // A concurrent publisher can replace the cache entry before we take it, so check the result.
+        link_or_copy(&artifact, binary).is_ok() && digest(binary).is_ok_and(|sum| sum == saved[1])
     });
     if !taken {
         return None;
@@ -5540,6 +5541,11 @@ mod tests {
         assert!(size(&entry) < size(&library) / 10);
         assert_eq!(reuse(&entry, &key, &taken), Some(sum.clone()));
         assert_eq!(digest(&taken).unwrap(), sum);
+        // A complete gzip stream can still contain the wrong library.
+        std::fs::write(entry.join("stamp"), format!("{key} {}\n", "0".repeat(64))).unwrap();
+        assert_eq!(reuse(&entry, &key, &taken), None);
+        assert!(!taken.exists());
+        std::fs::write(entry.join("stamp"), format!("{key} {sum}\n")).unwrap();
         let half = std::fs::read(entry.join(COMPRESSED)).unwrap();
         std::fs::write(entry.join(COMPRESSED), &half[..half.len() / 2]).unwrap();
         assert_eq!(reuse(&entry, &key, &taken), None);
