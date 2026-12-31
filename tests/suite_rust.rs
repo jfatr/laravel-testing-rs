@@ -31,6 +31,7 @@ case "$1" in
         ;;
     *browser-data.php)
         target=$(sed -n 's/.*"target":"\([^"]*\)".*/\1/p' "$last")
+        : > "$target/project.rs"
         printf '%s\n' '{"tests/Browser/SmokeTest.php":{"cases":[{"status":"generated","data":"php","data_reason":"fixture needs PHP"}]}}' > "$target/manifest.json"
         ;;
     *databases.php)
