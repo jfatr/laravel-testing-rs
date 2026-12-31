@@ -264,6 +264,8 @@ fn toolchain(provision: bool) -> Result<PathBuf> {
     let which = || {
         Command::new("rustup")
             .args(["which", "--toolchain", FORGE_TOOLCHAIN, "rustc"])
+            // Recent rustup can install the toolchain as a side effect of lookup.
+            .env("RUSTUP_AUTO_INSTALL", "0")
             .output()
     };
     let mut out = which().context("Cannot run rustup")?;

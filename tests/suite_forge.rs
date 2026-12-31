@@ -40,7 +40,7 @@ echo other > "$2"
 /// Has the toolchain only when the folder `toolchain` is there, and cannot install it.
 const RUSTUP: &str = r#"#!/bin/sh
 [ "$1" = --version ] && exit 0
-[ "$1" = which ] && [ -d "$HOME/toolchain" ] && echo "$HOME/bin/rustc"
+[ "$1" = which ] && [ "$RUSTUP_AUTO_INSTALL" = 0 ] && [ -d "$HOME/toolchain" ] && echo "$HOME/bin/rustc"
 "#;
 
 fn write(path: &Path, text: &str) {
