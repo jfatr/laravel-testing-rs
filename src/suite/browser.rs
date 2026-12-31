@@ -9,6 +9,7 @@ use crate::source;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -698,7 +699,10 @@ impl<'a> Project<'a> {
     }
 
     fn keeps_models(&self) -> bool {
-        self.remote || self.suite.config.browser.is_some()
+        self.remote
+            || self.suite.config.browser.as_ref().is_some_and(|browser| {
+                self.schema.is_none() && self.browser.database == browser.database
+            })
     }
 
     fn fact(&self, name: &str) -> PathBuf {
@@ -723,8 +727,9 @@ impl<'a> Project<'a> {
 
     fn includes(&self) -> String {
         format!(
-            "include!({:?});\n#[path = {:?}]\nmod app_facts;\n",
+            "include!({:?});\ninclude!({:?});\n#[path = {:?}]\nmod app_facts;\n",
             self.included(&self.factories(), "../../.."),
+            self.included(&self.generated.join("facts-revision.rs"), "../../.."),
             self.included(&self.application_facts(), "../../.."),
         )
     }
@@ -828,6 +833,7 @@ impl<'a> Project<'a> {
         };
         let model_version = super::digest_text(&format!("{template}\n{model_sources}"));
         let read_models = fs::read_to_string(&mark).ok().as_deref() != Some(&model_version)
+            || !self.generated.join("facts-revision.rs").is_file()
             || self.keeps_models() && !self.generated.join("models/src/lib.rs").is_file()
             || ["app.rs", "typed.rs", "facts.json"]
                 .iter()
@@ -1030,19 +1036,23 @@ impl<'a> Project<'a> {
                 .all(|name| facts.join(name).is_file()),
             "Reading the application in PHP did not write its facts"
         );
-        sync_generated(
+        let revision = sync_generated(
             &facts,
             &self.generated.join("facts"),
             &self.other_variant.join("facts"),
         )?;
+        write_if_changed(
+            &self.generated.join("facts-revision.rs"),
+            format!("// Application facts: {revision}\n").as_bytes(),
+        )?;
         // suite rust only reads the facts. A browser run against PHP can reuse these Rust models.
         if self.keeps_models() {
-            sync_generated(
+            let revision = sync_generated(
                 &models,
                 &self.generated.join("models/src"),
                 &self.other_variant.join("models/src"),
             )?;
-            write_if_changed(&self.generated.join("models/src/lib.rs"), format!("// Written by `cargo laravel-test suite browser`.\n#![recursion_limit = \"512\"] // a json! with a whole configuration\npub mod connections;\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n{}", if self.remote { "pub mod backend;\n" } else { "" }).as_bytes())?;
+            write_if_changed(&self.generated.join("models/src/lib.rs"), format!("// Written by `cargo laravel-test suite browser`. Models: {revision}\n#![recursion_limit = \"512\"] // a json! with a whole configuration\npub mod connections;\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n{}", if self.remote { "pub mod backend;\n" } else { "" }).as_bytes())?;
         }
         Ok(())
     }
@@ -2392,8 +2402,7 @@ fn runner_digest(suite: &Suite) -> Result<String> {
     ] {
         all.push_str(&super::digest(&suite.asset(name))?);
     }
-    use sha2::Digest;
-    Ok(super::hex(&sha2::Sha256::digest(all)[..8]))
+    Ok(super::hex(&Sha256::digest(all)[..8]))
 }
 
 /// What the models and the facts are read from besides `inputs`: the tests, the languages, and the code that Composer
@@ -2526,32 +2535,45 @@ fn remove_dir(path: &Path) -> Result<()> {
     }
 }
 
-/// Publish generated files by renaming from a staging folder. Keep the dates of unchanged files;
-/// a new file can share the other event variant's identical file, since changes replace the inode.
-fn sync_generated(from: &Path, to: &Path, other: &Path) -> Result<()> {
+/// Publish generated files by renaming from a staging folder. Keep the dates of unchanged files,
+/// and use a hard link if the other event variant already has identical bytes. The digest of the
+/// Rust sources updates a crate entry point even when the file it now links to has an older date.
+fn sync_generated(from: &Path, to: &Path, other: &Path) -> Result<String> {
     fs::create_dir_all(to)?;
+    let mut revision = Sha256::new();
     let mut names = BTreeSet::new();
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
+    let mut entries = fs::read_dir(from)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
         let name = entry.file_name();
         let (source, target, sibling) = (entry.path(), to.join(&name), other.join(&name));
-        names.insert(name);
         if entry.file_type()?.is_dir() {
-            sync_generated(&source, &target, &sibling)?;
+            revision.update(name.as_encoded_bytes());
+            revision.update([0]);
+            revision.update(sync_generated(&source, &target, &sibling)?);
         } else {
             let contents = fs::read(&source)?;
-            match fs::read(&target) {
-                Ok(known) if known == contents => continue,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::NotFound
-                        && fs::read(&sibling).is_ok_and(|known| known == contents)
-                        && fs::hard_link(&sibling, &target).is_ok() =>
+            if source
+                .extension()
+                .is_some_and(|extension| extension == "rs")
+            {
+                revision.update(name.as_encoded_bytes());
+                revision.update([0]);
+                revision.update((contents.len() as u64).to_le_bytes());
+                revision.update(&contents);
+            }
+            if !fs::read(&target).is_ok_and(|known| known == contents) {
+                let link = source.with_extension("suite-link");
+                if fs::read(&sibling).is_ok_and(|known| known == contents)
+                    && fs::hard_link(&sibling, &link).is_ok()
                 {
-                    continue;
+                    fs::rename(link, target)?;
+                } else {
+                    fs::rename(source, target)?;
                 }
-                _ => fs::rename(&source, &target)?,
             }
         }
+        names.insert(name);
     }
     for entry in fs::read_dir(to)? {
         let entry = entry?;
@@ -2563,7 +2585,7 @@ fn sync_generated(from: &Path, to: &Path, other: &Path) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(super::hex(&revision.finalize()[..16]))
 }
 
 /// The translations of tests that are gone.

@@ -25,6 +25,9 @@ case "$1" in
         mkdir -p "$last/models"
         printf '// %s\n' "$LARAVEL_TEST_MODELS_EVENTS" > "$last/models/events.rs"
         printf '// shared\n' > "$last/models/shared.rs"
+        if [ -f app/Models/Example.php ]; then
+            sed 's@^@// @' app/Models/Example.php >> "$last/models/shared.rs"
+        fi
         ;;
     *browser-data.php)
         target=$(sed -n 's/.*"target":"\([^"]*\)".*/\1/p' "$last")
@@ -547,6 +550,17 @@ fn the_modes_share_the_application_and_see_edits() {
         }
     }
 
+    let shared = |index: usize| {
+        fs::metadata(variants[index].join("shared.rs"))
+            .unwrap()
+            .ino()
+    };
+    assert_eq!(shared(0), shared(1));
+    assert!(
+        fs::read_to_string(variants[0].join("shared.rs"))
+            .unwrap()
+            .contains("// changed")
+    );
     write(
         &base.join("app/tests/Browser/SmokeTest.php"),
         "<?php // only a test changed\n",
