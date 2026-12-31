@@ -1665,7 +1665,7 @@ function testUses(string $root, array $testClasses, array $makers, PhpParser\Par
             if ($source !== null) $found['functions'][$function->namespacedName->toString()] ??= $source;
         }
         // A class that a test's file declares for its cases, by what its code says: only running the file loads it.
-        else foreach ($finder->findInstanceOf($tree, T\Class_::class) as $class) {
+        elseif (preg_match('/^\s*((final|abstract|readonly)\s+)*class\s+\w/mi', (string) file_get_contents($file->getPathname()))) foreach ($finder->findInstanceOf(parsed($file->getPathname(), $parser), T\Class_::class) as $class) {
             $name = $class->namespacedName?->toString();
             if ($name === null || str_ends_with((string) $class->extends?->toString(), 'TestCase')) continue;
             try {
