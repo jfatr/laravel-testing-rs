@@ -296,12 +296,25 @@ final class ModelWriter
         $said .= implode("\n", array_merge(...array_map(static fn(array $use)=>array_map(static fn($name)=>'\\'.ltrim($use[1], '\\').trim((string)preg_replace('/\s+as\s.*/s', '', $name)).';', explode(',', $use[2])),
             preg_match_all('/\buse\s+([\w\\\\]+\\\\)\{([^}]+)\}/', $said, $uses, PREG_SET_ORDER) ? $uses : [])));
         $related = static function (string $said): array {
-            preg_match_all('/->(\w+)|[\'".]([a-z]\w*)(?=[\'".:])|(?:for|has)([A-Z]\w*)\(/', $said, $found);
-            return array_flip(array_map(lcfirst(...), array_filter([...$found[1],...$found[2],...$found[3]])));
+            // The three alternatives share capture 1. Normalize repeated names once.
+            preg_match_all('/(?|->(\w+)|[\'".]([a-z]\w*)(?=[\'".:])|(?:for|has)([A-Z]\w*)\()/', $said, $found);
+            return array_flip(array_map(lcfirst(...), array_filter(array_unique($found[1]))));
         };
         $listeners = app('events')->getRawListeners();
         $words = $related($said); $reached = [];
-        $pending = array_values(array_filter(array_keys($this->models), static fn($class)=>preg_match('/(?<![\w\\\\])\\\\?'.preg_quote($class, '/').'(?![\w\\\\])/', $said)===1));
+        // A whole qualified name, optionally rooted. Look these up together instead
+        // of searching all the tests once for each model. Keep the original boundary
+        // test for unqualified names and identifiers with non-word bytes.
+        $qualified = null;
+        if (count($this->models) >= 32 && preg_match_all('/(?<![\w\\\\])\\\\?\w++(?:\\\\\w++)++(?![\w\\\\])/', $said, $matches) !== false)
+            $qualified = array_fill_keys($matches[0], true);
+        $pending = [];
+        foreach (array_keys($this->models) as $class) {
+            if ($qualified!==null && preg_match('/^\w+(?:\\\\\w+)+$/D', $class)) {
+                if (isset($qualified[$class]) || isset($qualified['\\'.$class])) $pending[] = $class;
+            } elseif (preg_match('/(?<![\w\\\\])\\\\?'.preg_quote($class, '/').'(?![\w\\\\])/', $said)===1) $pending[] = $class;
+        }
+        unset($matches, $qualified, $said);
         while (($class = array_pop($pending))!==null) {
             if (isset($reached[$class]) || !isset($this->models[$class])) continue;
             $reached[$class] = true;
@@ -314,9 +327,9 @@ final class ModelWriter
             foreach (array_unique($files) as $file)
                 foreach ((new NodeFinder)->find($this->tree($file), static fn(Node $node)=>$node instanceof E\StaticCall || $node instanceof E\New_) as $node)
                     if ($node->class instanceof Node\Name) $pending[] = (string)$node->class;
-            $own = $words+$related(implode("\n", array_map(file_get_contents(...), array_intersect($files, $around))));
+            $own = $related(implode("\n", array_map(file_get_contents(...), array_intersect($files, $around))));
             foreach ($this->built($class) as $name=>$relation) {
-                if (!$relation instanceof R\Relation || !isset($own[$name])) continue;
+                if (!$relation instanceof R\Relation || !isset($words[$name]) && !isset($own[$name])) continue;
                 $pending[] = $relation->getRelated()::class;
                 if ($relation instanceof R\BelongsToMany) $pending[] = $relation->getPivotClass();
             }
