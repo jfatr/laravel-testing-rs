@@ -204,6 +204,10 @@ it('has a message that writes its field in another way', function () {
     expect(Validator::make(['open' => 'x'], ['open' => 'boolean'])->errors()->first('open'))->toBe('El campo OPEN debe ser sí o no.');
 });
 
+it('has a message for each field with such a name', function () {
+    expect(Validator::make(['zip_code' => 'abc'], ['zip_code' => 'max:2'])->errors()->first('zip_code'))->toBe('Un código corto.');
+});
+
 it('asks for the one of many in the way of a package', function () {
     $dial = Dial::create(['name' => 'A']);
     foreach (['paid', 'free'] as $kind) {
