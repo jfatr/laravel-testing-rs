@@ -926,7 +926,7 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             queries()?;
             list_of(STATE.with_borrow(|state| state.query_log.clone().unwrap_or_default()))
         }
-        ("Str", "kebab", [value]) => {
+        ("Str", "kebab", [value @ Text(_)]) => {
             let value = string(value)?;
             if !value.is_empty() && value.bytes().all(|letter| letter.is_ascii_lowercase()) {
                 return Ok(Some(text(&value)));

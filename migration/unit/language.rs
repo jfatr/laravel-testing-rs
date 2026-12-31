@@ -2831,25 +2831,25 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
             Bool(found)
         }
         // Its end is cut of its spaces, and the mark isn't counted.
-        ("Str", "limit", [value, rest @ ..]) if rest.len() <= 2 => {
-            let value = utf8(value)?;
+        ("Str", "limit", [given, rest @ ..]) if rest.len() <= 2 => {
+            let value = utf8(given)?;
             // Laravel counts the columns of a terminal, where some letters take two.
             if !value.chars().all(|letter| (letter as u32) < 0x300) {
                 return Err("Str::limit() of letters that may be two columns wide".into());
             }
             let limit = usize::try_from(rest.first().map_or(Ok(100), int_of)?).map_err(|_| "Str::limit() of a negative number")?;
             if value.chars().count() <= limit {
-                return Ok(Some(text(&value)));
+                return Ok(Some(given.clone()));
             }
             let cut: String = value.chars().take(limit).collect();
             text(&format!("{}{}", cut.trim_end_matches([' ', '\t', '\n', '\r', '\0', '\x0b']), rest.get(1).map_or(Ok("...".to_owned()), string)?))
         }
-        ("Str", "after" | "before" | "afterLast" | "beforeLast", [value, mark]) => {
-            let (value, mark) = (utf8(value)?, utf8(mark)?);
-            if mark.is_empty() {
-                return Ok(Some(text(&value)));
-            }
+        ("Str", "after" | "before" | "afterLast" | "beforeLast", [given, mark]) => {
+            let (value, mark) = (utf8(given)?, utf8(mark)?);
             let at = if name.ends_with("Last") { value.rfind(&mark) } else { value.find(&mark) };
+            if mark.is_empty() || at.is_none() && name != "after" {
+                return Ok(Some(given.clone()));
+            }
             text(match at {
                 None => &value,
                 Some(at) if name.starts_with("after") => &value[at + mark.len()..],
@@ -3075,7 +3075,8 @@ fn of_stringable(value: &Value, name: &str, args: &[Value]) -> Result<Value> {
         ("explode", [mark]) => super::function("explode", vec![mark.clone(), value.clone()])?,
         ("isEmpty", []) => Bool(string(value)?.is_empty()),
         ("isNotEmpty", []) => Bool(!string(value)?.is_empty()),
-        ("exactly", [other]) => Bool(string(value)? == string(other)?),
+        ("exactly", [other @ (Text(_) | Object(_))]) => Bool(string(value)? == string(other)?),
+        ("exactly", [_]) => Bool(false),
         ("toInteger", []) => super::function("intval", vec![value.clone()])?,
         // The text goes last in these.
         ("replace", [search, replace]) => stringable_of(super::static_call("Illuminate\\Support\\Str", "replace", vec![search.clone(), replace.clone(), value.clone()])?),
