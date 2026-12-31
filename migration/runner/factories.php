@@ -40,6 +40,7 @@ set_exception_handler(static function (Throwable $error): never { fwrite(STDERR,
 // What starts a tenant, whose tables its models have.
 require dirname(__DIR__).'/tenant-tables.php';
 require dirname(__DIR__).'/relation-type.php';
+require_once dirname(__DIR__).'/jobs.php';
 if ($boot = (string) getenv('LARAVEL_TEST_BOOT')) {
     TenantTables::before();
     (static function () use ($boot, $app): void { require $boot; })();
@@ -175,6 +176,25 @@ final class Kept
         $key = $what.' '.$this->content($file);
         if (!array_key_exists($key, $this->now)) $this->now[$key] = array_key_exists($key, $this->before) ? $this->before[$key] : $read();
         return $this->now[$key];
+    }
+
+    /** What $read gives of the $files that are not kept, by several processes. Two files with the same text are read once. */
+    public function preload(string $what, array $files, Closure $read): void
+    {
+        $missing = [];
+        foreach ($files as $file) {
+            $key = $what.' '.$this->content($file);
+            if (!array_key_exists($key, $this->now) && !array_key_exists($key, $this->before)) $missing[$key] ??= $file;
+        }
+        // Fewer are read here before the other processes start. More than four take more memory at once than all that comes
+        // later, for little time.
+        if (count($missing) < 64 || !is_writable(sys_get_temp_dir())) return;
+        try {
+            $answer = laravelTestApart(array_values($missing), static fn (string $file): array => [$read($file)], 4);
+            foreach ($missing as $key => $file) if ($result = $answer($file)) $this->now[$key] = $result[0];
+        } catch (Throwable) {
+            // of() reads what has no answer. The application makes an exception of each warning, such as of a full disk.
+        }
     }
 
     /**
@@ -1461,40 +1481,43 @@ function tree(string $file, PhpParser\Parser $parser): array
  */
 function said(string $file, PhpParser\Parser $parser, Kept $kept): ?array
 {
-    return $kept->of('said', $file, static function () use ($file, $parser): ?array {
-        try {
-            $tree = tree($file, $parser);
-        } catch (PhpParser\Error) {
-            return null;
+    return $kept->of('said', $file, static fn (): ?array => readSaid($file, $parser));
+}
+
+function readSaid(string $file, PhpParser\Parser $parser): ?array
+{
+    try {
+        $tree = tree($file, $parser);
+    } catch (PhpParser\Error) {
+        return null;
+    }
+    $finder = new PhpParser\NodeFinder;
+    $dumper = new PhpParser\NodeDumper;
+    $names = $constants = $reads = [];
+    foreach ($finder->find($tree, static fn (Node $node) => $node instanceof Node\Name || $node instanceof T\Const_ ||
+        $node instanceof E\ConstFetch || $node instanceof E\ClassConstFetch || $node instanceof E\PropertyFetch && $node->var instanceof E\FuncCall ||
+        $node instanceof E\CallLike || $node instanceof T\Catch_) as $node) {
+        if ($node instanceof Node\Name) {
+            // Of two classes with one short name, calledOnNamed() takes the last.
+            $name = $node->toString();
+            unset($names[$name]);
+            $names[$name] = true;
+            continue;
         }
-        $finder = new PhpParser\NodeFinder;
-        $dumper = new PhpParser\NodeDumper;
-        $names = $constants = $reads = [];
-        foreach ($finder->find($tree, static fn (Node $node) => $node instanceof Node\Name || $node instanceof T\Const_ ||
-            $node instanceof E\ConstFetch || $node instanceof E\ClassConstFetch || $node instanceof E\PropertyFetch && $node->var instanceof E\FuncCall ||
-            $node instanceof E\CallLike || $node instanceof T\Catch_) as $node) {
-            if ($node instanceof Node\Name) {
-                // Of two classes with one short name, calledOnNamed() takes the last.
-                $name = $node->toString();
-                unset($names[$name]);
-                $names[$name] = true;
-                continue;
-            }
-            if ($node instanceof T\Const_) {
-                $constants[] = $node;
-                continue;
-            }
-            $node = match (true) {
-                $node instanceof T\Catch_ => new T\Catch_($node->types),
-                !$node instanceof E\CallLike || namedArguments($node) => $node,
-                // Without a named argument only the class of `new` is asked for.
-                $node instanceof E\New_ && $node->class instanceof Node\Name => new E\New_($node->class),
-                default => null,
-            };
-            if ($node) $reads[$dumper->dump($node)] ??= $node;
+        if ($node instanceof T\Const_) {
+            $constants[] = $node;
+            continue;
         }
-        return ['names' => array_map(strval(...), array_keys($names)), 'constants' => $constants, 'reads' => array_values($reads)];
-    });
+        $node = match (true) {
+            $node instanceof T\Catch_ => new T\Catch_($node->types),
+            !$node instanceof E\CallLike || namedArguments($node) => $node,
+            // Without a named argument only the class of `new` is asked for.
+            $node instanceof E\New_ && $node->class instanceof Node\Name => new E\New_($node->class),
+            default => null,
+        };
+        if ($node) $reads[$dumper->dump($node)] ??= $node;
+    }
+    return ['names' => array_map(strval(...), array_keys($names)), 'constants' => $constants, 'reads' => array_values($reads)];
 }
 
 /** @return list<string> */
@@ -1799,8 +1822,10 @@ function dataMakers(string $root, PhpParser\Parser $parser, Kept $kept): array
             preg_match_all('/^(?:final\s+|abstract\s+|readonly\s+)*class\s+(\w+)/m', $source, $declared)) foreach ($declared[1] as $class) $known[$namespace[1].'\\'.$class] = $file;
     }
     $named = static fn (string $file): array => array_intersect_key($known, array_flip(said($file, $parser, $kept)['names'] ?? []));
+    $next = [...$files('tests'), ...$files('database/factories'), ...$files('database/seeders/DatabaseSeeder.php')];
+    $kept->preload('said', $next, static fn (string $file): ?array => readSaid($file, $parser));
     $found = [];
-    for ($next = [...$files('tests'), ...$files('database/factories'), ...$files('database/seeders/DatabaseSeeder.php')]; $next; $next = $more) {
+    for (; $next; $next = $more) {
         $more = [];
         foreach ($next as $file) foreach (array_diff_key($named($file), $found) as $class => $path) $more[] = $found[$class] = $path;
     }

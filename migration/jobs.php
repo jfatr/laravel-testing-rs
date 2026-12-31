@@ -3,9 +3,10 @@ declare(strict_types=1);
 
 // The files are apart from each other, so several processes translate them with $work. The answer has its result for a file,
 // or null for one that this process has to translate, because its own ended, and then the error is the one of always.
-function doneApart(array $files, Closure $work): Closure
+// factories.php loads this inside of an application, whose functions can have any other name.
+function laravelTestApart(array $files, Closure $work, int $most = 8): Closure
 {
-    $jobs = min((int)(getenv('LARAVEL_TEST_JOBS') ?: min(8,cores())),count($files));
+    $jobs = min((int)(getenv('LARAVEL_TEST_JOBS') ?: min($most,laravelTestCores())),count($files));
     if ($jobs<2 || !function_exists('pcntl_fork') || !function_exists('posix_kill')) return static fn(string $path): ?array => null;
     $folder = sys_get_temp_dir().'/laravel-test-batch-'.getmypid().'-'.bin2hex(random_bytes(4));
     if (!mkdir($folder,0700)) throw new RuntimeException('Cannot create the folder of the translation');
@@ -47,7 +48,7 @@ function doneApart(array $files, Closure $work): Closure
     };
 }
 
-function cores(): int
+function laravelTestCores(): int
 {
     if (is_readable('/proc/cpuinfo')) return max(1,preg_match_all('/^processor\s*:/m',(string)file_get_contents('/proc/cpuinfo')));
     return PHP_OS_FAMILY==='Darwin' ? max(1,(int)shell_exec('/usr/sbin/sysctl -n hw.ncpu')) : 1;

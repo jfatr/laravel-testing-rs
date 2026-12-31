@@ -14,8 +14,8 @@ $put = static function (string $file, string $code) use ($dir): void {
     file_put_contents("$dir/$file", $code);
 };
 /** What factories.php writes for the application, with what is kept beside $output. */
-$run = static function (string $output) use ($dir): string {
-    $process = proc_open([PHP_BINARY, '-d', 'memory_limit=512M', __DIR__.'/factories.php', $dir, "$dir/$output"], [1 => ['file', '/dev/null', 'w'], 2 => ['file', "$dir/errors", 'w']], $pipes);
+$run = static function (string $output, string $lost = '') use ($dir): string {
+    $process = proc_open([PHP_BINARY, '-d', 'memory_limit=512M', '-d', "disable_functions=$lost", __DIR__.'/factories.php', $dir, "$dir/$output"], [1 => ['file', '/dev/null', 'w'], 2 => ['file', "$dir/errors", 'w']], $pipes);
     if (proc_close($process) !== 0) throw new RuntimeException('factories.php failed: '.file_get_contents("$dir/errors"));
     return (string) file_get_contents("$dir/$output");
 };
@@ -29,7 +29,8 @@ $same = static function (string $change, array $has, array $lacks = []) use ($di
 };
 
 try {
-    $put('vendor/autoload.php', '<?php $loader = require '.var_export($autoload, true).'; foreach (["App\\\\" => "app", "Tests\\\\" => "tests", "Database\\\\Factories\\\\" => "database/factories"] as $name => $folder) $loader->addPsr4($name, dirname(__DIR__)."/$folder"); return $loader;');
+    // The application can have functions with the names that come first to mind.
+    $put('vendor/autoload.php', '<?php function cores() {} function doneApart() {} $loader = require '.var_export($autoload, true).'; foreach (["App\\\\" => "app", "Tests\\\\" => "tests", "Database\\\\Factories\\\\" => "database/factories"] as $name => $folder) $loader->addPsr4($name, dirname(__DIR__)."/$folder"); return $loader;');
     $put('bootstrap/app.php', '<?php return Illuminate\Foundation\Application::configure(basePath: dirname(__DIR__))->withExceptions()->withMiddleware()->create();');
     mkdir("$dir/bootstrap/cache");
     $put('config/auth.php', '<?php return ["guards" => ["web" => ["driver" => "session", "provider" => "users"]], "providers" => ["users" => ["driver" => "eloquent", "model" => "FirstUser"]]];');
@@ -81,6 +82,17 @@ try {
     $same('a test file that is gone', [], ['other one', 'PHP_INT_SIZE']);
     $edit('tests/Feature/OrderTest.php', 'it("reads"', 'it("reads');
     $same('a test file that PHP cannot read', [], ['local two']);
+
+    // So many files are read by several processes. Without them, or without their answers, this one reads all.
+    foreach (range(1, 70) as $n) $put("tests/Feature/Many{$n}Test.php", "<?php const MANY_$n = 'many $n'; it('reads', fn () => expect(MANY_$n)->toBe(PHP_INT_SIZE));");
+    $same('many new test files', ['("MANY_1", ', '("MANY_70", ']);
+    $whole = $run('fresh.rs');
+    foreach (['pcntl_fork', 'mkdir', 'unserialize'] as $lost) {
+        @unlink("$dir/fresh.rs.kept");
+        if ($run('fresh.rs', $lost) !== $whole) throw new RuntimeException("without $lost it writes something else");
+        echo "ok without $lost\n";
+    }
+    foreach (range(1, 70) as $n) unlink("$dir/tests/Feature/Many{$n}Test.php");
 
     // What is kept is really what the next run reads, and only of the same command and PHP, and whole.
     [$version, , $kept] = explode("\n", (string) file_get_contents("$dir/kept.rs.kept"), 3);

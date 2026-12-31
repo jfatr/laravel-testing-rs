@@ -61,7 +61,7 @@ $translate=static function (string $path) use ($shared,$pages,$parser,$root,$fac
     if (str_contains($code,$root)) throw new RuntimeException("The translation of $path contains an absolute path");
     return [$row,$code,$enums];
 };
-$apart=doneApart(array_map(static fn($path)=>"$root/$path",$config['files']),static fn(string $path): array=>$translate(substr($path,strlen($root)+1)));
+$apart=laravelTestApart(array_map(static fn($path)=>"$root/$path",$config['files']),static fn(string $path): array=>$translate(substr($path,strlen($root)+1)));
 $manifest=$enums=$rows=$codes=[];
 foreach ($config['files'] as $path) {
     [$rows[$path],$codes[$path],$used]=$apart("$root/$path") ?? $translate($path);

@@ -52,7 +52,7 @@ $jobs = $modules = $cases = $sources = $rows = [];
 $review = 0;
 $pageInputs = browserPageInputs();
 if ($combined) BrowserCompiler::shareRuntime();
-$translated = doneApart($files,static function (string $path) use ($pageInputs,$preserveInactive): array {
+$translated = laravelTestApart($files,static function (string $path) use ($pageInputs,$preserveInactive): array {
     [$report,$body] = translatePest(file_get_contents($path),null,$pageInputs,$preserveInactive,$path);
     return [$report,$body,BrowserCompiler::takePrograms()];
 });
