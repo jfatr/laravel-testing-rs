@@ -479,7 +479,13 @@ pub(super) fn run(
     let mut facts = String::new();
     evaluator.push_str(&linked(&tests.functions, "tests", &mut facts)?);
     write_if_changed(&home.join("evaluator/src/lib.rs"), evaluator.as_bytes())?;
-    for name in ["factories", "app", "signatures"] {
+    let factories = fs::read_to_string(home.join("factories.rs"))?;
+    let declarations = linked_factories(&factories, &mut facts)?;
+    write_if_changed(
+        &home.join("evaluator/factories.rs"),
+        declarations.as_bytes(),
+    )?;
+    for name in ["app", "signatures"] {
         let whole = fs::read_to_string(home.join(format!("{name}.rs")))?;
         let types = linked(&whole, name, &mut facts)?;
         write_if_changed(&home.join(format!("evaluator/{name}.rs")), types.as_bytes())?;
@@ -1258,6 +1264,29 @@ fn linked(code: &str, file: &str, facts: &mut String) -> Result<String> {
     Ok(types)
 }
 
+/// The harness owns the generated factory functions and their model table. The evaluator sees the
+/// same model and factory types it defines, through the Rust linker symbols for those statics.
+fn linked_factories(code: &str, facts: &mut String) -> Result<String> {
+    let mut declarations = String::from("pub mod factories {\nuse crate::rust_backend::*;\n");
+    let mut from = 0;
+    for table in source::statics(code)? {
+        let symbol = format!("laravel_test_factories_{}", table.name);
+        writeln!(
+            declarations,
+            "unsafe extern \"Rust\" {{ #[link_name = {symbol:?}] pub safe static {}: {}; }}",
+            table.name,
+            table.kind.replace('&', "&'static ")
+        )?;
+        facts.push_str(&code[from..table.range.start]);
+        writeln!(facts, "#[unsafe(export_name = {symbol:?})]")?;
+        facts.push_str(&code[table.range.clone()]);
+        from = table.range.end;
+    }
+    facts.push_str(&code[from..]);
+    declarations.push_str("}\n");
+    Ok(declarations)
+}
+
 /// The PHP functions of the files, which the evaluator runs when it reads all they do.
 pub(super) fn functions_table(functions: &BTreeSet<String>) -> String {
     let rows: String = functions
@@ -1608,6 +1637,25 @@ mod tests {
         let grouped = says("use laravel::{\n    db,\n    notification,\n};");
         fs::remove_dir_all(&base).unwrap();
         assert!(!own && whole && grouped);
+    }
+
+    #[test]
+    fn factory_edits_leave_evaluator_declarations_unchanged() {
+        let split = |answer: i32| {
+            let code = format!(
+                "pub mod factories {{\npub static MODELS: &[fn() -> i32] = &[factory];\nfn factory() -> i32 {{ {answer} }}\n}}\n"
+            );
+            let mut facts = String::new();
+            let declarations = linked_factories(&code, &mut facts).unwrap();
+            (declarations, facts)
+        };
+        let (before, before_facts) = split(1);
+        let (after, after_facts) = split(2);
+        assert_eq!(before, after);
+        assert!(after.contains("pub safe static MODELS: &'static [fn() -> i32]"));
+        assert!(after_facts.contains("#[unsafe(export_name = \"laravel_test_factories_MODELS\")]"));
+        assert!(before_facts.contains("fn factory() -> i32 { 1 }"));
+        assert!(after_facts.contains("fn factory() -> i32 { 2 }"));
     }
 
     #[test]
