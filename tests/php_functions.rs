@@ -334,6 +334,10 @@ mod factories {
             "extends \\Worksome\\RequestFactories\\RequestFactory { public function definition(): array { return ['reason' => 'done']; } }",
         ),
         (
+            "Tests\\RequestFactories\\Desk\\Sealed",
+            "extends \\Worksome\\RequestFactories\\RequestFactory { public function definition(): array { return ['label' => \\App\\Support\\Label::short('wax')]; } }",
+        ),
+        (
             "App\\Data\\Told",
             "extends \\Spatie\\LaravelData\\Data { public function __construct(public ?string $wordsOf = null) {} \
          public static function fromArray(array $kept): \\App\\Data\\Told { $now = []; foreach ($kept as $name => $value) { $now[\\Illuminate\\Support\\Str::camel($name)] = $value; } \
@@ -446,6 +450,11 @@ mod factories {
             "function ($__observer, $ticket) { $ticket->log .= 'gone,'; \\App\\Support\\Shelf::clear($ticket); }",
         ),
     ];
+    pub static REQUEST_FACTORIES: &[(&str, &str)] = &[(
+        "App\\Http\\Requests\\Desk\\SealRequest",
+        "Tests\\RequestFactories\\Desk\\Sealed",
+    )];
+    pub static LISTENER_SERVICES: &[(&str, &[(&str, &str)])] = &[];
     pub static LISTENER_METHODS: &[(&str, &str, &str)] = &[
         (
             "App\\Support\\Label",
@@ -1404,6 +1413,12 @@ fn a_class_of_the_tests_runs() {
     let sent =
         run(r"\App\Http\Requests\Desk\CloseRequest::factory()->state(['by' => 1])->create()");
     assert_eq!(sent.unwrap(), array!["reason" => "done", "by" => 1]);
+    // The one that the request names, with what it reads of the application, which a test that asks doesn't get.
+    let sealed = r"\App\Http\Requests\Desk\SealRequest::factory()->create()";
+    assert_eq!(run(sealed).unwrap(), array!["label" => "wa"]);
+    assert!(run(r"\App\Support\Label::short('wax')").is_err());
+    assert_eq!(run("assert(is_string('a'), 'a text')").unwrap(), Bool(true));
+    assert!(run("assert(false)").is_err());
     // The methods that a class of the tests doesn't write are those that the project has for its parent.
     let fixed = r"(new \Tests\Support\FixedScoring('fast'))";
     assert_eq!(

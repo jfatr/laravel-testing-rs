@@ -7,7 +7,7 @@ const FILE: &str = "Illuminate\\Http\\UploadedFile";
 const FILES: &str = "Illuminate\\Http\\Testing\\FileFactory";
 const IMAGE: &str = "GdImage";
 pub const APPLICATION: &str = "Illuminate\\Foundation\\Application";
-const AUTH: &str = "Illuminate\\Auth\\AuthManager";
+pub const AUTH: &str = "Illuminate\\Auth\\AuthManager";
 const COMMAND: &str = "Illuminate\\Testing\\PendingCommand";
 
 pub fn failed<T>(why: impl Into<String>) -> Result<T> {
@@ -1150,7 +1150,7 @@ fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> 
 const REFLECTED: &str = "ReflectionClass";
 const REFLECTED_METHOD: &str = "ReflectionMethod";
 const LOCK: &str = "Illuminate\\Cache\\Lock";
-const STORE: &str = "Illuminate\\Cache\\Repository";
+pub const STORE: &str = "Illuminate\\Cache\\Repository";
 
 thread_local! {
     static LOCKS: std::cell::RefCell<Vec<laravel::cache::Lock>> = const { std::cell::RefCell::new(Vec::new()) };

@@ -196,6 +196,16 @@ pub(super) fn write_library(home: &Path, krate: &Path) -> Result<()> {
     write_if_changed(&home.join("src/lib.rs"), library.as_bytes())
 }
 
+/// The migration that loads schema.sql, which is in `home`.
+pub(super) fn write_migration(suite: &Suite, home: &Path) -> Result<()> {
+    let mut migration = fs::read_to_string(suite.asset("unit/load_schema.rs"))?;
+    migration.push_str("\nconst SCHEMA: &str = include_str!(\"../schema.sql\");\n");
+    write_if_changed(
+        &home.join("migrations/2000_01_01_000000_load_schema.rs"),
+        migration.as_bytes(),
+    )
+}
+
 /// The call that gives the application the dumps of [`write_library`], when it wrote any.
 pub(super) fn with_dumps(krate: &Path, library: &str) -> String {
     if dumped(krate).is_empty() {
@@ -415,10 +425,7 @@ pub(super) fn run(
         None => schema,
     };
     write_if_changed(&home.join("schema.sql"), &schema)?;
-    write_if_changed(
-        &home.join("migrations/2000_01_01_000000_load_schema.rs"),
-        b"//! The tables of the PHP application's test database (schema.sql).\n\npub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {\n    tx.query(laravel::db::AssertSqlSafe(include_str!(\"../schema.sql\"))).unprepared().await?;\n\n    Ok(())\n}\n",
-    )?;
+    write_migration(suite, &home)?;
 
     // laravel-rust rebuilds its test databases whenever the crate that calls `migrations!`
     // recompiles: in a library of their own, they outlive a new translation of the tests.

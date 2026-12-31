@@ -190,6 +190,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/openssl.rs",
     "unit/processes.rs",
     "unit/laravel_data.rs",
+    "unit/load_schema.rs",
     "unit/doubles.rs",
     "unit/doubled_disks.rs",
     "unit/packages.php",

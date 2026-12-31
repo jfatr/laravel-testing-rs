@@ -990,11 +990,7 @@ foreach ($models as $class => $info) {
             $source = $begins === null ? null : $translator->portable('factory', [], [new T\Return_($begins)]);
             if ($source !== null) $factoryMethods .= '    ('.rustString($class).', '.rustString('$'.$one->name).', '.rustString($source)."),\n";
         }
-        foreach ((new ReflectionClass($factoryClass))->getDefaultProperties() as $name => $value) {
-            $property = new ReflectionProperty($factoryClass, $name);
-            if ($property->isStatic() && $property->isDefault() && plainValue($value) && !str_starts_with($property->getDeclaringClass()->getName(), 'Illuminate\\'))
-                $factoryStatics .= '    '.rustTuple(class_basename($factoryClass)."::\$$name", json_encode($value, PLAIN_JSON | JSON_THROW_ON_ERROR)).",\n";
-        }
+        $factoryStatics .= keptStatics($factoryClass);
         foreach ($node->getMethods() as $method) {
             $name = $method->name->toString();
             if ($name === 'definition' || $name === 'create' || $method->stmts === null) continue;
@@ -1062,7 +1058,6 @@ $rust .= "];\n\n/// The states that take arguments: class, state and the functio
 $rust .= "];\n\n/// The other methods of the factories: model, method and what it does, in PHP, with the factory as its first argument.\n/// `$name` is a property of the factory, and what it begins with.\npub static FACTORY_METHODS: &[(&str, &str, &str)] = &[\n$factoryMethods";
 $rust .= "];\n\n/// The models whose rows are a tree of franzose/closure-table: class, and the columns of the parent and of the place.\npub static TREES: &[(&str, &str, &str)] = &[\n";
 foreach (array_keys($models) as $class) if (is_subclass_of($class, 'Franzose\ClosureTable\Models\Entity')) $rust .= '    '.rustTuple($class, (new $class)->getParentIdColumn(), (new $class)->getPositionColumn()).",\n";
-$rust .= "];\n\n/// The static properties of the factories, `CountryFactory::\$ids`, with their first values as JSON.\npub static FACTORY_STATICS: &[(&str, &str)] = &[\n$factoryStatics";
 $rust .= "];\n\n/// The factories, by class, and the model of each one.\npub static FACTORY_CLASSES: &[(&str, &str)] = &[\n";
 foreach ($factories as $class => [$factoryClass]) if (isset($models[$class])) $rust .= '    '.rustTuple($factoryClass, $class).",\n";
 $rust .= "];\n\n/// The other methods of the models and those of the enums (`::` before the static ones), in PHP, with the model or the case as their first argument.\npub static MODEL_METHODS: &[(&str, &str, &str)] = &[\n";
@@ -1109,6 +1104,8 @@ $rust .= "];\n\n/// The collections of other packages that the tests make.\npub 
 foreach (array_keys($used['collections']) as $class) $rust .= '    '.rustString($class).",\n";
 $rust .= "];\n\n/// The classes of the tests that are no test case, in PHP: what follows the name.\npub static TEST_CLASSES: &[(&str, &str)] = &[\n";
 foreach ($used['classes'] as $class => $source) $rust .= '    '.rustTuple((string) $class, $source).",\n";
+$rust .= "];\n\n/// The requests of the application that name the factory of the tests for them in `\$factory`.\npub static REQUEST_FACTORIES: &[(&str, &str)] = &[\n";
+foreach ($classes as $class) if (is_subclass_of($class, Illuminate\Foundation\Http\FormRequest::class) && property_exists($class, 'factory') && is_string($factory = (new ReflectionProperty($class, 'factory'))->getDefaultValue())) $rust .= '    '.rustTuple($class, ltrim($factory, '\\')).",\n";
 $rust .= "];\n\n/// The functions that the files shared by the tests declare, in PHP.\npub static TEST_FUNCTIONS: &[(&str, &str)] = &[\n";
 foreach ($used['functions'] as $name => $source) $rust .= '    '.rustTuple((string) $name, $source).",\n";
 $rust .= "];\n\n/// The seeders that the tests run and those that they call, and the operations on the data: class and the file with their PHP, what follows the name.\npub static SEEDERS: &[(&str, &str)] = &[\n";
@@ -1145,18 +1142,27 @@ $rust .= "];\n\n/// The observers of the models: class, the properties that its 
 ksort($observers);
 foreach (array_keys($observers) as $class) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(static fn ($name, $type) => rustTuple($name, $type), array_keys($given = observerProperties($class)), $given)).'], '.rustString(observerHears($class))."),\n";
 $rust .= "];\n\n/// The methods of the observers (`::` before the static ones), in PHP, with the observer as their first argument.\npub static OBSERVER_METHODS: &[(&str, &str, &str)] = &[\n";
+foreach (array_keys($observers) as $class) $factoryStatics .= keptStatics($class);
 foreach (array_keys($observers) as $class) foreach (observerMethods($class, $parser, $translator) as $name => $source) {
     $heard .= $source;
     $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
 }
 preg_match_all('/\\\\(App\\\\[\w\\\\]+)::\w+\(/', $heard, $asked);
+// What a request factory of the tests reads of the application is part of what the test sends.
+foreach ($used['classes'] as $class => $source) if (is_subclass_of($class, 'Worksome\RequestFactories\RequestFactory')) $heard .= $source;
 foreach (array_diff(array_unique($asked[1]), array_keys($observers), array_keys($models)) as $class) foreach (contextMethods($class, $parser, $translator) as $name => $source) $rust .= '    '.rustTuple($class, '::'.$name, $source).",\n";
-$rust .= "];\n\n/// What the listeners and the observers ask of the other classes of the application (`::` before the static ones), in PHP, with the object as their first argument: only while one of them runs.\npub static LISTENER_METHODS: &[(&str, &str, &str)] = &[\n";
-foreach (listenerMethods($heard, array_keys($observers), array_keys($models), $parser, $translator) as [$class, $name, $source]) $rust .= '    '.rustTuple($class, $name, $source).",\n";
+$listened = listenerMethods($heard, array_keys($observers), array_keys($models), $parser, $translator);
+foreach (array_unique(array_column($listened, 0)) as $class) if (isset($models[$class])) $factoryStatics .= keptStatics($class, true);
+$rust .= "];\n\n/// The static properties of the factories, the observers and what a model that a listener asks keeps for itself, `CountryFactory::\$ids`, with their first values as JSON.\npub static FACTORY_STATICS: &[(&str, &str)] = &[\n$factoryStatics";
+$rust .= "];\n\n/// What the listeners, the observers and the request factories of the tests ask of the other classes of the application (`::` before the static ones), in PHP, with the object as their first argument: only while one of them runs.\npub static LISTENER_METHODS: &[(&str, &str, &str)] = &[\n";
+foreach ($listened as [$class, $name, $source]) $rust .= '    '.rustTuple($class, $name, $source).",\n";
 foreach (array_keys($observers) as $class) {
     $said = said((string) (new ReflectionClass($class))->getFileName(), $parser, $kept);
     foreach ($said['reads'] ?? [] as $node) $used['signatures'] += signatures($node, $said['names'], array_keys($models));
 }
+$rust .= "];\n\n/// What the container gives to the classes of LISTENER_METHODS: class, and the properties of its constructor with their types.\npub static LISTENER_SERVICES: &[(&str, &[(&str, &str)])] = &[\n";
+foreach (array_unique(array_column(array_filter($listened, static fn (array $one): bool => !str_starts_with($one[1], '::')), 0)) as $class)
+    if ($given = observerProperties($class)) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(static fn ($name, $type) => rustTuple($name, $type), array_keys($given), $given))."]),\n";
 ksort($used['signatures']);
 $rust .= "];\n\n/// The parameters, with their defaults in PHP, of what the tests and the observers call with a named argument.\npub static PHP_SIGNATURES: &[(&str, &[(&str, &str)])] = &[\n";
 foreach ($used['signatures'] as $name => $params) $rust .= '    ('.rustString((string) $name).', &['.implode(', ', array_map(static fn (array $param) => rustTuple($param[0], $param[1]), $params))."]),\n";
@@ -2546,7 +2552,19 @@ function observerMethods(string $class, PhpParser\Parser $parser, FactoryTransla
     foreach ((new ReflectionClass($class))->getMethods() as $method) {
         $file = (string) $method->getFileName();
         if ($method->isAbstract() || !str_starts_with($file, app_path().'/') || str_starts_with($method->name, '__')) continue;
-        if (($node = methodNode($method, $parser)) && ($source = $translator->portable('__observer', $node->params, $node->stmts ?? [], $class, $method->isStatic())) !== null) $found[($method->isStatic() ? '::' : '').$method->name] = $source;
+        if (($node = methodNode($method, $parser)) && ($source = $translator->portable('__observer', $node->params, $node->stmts ?? [], $class, $method->isStatic(), $class)) !== null) $found[($method->isStatic() ? '::' : '').$method->name] = $source;
+    }
+    return $found;
+}
+
+/** The static properties of a class that the evaluator keeps for each case, with their first values: all of them, or only its private ones. */
+function keptStatics(string $class, bool $private = false): string
+{
+    $found = '';
+    foreach ((new ReflectionClass($class))->getDefaultProperties() as $name => $value) {
+        $property = new ReflectionProperty($class, $name);
+        if ($property->isStatic() && $property->isDefault() && (!$private || $property->isPrivate()) && plainValue($value) && !str_starts_with($property->getDeclaringClass()->getName(), 'Illuminate\\'))
+            $found .= '    '.rustTuple(class_basename($class)."::\$$name", json_encode($value, PLAIN_JSON | JSON_THROW_ON_ERROR)).",\n";
     }
     return $found;
 }
@@ -2573,10 +2591,9 @@ function contextMethods(string $class, PhpParser\Parser $parser, FactoryTranslat
 
 /**
  * The methods of the classes that a listener asks, by their name or through a property of its own, and those that
- * they ask in turn. Of a class with something to keep, a constructor or a property, only the static ones: its object
- * is one that the container makes.
+ * they ask in turn. Of a class that keeps anything but the objects that the container gives it, only the static ones.
  *
- * @param string $heard what the listeners and the observers do, in PHP
+ * @param string $heard what the listeners, the observers and the request factories do, in PHP
  * @param list<class-string> $observers
  * @param list<class-string> $models
  * @return list<array{string, string, string}>
@@ -2593,17 +2610,50 @@ function listenerMethods(string $heard, array $observers, array $models, PhpPars
     $waiting = [];
     $asks($heard, array_merge(...array_map(static fn (string $class): array => array_values(observerProperties($class)), $observers)));
     while ([$class, $name, $static] = array_shift($waiting)) {
+        if ($static && in_array($class, $models, true) && !isset($seen["$class::$name"])) {
+            $seen["$class::$name"] = true;
+            if (($source = countedMethod($class, $name, $parser, $translator)) !== null) $found[] = [$class, "::$name", $source];
+            continue;
+        }
         if (isset($seen["$class::$name"]) || in_array($class, $observers, true) || in_array($class, $models, true) || enum_exists($class) || !class_exists($class) || !method_exists($class, $name)) continue;
         $seen["$class::$name"] = true;
         $reflection = new ReflectionClass($class);
         $method = $reflection->getMethod($name);
         if ($method->isAbstract() || !str_starts_with((string) $method->getFileName(), app_path().'/')) continue;
-        if (!$method->isStatic() && ($static || $reflection->getConstructor() || array_filter($reflection->getProperties(), static fn (ReflectionProperty $property): bool => !$property->isStatic()))) continue;
+        if (!$method->isStatic() && ($static || !onlyGiven($reflection, $parser))) continue;
         if (!($node = methodNode($method, $parser)) || ($source = $translator->portable('__observer', $node->params, $node->stmts ?? [], $class, $method->isStatic())) === null) continue;
         $found[] = [$class, ($method->isStatic() ? '::' : '').$name, $source];
-        $asks($source, $method->isStatic() ? [] : [$class]);
+        $asks($source, $method->isStatic() ? [] : [$class, ...array_values(observerProperties($class))]);
     }
     return $found;
+}
+
+/**
+ * A static method of a model that only reads or writes what the class keeps for itself, `self::$generation++`: nothing
+ * of the application runs in it, and a listener that calls it changes no row. Null for any other, and for one whose
+ * property a test could read by itself, which has to ask the application in Rust.
+ *
+ * @param class-string $class
+ */
+function countedMethod(string $class, string $name, PhpParser\Parser $parser, FactoryTranslator $translator): ?string
+{
+    if (!method_exists($class, $name)) return null;
+    $method = new ReflectionMethod($class, $name);
+    if (!$method->isStatic() || $method->getDeclaringClass()->getName() !== $class || !($node = methodNode($method, $parser))) return null;
+    $finder = new PhpParser\NodeFinder;
+    $kept = $finder->findInstanceOf($node->stmts ?? [], E\StaticPropertyFetch::class);
+    $own = static fn (E\StaticPropertyFetch $one): bool => isSelf($one->class) && $one->name instanceof Node\VarLikeIdentifier && property_exists($class, $one->name->name) && (new ReflectionProperty($class, $one->name->name))->isPrivate();
+    if (!$kept || array_filter($kept, static fn (E\StaticPropertyFetch $one): bool => !$own($one)) || $finder->findFirst($node->stmts ?? [], static fn (Node $inner): bool => $inner instanceof E\CallLike || $inner instanceof E\Include_ || $inner instanceof E\Eval_)) return null;
+    return $translator->portable('__observer', $node->params, $node->stmts ?? [], $class, true, $class);
+}
+
+/** Whether an object of the class is its methods and the objects that the container gives to its constructor, which does nothing else. */
+function onlyGiven(ReflectionClass $class, PhpParser\Parser $parser): bool
+{
+    $given = observerProperties($class->getName());
+    foreach ($class->getProperties() as $property) if (!$property->isStatic() && !isset($given[$property->name])) return false;
+    $made = $class->getConstructor();
+    return !$made || $class->isInstantiable() && $made->getNumberOfParameters() === count($given) && $made->getDeclaringClass()->getName() === $class->getName() && ($node = methodNode($made, $parser)) && !$node->stmts;
 }
 
 /** @return array<string, string> the objects that the container gives to an observer, by the property that keeps each. */

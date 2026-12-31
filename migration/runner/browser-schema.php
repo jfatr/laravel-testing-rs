@@ -82,7 +82,13 @@ if ($mode === 'load') {
     // The tables of a file of SQL, in the place of those that the database has.
     if (Illuminate\Support\Facades\DB::getDriverName() !== 'pgsql') throw new InvalidArgumentException('[rust] schema is of PostgreSQL');
     Illuminate\Support\Facades\DB::unprepared('DROP SCHEMA IF EXISTS laravel_test CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public');
-    Illuminate\Support\Facades\DB::unprepared((string) file_get_contents($argv[2]));
+    try {
+        Illuminate\Support\Facades\DB::unprepared((string) file_get_contents($argv[2]));
+    } catch (Illuminate\Database\QueryException $error) {
+        // What PostgreSQL says, which names the line. Laravel's own message has the whole file.
+        fwrite(STDERR, basename($argv[2])." doesn't load: ".preg_replace('/^SQLSTATE\[\w+\]:.*?ERROR:\s*/s', '', $error->getPrevious()->getMessage())."\n");
+        exit(1);
+    }
     exit(0);
 }
 if ($mode === 'create') {

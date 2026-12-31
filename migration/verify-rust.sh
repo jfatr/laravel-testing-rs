@@ -24,7 +24,7 @@ skeleton() (
     rm -rf tests/Unit/* tests/Feature/*
     composer remove --dev phpunit/phpunit --no-interaction --quiet
     composer config allow-plugins.pestphp/pest-plugin true
-    composer require laravel/octane:^2 staudenmeir/eloquent-json-relations franzose/closure-table --no-interaction --quiet
+    composer require laravel/octane:^2 staudenmeir/eloquent-json-relations franzose/closure-table spatie/laravel-translatable --no-interaction --quiet
     composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 -W --no-interaction --quiet
 )
 skeleton &
@@ -51,7 +51,7 @@ cp app/.env app/.env.testing
 
 suite() { "$bin" laravel-test suite "$@"; }
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=98 rows=104
+cases=107 rows=113
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
@@ -138,4 +138,25 @@ found 4 '^it .*: needs PHP \(the rule ".*" of a validator'
 found 1 '^it .*: needs PHP \(has\(\) of the relation newestReading of Dial'
 found 1 '^it .*: needs PHP \(the relation pastReading of Meter'
 found 1 '^it .*: needs PHP \(the message of the rule boolean has more than its field'
-echo "Verified $cases cases on PHP and on laravel-rust with PostgreSQL, one that does not apply to Rust, $rows on PHP with their rows in Rust, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP"
+
+# A schema that doesn't load: the error says which statement fails, once, and never has the schema.
+awk '{ print } /^crate = / { print "schema = \"broken.sql\"" }' laravel-testing.toml > broken.toml
+broken() {
+    { cat good.sql; printf '\nSELECT 1;\n%s\n' "$1"; } > broken.sql
+    line=$(($(grep -n '^SELECT 1;' broken.sql | cut -d: -f1) + 1))
+    if rust --config broken.toml tests/Feature/FailingFakesTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
+    if grep -q 'CREATE TABLE public' fails.log; then echo "The error has the schema"; exit 1; fi
+}
+cp .laravel-test/rust/schema.sql good.sql
+broken 'CREATE TABLE broken (id no_such_type);'
+found 1 "^broken.sql doesn't load: type \"no_such_type\" does not exist"
+found 1 "^LINE $line: CREATE TABLE broken \(id no_such_type\)"
+# One that fails only in the database of the cases: the first case says more than the others.
+broken "DO \$\$ BEGIN
+    IF current_database() LIKE '%\_rust%' THEN CREATE TABLE broken (id no_such_type); END IF;
+END \$\$;"
+failed=$(grep -cE '^test .* FAILED$' fails.log || true)
+[[ $failed -gt 1 ]] || { cat fails.log; exit 1; }
+found 1 "schema.sql doesn't load: type \"no_such_type\" does not exist, at line $line: DO \\$\\$ BEGIN …"
+found $((failed-1)) "schema.sql doesn't load: type \"no_such_type\" does not exist \(another case of this run says more\)"
+echo "Verified $cases cases on PHP and on laravel-rust with PostgreSQL, one that does not apply to Rust, $rows on PHP with their rows in Rust, that wrong counts of a fake and a lost connection fail their cases, that a schema that does not load says which statement fails, and that what a fake does not tell needs PHP"

@@ -123,7 +123,7 @@ enum Listener {
 fn run(info: &ModelInfo, event: &str, place: &'static str, value: &Value) -> Result<Value> {
     let done = if let Some((class, method)) = place.split_once('@').or_else(|| (!place.contains(".php:")).then_some((place, "handle"))) {
         let Some((_, properties, hears)) = crate::factories::OBSERVERS.iter().find(|(name, ..)| *name == class) else { return Ok(skipped(info, event, place, "")) };
-        let observer = object(class, properties.iter().map(|(name, kind)| ((*name).to_owned(), object(kind, Vec::new()))).collect());
+        let observer = given(class, properties, 0);
         match *hears {
             "queue" => return Ok(skipped(info, event, place, "a listener of the queue")),
             "commit" => {
@@ -138,6 +138,23 @@ fn run(info: &ModelInfo, event: &str, place: &'static str, value: &Value) -> Res
         source.map(|(_, _, source)| listen(info.class, source, vec![value.clone()])).transpose()
     };
     settled(info, event, place, done)
+}
+
+/// An object that the container makes, with those that it gives to the constructor.
+fn given(class: &str, properties: &[(&str, &str)], depth: usize) -> Value {
+    let of = |kind: &str| {
+        let known = crate::factories::LISTENER_SERVICES.iter().find(|(name, _)| *name == kind);
+        // Those of Laravel, by the contract that asks for them.
+        #[cfg(rust_data)]
+        match kind {
+            "Illuminate\\Contracts\\Auth\\Factory" => return object(super::steps::AUTH, Vec::new()),
+            "Illuminate\\Contracts\\Cache\\Factory" => return object(super::steps::STORE, Vec::new()),
+            _ => {}
+        }
+        // Two services that ask for each other, which Laravel can't make either.
+        known.filter(|_| depth < 8).map_or_else(|| object(kind, Vec::new()), |(_, properties)| given(kind, properties, depth + 1))
+    };
+    object(class, properties.iter().map(|(name, kind)| ((*name).to_owned(), of(kind))).collect())
 }
 
 /// What a listener answered: an exception that it throws is the test's, and what the evaluator can't do is noted.
@@ -189,6 +206,15 @@ fn listen(class: &str, source: &str, args: Vec<Value>) -> Result<Value> {
     // A step that runs again starts with a memory of its own.
     memory(|memory| memory.running = memory.running.saturating_sub(1));
     done.map_err(|error| if thrown(&error) || error.to_string().contains("needs PHP") { error } else { format!("needs PHP ({}: {error})", short(class)).into() })
+}
+
+/// Runs what the application reads of its own classes, as a listener does: `UploadDisk::bucket()` in what a request
+/// factory of the tests gives is the PHP of that class.
+pub fn asking<T>(work: impl FnOnce() -> T) -> T {
+    memory(|memory| memory.running += 1);
+    let done = work();
+    memory(|memory| memory.running = memory.running.saturating_sub(1));
+    done
 }
 
 fn method_source(class: &str, name: &str) -> Option<&'static str> {

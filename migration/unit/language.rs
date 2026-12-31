@@ -1105,6 +1105,10 @@ pub(super) fn static_method(class: &str, name: &str, args: &[Value]) -> Result<O
             return Ok(None);
         }
         let class = class.trim_start_matches('\\');
+        // The one that the request names in its `$factory`.
+        if let Some((_, factory)) = crate::factories::REQUEST_FACTORIES.iter().find(|(request, _)| *request == class) {
+            return static_method(factory, "new", &[]);
+        }
         for own in [class, class.strip_prefix("App\\Http\\Requests\\").unwrap_or(class)] {
             let own = format!("\\{own}Factory");
             // The nearest to the root of the factories, when a folder deeper has the same names.
@@ -1169,8 +1173,7 @@ fn request_factory(target: &Value, properties: &[(String, Value)], name: &str, a
                 let whole = request_factory(target, properties, "state", &[given.clone()])?;
                 return method(&whole, "create", &[])?.ok_or_else(|| "a request factory".into());
             }
-            let definition: Result<Value> = own("definition");
-            let files: Result<Value> = own("files");
+            let (definition, files): (Result<Value>, Result<Value>) = super::events::asking(|| (own("definition"), own("files")));
             let mut data = super::function("array_replace_recursive", vec![definition?, files?, part("attributes")])?;
             data = each_item(&data, &|item, _| match plain_object(item) {
                 Some((class, _)) if class_of(&class)?.is_some_and(|class| makes_requests(&class)) => method(item, "create", &[])?.ok_or_else(|| "a request factory".into()),

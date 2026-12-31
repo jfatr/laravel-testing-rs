@@ -22,7 +22,7 @@ fn refused(class: &str, line: &str, values: &[(&str, &str)]) -> Result<Box<dyn s
 
 // --- Texts in each language ---------------------------------------------------------
 
-type Translatable = (&'static str, &'static [&'static str], bool, Option<&'static str>, bool);
+type Translatable = (&'static str, &'static [&'static str], bool, Option<&'static str>, bool, bool);
 
 /// The settings of a model whose column has a text for each language.
 pub fn translatable(info: &ModelInfo, column: &str) -> Option<&'static Translatable> {
@@ -40,15 +40,22 @@ fn fallback(settings: &Translatable) -> Result<translations::Fallback> {
     Ok(translations::Fallback { locale, any: settings.4 })
 }
 
+/// The text of a language, or with `falls` the one that the settings say in its place, which are read only then.
+fn text_of(settings: &Translatable, stored: &Value, locale: &str, falls: bool) -> Result<Value> {
+    let has_it = translations::all(stored)?.iter().any(|(known, _)| *known == text(locale));
+    let fallback = if falls && !has_it { Some(fallback(settings)?) } else { None };
+    translations::one(stored, locale, fallback.as_ref())
+}
+
 fn language() -> Result<String> {
     string(&static_call("App", "getLocale", Vec::new())?)
 }
 
 /// What a column of those reads: the text of the language of the application.
 pub fn translation(info: &ModelInfo, column: &str, stored: &Value) -> Result<Option<Value>> {
-    let Some(settings) = translatable(info, column) else { return Ok(None) };
-    let fallback = if settings.2 { Some(fallback(settings)?) } else { None };
-    translations::one(stored, &language()?, fallback.as_ref()).map(Some)
+    // Another package may read the columns of a model, which then gives all the texts.
+    let Some(settings) = translatable(info, column).filter(|settings| settings.5) else { return Ok(None) };
+    text_of(settings, stored, &language()?, settings.2).map(Some)
 }
 
 /// What a column of those stores for a value, over what it had.
@@ -72,8 +79,7 @@ fn texts(target: &Value, info: &ModelInfo, name: &str, args: &[Value]) -> Result
     };
     let read = |column: &Value, locale: &Value, falls: bool| -> Result<Value> {
         let (_, stored, settings) = of(column)?;
-        let fallback = if falls { Some(fallback(settings)?) } else { None };
-        translations::one(&stored, &string(locale)?, fallback.as_ref())
+        text_of(settings, &stored, &string(locale)?, falls)
     };
     Ok(Some(match (name, args) {
         ("getTranslation" | "translate" | "getTranslationWithFallback", [column, locale]) => read(column, locale, true)?,
@@ -360,7 +366,10 @@ fn sorted(models: Vec<Value>) -> Result<Value> {
 /// The role or the permission that a name, a key, an enum or the model itself is.
 fn one_of(class: &'static str, permission: bool, value: &Value, guard: &str) -> Result<Value> {
     if let Some(found) = model(value) {
-        return if found.class == class { Ok(value.clone()) } else { Err(format!("needs PHP ({} in the place of {})", short(&found.class), short(class)).into()) };
+        // The package takes any model of its contract, and its own reads the same table.
+        let of_the_package = if permission { "Spatie\\Permission\\Models\\Permission" } else { "Spatie\\Permission\\Models\\Role" };
+        let same = found.class == class || found.class == of_the_package && info(of_the_package)?.table == info(class)?.table;
+        return if same { Ok(value.clone()) } else { Err(format!("needs PHP ({} in the place of {})", short(&found.class), short(class)).into()) };
     }
     let uid = |name: &str| name.len() == 36 && name.matches('-').count() == 4 || name.len() == 26 && name.bytes().all(|byte| byte.is_ascii_alphanumeric());
     let (column, given) = match value {

@@ -3391,7 +3391,7 @@ pub mod rust_backend {
         let info = info(&found.class)?;
         Ok(match name {
             "create" | "make" => info.children.iter().any(|entry| entry.0 == relation),
-            "associate" => info.parents.iter().any(|entry| entry.0 == relation),
+            "associate" => info.parents.iter().any(|entry| entry.0 == relation) || data::is_morph_to(info, relation),
             "attach" | "detach" | "sync" | "syncWithoutDetaching" | "updateExistingPivot" => is_many_to_many(info, relation),
             _ => false,
         })
@@ -3443,6 +3443,13 @@ pub mod rust_backend {
             };
             method(&parent, source, "forceFill", vec![array![foreign => owner_key]])?;
             return Ok(parent);
+        }
+        #[cfg(rust_data)]
+        if let ("associate", [owner]) = (name, args.as_slice()) {
+            if let Some(columns) = data::associated(info, &relation, owner)? {
+                method(&parent, source, "forceFill", vec![Array(columns)])?;
+                return Ok(parent);
+            }
         }
         if matches!(name, "attach" | "detach" | "sync" | "syncWithoutDetaching" | "updateExistingPivot") && is_many_to_many(info, &relation) {
             return pivot(&parent, &relation, name, &args);
@@ -10769,6 +10776,8 @@ pub mod rust_backend {
             },
             ("count", [Array(items)]) => Int(items.len() as i64),
             ("count", [held]) if array_object(held).is_some() => Int(array_object(held).map_or(0, |storage| array_items(storage).len()) as i64),
+            // What a false one does is a setting of PHP.
+            ("assert", [value, rest @ ..]) if rest.len() <= 1 && value.truthy() => Bool(true),
             ("is_int", [value]) => Bool(matches!(value, Int(_))),
             ("is_float", [value]) => Bool(matches!(value, Float(_))),
             ("is_string", [value]) => Bool(matches!(value, Text(_))),
