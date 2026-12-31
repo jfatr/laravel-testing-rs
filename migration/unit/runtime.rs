@@ -1142,14 +1142,59 @@ impl std::fmt::Display for ServiceException {
 
 impl std::error::Error for ServiceException {}
 
+impl ServiceException {
+    fn class_place(&self, class: &str) -> Option<usize> {
+        let Array(classes) = &self.classes else {
+            return None;
+        };
+        classes
+            .iter()
+            .position(|(_, name)| matches!(name, Text(name) if name == class.as_bytes()))
+    }
+
+    fn is_of_class(&self, class: &str) -> bool {
+        self.class_place(class).is_some()
+    }
+
+    /// Whether PHPUnit compares this exception with the class that the test expects, as
+    /// `ExceptionExpectation::shouldBeVerifiedFor()` says. One of PHPUnit, such as a failed
+    /// assertion or a skip, only answers to a class of PHPUnit.
+    fn answers_to_class(&self, expected: &Value) -> bool {
+        // The class comes first, then its parents from the nearest one, then its interfaces.
+        let Some(own) = self.class_place("PHPUnit\\Framework\\Exception") else {
+            return true;
+        };
+        let Text(expected) = expected else {
+            return true;
+        };
+        let expected = String::from_utf8_lossy(expected);
+        match self.class_place(&expected) {
+            Some(at) => at <= own,
+            None => expected.starts_with("PHPUnit\\Framework\\"),
+        }
+    }
+}
+
 // Only the developer's suite report opts into application data. Display and Debug
 // are also used by libtest and by the standalone batch driver.
 pub fn suite_failure(error: &(dyn std::error::Error + 'static)) -> String {
     let summary = error.to_string();
-    let Some(ServiceException { message, .. }) = error.downcast_ref() else {
+    let Some(service) = error.downcast_ref::<ServiceException>() else {
         return summary;
     };
-    match first_line(message) {
+    // The message of an assertion is the test's own, and what it compared follows it.
+    match &service.message {
+        Text(message) if service.is_of_class("PHPUnit\\Framework\\AssertionFailedError") => {
+            let message: String = String::from_utf8_lossy(message)
+                .chars()
+                .filter(|c| *c == '\n' || !c.is_control())
+                .take(2000)
+                .collect();
+            return format!("{summary}: {}", message.trim());
+        }
+        _ => {}
+    }
+    match first_line(&service.message) {
         Some(short) => format!("{summary}: {short}"),
         None => summary,
     }
@@ -1233,7 +1278,14 @@ impl Drop for Raised {
 #[inline(never)]
 #[track_caller]
 pub fn raise(error: Box<dyn std::error::Error>) -> ! {
-    PLACE.set(Some(std::panic::Location::caller()));
+    raise_from_place(error, Some(std::panic::Location::caller()))
+}
+
+fn raise_from_place(
+    error: Box<dyn std::error::Error>,
+    place: Option<&'static std::panic::Location<'static>>,
+) -> ! {
+    PLACE.set(place);
     let id = NEXT_RAISED.get();
     NEXT_RAISED.set(id + 1);
     RAISED.with_borrow_mut(|raised| raised.push((id, error)));
@@ -1394,14 +1446,32 @@ pub fn check_exception_body(
     class: Value,
     message: Option<Value>,
 ) -> Result<()> {
-    let result = match with_php_exceptions(|| {
+    let error = match with_php_exceptions(|| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
     }) {
-        Ok(result) => return check_exception(result, class, message),
+        Ok(Ok(())) => return check_exception(Ok(()), class, message),
+        Ok(Err(error)) => error,
         Err(payload) => match raised(payload) {
-            Ok(error) => Err(error),
+            Ok(error) => error,
             Err(panic) => std::panic::resume_unwind(panic),
         },
+    };
+    let place = PLACE.take();
+    let error: Box<dyn std::error::Error> = match error.downcast::<ServiceException>() {
+        Ok(service) if !service.answers_to_class(&class) => {
+            if service.is_of_class("PHPUnit\\Framework\\SkippedTest")
+                || service.is_of_class("PHPUnit\\Framework\\IncompleteTest")
+            {
+                return skip_case(service.message);
+            }
+            // The report names the step that threw, not the end of the test.
+            if place.is_some() {
+                raise_from_place(service, place);
+            }
+            return Err(service);
+        }
+        Ok(service) => service,
+        Err(error) => error,
     };
     struct Clear;
     impl Drop for Clear {
@@ -1410,8 +1480,8 @@ pub fn check_exception_body(
         }
     }
     let _clear = Clear;
-    THROWN_AT.set(PLACE.take());
-    check_exception(result, class, message)
+    THROWN_AT.set(place);
+    check_exception(Err(error), class, message)
 }
 
 #[track_caller]

@@ -9,6 +9,7 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 cleanup() { if [[ -f $work/pg/postmaster.pid ]]; then pg_ctl -D "$work/pg" -m immediate stop >/dev/null || true; fi; if [[ "${KEEP:-0}" == 1 ]]; then echo "Kept $work"; else rm -rf -- "$work"; fi; }
 trap cleanup EXIT
+fixtures=$PWD/migration/fixtures/assertions
 fail() { echo "$1"; cat "$work/log" 2>/dev/null; exit 1; }
 
 cargo build --locked --bin cargo-laravel-test
@@ -42,17 +43,8 @@ use function Pest\Laravel\actingAs;
 pest()->extend(Tests\TestCase::class)->use(RefreshDatabase::class)->in('Feature', '../modules/*/tests');
 function signIn(): User { $user = User::factory()->create(); actingAs($user); return $user; }
 PHP
-cat > app/Rule.php <<'PHP'
-<?php
-namespace App;
-final class Rule
-{
-    public static function check(): void
-    {
-        \PHPUnit\Framework\Assert::fail('application denied the request');
-    }
-}
-PHP
+cp "$fixtures/Rule.php" app/
+cp "$fixtures"/*Test.php tests/Feature/
 cat > tests/Feature/RowsTest.php <<'PHP'
 <?php
 use App\Models\User;
@@ -180,14 +172,14 @@ $log = file_get_contents($argv[2]);
 $cases = 0;
 foreach (simplexml_load_file($argv[1])->xpath('//testcase') as $case) {
     ++$cases;
-    $result = isset($case->failure) || isset($case->error) ? 'FAIL' : 'PASS';
+    $result = isset($case->failure) || isset($case->error) ? 'FAIL' : (isset($case->skipped) ? 'SKIP' : 'PASS');
     // Of a PHPUnit class, Pest writes the name of the class, and the words of the method.
     $file = explode('::', (string) $case['file'])[0];
     if (!str_ends_with($file, '.php')) $file = lcfirst(strtr((string) $case['class'], '\\', '/')).'.php';
     $name = preg_quote((string) $case['name'], '~');
     if (!preg_match("~^$result +[\d.]+ s  ".preg_quote(str_replace(getcwd().'/', '', $file), '~').": .*$name\$~mi", $log)) { echo "$result $file: $case[name]\n"; exit(1); }
 }
-if (!preg_match('~^\*\*Rust suite\*\* (\d+) passed, 0 skipped, (\d+) failed~m', $log, $found) || $found[1] + $found[2] !== $cases || $cases !== 31) { echo "$cases cases in Pest\n"; exit(1); }
+if (!preg_match('~^\*\*Rust suite\*\* (\d+) passed, (\d+) skipped, (\d+) failed~m', $log, $found) || $found[1] + $found[2] + $found[3] !== $cases || $cases !== 47) { echo "$cases cases in Pest\n"; exit(1); }
 if (!str_contains($log, 'scheduled to run whole in PHP')) { echo "Nothing ran whole\n"; exit(1); }
 PHP
 compare PostgreSQL

@@ -5815,8 +5815,7 @@ final class PestCompiler
         }
         $bodyCalls = $this->calls;
         $bodyFailures = $this->explicitFailures;
-        $throws = (bool)$exception;
-        if ($throws) $this->lines[] = 'check_exception_body(|| -> Result<()> {';
+        if ($exception) $this->lines[] = 'check_exception_body(|| -> Result<()> {';
         $this->prepareReferences($body->stmts);
         $deferred = [];
         $expecting = null;
@@ -5840,7 +5839,7 @@ final class PestCompiler
                     must($exception===null,$op,'multiple exception expectations');
                     $exception = (string)$op->name==='expectException' ? $this->exceptionSpec($op)
                         : ['text("Throwable")','Some('.$this->value($expected).')',1];
-                    $this->lines[] = 'check_exception(catching(|| -> Result<()> {';
+                    $this->lines[] = 'check_exception_body(|| -> Result<()> {';
                     $expecting = [(string)$op->name,count($this->lines)];
                     continue;
                 }
@@ -5871,7 +5870,7 @@ final class PestCompiler
         }
         if ($exception) {
             [$class,$message,$checks] = $exception;
-            $this->lines[] = 'Ok(()) }'.($throws ? '' : ')').', '.$class.', '.$message.')?;';
+            $this->lines[] = 'Ok(()) }, '.$class.', '.$message.')?;';
             $this->recordCheck($checks);
         }
         if (!$cleanup) array_splice($this->lines,$projectChecks,0,$this->projectCheck());
