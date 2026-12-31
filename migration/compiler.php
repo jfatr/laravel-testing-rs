@@ -566,12 +566,26 @@ final class PestCompiler
         $static=$base instanceof E\StaticCall && $base->class instanceof Name && $base->name instanceof Identifier;
         // The dispatch() of a component under test sends it an event.
         if ($this->isComponent($x)) return false;
-        if ((!$static && !called($base,['dispatch'])) || $base->isFirstClassCallable()) return false;
+        $dispatches=['dispatch','dispatchIf','dispatchUnless'];
+        $receiver=null;
+        if (!$static && !called($base,['dispatch'])) {
+            // An application object can also return PendingDispatch. Evaluate its
+            // receiver once, then discard the method's result in PHP.
+            if (!$x instanceof E\MethodCall || !in_array((string)$x->name,$dispatches,true)) return false;
+            $base=$x;
+            $receiver=$x->var;
+            $links=$names=[];
+        }
+        if ($base->isFirstClassCallable()) return false;
         $names[]=(string)$base->name;
-        if (!array_intersect($names,['dispatch','dispatchIf','dispatchUnless'])) return false;
+        if (!array_intersect($names,$dispatches)) return false;
         foreach ($names as $name) must(!preg_match('/^(assert|expect|test|mock|should)/i',$name),$x,'test helper');
-        $values=[];
-        $target=$static ? $this->name($base->class).'::'.$base->name : '\\dispatch';
+        $values=$receiver===null ? [] : [$this->value($receiver)];
+        $target=match (true) {
+            $receiver!==null => '$args[0]->'.$base->name,
+            $static => $this->name($base->class).'::'.$base->name,
+            default => '\\dispatch',
+        };
         $expression=$target.'('.$this->arguments($base,$values).')';
         foreach (array_reverse($links) as $link) {
             $expression.='->'.$link->name.'('.$this->arguments($link,$values).')';
