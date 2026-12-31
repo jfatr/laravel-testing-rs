@@ -81,8 +81,7 @@ struct Config {
     #[serde(default)]
     split_isolated: bool,
     /// The code generator of the compiled tests: "forge", where a release of it is known, or "llvm".
-    #[serde(default = "forge")]
-    codegen: String,
+    codegen: Option<String>,
     /// Directories whose batches share the pool's boot.
     #[serde(default)]
     shared: Option<Vec<String>>,
@@ -190,9 +189,6 @@ fn function() -> String {
     "function".into()
 }
 
-fn forge() -> String {
-    "forge".into()
-}
 fn here() -> PathBuf {
     PathBuf::from(".")
 }
@@ -2019,7 +2015,11 @@ fn build(
         suite.batches.len()
     ));
     // The caller has staged the runtime before any concurrent PHP work.
-    let rustc = codegen::Rustc::select(&suite.config.codegen)?;
+    // A small pipelined suite can finish with LLVM while a new machine is still
+    // downloading Forge. Use Forge if it is ready, or provision it on request.
+    const SMALL_SUITE_CASES: usize = 64;
+    let provision = ready.is_none() || cases > SMALL_SUITE_CASES;
+    let rustc = codegen::Rustc::select(suite.config.codegen.as_deref(), provision)?;
     report_line(&format!("Compiling with {}.", rustc.name()));
     let mut shared = rustc.describe.clone();
     shared.extend(digest(&output.join("runtime.rs"))?.bytes());
