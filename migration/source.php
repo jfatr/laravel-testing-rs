@@ -837,7 +837,6 @@ function translateAll(UnitCompiler $compiler, array $files, array $config, array
             gc_disable();
             $kept = memory_get_usage();
             $save = static fn(string $path, array $row)=>fwrite($out,json_encode([$path,$row],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n");
-            $save = static fn(string $path, array $row)=>fwrite($out,json_encode([$path,$row],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n");
             while (strlen($next=(string)fread($queue,4))===4) {
                 $path = $order[unpack('N',$next)[1]];
                 $row = $manifest[$path] ?? translate($compiler,$path,$root,$target,$enums);
