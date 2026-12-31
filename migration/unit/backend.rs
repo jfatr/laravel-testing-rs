@@ -981,7 +981,8 @@ pub mod rust_backend {
                     sign_in(request.extensions_mut());
                 }
                 let response = next.run(request).await;
-                *locked(&self.locale) = Some(laravel::lang::locale());
+                // The language of APP_LOCALE is nobody's choice: the application may keep the one that it answers in elsewhere.
+                *locked(&self.locale) = Some(laravel::lang::locale()).filter(|language| *language != laravel::config().app.locale);
                 locked(&self.handled).push((method, target, i64::from(response.status().as_u16())));
                 Ok(response)
             }
@@ -1973,14 +1974,16 @@ pub mod rust_backend {
         })
     }
 
-    pub fn remember(model: Model) -> Value {
+    pub fn remember(mut model: Model) -> Value {
+        events::place(&mut model);
         STATE.with_borrow_mut(|state| {
             state.models.push(model);
             Object(MODELS + state.models.len() as u64 - 1)
         })
     }
 
-    fn replace(value: &Value, model: Model) {
+    fn replace(value: &Value, mut model: Model) {
+        events::placed(value, &mut model);
         if let Object(id) = value {
             if let Some(index) = id.checked_sub(MODELS) {
                 STATE.with_borrow_mut(|state| state.models[index as usize] = model);
@@ -7350,6 +7353,110 @@ pub mod rust_backend {
                 .collect()
         }
 
+        /// Whether the variables of a call take what the function leaves in its parameters by reference. The function
+        /// works on copies, so it is refused where it could reach one of them by two ways, and see in one what it does in
+        /// the other: the same variable twice, one that a closure has by reference, or something of an object.
+        ///
+        /// A test in Rust has a variable that it lends as the `value` of an object of its own, which is as good as a
+        /// variable while nothing that the function has leads to it.
+        fn lends(&self, closure: &Closure, args: &[Expr], values: &[Value]) -> Result<bool> {
+            let params = &closure.params;
+            let refused = |what: &str| Err(format!("needs PHP (an argument by reference that is {what})").into());
+            let shared = |at: usize| params.get(at).or(params.last().filter(|last| last.variadic)).is_some_and(|param| param.by_reference);
+            if !(0..args.len()).any(shared) {
+                return Ok(false);
+            }
+            let is_cell = |name: &str| self.locals.iter().any(|(local, held)| local == name && cell_of(held).is_some());
+            let (mut roots, mut keys, mut others, mut lends) = (Vec::new(), Vec::new(), Vec::new(), true);
+            let mut slots = Vec::new();
+            for (at, arg) in args.iter().enumerate() {
+                if matches!(arg, Expr::Named(..)) {
+                    return refused("given by its name");
+                }
+                if !shared(at) {
+                    others.push(arg);
+                    continue;
+                }
+                let mut place = arg;
+                while let Expr::Index(array, key) = place {
+                    match &**key {
+                        Expr::Literal(_) => {}
+                        Expr::Variable(name) if !is_cell(name) => keys.push(name),
+                        _ => return refused("at a place that is not a plain key"),
+                    }
+                    // `$found['a']` of a collection, or of another object, is a copy in PHP too.
+                    if self.made(array).is_some() || !matches!(self.known(array), Some(Null | Array(_))) {
+                        return refused("of an object");
+                    }
+                    place = array;
+                }
+                match place {
+                    Expr::Variable(name) if name == "this" || is_cell(name) => return refused("a variable that a closure has by reference"),
+                    Expr::Variable(name) if roots.contains(&name) => return refused("the same variable as another"),
+                    Expr::Variable(name) => roots.push(name),
+                    Expr::Property(object, ..) if self.slot(place).is_some_and(|slot| !slots.contains(&slot)) => {
+                        slots.extend(self.slot(place));
+                        roots.extend(if let Expr::Variable(name) = &**object { Some(name) } else { None });
+                    }
+                    Expr::Property(..) | Expr::DynamicProperty(..) => return refused("of an object"),
+                    // The value of an expression, which nothing keeps.
+                    _ => {
+                        lends = false;
+                        others.push(arg);
+                    }
+                }
+            }
+            if keys.iter().any(|key| roots.contains(key)) {
+                return refused("the key of another");
+            }
+            if !slots.is_empty() {
+                let given = values.iter().chain(closure.captured.iter().map(|(_, value)| value)).cloned();
+                let kept = STATE.with_borrow(|state| state.this.iter().map(|(_, value)| value.clone()).collect::<Vec<_>>());
+                if leads_to(given.chain(kept).collect(), &slots) {
+                    return refused("of an object");
+                }
+            }
+            for other in others.into_iter().filter(|other| !reads(other)) {
+                let mut named = Vec::new();
+                collect_variables(other, &mut named);
+                if named.iter().any(|name| roots.contains(&name) || keys.contains(&name)) {
+                    return refused("also in the expression of another");
+                }
+            }
+            Ok(lends)
+        }
+
+        /// The object `{value: ...}` whose value this is, by its number.
+        fn slot(&self, place: &Expr) -> Option<u64> {
+            let Expr::Property(object, name, false) = place else { return None };
+            let Some(object @ Object(id)) = self.known(object).filter(|_| name == "value" && matches!(&**object, Expr::Variable(of) if of != "this")) else { return None };
+            let (class, properties) = plain_object(&object)?;
+            (class == "stdClass" && matches!(properties.as_slice(), [(only, _)] if only == "value")).then_some(id)
+        }
+
+        /// What a variable has, or an element of it; None for one that isn't there, or for another expression.
+        fn known(&self, place: &Expr) -> Option<Value> {
+            match place {
+                Expr::Variable(name) => Some(self.locals.iter().find(|(local, _)| local == name).map_or(Null, |(_, held)| in_cell(held))),
+                Expr::Index(array, key) => {
+                    let key = match &**key {
+                        Expr::Literal(key) => key.clone(),
+                        key => self.known(key)?,
+                    };
+                    match self.known(array)? {
+                        Null => Some(Null),
+                        array @ Array(_) => Some(array.plain_entry(&array_key(&key).ok()?).cloned().unwrap_or(Null)),
+                        _ => None,
+                    }
+                }
+                Expr::Property(object, ..) if self.slot(place).is_some() => {
+                    let (_, properties) = plain_object(&self.known(object)?)?;
+                    properties.into_iter().next().map(|(_, value)| value)
+                }
+                _ => None,
+            }
+        }
+
         /// The arguments of a call, `...$list` spread into them.
         fn eval_args(&mut self, args: &[Expr]) -> Result<Vec<Value>> {
             let mut values = Vec::new();
@@ -8379,7 +8486,7 @@ pub mod rust_backend {
                     if set_property(&object, name, value.clone()) {
                         return Ok(());
                     }
-                    if events::set_property(&object, name, value.clone()) {
+                    if events::set_property(&object, name, value.clone())? {
                         return Ok(());
                     }
                     if is_model(&object) {
@@ -9006,6 +9113,7 @@ pub mod rust_backend {
                     for (position, value) in WRITTEN.take() {
                         match sources.get(position) {
                             Some(Expr::Named(..)) | None => return Err(format!("needs PHP ({callee}() writes in an argument that has a name)").into()),
+                            Some(arg) if !super::rust_backend::reads(arg) => return Err(format!("needs PHP ({callee}() writes in the value of an expression)").into()),
                             Some(arg) => self.assign(arg, value)?,
                         }
                     }
@@ -9600,9 +9708,16 @@ pub mod rust_backend {
                         let passed = args.iter().zip(&values).map(|(arg, value)| self.dates_in(arg, value)).collect();
                         STATE.with_borrow_mut(|state| state.passed = Some(passed));
                     }
+                    let lends = closure.as_ref().map_or(Ok(false), |closure| self.lends(closure, args, &values))?;
+                    GIVES_BACK.set(lends);
                     let value = language::call(&function, values);
+                    GIVES_BACK.set(false);
                     STATE.with_borrow_mut(|state| state.passed = None);
+                    let written = WRITTEN.take();
                     let value = value?;
+                    for (position, value) in written {
+                        self.assign(args.get(position).ok_or("an argument by reference")?, value)?;
+                    }
                     #[cfg(rust_data)]
                     data::objects::answered(closure.as_ref().map(|closure| &closure.body), &value);
                     value
@@ -9882,6 +9997,28 @@ pub mod rust_backend {
         }
     }
 
+    /// Whether one of these objects is in what these values have, also through closures and other objects.
+    fn leads_to(mut values: Vec<Value>, objects: &[u64]) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        while let Some(value) = values.pop() {
+            match in_cell(&value) {
+                Object(id) if objects.contains(&id) => return true,
+                value @ Object(id) => {
+                    if seen.insert(id) {
+                        values.extend(plain_object(&value).into_iter().flat_map(|(_, properties)| properties).map(|(_, value)| value));
+                    }
+                }
+                Callback(id) => {
+                    let closure = id.checked_sub(CLOSURES).filter(|_| seen.insert(u64::MAX - id as u64)).and_then(|index| STATE.with_borrow(|state| state.closures.get(index).cloned()));
+                    values.extend(closure.into_iter().flat_map(|closure| closure.captured).map(|(_, value)| value));
+                }
+                Array(items) => values.extend(items.into_iter().map(|(_, value)| value)),
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn write_cell(held: &Value, value: Value) {
         if let Some(at) = cell_of(held) {
             STATE.with_borrow_mut(|state| if let Some(slot) = state.cells.get_mut(at) { *slot = value });
@@ -9891,6 +10028,8 @@ pub mod rust_backend {
     thread_local! {
         /// Whether who calls the next function takes what it leaves in its first parameter.
         static TAKES_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Whether it gives what the next function leaves in its parameters by reference to the variables of its call.
+        static GIVES_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// The first argument after a call: as it was, unless the function takes it by reference.
@@ -9908,6 +10047,7 @@ pub mod rust_backend {
     /// What a function gives, and what its first parameter is when it ends.
     fn invoke_seen(function: &Value, args: Vec<Value>) -> Result<(Value, Option<Value>)> {
         let takes_back = TAKES_BACK.replace(false);
+        let gives_back = GIVES_BACK.replace(false);
         let passed = STATE.with_borrow_mut(|state| state.passed.take()).unwrap_or_default();
         let Callback(id) = function else { return Err(format!("a call of {}", shown(function)).into()) };
         // Below the closures' range: a callback of the case's Rust (`app.register(...)`).
@@ -9994,9 +10134,20 @@ pub mod rust_backend {
                 *held = left;
             }
         }
-        for param in closure.params.iter().skip(usize::from(takes_back)).filter(|param| param.by_reference) {
-            let after = scope.locals.iter().find(|(name, _)| *name == param.name).map(|(_, value)| in_cell(value));
+        for (at, param) in closure.params.iter().enumerate().skip(usize::from(takes_back)).filter(|(_, param)| param.by_reference) {
+            let held = scope.locals.iter().find(|(name, _)| *name == param.name).map(|(_, value)| value);
+            // A closure that has it by reference may outlive the call, and change what the caller has.
+            if value.is_ok() && held.is_some_and(|held| cell_of(held).is_some()) {
+                return Err(format!("needs PHP (a function whose closure takes ${}, which is by reference, by reference too)", param.name).into());
+            }
+            let after = held.map(in_cell);
             if value.is_ok() && after != given.iter().find(|(name, _)| *name == param.name).map(|(_, value)| value.clone()) {
+                // `&...$rest` is an array of what several variables have, and none of them has it. A date or a collection
+                // is a text or an array here, and the variable of the call wouldn't know which.
+                if let Some(after) = after.filter(|_| gives_back && !param.variadic && scope.made(&Expr::Variable(param.name.clone())).is_none() && scope.numbered(&param.name, false).is_empty()) {
+                    write_argument(at, after);
+                    continue;
+                }
                 return Err(format!("needs PHP (a function that changes ${}, which it takes by reference)", param.name).into());
             }
         }
@@ -10425,6 +10576,23 @@ pub mod rust_backend {
             #[cfg(rust_data)]
             ("traitFixture", [name, Array(_)]) if data::case_has(&format!("::{}", string(name)?)) || data::case_has(&string(name)?) => {
                 method(&Object(u64::MAX), &Expr::Literal(Null), &string(name)?, Vec::new())?
+            }
+            // `Closure::bind(fn () => $this->{$method}(...$args), $service, Service::class)()`: a method of the application.
+            ("boundApplicationCall", [_, subject, Text(method), Array(given)]) if args[3].is_list() => {
+                let value = call_method(subject, &String::from_utf8_lossy(method), given.iter().map(|(_, value)| value.clone()).collect())?;
+                // The arguments were copies.
+                WRITTEN.take();
+                value
+            }
+            // What the method gives, and its arguments as it leaves them.
+            #[cfg(rust_data)]
+            ("invokeWith", [reflected, on, Array(given)]) if args[2].is_list() => {
+                let mut values: Vec<Value> = given.iter().map(|(_, value)| value.clone()).collect();
+                let value = call_method(reflected, "invoke", std::iter::once(on.clone()).chain(values.iter().cloned()).collect())?;
+                for (position, left) in WRITTEN.take() {
+                    *values.get_mut(position).ok_or("an argument by reference")? = left;
+                }
+                list![value, answers::list_of(values)]
             }
             // A row of a provider of the tests, by its key.
             ("fixtureRow", [class, provider, _, key, Int(size)]) => {
@@ -11790,6 +11958,13 @@ pub mod rust_backend {
         // PHP takes the key for an empty line too.
         let found = found.filter(|line| !matches!(*line, "" | "0")).unwrap_or(&key).to_owned();
         Ok(Some(text(&with_values(found, array_items(args.get(1).cloned().unwrap_or(Null)))?)))
+    }
+
+    /// Whether a language has a line inside of `group` for all the names that a `*` stands for.
+    #[cfg(rust_data)]
+    pub fn has_wild_line(group: &str) -> bool {
+        let is_wild = |line: &String| line.strip_prefix(group).is_some_and(|rest| rest.starts_with('.') && rest.contains('*'));
+        LINES["groups"].as_object().is_some_and(|groups| groups.values().filter_map(|lines| lines.as_object()).any(|lines| lines.keys().any(is_wild)))
     }
 
     /// A line with `:name` in each of its forms replaced: `Translator::makeReplacements()`.

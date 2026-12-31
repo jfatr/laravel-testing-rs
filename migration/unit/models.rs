@@ -1760,6 +1760,12 @@ fn told_before(info: &ModelInfo, row: &mut Vec<(String, Value)>, events: &[&'sta
 fn told_after(info: &ModelInfo, value: &Value, before: Option<&Model>, events: &[&'static str]) -> Result<()> {
     let new = Model { class: String::new(), attributes: Vec::new(), exists: false, original: Vec::new() };
     let before = before.unwrap_or(&new);
+    if let Some(mut written) = model(value).filter(|_| before.exists) {
+        let is_written = |column: &str| before.attributes.iter().find(|(name, _)| name == column) != before.original.iter().find(|(name, _)| name == column);
+        events::keep_place(before, &mut written.attributes, is_written);
+        events::keep_place(before, &mut written.original, is_written);
+        replace(value, written);
+    }
     events::changed(value, before);
     if !is_listened(info, events, !before.exists) {
         return Ok(());
@@ -2685,6 +2691,13 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             }
             return Ok(Int(update_rows(&table, &changes, &conditions)?));
         }
+        ("increment" | "decrement", [column @ Text(_), rest @ ..]) if matches!(rest, [] | [Int(_) | Float(_)] | [Int(_) | Float(_), Array(_)]) => {
+            let by = string(rest.first().unwrap_or(&Int(1)))?;
+            let sql = format!("{} {} {by}", quoted(&string(column)?)?, if name == "increment" { "+" } else { "-" });
+            let mut changes = vec![(column.clone(), super::object(super::language::EXPRESSION, vec![("value".into(), text(&sql))]))];
+            changes.extend(array_items(rest.get(1).cloned().unwrap_or(list![])));
+            return query_method(query, "update", &[Array(changes)]);
+        }
         // The first row that has these columns, or a new one with all of them.
         ("updateOrInsert", [Array(attributes), rest @ ..]) if matches!(rest, [] | [Array(_)]) => {
             let query = query_method(query, "where", &args[..1])?;
@@ -3231,6 +3244,10 @@ fn pivot_of(conditions: &[Value]) -> Result<(&'static str, &'static str, &'stati
 fn related_count(value: &Value, relation: &str, inside: &Value) -> Result<i64> {
     let (first, rest) = relation.split_once('.').map_or((relation, None), |(first, rest)| (first, Some(rest)));
     let class = model(value).ok_or("expected a model")?.class;
+    // One of many of these can be read, and has() asks in another way.
+    if crate::app_facts::CONSTRAINED.contains(&(class.as_str(), first)) {
+        return Err(format!("needs PHP (has() of the relation {first} of {})", short(&class)).into());
+    }
     let query = relation_query(value, first)?.ok_or_else(|| format!("the relation {first} of {}", short(&class)))?;
     let inside: Vec<Value> = items_of(inside).into_iter().filter(|given| *given != Null).collect();
     let query = match (rest, inside.as_slice()) {
@@ -3509,6 +3526,20 @@ pub fn own_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
             return Ok(Some(Array(casts.map(|(_, column, cast)| (text(column), text(cast.strip_prefix("enum:").unwrap_or(cast)))).collect())));
         }
         ("getKeyName", []) => return Ok(Some(text(info(&found.class)?.key))),
+        ("usesTimestamps" | "getCreatedAtColumn" | "getUpdatedAtColumn", []) if !has_own(info(&found.class)?, name) => {
+            let info = info(&found.class)?;
+            let is_stamped = info.created_at.is_some() || info.updated_at.is_some();
+            return match name {
+                // Without columns for them, or with dates that its constructor turned off.
+                "usesTimestamps" if !is_stamped && super::events::property(target, "timestamps")? != Some(Bool(false)) => {
+                    Err(format!("needs PHP (->{name}() of {}, which names no column for its dates)", short(info.class)).into())
+                }
+                "usesTimestamps" => Ok(Some(Bool(is_stamped && super::events::stamps(Some(target))))),
+                _ if !is_stamped => Err(format!("needs PHP (->{name}() of a model without its dates)").into()),
+                "getCreatedAtColumn" => Ok(Some(info.created_at.map_or(Null, text))),
+                _ => Ok(Some(info.updated_at.map_or(Null, text))),
+            };
+        }
         ("hasManyThrough", _) => return has_many_through(target, args).map(Some),
         ("getKeyType", []) => return Ok(Some(text(if info(&found.class)?.key_type == "int" { "int" } else { "string" }))),
         ("getMorphClass", []) => return Ok(Some(text(morph_name(&found.class)?))),
@@ -3833,6 +3864,9 @@ pub fn folder_hooks() -> Result<()> {
 pub fn relation_query(value: &Value, name: &str) -> Result<Option<Value>> {
     let Some(mut query) = keyed_query(value, name)? else { return Ok(None) };
     let class = model(value).ok_or("expected a model")?.class;
+    if crate::app_facts::TRASHED.contains(&(class.as_str(), name)) {
+        query = query_method(&query, "withTrashed", &[])?;
+    }
     if let Some((_, _, conditions, orders)) = crate::app_facts::SHAPED.iter().find(|(owner, relation, ..)| *owner == class && *relation == name) {
         for (column, op, json) in *conditions {
             query = query_method(&query, "where", &[text(column), text(op), parse_json(json.as_bytes()).ok_or("the value of a condition")?])?;
@@ -5509,7 +5543,7 @@ pub mod objects {
         "format", "isoFormat", "translatedFormat", "toDateString", "toDateTimeString", "toTimeString", "toIso8601String", "toISOString", "toIsoString", "toJSON", "toString", "diffForHumans", "getTimestamp", "timestamp", "value",
         "name", "implode", "join", "getKey", "getRouteKey",
     ];
-    const ARRAYS: &[&str] = &["raw", "getBindings", "files", "allFiles", "directories", "allDirectories", "first", "firstWhere", "last", "sole", "all", "toArray", "getAttributes", "getOriginal", "getChanges", "getDirty", "modelKeys", "json", "attributesToArray", "validated", "getTo", "getCc", "getArrayCopy", "errors"];
+    const ARRAYS: &[&str] = &["raw", "getBindings", "files", "allFiles", "directories", "allDirectories", "first", "firstWhere", "last", "sole", "all", "toArray", "getAttributes", "getOriginal", "getChanges", "getDirty", "modelKeys", "json", "attributesToArray", "validated", "getTo", "getCc", "getArrayCopy", "errors", "getTranslations", "getMessages"];
 
     fn returned(class: &str, name: &str) -> Option<Kind> {
         let method = format!("{}::{name}", class.trim_start_matches('\\'));
@@ -5578,7 +5612,7 @@ pub mod objects {
             Expr::Static(class, name, _) if *value != Null && case_of(class, name).is_some() => Kind::Case(case_of(class, name)?),
             Expr::Static(class, name, _) if fits(of_service(Some(class), name)) => of_service(Some(class), name)?,
             Expr::Property(_, name, _) if matches!(name.as_str(), "value" | "name" | "timestamp") && last() != Kind::Plain && !is_array => Kind::Plain,
-            Expr::Property(..) => last(),
+            Expr::Property(..) | Expr::DynamicProperty(..) => last(),
             // `(fn () => $this->type)->call($notification)`: what the closure reads.
             Expr::Method(function, name, ..) if name == "call" && matches!(&**function, Expr::Lambda(..)) => match &**function {
                 Expr::Lambda(_, body) => return kind_of(body, value),
@@ -5595,6 +5629,8 @@ pub mod objects {
             Expr::Method(items, name, args, _) if is_array && name == "get" && args.len() == 1 && matches!(&**items, Expr::Method(_, pluck, ..) if pluck == "pluck") => Kind::Plain,
             // The entry of a collection, and not the rows of a query: those are a list.
             Expr::Method(_, name, args, _) if is_array && name == "get" && args.first().is_some_and(|key| !matches!(key, Expr::Array(_))) && !value.is_list() => Kind::Plain,
+            // `->errors()->get('name')`: the messages of a field.
+            Expr::Method(bag, name, args, _) if is_array && name == "get" && args.len() == 1 && matches!(&**bag, Expr::Method(_, errors, none, _) if none.is_empty() && matches!(errors.as_str(), "errors" | "getMessageBag")) => Kind::Plain,
             Expr::Method(_, name, ..) if is_array => {
                 if let Some(kind) = declared(name) {
                     kind

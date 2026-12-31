@@ -11,7 +11,12 @@ use App\Listeners\RecordSync;
 use App\Mail\Archive\Goodbye;
 use App\Mail\OldWelcome;
 use App\Mail\Welcome;
+use App\Models\Dial;
+use App\Models\Meter;
+use App\Models\Probe;
+use App\Models\Reading;
 use App\Models\User;
+use App\Models\Visit;
 use App\Notifications\AccountOpened;
 use App\Notifications\Archive\AccountClosed;
 use Illuminate\Bus\ChainedBatch;
@@ -20,6 +25,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\Validator;
 
 it('reads a pushed job', function () {
     Queue::fake();
@@ -176,4 +182,37 @@ it('compares a whole log', function () {
     $log = DB::getQueryLog();
 
     expect($log)->not->toBe([1]);
+});
+
+it('gives its dates to a model that has them off', function () {
+    $visit = new Visit;
+    $visit->timestamps = true;
+
+    expect($visit->usesTimestamps())->toBeTrue();
+});
+
+it('has a rule with a parameter', function (mixed $value, string $rules, bool $passes) {
+    expect(Validator::make(['tags' => $value], ['tags' => $rules])->passes())->toBe($passes);
+})->with([
+    'keys' => [['b' => 1], 'array:a', false],
+    'strict' => [1, 'boolean:strict', false],
+    'no values' => [null, 'in', false],
+    'no other field' => [null, 'required_without', true],
+]);
+
+it('has a message that writes its field in another way', function () {
+    expect(Validator::make(['open' => 'x'], ['open' => 'boolean'])->errors()->first('open'))->toBe('El campo OPEN debe ser sí o no.');
+});
+
+it('asks for the one of many in the way of a package', function () {
+    $dial = Dial::create(['name' => 'A']);
+    foreach (['paid', 'free'] as $kind) {
+        Reading::create(['meter_id' => $dial->id, 'probe_id' => Probe::create(['meter_id' => $dial->id])->id, 'owner_id' => $dial->id, 'owner_type' => Meter::class, 'label' => $kind, 'kind' => $kind]);
+    }
+
+    expect(Dial::whereHas('newestReading', fn ($query) => $query->where('kind', 'paid'))->count())->toBe(1);
+});
+
+it('finds the one of many of the days before', function () {
+    expect(Meter::create(['name' => 'A'])->pastReading)->toBeNull();
 });

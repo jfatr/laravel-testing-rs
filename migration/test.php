@@ -435,6 +435,7 @@ SOURCE);
 
 require __DIR__.'/unit/tidy-test.php';
 require __DIR__.'/unit/rust-data-test.php';
+check(proc_close(proc_open([PHP_BINARY,__DIR__.'/tenant-tables-test.php'],[], $pipes))===0,'the tables of a tenant');
 
 // Public fixtures use separate Composer projects for Laravel and PHPUnit.
 if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
