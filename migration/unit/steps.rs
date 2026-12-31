@@ -1136,6 +1136,24 @@ pub const CLIENT: &str = "Illuminate\\Http\\Client\\Factory";
 const ROUTE: &str = "Illuminate\\Routing\\Route";
 const REQUEST: &str = "Illuminate\\Http\\Request";
 
+/// The parameters that a path has of `/users/{user}`; none when it isn't of that address.
+fn path_parameters(uri: &str, path: &str) -> Option<Vec<(Value, Value)>> {
+    let (uri, path) = (uri.trim_matches('/').split('/'), path.trim_matches('/').split('/'));
+    if uri.clone().count() != path.clone().count() {
+        return None;
+    }
+    let mut parameters = Vec::new();
+    for (wanted, part) in uri.zip(path) {
+        match wanted.strip_prefix('{').and_then(|name| name.strip_suffix('}')) {
+            Some(name) if name.ends_with('?') || name.contains(':') => return None,
+            Some(name) => parameters.push((text(name), text(part))),
+            None if wanted == part && !wanted.contains('{') => {}
+            None => return None,
+        }
+    }
+    Some(parameters)
+}
+
 /// `new ReflectionMethod($class, 'name')`.
 pub fn reflected_method(class: Value, name: &Value) -> Value {
     object(REFLECTED_METHOD, vec![("class".into(), class), ("name".into(), name.clone())])
@@ -1158,6 +1176,23 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             },
             _ => return Ok(None),
         },
+        // One that the test made: `new Route('GET', '/users/{user}', [])`.
+        ROUTE => {
+            let mut parameters = array_items(property(properties, "parameters").clone());
+            match (name, args) {
+                ("bind", [request]) => {
+                    let path = string(&super::rust_backend::method(request, &Expr::Literal(Null), "path", Vec::new())?)?;
+                    parameters = path_parameters(&string(property(properties, "uri"))?, &path).ok_or("needs PHP (->bind() of a route to a request of another address)")?;
+                }
+                ("setParameter", [name, value]) => {
+                    parameters.retain(|(known, _)| known != name);
+                    parameters.push((name.clone(), value.clone()));
+                }
+                _ => return Ok(None),
+            }
+            super::rust_backend::set_property(target, "parameters", Array(parameters));
+            target.clone()
+        }
         FILES => factory(name, args)?,
         SEQUENCE => sequence_method(target, name, args)?,
         EQUAL => match (name, args) {
@@ -1255,7 +1290,10 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             ("basePath", args) => super::rust_backend::function("base_path", args.to_vec())?,
             _ => match locale(name, args)? {
                 Some(value) => value,
-                None => return Err(format!("needs PHP (app()->{name}())").into()),
+                None => match super::rust_backend::helper(&format!("Application->{name}")) {
+                    Some(helper) => helper([&[target.clone()], args].concat())?,
+                    None => return Err(format!("needs PHP (app()->{name}())").into()),
+                },
             },
         },
         AUTH => who(name, args)?,
@@ -1428,6 +1466,28 @@ fn as_php(sql: &str) -> std::result::Result<String, String> {
         Null => Ok(sql),
         php => string(&php).map_err(|error| error.to_string()),
     }
+}
+
+/// The update of a model that the test itself saved, which its listeners hear as any other. The evaluator writes it with
+/// SQL of its own, so they get that of Eloquent.
+pub fn tell_update(table: &str, key: (&str, &Value), changed: &[(String, Value)], stamp: Option<&str>) -> Result<()> {
+    if !STATE.with_borrow(|state| state.listened.0.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Ok(());
+    }
+    let stamp = stamp.filter(|stamp| !changed.iter().any(|(column, _)| column == stamp)).map(|stamp| (stamp.to_owned(), text(&now())));
+    let written: Vec<&(String, Value)> = changed.iter().chain(&stamp).collect();
+    let columns = written.iter().map(|(column, _)| format!("\"{column}\" = ?")).collect::<Vec<_>>().join(", ");
+    let bindings = written.iter().map(|(_, value)| value).chain([key.1]).enumerate().map(|(index, value)| (Int(index as i64), value.clone())).collect();
+    let event = object("Illuminate\\Database\\Events\\QueryExecuted", vec![
+        ("sql".into(), text(&format!("update \"{table}\" set {columns} where \"{}\" = ?", key.0))),
+        ("bindings".into(), Array(bindings)),
+        ("time".into(), Float(0.0)),
+        ("connectionName".into(), text(&laravel::db::manager().default_connection_name())),
+    ]);
+    for listener in STATE.with_borrow(|state| state.query_listeners.clone()) {
+        invoke(&listener, vec![event.clone()])?;
+    }
+    Ok(())
 }
 
 /// Runs the listeners of the test for a query. What one throws starts with a zero byte, the reasons don't.

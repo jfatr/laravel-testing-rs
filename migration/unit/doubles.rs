@@ -69,6 +69,9 @@ fn bind(class: &Value, double: &Value) -> Result<()> {
             // With a fake in the application the case stays in it, which has no place for this double.
             set_property(double, "taken", Bool(false));
             STATE.with_borrow_mut(|state| state.doubles.push(name));
+            if let Err(why) = placed {
+                skip(format!("the double of a queue: {why}"));
+            }
             return Ok(());
         }
         return placed;
@@ -171,6 +174,10 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         }
         return method(&double, name, args);
     }
+    #[cfg(all(rust_data, not(php_application)))]
+    if facade(class) == "DB" {
+        return of_the_database(name, args);
+    }
     if class.trim_start_matches('\\') != "Mockery" {
         return Ok(None);
     }
@@ -192,6 +199,45 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("close", []) => {
             verify()?;
             Null
+        }
+        _ => return Ok(None),
+    }))
+}
+
+#[cfg(all(rust_data, not(php_application)))]
+const DATABASE: &str = "Illuminate\\Database\\DatabaseManager";
+
+/// `DB::getFacadeRoot()`, `DB::swap()` and `DB::shouldReceive('commit')`: of what the application asks its connection,
+/// a double has a place where a transaction commits.
+#[cfg(all(rust_data, not(php_application)))]
+fn of_the_database(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let placed = || resolved(DATABASE);
+    let place = |double: &Value| {
+        STATE.with_borrow_mut(|state| {
+            state.bound.retain(|(bound, _)| bound != DATABASE);
+            state.bound.push((DATABASE.to_owned(), double.clone()));
+        });
+        set_property(double, "taken", Bool(true));
+        super::facades::commits_with(double)
+    };
+    Ok(Some(match (name, args) {
+        ("getFacadeRoot", []) => placed().unwrap_or_else(|| object(DATABASE, Vec::new())),
+        ("swap", [double]) if is_double(double) => {
+            place(double)?;
+            Null
+        }
+        ("swap", [manager]) if plain_object(manager).is_some_and(|(class, _)| class == DATABASE) => {
+            STATE.with_borrow_mut(|state| state.bound.retain(|(bound, _)| bound != DATABASE));
+            super::facades::commits_with(&Null)?;
+            Null
+        }
+        ("shouldReceive" | "expects" | "allows", [Text(asked)]) if asked == b"commit" => {
+            // Without one of its own in place, the facade makes a double that takes no other call of the application.
+            let double = placed().ok_or("needs PHP (DB::shouldReceive('commit') without a partial double of the connection)")?;
+            return method(&double, name, args);
+        }
+        ("shouldReceive" | "expects" | "allows" | "shouldNotReceive" | "spy" | "partialMock", _) => {
+            return Err(format!("needs PHP (DB::{name}(): of the connection, a double takes only commit())").into());
         }
         _ => return Ok(None),
     }))
@@ -744,6 +790,78 @@ pub mod queue {
         }
     }
 
+    /// The setting of the application that a case goes on in, whose queue tells the test each job before it runs it.
+    const HEARD: &str = "a queue that a test listens to";
+
+    /// The case that listens.
+    struct Listener {
+        thread: std::thread::ThreadId,
+        case: Option<asks::Case>,
+    }
+
+    thread_local! {
+        static LISTENERS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn none_listens() {
+        LISTENERS.take();
+    }
+
+    /// `Event::listen(JobProcessing::class, ...)`: laravel-rust tells of a job once it has run, so the jobs go to a
+    /// connection made here, which tells the test and then runs each one as `sync` does.
+    pub fn listen(listener: &Value) -> Result<()> {
+        let default = here(|| laravel::queue::manager().default_connection().to_owned());
+        if default == "sync" {
+            let mut settings = STATE.with_borrow(State::wanted);
+            settings.push((HEARD.to_owned(), Bool(true)));
+            settings::change(settings)?;
+        } else if default != HEARD {
+            return Err(format!("needs PHP (Event::listen(JobProcessing) with the queue {default})").into());
+        }
+        LISTENERS.with_borrow_mut(|listeners| listeners.push(listener.clone()));
+        follow();
+        Ok(())
+    }
+
+    /// The application that the case is in now tells it of the jobs.
+    pub fn follow() {
+        if let Some(app) = app().ok().filter(|_| !LISTENERS.with_borrow(Vec::is_empty)) {
+            app.swap_as(Arc::new(Listener { thread: std::thread::current().id(), case: asks::sender() }));
+        }
+    }
+
+    fn tell_job() -> std::result::Result<(), String> {
+        data::objects::aside(|| {
+            for listener in LISTENERS.with_borrow(Clone::clone) {
+                let event = object("Illuminate\\Queue\\Events\\JobProcessing", vec![("connectionName".into(), text("sync"))]);
+                invoke(&listener, vec![event]).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        })
+    }
+
+    struct Told;
+
+    impl Driver for Told {
+        type Job = Never;
+
+        async fn push(&self, _: &str, payload: String, _: Duration) -> laravel::Result<()> {
+            let listener = laravel::resolve::<Listener>().await?;
+            let told = if std::thread::current().id() == listener.thread { tell_job() } else { asks::on_case(&listener.case, "Event::listen(JobProcessing)", tell_job) };
+            told.map_err(laravel::Error::msg)?;
+            // On the heap: the state of a job is that of all that it does.
+            Box::pin(crate::app_jobs::run_queued(&payload)).await.inspect_err(|error| failed_answer(listener.thread, &error.to_string()))
+        }
+
+        async fn reserve(&self, _: &[String]) -> laravel::Result<Option<Never>> {
+            Ok(None)
+        }
+
+        async fn clear(&self, _: &str) -> laravel::Result<u64> {
+            Ok(0)
+        }
+    }
+
     pub fn place(args: Vec<Value>) -> Result<Value> {
         let [double] = args.as_slice() else { return Err("a double of the bus".into()) };
         let mut settings = STATE.with_borrow(State::wanted);
@@ -768,15 +886,15 @@ pub mod queue {
     const UNDEFINED: &str = "a queue connection that is not configured";
 
     pub fn configure(config: &mut laravel::config::Config, key: &str) -> bool {
-        if key == SETTING {
-            config.queue.add_connection(SETTING, ConnectionConfig::custom(SETTING));
-            SETTING.clone_into(&mut config.queue.default);
-        }
-        key == SETTING
+        let Some(own) = [SETTING, HEARD].into_iter().find(|own| *own == key) else { return false };
+        config.queue.add_connection(own, ConnectionConfig::custom(own));
+        own.clone_into(&mut config.queue.default);
+        true
     }
 
     pub fn register(app: &mut laravel::container::Registrar) {
         app.queue().extend(SETTING, |_, _| std::future::ready(Ok(Asked)));
+        app.queue().extend(HEARD, |_, _| std::future::ready(Ok(Told)));
         app.queue().extend(UNDEFINED, |_, connection| {
             std::future::ready(Err::<Asked, _>(laravel::Error::msg(format!("The [{}] queue connection has not been configured.", connection.name()))))
         });

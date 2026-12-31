@@ -27,7 +27,9 @@ fn settings_with(kept: &Path, root: &Path, ini: &str) -> Vec<String> {
 }
 
 fn run(settings: &[String], file: &Path) -> String {
-    let mut arguments: Vec<&str> = settings.iter().map(String::as_str).collect();
+    // Herd puts a script of its own before each one, and it would be compiled too.
+    let mut arguments = vec!["-d", "auto_prepend_file="];
+    arguments.extend(settings.iter().map(String::as_str));
     arguments.push(file.to_str().unwrap());
     php(&arguments)
 }

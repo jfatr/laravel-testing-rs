@@ -251,6 +251,8 @@ async fn relay(client: &mut Framed, id: u64, line: &Arc<Turns<Line>>, mut path: 
             Some(using) => using,
             None => line.clone().lock_owned().await,
         };
+        let process = wire::process_of(&using.greeting);
+        let turn: Vec<Vec<u8>> = turn.into_iter().map(|message| wire::allowed(process, message)).collect();
         let sql = turn.iter().find_map(|message| sql_of(message)).unwrap_or_default();
         let bound = bounds(&sql);
         // The transaction is of the connection that began it: the others are inside it, and theirs end with it.

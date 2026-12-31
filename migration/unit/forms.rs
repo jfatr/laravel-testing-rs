@@ -61,6 +61,8 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             Ok(if class.contains('\\') && has_helpers(&class) && helper(&format!("{}::resolve", short(&class))).is_none() { construct(&class, &[])? } else { None })
         }
+        // The one that the test put in the container.
+        ("request", []) => Ok(super::doubles::resolved("request")),
         // The adapters of the steps, which only name the type of what they are given.
         ("filesystemAdapter", [disk]) => Ok(Some(disk.clone())),
         ("readLocalFile", [path]) => super::rust_backend::function("file_get_contents", vec![path.clone()]).map(Some),
@@ -154,6 +156,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             Some(Null)
         }
         (HEADERS, name, args) => header_method(&properties, name, args)?,
+        (ATTRIBUTES, name, args) => attribute_method(&properties, name, args)?,
         (facades::CONNECTION, "getDatabaseName", []) => Some(database_name()?),
         (MESSAGE, "to" | "cc" | "bcc", [addresses]) => {
             let more = match addresses {
@@ -426,12 +429,14 @@ pub fn request(args: &[Value]) -> Result<Value> {
         ("content".into(), if given(6) == Null { text("") } else { given(6) }),
         ("server headers".into(), headers),
         ("route".into(), Null),
+        ("attributes".into(), list![]),
         ("ip".into(), address),
         ("resolver".into(), Null),
     ]))
 }
 
 const HEADERS: &str = "Symfony\\Component\\HttpFoundation\\HeaderBag";
+const ATTRIBUTES: &str = "Symfony\\Component\\HttpFoundation\\ParameterBag";
 
 /// What `Request::create()` puts for those that the test doesn't give.
 const OF_SYMFONY: [(&str, &str); 4] = [
@@ -441,10 +446,15 @@ const OF_SYMFONY: [(&str, &str); 4] = [
     ("accept-charset", "ISO-8859-1,utf-8;q=0.7,*;q=0.7"),
 ];
 
-/// `$request->headers` of a request that the test made: what it changes there, the request has.
-pub fn headers_of(request: &Value, class: &str, properties: &[(String, Value)], name: &str) -> Option<Value> {
-    let is_made = class == HANDLED && name == "headers" && properties.iter().any(|(key, _)| key == "server headers");
-    is_made.then(|| object(HEADERS, vec![("request".into(), request.clone())]))
+/// `$request->headers` and `$request->attributes` of a request that the test made: what it changes there, the request has.
+pub fn bag_of(request: &Value, class: &str, properties: &[(String, Value)], name: &str) -> Option<Value> {
+    let bag = match name {
+        "headers" => HEADERS,
+        "attributes" => ATTRIBUTES,
+        _ => return None,
+    };
+    let is_made = class == HANDLED && properties.iter().any(|(key, _)| key == "server headers");
+    is_made.then(|| object(bag, vec![("request".into(), request.clone())]))
 }
 
 /// The methods of `$request->headers`, whose names are in lower case.
@@ -484,6 +494,37 @@ fn header_method(bag: &[(String, Value)], name: &str, args: &[Value]) -> Result<
             all
         }
         _ => return Err(format!("needs PHP (->headers->{name}() of a request)").into()),
+    }))
+}
+
+/// The methods of `$request->attributes`, which start with none.
+fn attribute_method(bag: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let request = property(bag, "request");
+    let Some((_, properties)) = plain_object(request) else { return Ok(None) };
+    let mut given = match property(&properties, "attributes") {
+        Null => list![],
+        given => given.clone(),
+    };
+    let found = |key: &Value| given.plain_entry(key).cloned();
+    Ok(Some(match (name, args) {
+        ("all", []) => given,
+        ("has", [key]) => Bool(found(key).is_some()),
+        ("get", [key, rest @ ..]) if rest.len() <= 1 => found(key).unwrap_or_else(|| rest.first().cloned().unwrap_or(Null)),
+        ("getBoolean", [key]) => Bool(match found(key) {
+            Some(Text(value)) => matches!(string(&Text(value))?.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"),
+            Some(value) => value == Bool(true) || value == Int(1),
+            None => false,
+        }),
+        ("set", [key, value]) => {
+            given.put(key.clone(), value.clone())?;
+            set_property(request, "attributes", given);
+            Null
+        }
+        ("remove", [key]) => {
+            set_property(request, "attributes", Array(array_items(given).into_iter().filter(|(name, _)| name != key).collect()));
+            Null
+        }
+        _ => return Err(format!("needs PHP (->attributes->{name}() of a request)").into()),
     }))
 }
 

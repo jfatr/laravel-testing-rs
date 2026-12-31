@@ -351,19 +351,63 @@ fn values(body: &[u8]) -> Option<Values> {
     Some(found)
 }
 
+/// The process of the server that a greeting names, in its BackendKeyData.
+pub fn process_of(greeting: &[u8]) -> Option<u32> {
+    let mut rest = greeting;
+    while let (Some(kind), Some(length)) = (rest.first(), number(rest, 1)) {
+        if *kind == b'K' {
+            return number(rest, 5);
+        }
+        rest = rest.get(length as usize + 1..).unwrap_or_default();
+    }
+    None
+}
+
+/// Who is asked before a simple statement, such as the one that ends a transaction: what it answers is the error that the
+/// statement fails with.
+type Asked = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+static ENDINGS: Mutex<Vec<(u32, Asked)>> = Mutex::new(Vec::new());
+
+/// Asks before each simple statement of this process of the server. None: nobody is asked any more.
+pub fn ask_before(process: u32, asked: Option<Asked>) {
+    let mut endings = ENDINGS.lock().unwrap_or_else(PoisonError::into_inner);
+    endings.retain(|(known, _)| *known != process);
+    endings.extend(asked.map(|asked| (process, asked)));
+}
+
+/// The message of the application, or one that fails with the error that the test gives in its place.
+pub fn allowed(process: Option<u32>, message: Vec<u8>) -> Vec<u8> {
+    if message.first() != Some(&b'Q') {
+        return message;
+    }
+    let asked = ENDINGS.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(known, _)| Some(*known) == process).map(|(_, asked)| asked.clone());
+    let sql = String::from_utf8_lossy(message.get(5..message.len() - 1).unwrap_or_default()).into_owned();
+    let Some(why) = asked.and_then(|asked| asked(&sql)) else { return message };
+    let refused = format!("DO $refused$ BEGIN RAISE EXCEPTION USING MESSAGE = '{}'; END $refused$\0", why.replace('\'', "''"));
+    let mut message = vec![b'Q'];
+    message.extend((refused.len() as u32 + 4).to_be_bytes());
+    message.extend(refused.as_bytes());
+    message
+}
+
+/// Whether the condition of an update only says that a column that it sets had another value: `(name != $5 or …)`.
+pub fn only_if_changed(condition: &str, columns: &str) -> bool {
+    let Some(options) = condition.strip_prefix('(').and_then(|options| options.strip_suffix(')')) else { return false };
+    let (column, compares) = options.split_once(' ').unwrap_or_default();
+    ["!= ", "<> ", "is distinct from "].iter().any(|word| compares.starts_with(word)) && !options.contains(") and (") && columns.split(", ").any(|set| set.split_once(" = ").is_some_and(|(name, _)| name == column))
+}
+
 impl Wire {
-    /// Of the session that begins with this greeting, whose BackendKeyData names the process.
+    /// Of the session that begins with this greeting.
     pub fn of(greeting: &[u8]) -> Self {
         let mut wire = Self::default();
-        let mut rest = greeting;
-        while let (Some(kind), Some(length)) = (rest.first(), number(rest, 1)) {
-            if *kind == b'K' {
-                wire.process = number(rest, 5);
-                break;
-            }
-            rest = rest.get(length as usize + 1..).unwrap_or_default();
-        }
+        wire.process = process_of(greeting);
         wire
+    }
+
+    pub fn process(&self) -> Option<u32> {
+        self.process
     }
 
     /// A message of the application: Parse, Describe, Bind or a simple Query.

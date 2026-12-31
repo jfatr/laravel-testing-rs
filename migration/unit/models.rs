@@ -1673,8 +1673,11 @@ fn save_row(value: &Value, events: bool) -> Result<bool> {
         let changes: Vec<(Value, Value)> = changed.iter().map(|(column, value)| (text(column), value.clone())).collect();
         update_rows(info.table, &changes, &[list![key_name(info)?, "=", key.clone()]])?;
     }
+    let was = key.clone();
     let key = changed.iter().find(|(name, _)| name == info.key).map_or(key, |(_, key)| key.clone());
     let attributes = read_key(info, &key)?.ok_or("the row that was saved is not there")?;
+    // They may write the row again, which the model doesn't see.
+    super::steps::tell_update(info.table, (key_name(info)?, &was), &changed, info.updated_at)?;
     replace(value, kept(&found.class, attributes));
     for event in after.iter().filter(|_| events) {
         after_event(info, event, value)?;

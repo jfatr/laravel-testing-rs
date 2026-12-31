@@ -1131,8 +1131,9 @@ test application (`laravel::Application::scope`): a request step goes through
   (`Task::creating(fn ...)`) hears the writes of the steps, and those of the application for
   `creating`, `created`, `updating`, `updated`, `deleting`, `deleted` and `retrieved`, for a write by
   the key of one row: what it throws before a write stops the write. laravel-rust tells the SQL of a
-  query and not its values, so a listener that reads a value that is being written needs PHP, and so
-  does one of another event once the application is entered. The rows that a query read and the values
+  query and not its values, so a listener of before an insert that reads a value that is being written needs PHP, and so
+  does one of another event once the application is entered. For an update, the case runs again: the first time tells
+  the row that the update leaves, and the second one gives it to the listener before the update. The rows that a query read and the values
   that it was bound with are those that the relay in front of PostgreSQL saw pass: each value of an array of
   `id = ANY($1)` is a binding, as in the `in (?, ?)` of the builder. A listener of `retrieved` whose rows come without
   their key gets a model with the columns that the query read, and another column of it needs PHP. A listener that throws
@@ -1207,6 +1208,8 @@ test application (`laravel::Application::scope`): a request step goes through
   that it gets no call needs PHP, and so does one that fails with it. The classes that a file declares exist
   only in PHP, and so does an MCP server (`Server::actingAs()`), which the application in Rust may
   not have; `resolve(Service::class)` needs a helper for the service.
+  `DB::shouldReceive('commit')`, on a partial double of the connection, fails the commit of the application with what the
+  double throws; other methods of the connection need PHP.
   `Mailer::takes` lists the methods of a facade that the application has a place for, where it doesn't have one for
   all of them. A double of `Bus`, or of its dispatcher, answers `dispatch()` and `chain()` as the queue connection of
   the application, without a helper. `app()->bind()`, `singleton()` and `scoped()` with a closure put there the double
@@ -1290,9 +1293,12 @@ test application (`laravel::Application::scope`): a request step goes through
 - **Session, users and facades.** `assertAuthenticatedAs()`, `Auth::user()`, `session()`, `assertRedirect()`,
   `assertSessionHas()`, cookies, signed URLs, `Crypt`, `Password::createToken()`, `Lang::get()`, `trans()`,
   `Exceptions::fake()`, `Embeddings::fake()` and `DB::listen()` are answered from what the application in Rust did.
+  `Event::listen(JobProcessing::class, ...)` hears each job of the `sync` queue before it runs.
   A listener gets the SQL as Laravel's builder writes it. Where the application in Rust does the work of one of PHP's
   queries with another text, the helper `QueryExecuted::sql` gets the text it has and gives the one that PHP has, or
   null: it has to read there what the test asks about, such as the lock, so that a query without it isn't taken for PHP's.
+  An application that inserts the rows of a model with SQL of its own, without `RETURNING`, says so with the helper
+  `Attachment::written_by_hand`, so that `Attachment::creating()` and `created()` of a test hear those inserts.
   `Notification::assert...` needs an application that sends through `laravel::notification`: with another one the
   fake records nothing, so the step needs PHP instead of passing.
 - **What the project says.** Four optional helpers tell what the names don't: `Session::headers`, given the user and

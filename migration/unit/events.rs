@@ -553,6 +553,20 @@ struct Written {
     threw: Option<laravel::Error>,
     /// How many inserts of the application there were.
     inserts: usize,
+    /// How many updates that a listener looks at.
+    updates: usize,
+    /// The place of the update that runs now, when its row is to be learnt.
+    learns: Option<usize>,
+}
+
+/// An update that a listener looks at: its class, its place among those of the class, and
+/// the row that it left, by its place among the keys. None: it failed or changed no row.
+#[cfg(all(rust_data, not(php_application)))]
+#[derive(Clone)]
+struct Learnt {
+    class: &'static str,
+    place: usize,
+    row: Option<(usize, Vec<(String, Value)>)>,
 }
 
 /// An insert whose listener threw after it, which laravel-rust can't fail: its class, its place among those of the
@@ -574,6 +588,10 @@ thread_local! {
     static LATE: RefCell<Option<Late>> = const { RefCell::new(None) };
     /// That of the run before, whose listener now runs before the insert.
     static AHEAD: RefCell<Option<Late>> = const { RefCell::new(None) };
+    /// The updates of this run whose listeners did not run, for lack of the row.
+    static LEARNT: RefCell<Vec<Learnt>> = const { RefCell::new(Vec::new()) };
+    /// Those of the run before, whose listeners now run before each update.
+    static KNOWN: RefCell<Option<Vec<Learnt>>> = const { RefCell::new(None) };
 }
 
 /// A case begins.
@@ -582,7 +600,31 @@ pub fn none_late() {
     {
         LATE.take();
         AHEAD.take();
+        LEARNT.take();
+        KNOWN.take();
     }
+}
+
+/// The case begins again, maybe in another application.
+pub fn learns_again() {
+    #[cfg(all(rust_data, not(php_application)))]
+    LEARNT.take();
+}
+
+/// Whether a listener of the test didn't run before its update, since nothing told the row that it writes. The case runs
+/// again, whatever came of it, with the rows that the updates left.
+pub fn has_learnt() -> bool {
+    #[cfg(all(rust_data, not(php_application)))]
+    {
+        let learnt = LEARNT.take();
+        if learnt.is_empty() || KNOWN.with_borrow(Option::is_some) {
+            return false;
+        }
+        KNOWN.set(Some(learnt));
+        true
+    }
+    #[cfg(not(all(rust_data, not(php_application))))]
+    false
 }
 
 /// Whether a case that failed has to run again: an insert was the last query of its transaction, so what its listener
@@ -649,14 +691,17 @@ fn writes(class: &str) -> Result<()> {
             return;
         }
         let Some(wrote) = writes_model(&query.sql, info) else { return };
-        let (keys, rows) = {
+        let (keys, rows, learns) = {
             let mut noted = noted(&write);
-            (noted.keys.take(), noted.rows.take())
+            (noted.keys.take(), noted.rows.take(), noted.learns.take())
         };
         let done: Box<dyn FnOnce() -> laravel::Result<()> + Send> = match (wrote, keys, rows) {
             (Wrote::Insert, Some(before), _) => {
                 let place = noted(&write).inserts;
                 Box::new(move || super::doubles::for_application(|| inserted(info, &before, place)))
+            }
+            (Wrote::Update(_), _, Some(before)) if learns.is_some() => {
+                Box::new(move || super::doubles::for_application(|| learnt(info, &before, learns.unwrap_or_default())))
             }
             (Wrote::Update(_), _, Some(before)) => Box::new(move || super::doubles::for_application(|| updated(info, &before))),
             (Wrote::Delete, _, Some(before)) => Box::new(move || super::doubles::for_application(|| deleted(info, &before))),
@@ -685,7 +730,10 @@ enum Wrote {
 fn writes_model(sql: &str, info: &ModelInfo) -> Option<Wrote> {
     let sql = sql.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
     if let Some(rest) = sql.strip_prefix("insert into ") {
-        return (rest.split([' ', '(']).next() == Some(info.table) && rest.contains(" returning ") && !rest.contains(" on conflict ")).then_some(Wrote::Insert);
+        // The helper `Attachment::written_by_hand` says that the application writes in SQL the insert that PHP makes with
+        // the model, so without asking for the row.
+        let gives = rest.contains(" returning ") || helper(&format!("{}::written_by_hand", short(info.class))).is_some();
+        return (rest.split([' ', '(']).next() == Some(info.table) && gives && !rest.contains(" on conflict ")).then_some(Wrote::Insert);
     }
     let (columns, condition) = match sql.strip_prefix(&format!("delete from {} where ", info.table)) {
         Some(condition) => (None, condition),
@@ -694,6 +742,11 @@ fn writes_model(sql: &str, info: &ModelInfo) -> Option<Wrote> {
     let key = key_name(info).ok()?;
     let condition = condition.strip_prefix(&format!("{}.", info.table)).unwrap_or(condition);
     let value = condition.strip_prefix(key)?.trim_start().strip_prefix('=')?.trim_start();
+    let value = match (value.split_once(" and "), columns) {
+        // Eloquent only writes a model that changed, which SQL written by hand asks of the row: `and (name != $5 or …)`.
+        (Some((value, changed)), Some(columns)) if super::relay::wire::only_if_changed(changed, columns) => value,
+        _ => value,
+    };
     // `cast($1 as uuid)`, which SQL written by hand gives a key that is text in Rust.
     let value = value.strip_prefix("cast(").and_then(|cast| cast.strip_suffix(')')?.split_once(" as ")).map_or(value, |(value, _)| value);
     let number = value.strip_prefix('$')?;
@@ -741,7 +794,35 @@ fn about_to_write(info: &ModelInfo, wrote: &Wrote, note: &Write) -> Result<()> {
             noted(note).rows = Some(rows(info)?);
         }
         if !looks.is_empty() {
-            let rows = rows(info)?;
+            let rows = sorted(rows(info)?)?;
+            if let Wrote::Update(_) = wrote {
+                let place = {
+                    let mut noted = noted(note);
+                    noted.updates += 1;
+                    noted.updates
+                };
+                let Some(known) = KNOWN.with_borrow(Clone::clone) else {
+                    // Noted now, since the update may fail.
+                    LEARNT.with_borrow_mut(|learnt| learnt.push(Learnt { class: info.class, place, row: None }));
+                    let mut noted = noted(note);
+                    (noted.rows, noted.learns) = (Some(rows), Some(place));
+                    return Ok(());
+                };
+                let left = known.into_iter().find(|known| known.class == info.class && known.place == place).and_then(|known| known.row);
+                if let Some((row, left)) = left.and_then(|(at, left)| Some((rows.get(at)?, left))) {
+                    let mut found = model(row).ok_or("expected a model")?;
+                    for (column, value) in left.into_iter().filter(|(column, _)| columns.contains(column)) {
+                        put(&mut found.attributes, &column, value);
+                    }
+                    replace(row, found);
+                    for function in listeners(info, before).into_iter().chain(throws) {
+                        if invoke(&function, vec![row.clone()])? == Bool(false) {
+                            return Err(format!("{}: it stops the write without an error", untold(info.class, first)).into());
+                        }
+                    }
+                    return Ok(());
+                }
+            }
             let [row] = rows.as_slice() else { return Err(format!("{}: laravel-rust doesn't tell which row of {} it writes", untold(info.class, first), info.table).into()) };
             let mut found = model(row).ok_or("expected a model")?;
             for column in columns.iter().filter(|column| *column != "updated_at") {
@@ -775,6 +856,37 @@ fn about_to_write(info: &ModelInfo, wrote: &Wrote, note: &Write) -> Result<()> {
         invoke(&function, vec![row.clone()])?;
     }
     Err(format!("{}, which threw only the first time: {}", untold(info.class, first), late.why).into())
+}
+
+/// The rows in the order of their keys, which is the same each time that the case runs.
+#[cfg(all(rust_data, not(php_application)))]
+fn sorted(rows: Vec<Value>) -> Result<Vec<Value>> {
+    let mut keyed = rows.into_iter().map(|row| Ok((key(&row)?, row))).collect::<Result<Vec<_>>>()?;
+    keyed.sort_by(|(one, _), (other, _)| match (one, other) {
+        (Int(one), Int(other)) => one.cmp(other),
+        (Text(one), Text(other)) => one.cmp(other),
+        _ => std::cmp::Ordering::Equal,
+    });
+    Ok(keyed.into_iter().map(|(_, row)| row).collect())
+}
+
+/// The row that an update left, for the listeners that look at it when the case runs again.
+#[cfg(all(rust_data, not(php_application)))]
+fn learnt(info: &ModelInfo, had: &[Value], place: usize) -> Result<()> {
+    let mut changed = Vec::new();
+    for (at, (old, now)) in had.iter().zip(sorted(rows(info)?)?).enumerate() {
+        let (old, now) = (model(old).ok_or("expected a model")?, model(&now).ok_or("expected a model")?);
+        if old.attributes != now.attributes {
+            changed.push((at, now.attributes));
+        }
+    }
+    let row = if changed.len() == 1 { changed.pop() } else { None };
+    LEARNT.with_borrow_mut(|learnt| {
+        if let Some(noted) = learnt.iter_mut().find(|noted| noted.class == info.class && noted.place == place) {
+            noted.row = row;
+        }
+    });
+    Ok(())
 }
 
 /// The listeners of after an update that look at its row, the one that is not as it was. An update that changed nothing

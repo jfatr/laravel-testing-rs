@@ -107,6 +107,21 @@ pub enum Ended {
     Threw(laravel::Error),
 }
 
+/// Runs a job of the queue as `sync` does, given what the queue has of it. An error for what only a worker does after it.
+pub async fn run_queued(payload: &str) -> laravel::Result<()> {
+    let queued: Json = serde_json::from_str(payload)?;
+    let has = |name: &str| queued.get(name).is_some_and(|part| !part.is_null());
+    if let Some(part) = ["chain", "batch", "unique"].into_iter().find(|part| has(part)) {
+        return Err(laravel::Error::msg(format!("needs PHP (Event::listen(JobProcessing) of a job with its {part})")));
+    }
+    let payload: Payload = serde_json::from_str(payload)?;
+    match payload.run(Place { connection: "sync", queue: "default", number: 1 }).await.outcome {
+        Outcome::Failed { error, .. } => Err(laravel::Error::msg(format!("needs PHP (Event::listen(JobProcessing) of a job that fails: {error:#})"))),
+        Outcome::Released(_) | Outcome::Settled(_) => Err(laravel::Error::msg("needs PHP (Event::listen(JobProcessing) of a job that doesn't end)")),
+        _ => Ok(()),
+    }
+}
+
 /// Calls the body as PHP does: with no connection of a queue, since a job that knows it runs on `sync` may do otherwise.
 pub async fn by_hand(app: laravel::Application, body: Body, attempt: u32) -> laravel::Result<Ended> {
     let id = {

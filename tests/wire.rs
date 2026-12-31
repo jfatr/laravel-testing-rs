@@ -7,7 +7,10 @@ mod wire {
     include!("../migration/unit/wire.rs");
 }
 
-use wire::{Wire, column_read, given_to, keyed_by, listed, rows_read, rows_shown, typed, watch};
+use wire::{
+    Wire, allowed, ask_before, column_read, given_to, keyed_by, listed, only_if_changed, rows_read,
+    rows_shown, typed, watch,
+};
 
 fn message(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut message = vec![kind];
@@ -374,4 +377,40 @@ fn each_value_of_a_query_is_read_in_the_form_that_it_went_in() {
         run(&[0, 0], [None, Some(b"f"), None]),
         [Some(("s", None)), known("false", "b"), Some(("i", None))]
     );
+}
+
+#[test]
+fn a_statement_fails_with_the_error_that_the_test_gives_and_only_in_its_session() {
+    let commit = message(b'Q', b"COMMIT\0");
+    let refuses = |sql: &str| (sql == "COMMIT").then(|| "it's down".to_owned());
+    ask_before(31, Some(std::sync::Arc::new(refuses)));
+    assert_eq!(session(31).process(), Some(31));
+
+    let refused = allowed(Some(31), commit.clone());
+    let sql = String::from_utf8_lossy(&refused[5..]).into_owned();
+    assert!(
+        sql.contains("RAISE EXCEPTION USING MESSAGE = 'it''s down'"),
+        "{sql}"
+    );
+    assert_eq!(message(b'Q', &refused[5..]), refused);
+
+    let begin = message(b'Q', b"BEGIN\0");
+    assert_eq!(allowed(Some(31), begin.clone()), begin);
+    let bound = message(b'P', b"\0COMMIT\0\0\0");
+    assert_eq!(allowed(Some(31), bound.clone()), bound);
+    assert_eq!(allowed(Some(32), commit.clone()), commit);
+    ask_before(31, None);
+    assert_eq!(allowed(Some(31), commit.clone()), commit);
+}
+
+#[test]
+fn an_update_may_ask_whether_the_row_changes_but_no_other_condition() {
+    let sets = "name = $1, color = $2, updated_at = $3";
+    assert!(only_if_changed("(name != $5 or color != $6)", sets));
+    assert!(only_if_changed("(name is distinct from $5)", sets));
+    // What Eloquent writes through a query, which fires no event.
+    assert!(!only_if_changed("status = $5", sets));
+    assert!(!only_if_changed("(status != $5)", sets));
+    assert!(!only_if_changed("(name = $5)", sets));
+    assert!(!only_if_changed("(name != $5) and (status = $6)", sets));
 }

@@ -785,6 +785,8 @@ pub fn fakes_events() -> bool {
 /// The fake goes before the application's scope ends.
 pub fn forget_events() {
     EVENTS.with_borrow_mut(Option::take);
+    // The session of the database goes to another case.
+    let _ = commits_with(&Null);
 }
 
 /// The case went to another application, whose events the test records too.
@@ -1079,6 +1081,44 @@ fn hear_transactions(event: &str, listener: &Value) -> Result<bool> {
         });
     }
     Ok(true)
+}
+
+thread_local! {
+    /// The process of PostgreSQL whose commits a double of this case is asked for.
+    static ASKED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DB::shouldReceive('commit')`: the double is asked when the outermost transaction of the application is about to
+/// commit, which fails with what it throws. Null: the connection commits by itself again.
+pub fn commits_with(double: &Value) -> Result<()> {
+    if cfg!(php_application) {
+        return Err("needs PHP (the transactions of the application in PHP)".into());
+    }
+    if let Some(process) = ASKED.take() {
+        super::relay::wire::ask_before(process, None);
+    }
+    if *double == Null {
+        return Ok(());
+    }
+    let process = steps::server_process().ok_or("needs PHP (a double of the connection, without the relay of the database)")?;
+    let (transactions, double) = (TRANSACTIONS.with_borrow(|(transactions, _)| transactions.clone()), super::doubles::Double::of(double));
+    let asked = move |sql: &str| {
+        let is_outermost = transactions.open.load(std::sync::atomic::Ordering::SeqCst) == 1;
+        if !is_outermost || !matches!(transaction_event(sql), Some((_, COMMITTED))) {
+            return None;
+        }
+        match double.call("commit", Vec::new()) {
+            Err(error) => Some(error.to_string()),
+            Ok(None) => None,
+            Ok(Some(_)) => {
+                double.fail("needs PHP (a commit that a double answers for, and that the database then doesn't have)");
+                None
+            }
+        }
+    };
+    super::relay::wire::ask_before(process, Some(std::sync::Arc::new(asked)));
+    ASKED.set(Some(process));
+    Ok(())
 }
 
 /// `DB::transactionLevel()`: the transactions of the application and of the test, in the one that the rows of a case

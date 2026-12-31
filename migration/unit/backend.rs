@@ -233,6 +233,8 @@ pub mod rust_backend {
         loop {
             #[cfg(rust_data)]
             data::same_keys(changes > 0);
+            #[cfg(rust_data)]
+            events::learns_again();
             // The cases share what the database counts, so an id in the configuration is another in each run. Alone, and with
             // the counts from their start, it is the same one.
             let is_alone = changes > 0;
@@ -270,6 +272,8 @@ pub mod rust_backend {
                     #[cfg(rust_data)]
                     overrides.retain(|(key, _)| !settings::is_of_open_connection(key));
                 }
+                #[cfg(rust_data)]
+                _ if events::has_learnt() => changes += 1,
                 #[cfg(rust_data)]
                 Ok(Err(_)) | Err(_) if steps::runs_ahead() || events::runs_ahead() => changes += 1,
                 other => break other,
@@ -500,6 +504,8 @@ pub mod rust_backend {
                         Some(message) if message[0] == b'X' => break,
                         Some(message) => {
                             #[cfg(rust_data)]
+                            let message = wire::allowed(wire.process(), message);
+                            #[cfg(rust_data)]
                             wire.sent(&message);
                             if let Err(error) = server.stream.write_all(&message).await {
                                 note_lost(&startup);
@@ -723,7 +729,10 @@ pub mod rust_backend {
                     forget_http();
                     SLEEPS.with_borrow_mut(Option::take);
                     #[cfg(rust_data)]
-                    facades::forget_events();
+                    {
+                        facades::forget_events();
+                        doubles::queue::none_listens();
+                    }
                     language::forget_hashes();
                     #[cfg(rust_data)]
                     crate::browser_data::forget_logs();
@@ -1702,6 +1711,7 @@ pub mod rust_backend {
             }
             facades::follow_events();
             Fakes::follow();
+            doubles::queue::follow();
         }
 
         /// What the first application holds for the test and the second would not have.
@@ -3374,6 +3384,8 @@ pub mod rust_backend {
         if let Some(Array(attributes)) = rows.into_iter().next() {
             events::written(value, &row, by_name(attributes)?)?;
         }
+        #[cfg(all(rust_data, not(php_application)))]
+        steps::tell_update(info.table, (key_name(info)?, &row_key(value)?), &row, None)?;
         if events {
             events::after(info, "updated", value)?;
             events::after(info, "saved", value)?;
@@ -5373,6 +5385,12 @@ pub mod rust_backend {
     #[cfg(rust_data)]
     const HANDLED: &str = "Illuminate\\Http\\Request";
 
+    /// `[$object, 'method']`.
+    #[cfg(rust_data)]
+    fn is_method(callable: &Value) -> bool {
+        matches!(callable, Array(parts) if matches!(parts.as_slice(), [(_, Object(_)), (_, Text(_))]))
+    }
+
     /// Event::listen(RequestHandled::class, $listener): the requests that the page made since the last step, in
     /// order. The listener runs before the step that could read what it wrote.
     #[cfg(rust_data)]
@@ -5391,7 +5409,7 @@ pub mod rust_backend {
             let response = object("Illuminate\\Http\\Response", vec![("status".into(), Int(status))]);
             for listener in &listeners {
                 let event = object("Illuminate\\Foundation\\Http\\Events\\RequestHandled", vec![("request".into(), request.clone()), ("response".into(), response.clone())]);
-                invoke(listener, vec![event]).map_err(|error| told("the listener of RequestHandled", error))?;
+                language::call(listener, vec![event]).map_err(|error| told("the listener of RequestHandled", error))?;
             }
         }
         Ok(())
@@ -8746,6 +8764,10 @@ pub mod rust_backend {
                         if name == "app" {
                             return Ok(steps::application());
                         }
+                        // One of a class of the application or of a package, which the project tells: `Telescope::$entriesQueue`.
+                        if let Some(read) = Some(name).filter(|name| name.contains("::$")).and_then(|name| helper(name)) {
+                            return read(Vec::new());
+                        }
                         return match of_this(name) {
                             Some(value) => Ok(value),
                             // WithFaker of the test case, or the generator of a factory whose columns this reads.
@@ -8787,7 +8809,7 @@ pub mod rust_backend {
                             return Ok(value);
                         }
                         #[cfg(rust_data)]
-                        if let Some(headers) = forms::headers_of(&object, &class, &properties, name) {
+                        if let Some(headers) = forms::bag_of(&object, &class, &properties, name) {
                             return Ok(headers);
                         }
                         #[cfg(rust_data)]
@@ -11274,9 +11296,14 @@ pub mod rust_backend {
             // Model::query(), Model::where(...), DB::table('t'): a query of the database.
             ("DB", "table", [table]) => query_new(Null, &string(table)?),
             #[cfg(rust_data)]
-            ("Event", "listen", [event, listener @ Callback(_)]) if string(event)?.trim_start_matches('\\') == "Illuminate\\Foundation\\Http\\Events\\RequestHandled" => {
+            ("Event", "listen", [event, listener]) if (matches!(listener, Callback(_)) || is_method(listener)) && string(event)?.trim_start_matches('\\') == "Illuminate\\Foundation\\Http\\Events\\RequestHandled" => {
                 crate::browser_data::hears()?;
                 STATE.with_borrow_mut(|state| state.listeners.push(listener.clone()));
+                Null
+            }
+            #[cfg(all(rust_data, not(php_application)))]
+            ("Event", "listen", [event, listener @ Callback(_)]) if string(event)?.trim_start_matches('\\') == "Illuminate\\Queue\\Events\\JobProcessing" => {
+                doubles::queue::listen(listener)?;
                 Null
             }
             // The events of the application stay in its process: this listener would hear nothing, and a test that
@@ -13415,6 +13442,13 @@ pub mod rust_backend {
     #[cfg(rust_data)]
     pub fn request_made() -> String {
         STATE.with_borrow(|state| state.last_request.clone())
+    }
+
+    /// The body of the last answer, for a helper that reads what the test got.
+    #[cfg(rust_data)]
+    pub fn body_made() -> Option<Vec<u8>> {
+        let last = STATE.with_borrow(|state| state.responses);
+        RESPONSES.with_borrow(|all| all.get(&last)?.body.clone())
     }
 
     /// The language of the last request as the application leaves it.
