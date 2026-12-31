@@ -2101,7 +2101,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         }
         ("createMany", [records @ Array(_)]) if gives_a_place(&conditions) => {
             let made = array_items(records.clone()).into_iter().map(|(_, record)| query_method(query, "create", &[record]));
-            return Ok(listed(made.collect::<Result<Vec<_>>>()?));
+            return Ok(make_list(made.collect::<Result<Vec<_>>>()?));
         }
         ("create" | "forceCreate", [Array(attributes)]) if model_info.is_some() => {
             let given = if name == "create" { assignable(info(&string(&class)?)?, attributes.clone())? } else { attributes.clone() };
@@ -3253,7 +3253,7 @@ fn all_of(info: &'static ModelInfo, states: &Value, relations: &Value, count: &V
                 Layer::State(..) | Layer::Function(_) => later.clear(),
             }
         }
-        let making: Vec<Value> = part(states).iter().map(&part).filter(|state| state[0] == text("making")).map(|state| state[1].clone()).collect();
+        let making: Vec<Value> = items_of(states).iter().map(items_of).filter(|state| state[0] == text("making")).map(|state| state[1].clone()).collect();
         let unsaved = |layers: Vec<Layer>| -> Result<Value> {
             let (mut row, mut before) = new_row(info.class, Some(layers), given.clone())?;
             if let Made::Columns = made_as {
@@ -3626,6 +3626,9 @@ pub mod objects {
 
     thread_local! {
         static HELD: std::cell::RefCell<Vec<Held>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The dates among them that no method changes, and those that one did, by their place.
+        static FIXED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        static CHANGED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
         static LAST: std::cell::RefCell<Kind> = const { std::cell::RefCell::new(Kind::Plain) };
         /// The dates and the cases that the step read, as the evaluator has them.
         static SEEN: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3751,7 +3754,16 @@ pub mod objects {
             Array(items) => items.iter().map(|(_, item)| item).collect(),
             arg => vec![arg],
         });
-        GIVEN.set(values.filter_map(|value| Some((opened(value), held(value)?))).collect());
+        fn within(value: &Value, found: &mut Vec<(Value, Held)>) {
+            if let Some(held) = held(value) {
+                found.push((opened(value), held));
+            } else if let Array(items) = value {
+                items.iter().for_each(|(_, item)| within(item, found));
+            }
+        }
+        let mut found = Vec::new();
+        values.for_each(|value| within(value, &mut found));
+        GIVEN.set(found);
     }
 
     /// `$value instanceof Class` of what the evaluator has as a text, a number or a list. None: it isn't one of these.
@@ -3803,8 +3815,73 @@ pub mod objects {
         }
     }
 
+    /// What `$date->endOfDay()` has after the second, which its text here leaves out.
+    const LAST_MOMENT: &str = ".999999";
+
+    /// The end of a unit of time, as the test holds it.
+    pub fn ended(value: Value) -> Value {
+        if let Object(id) = value {
+            HELD.with_borrow_mut(|held| match held.get_mut(id.wrapping_sub(HANDLES) as usize) {
+                Some(Held::Date(date)) if date.len() == 19 => date.push_str(LAST_MOMENT),
+                _ => {}
+            });
+        }
+        value
+    }
+
+    /// Which object the test gave for this text or array.
+    pub(in crate::rust_backend) fn made(value: &Value) -> Option<super::super::Made> {
+        use super::super::Made;
+        fn has(value: &Value, given: &[(Value, Held)]) -> bool {
+            match value {
+                Array(items) => items.iter().any(|(_, item)| has(item, given)),
+                value => given.iter().any(|(open, found)| matches!(found, Held::Date(_)) && open == value),
+            }
+        }
+        GIVEN.with_borrow(|given| {
+            if matches!(value, Array(_)) && !given.iter().any(|(open, _)| open == value) && has(value, given) {
+                return Some(Made::Dates);
+            }
+            given.iter().find(|(open, _)| open == value).and_then(|(_, found)| match found {
+                Held::Date(date) if date.ends_with(LAST_MOMENT) => Some(Made::End),
+                Held::Date(_) => Some(Made::Date),
+                Held::Collection(_) => Some(Made::Collection),
+                Held::Case(..) => None,
+            })
+        })
+    }
+
+    /// Notes a date of the test that CarbonImmutable is the class of.
+    pub fn fixed(value: &Value, is: bool) {
+        if let (true, Object(id), Some(_)) = (is, value, date(value)) {
+            FIXED.with_borrow_mut(|fixed| fixed.push(*id));
+        }
+    }
+
+    /// Notes that a method of the step changed the date that the test holds: its text here is the one before.
+    pub fn changed(before: &Value) {
+        let of_test = HELD.with_borrow(|held| {
+            let same = |one: &Held| matches!(one, Held::Date(date) if text(date.strip_suffix(LAST_MOMENT).unwrap_or(date)) == *before);
+            held.iter().enumerate().filter(|(_, one)| same(one)).map(|(index, _)| HANDLES + index as u64).collect::<Vec<_>>()
+        });
+        FIXED.with_borrow(|fixed| CHANGED.with_borrow_mut(|changed| changed.extend(of_test.into_iter().filter(|id| !fixed.contains(id)))));
+    }
+
+    /// A date that a step before changed needs PHP.
+    pub fn unchanged(args: &[Value]) -> Result<()> {
+        fn is_changed(value: &Value, changed: &[u64]) -> bool {
+            match value {
+                Object(id) => changed.contains(id),
+                Array(items) => items.iter().any(|(_, item)| is_changed(item, changed)),
+                _ => false,
+            }
+        }
+        let found = CHANGED.with_borrow(|changed| !changed.is_empty() && args.iter().any(|arg| is_changed(arg, changed)));
+        if found { Err("needs PHP (a step before changed this date)".into()) } else { Ok(()) }
+    }
+
     pub fn date(value: &Value) -> Option<String> {
-        if let Some(Held::Date(date)) = held(value) { Some(date) } else { None }
+        if let Some(Held::Date(date)) = held(value) { Some(date.strip_suffix(LAST_MOMENT).unwrap_or(&date).to_owned()) } else { None }
     }
 
     pub fn collection(value: &Value) -> Option<Value> {
@@ -3826,11 +3903,42 @@ pub mod objects {
     /// The value as the evaluator has it.
     pub fn opened(value: &Value) -> Value {
         match (value, held(value)) {
-            (_, Some(Held::Date(date))) => text(&date),
+            (_, Some(Held::Date(date))) => text(date.strip_suffix(LAST_MOMENT).unwrap_or(&date)),
             (_, Some(Held::Case(_, case))) => case,
             (_, Some(Held::Collection(items))) => items,
             (Array(items), _) => Array(items.iter().map(|(key, item)| (key.clone(), opened(item))).collect()),
             _ => value.clone(),
+        }
+    }
+
+    /// The same for the body of a request in JSON, where a date has the text that its toJSON() gives.
+    pub fn in_json(value: &Value) -> Result<Value> {
+        Ok(match (value, held(value)) {
+            (_, Some(Held::Date(date))) => super::super::method(&text(&date), &super::super::Expr::Literal(Null), "toJSON", Vec::new())?,
+            (_, Some(Held::Collection(items))) => in_json(&items)?,
+            (Array(items), None) => Array(items.iter().map(|(key, item)| Ok((key.clone(), in_json(item)?))).collect::<Result<_>>()?),
+            _ => opened(value),
+        })
+    }
+
+    /// The dates of an array that a step writes, as the test holds a date.
+    fn with_dates(expression: &super::super::Expr, value: &mut Value) {
+        use super::super::{Expr, Made, Scope};
+        if let (Some(written), Array(items)) = (written_list(expression), &mut *value) {
+            if written.len() == items.len() {
+                for ((_, item, _), (_, value)) in written.iter().zip(items) {
+                    with_dates(item, value);
+                }
+            }
+            return;
+        }
+        let known = match expression {
+            Expr::Variable(_) => made(value),
+            _ => Scope { locals: Vec::new() }.made(expression),
+        };
+        if let (Some(kind @ (Made::Date | Made::End)), Text(date)) = (known, &*value) {
+            let date = hold(Held::Date(String::from_utf8_lossy(date).into_owned()));
+            *value = if kind == Made::End { ended(date) } else { date };
         }
     }
 
@@ -4091,7 +4199,11 @@ pub mod objects {
                 }
                 match kind {
                     Some(Kind::Collection) => hold(Held::Collection(Array(items))),
-                    Some(_) => Array(items),
+                    Some(_) => {
+                        let mut array = Array(items);
+                        with_dates(expression, &mut array);
+                        array
+                    }
                     None if items.iter().any(|(_, item)| matches!(item, Object(_))) => return Err("needs PHP (an array or a collection: the expression doesn't say)".into()),
                     None => Array(items),
                 }

@@ -110,6 +110,8 @@ fn equal(a: &Value, b: &Value) -> Result<bool> {
             },
         },
         (Object(_) | Callback(_), _) | (_, Object(_) | Callback(_)) => a == b,
+        // An array is equal to no value of another type, where PHP's == has [] as null.
+        (Array(_), _) | (_, Array(_)) => false,
         // PHPUnit takes two texts as texts: "10.0" is not "10".
         (Text(a), Text(b)) => a == b,
         _ => loosely(a, b),
@@ -1014,14 +1016,6 @@ pub fn reflected_method(class: Value, name: &Value) -> Value {
 }
 
 
-/// The arrays with their items in order, at every depth, as PHPUnit compares them without theirs.
-fn canonical(value: &Value) -> Value {
-    let Array(items) = value else { return value.clone() };
-    let mut items: Vec<Value> = items.iter().map(|(_, item)| canonical(item)).collect();
-    items.sort_by_cached_key(shown);
-    list_of(items)
-}
-
 pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
     if let Some(value) = jobs::method(target, class, properties, name, args)? {
         return Ok(Some(value));
@@ -1080,7 +1074,7 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
         CANONICALIZING => match (name, args) {
             ("evaluate", [value, rest @ ..]) => {
                 let wanted = property(properties, "wanted");
-                let (holds, how) = if class == EQUAL { (equal(wanted, value)?, "") } else { (equal(&canonical(wanted), &canonical(value))?, ", in any order,") };
+                let (holds, how) = if class == EQUAL { (equal(wanted, value)?, "") } else { (language::equal_in_any_order(wanted, value, &equal)?, ", in any order,") };
                 if !holds && !rest.get(1).is_some_and(Value::truthy) {
                     return failed(format!("{} is not equal{how} to {}", shown(value), shown(wanted)));
                 }

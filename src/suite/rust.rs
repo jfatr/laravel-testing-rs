@@ -1306,7 +1306,7 @@ mod tests {
         );
         // The evaluator reads the classes a step names by the file's imports.
         assert!(
-            selected.contains(r#"pub const PHP_USES: &[&str] = &["App\\Jobs\\B"];"#)
+            selected.contains(r#"pub const PHP_USES: &[&str] = &["App\\Jobs\\B", "$tests B"];"#)
                 && selected.contains(r#"run("it b", application, f1::PHP_USES, f1::it_b);"#),
             "{selected}"
         );

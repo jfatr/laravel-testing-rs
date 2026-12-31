@@ -53,11 +53,11 @@ suite() { "$bin" laravel-test suite "$@"; }
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
-grep -q '19 passed, 0 skipped, 0 failed of 19 cases' php.log
+grep -q '21 passed, 0 skipped, 0 failed of 21 cases' php.log
 # Its build goes with the folder, wherever the caller keeps the others.
 rust() { env -u CARGO_BUILD_BUILD_DIR "$bin" laravel-test suite rust "$@"; }
 rust | tee rust.log
-grep -q 'test result: ok. 19 passed; 0 failed; 0 ignored' rust.log
+grep -q 'test result: ok. 21 passed; 0 failed; 0 ignored' rust.log
 rm app/tests/Feature/FactoryTest.php
 
 # The application in PHP and the rows of its tests in Rust, but for the ones that the factory goes on with after it
@@ -77,7 +77,7 @@ grep -q Madrid app/config/app.php && grep -q Madrid app/config/database.php
 suite translate
 suite contexts
 env -u CARGO_BUILD_BUILD_DIR LARAVEL_TESTING_RS_DATA_CHECK=1 "$bin" laravel-test suite test --config data.toml --output data-out | tee data.log
-grep -q '35 passed, 0 skipped, 0 failed of 35 cases' data.log
+grep -q '37 passed, 0 skipped, 0 failed of 37 cases' data.log
 grep -qE '^Factories: [1-9][0-9]* in Rust, 3 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 0 in PHP' data.log
 if grep -q 'Differs' data.log; then exit 1; fi
 rm app/tests/Feature/RowsTest.php
@@ -108,4 +108,4 @@ found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
 found 2 "^it .*: needs PHP \(.* doesn't tell the PHP class of"
 found 2 '^it .*: needs PHP \(.*Bus::fake\(\).* after the application dispatched'
 found 4 "^it .*: needs PHP \(.*(which have one short name|their names don't tell)"
-echo 'Verified 19 cases on PHP and on laravel-rust with PostgreSQL, 35 on PHP with their rows in Rust, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP'
+echo 'Verified 21 cases on PHP and on laravel-rust with PostgreSQL, 37 on PHP with their rows in Rust, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP'

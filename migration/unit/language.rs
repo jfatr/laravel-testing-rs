@@ -691,6 +691,18 @@ pub(super) fn undot(value: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// Whether an array has what data_get() reads at a path: each part of it is a key.
+pub(super) fn is_there(target: &Value, path: &str) -> Result<bool> {
+    let mut found = target;
+    for key in path.split('.') {
+        match entry(found, &array_key(&text(key))?)? {
+            Some(next) if matches!(found, Array(_)) => found = next,
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 /// Arr::forget() of one key: itself, or the path that its dots say.
 pub(super) fn forgotten(value: &Value, path: &str) -> Result<Value> {
     let Array(items) = value else { return Ok(value.clone()) };
@@ -858,11 +870,11 @@ fn renumbered(items: impl IntoIterator<Item = (Value, Value)>) -> Value {
 }
 
 fn with_path(target: &Value, keys: &[Value], value: &Value, over: bool) -> Result<Value> {
-    let Some((key, rest)) = keys.split_first() else { return Ok(if over || *target == Null { value.clone() } else { target.clone() }) };
+    let Some((key, rest)) = keys.split_first() else { return Ok(if over { value.clone() } else { target.clone() }) };
     if matches!(target, Object(_)) {
         return Err("data_set() of an object".into());
     }
-    let mut after = if matches!(target, Array(_)) { target.clone() } else if over || *target == Null { Array(Vec::new()) } else { return Ok(target.clone()) };
+    let mut after = if matches!(target, Array(_)) { target.clone() } else { Array(Vec::new()) };
     if *key == text("*") {
         let Array(items) = &mut after else { unreachable!() };
         for (_, item) in items.iter_mut() {
@@ -870,11 +882,15 @@ fn with_path(target: &Value, keys: &[Value], value: &Value, over: bool) -> Resul
         }
         return Ok(after);
     }
+    // data_fill() makes an array of what is none, and leaves it empty.
+    if !over && rest.is_empty() && !matches!(target, Array(_)) {
+        return Ok(after);
+    }
     let found = entry(&after, key)?.cloned();
     let inner = match (&found, rest.is_empty()) {
         (Some(found), true) if !over => found.clone(),
         (_, true) => value.clone(),
-        (found, false) => with_path(found.as_ref().unwrap_or(&Null), rest, value, over)?,
+        (found, false) => with_path(found.as_ref().unwrap_or(&if matches!(target, Array(_)) { Array(Vec::new()) } else { Null }), rest, value, over)?,
     };
     put_key(&mut after, key.clone(), inner)?;
     Ok(after)
@@ -901,7 +917,7 @@ fn ordering_of(answer: Value) -> Result<std::cmp::Ordering> {
 
 /// A stable sort, as PHP's, by a function that may fail. The standard library's may panic when the order that a
 /// test writes contradicts itself.
-fn sorted_with(mut items: Vec<(Value, Value)>, order: &dyn Fn(&(Value, Value), &(Value, Value)) -> Result<std::cmp::Ordering>) -> Result<Vec<(Value, Value)>> {
+pub(super) fn sorted_with(mut items: Vec<(Value, Value)>, order: &dyn Fn(&(Value, Value), &(Value, Value)) -> Result<std::cmp::Ordering>) -> Result<Vec<(Value, Value)>> {
     if items.len() < 2 {
         return Ok(items);
     }
@@ -965,9 +981,123 @@ pub(super) fn spaceship(a: &Value, b: &Value) -> Result<i64> {
             }
             None => bytes_of(a)?.cmp(&bytes_of(b)?),
         },
+        // An array is more than any number or text.
+        (Array(_), Int(_) | Float(_) | Text(_)) => Ordering::Greater,
+        (Int(_) | Float(_) | Text(_), Array(_)) => Ordering::Less,
         _ => return Err(format!("the order of {} and {}", shown(a), shown(b)).into()),
     };
     Ok(ordering as i64)
+}
+
+/// PHPUnit's IsEqualCanonicalizing, with `equal` for what isn't an array. Before version 13 it sorts the
+/// items of every array; since then only those of a list, and first by their type. The answer has to be
+/// the same with both.
+pub fn equal_in_any_order(a: &Value, b: &Value, equal: &dyn Fn(&Value, &Value) -> Result<bool>) -> Result<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    let answer = matched(a, b, true, equal)?;
+    if answer != matched(a, b, false, equal)? {
+        return Err("needs PHP (toEqualCanonicalizing(), which depends on the version of PHPUnit here)".into());
+    }
+    Ok(answer)
+}
+
+fn matched(a: &Value, b: &Value, by_type: bool, equal: &dyn Fn(&Value, &Value) -> Result<bool>) -> Result<bool> {
+    let (Array(items), Array(others)) = (a, b) else { return equal(a, b) };
+    if items.len() != others.len() {
+        return Ok(false);
+    }
+    if by_type && !(a.is_list() && b.is_list()) {
+        for (key, item) in items {
+            match b.plain_entry(key) {
+                Some(other) if matched(item, other, by_type, equal)? => {}
+                _ => return Ok(false),
+            }
+        }
+        return Ok(true);
+    }
+    for (item, other) in arranged(items, by_type)?.iter().zip(&arranged(others, by_type)?) {
+        if !matched(item, other, by_type, equal)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The items in the order that PHPUnit gives them.
+fn arranged(items: &[(Value, Value)], by_type: bool) -> Result<Vec<Value>> {
+    let forms: Vec<(Value, Value)> = items.iter().map(|(_, item)| Ok((if by_type { canonical_form(item)? } else { item.clone() }, item.clone()))).collect::<Result<_>>()?;
+    let order = |a: &Value, b: &Value| if by_type { typed_order(a, b) } else { Ok(spaceship(a, b)?.cmp(&0)) };
+    let sorted = sorted_with(forms, &|(a, _), (b, _)| order(a, b))?;
+    // PHP's order can contradict itself, and then the result depends on how it sorts.
+    if sorted.len() > 2000 {
+        return Err("needs PHP (toEqualCanonicalizing() of so many items)".into());
+    }
+    for (at, (a, _)) in sorted.iter().enumerate() {
+        for (b, _) in &sorted[at + 1..] {
+            if order(a, b)?.is_gt() {
+                return Err("needs PHP (toEqualCanonicalizing() of items without one order)".into());
+            }
+        }
+    }
+    Ok(sorted.into_iter().map(|(_, item)| item).collect())
+}
+
+fn canonical_form(value: &Value) -> Result<Value> {
+    let Array(items) = value else { return Ok(value.clone()) };
+    let items: Vec<(Value, Value)> = items.iter().map(|(key, item)| Ok((key.clone(), canonical_form(item)?))).collect::<Result<_>>()?;
+    Ok(Array(if value.is_list() {
+        arranged(&items, true)?.into_iter().enumerate().map(|(at, item)| (Int(at as i64), item)).collect()
+    } else {
+        sorted_with(items, &|(a, _), (b, _)| Ok(spaceship(a, b)?.cmp(&0)))?
+    }))
+}
+
+fn typed_order(a: &Value, b: &Value) -> Result<std::cmp::Ordering> {
+    let place = |value: &Value| match value {
+        Null => 0,
+        Bool(_) => 1,
+        Int(_) | Float(_) => 2,
+        Text(_) => 3,
+        Array(_) => 4,
+        _ => 5,
+    };
+    let (Array(items), Array(others)) = (a, b) else {
+        return Ok(if place(a) == place(b) { spaceship(a, b)?.cmp(&0) } else { place(a).cmp(&place(b)) });
+    };
+    for ((key, item), (name, other)) in items.iter().zip(others).filter(|_| items.len() == others.len()) {
+        let order = if key == name { typed_order(item, other)? } else { return typed_order(key, name) };
+        if order.is_ne() {
+            return Ok(order);
+        }
+    }
+    Ok(items.len().cmp(&others.len()))
+}
+
+/// Whether PHP's order of these values doesn't contradict itself, as `'9' < '10' < '1a' < '9'` does.
+pub(super) fn one_order(items: &[(Value, Value)]) -> bool {
+    let mut values: Vec<&Value> = Vec::new();
+    for (_, item) in items {
+        if !values.contains(&item) {
+            values.push(item);
+        }
+    }
+    // Objects are what they are here: equal ones are the same.
+    let alike = |is: &dyn Fn(&Value) -> bool| values.iter().all(|value| is(value));
+    if alike(&|value| matches!(value, Int(_))) || alike(&|value| matches!(value, Object(_))) || alike(&|value| matches!(value, Text(text) if Number::read(text).is_none())) {
+        return true;
+    }
+    if values.len() > 100 {
+        return false;
+    }
+    let mut order = Vec::new();
+    for a in &values {
+        let Ok(row) = values.iter().map(|b| spaceship(a, b)).collect::<Result<Vec<_>>>() else { return false };
+        order.push(row);
+    }
+    let all = 0..values.len();
+    all.clone().all(|a| all.clone().all(|b| order[a][b] == -order[b][a] && all.clone().all(|c| order[a][b] > 0 || order[b][c] > 0 || order[a][c] == order[a][b].min(order[b][c]))))
 }
 
 pub(super) fn power(base: &Value, exponent: &Value) -> Result<Value> {
@@ -1162,6 +1292,8 @@ fn formatted(format: &[u8], values: &[Value]) -> Result<Vec<u8>> {
                 if !number.is_finite() || places > 50 {
                     return Err("sprintf() of this number".into());
                 }
+                // The zero below zero has no sign here.
+                let number = number + 0.0;
                 if matches!(kind, b'f' | b'F') {
                     format!("{number:.places$}").into_bytes()
                 } else {
@@ -1245,6 +1377,15 @@ fn wordwrap(value: &[u8], width: i64, glue: &[u8], cut: bool) -> Result<Vec<u8>>
     }
     out.extend(&value[start..]);
     Ok(out)
+}
+
+/// strcasecmp(): how far apart the first two letters that differ are, or 1 and -1 for the longer text.
+fn caseless(a: &[u8], b: &[u8]) -> i64 {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    match a.iter().zip(&b).find(|(a, b)| a != b) {
+        Some((a, b)) => i64::from(*a) - i64::from(*b),
+        None => a.len().cmp(&b.len()) as i64,
+    }
 }
 
 fn hex_of(bytes: &[u8]) -> String {
@@ -1672,6 +1813,9 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("max" | "min", [_, _, ..]) => return function(name, &[listed(args.iter().cloned())]),
         ("range", [Int(from), Int(to), Int(step)]) if *step != 0 => {
+            if from < to && *step < 0 {
+                return Err("range() of a negative step that goes up, which throws".into());
+            }
             let step = step.unsigned_abs() as i64;
             if from != to && step.unsigned_abs() > from.abs_diff(*to) {
                 return Err("range() with a step larger than it, which throws".into());
@@ -1824,7 +1968,8 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
                     .into_iter()
                     .map(|byte| {
                         let written = if start { byte.to_ascii_uppercase() } else { byte };
-                        start = ends.contains(&byte);
+                        // PHP looks for the separator in what it has written.
+                        start = ends.contains(&written);
                         written
                     })
                     .collect(),
@@ -1852,14 +1997,15 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         // Only the sign says something: some builds of PHP give the difference of the bytes.
         ("strcmp", [_, _]) => order(bytes(0)?.cmp(&bytes(1)?)),
-        ("strcasecmp", [_, _]) => order(bytes(0)?.to_ascii_lowercase().cmp(&bytes(1)?.to_ascii_lowercase())),
+        ("strcasecmp", [_, _]) => Int(caseless(&bytes(0)?, &bytes(1)?)),
         ("strncmp" | "strncasecmp", [_, _, Int(size @ 0..)]) => {
             let cut = |at: usize| -> Result<Vec<u8>> {
                 let mut value = bytes(at)?;
                 value.truncate(*size as usize);
-                Ok(if name == "strncmp" { value } else { value.to_ascii_lowercase() })
+                Ok(value)
             };
-            order(cut(0)?.cmp(&cut(1)?))
+            let (a, b) = (cut(0)?, cut(1)?);
+            if name == "strncmp" { order(a.cmp(&b)) } else { Int(caseless(&a, &b)) }
         }
         ("str_ireplace", [search, replace, _]) if !matches!(search, Array(_)) && !matches!(replace, Array(_)) => {
             let (search, replace, value) = (bytes(0)?.to_ascii_lowercase(), bytes(1)?, bytes(2)?);
@@ -2177,6 +2323,9 @@ fn blank(value: &Value) -> Result<bool> {
 /// A static method of Laravel's helpers that needs no application.
 pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let has = |target: &Value, path: &Value| -> Result<bool> {
+        if !matches!(path, Int(_) | Text(_)) {
+            return Err(format!("needs PHP (the key {} of an array)", shown(path)).into());
+        }
         let whole = array_key(path)?;
         if target.plain_entry(&whole).is_some() {
             return Ok(true);
@@ -2190,22 +2339,37 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         }
         Ok(true)
     };
+    // As `(array) $keys` reads them.
+    let listed_keys = |keys: &Value| match keys {
+        Array(keys) => keys.iter().map(|(_, key)| key.clone()).collect(),
+        Null => Vec::new(),
+        key => vec![key.clone()],
+    };
     Ok(Some(match (class, name, args) {
         ("Arr", "has", [target @ Array(items), keys]) => {
-            let keys = each_of(keys);
+            let keys = listed_keys(keys);
             if items.is_empty() || keys.is_empty() {
                 return Ok(Some(Bool(false)));
             }
             Bool(keys.iter().try_fold(true, |all, key| -> Result<bool> { Ok(all && has(target, key)?) })?)
         }
-        ("Arr", "hasAny", [target @ Array(_), keys]) => Bool(each_of(keys).iter().try_fold(false, |any, key| -> Result<bool> { Ok(any || has(target, key)?) })?),
-        ("Arr", "except", [target @ Array(_), keys]) => each_of(keys).iter().try_fold(target.clone(), |target, key| forgotten(&target, &string(key)?))?,
+        ("Arr", "hasAny", [target @ Array(_), keys]) => Bool(listed_keys(keys).iter().try_fold(false, |any, key| -> Result<bool> { Ok(any || has(target, key)?) })?),
+        ("Arr", "except", [target @ Array(_), keys]) => listed_keys(keys).iter().try_fold(target.clone(), |target, key| match key {
+            Int(_) | Text(_) => forgotten(&target, &string(key)?),
+            key => Err(format!("needs PHP (except() with the key {})", shown(key)).into()),
+        })?,
         ("Arr", "only", [Array(items), keys]) => {
-            let keys = each_of(keys).iter().map(array_key).collect::<Result<Vec<_>>>()?;
+            let keys = listed_keys(keys);
+            // array_flip() leaves out the others with a warning, which Laravel throws.
+            if let Some(key) = keys.iter().find(|key| !matches!(key, Int(_) | Text(_))) {
+                return Err(format!("needs PHP (only() with the key {})", shown(key)).into());
+            }
+            let keys = keys.iter().map(array_key).collect::<Result<Vec<_>>>()?;
             Array(items.iter().filter(|(key, _)| keys.contains(key)).cloned().collect())
         }
+        ("Arr", "get", [Array(_), Null, rest @ ..]) if rest.len() <= 1 => args[0].clone(),
         ("Arr", "get", [target, path, rest @ ..]) if rest.len() <= 1 => {
-            if *path != Null && matches!(target, Array(_)) && has(target, path)? {
+            if matches!(target, Array(_)) && has(target, path)? {
                 let whole = array_key(path)?;
                 return match target.plain_entry(&whole) {
                     Some(found) => Ok(Some(found.clone())),
@@ -2217,6 +2381,10 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         // Arr::get() that refuses a value of another type.
         ("Arr", "array" | "integer" | "string" | "float" | "boolean", [Array(_), key, ..]) if args.len() <= 3 => {
             let found = static_call("Arr", "get", args)?.unwrap_or(Null);
+            let is_own = |value: &Value| matches!((name, value), ("array", Array(_)) | ("string", Text(_)) | ("integer", Int(_)) | ("float", Float(_)) | ("boolean", Bool(_)) | (_, Null | Callback(_)));
+            if !args[2..].iter().all(is_own) {
+                return Err(format!("needs PHP (Arr::{name}() with a default of another type)").into());
+            }
             let is = match (name, &found) {
                 ("array", Array(_)) | ("integer", Int(_)) | ("string", Text(_)) | ("float", Float(_)) | ("boolean", Bool(_)) => return Ok(Some(found)),
                 (_, Null) => "NULL",
@@ -2445,6 +2613,10 @@ pub(super) fn decoded(json: &[u8], rest: &[Value]) -> Result<Option<Value>> {
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut items: A) -> std::result::Result<Value, A::Error> {
             let mut found: Vec<(String, Value)> = Vec::new();
             while let Some(name) = items.next_key::<String>()? {
+                // PHP has no property with such a name, and gives null for the whole.
+                if name.starts_with('\0') {
+                    return Err(serde::de::Error::custom("a property that starts with \\0"));
+                }
                 let value = items.next_value_seed(Seen)?;
                 match found.iter_mut().find(|(known, _)| *known == name) {
                     Some((_, before)) => *before = value,
@@ -2455,7 +2627,7 @@ pub(super) fn decoded(json: &[u8], rest: &[Value]) -> Result<Option<Value>> {
         }
     }
     use serde::de::DeserializeSeed as _;
-    Ok(Some(Seen.deserialize(&mut serde_json::Deserializer::from_slice(json))?))
+    Ok(Seen.deserialize(&mut serde_json::Deserializer::from_slice(json)).ok())
 }
 
 pub(super) const JSON_FORCE_OBJECT: i64 = 16;
@@ -2585,6 +2757,10 @@ fn slug(value: &str, separator: &str) -> Option<String> {
     // The other separator becomes this one, `@` its word, and what is no letter, number or space goes.
     let other = if separator == "-" { '_' } else { '-' };
     let mark = separator.chars().next()?;
+    // Laravel's pattern reads a longer separator, or one with letters, as the letters that it has.
+    if separator.chars().count() > 1 || mark.is_alphanumeric() {
+        return None;
+    }
     let words = plain.replace(other, separator).replace('@', &format!("{separator}at{separator}")).to_lowercase();
     let kept: String = words.chars().filter(|letter| *letter == mark || letter.is_ascii_alphanumeric() || letter.is_ascii_whitespace()).collect();
     Some(kept.split(|letter: char| letter == mark || letter.is_ascii_whitespace()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(separator))
@@ -2679,17 +2855,18 @@ pub(super) fn of_time(time: Time, name: &str, args: &[Value]) -> Result<Option<V
         let micros = from.as_microsecond() - time.as_microsecond();
         // Days are counted on the calendar: these say as many when the clocks don't change between them.
         let even = clock(from).offset() == clock(time).offset();
-        let unit = match unit.trim_end_matches('s') {
-            "Microsecond" => 1.0,
-            "Millisecond" => 1e3,
-            "Second" => 1e6,
-            "Minute" => 6e7,
-            "Hour" => 3.6e9,
-            "Day" if even => 8.64e10,
-            "Week" if even => 7.0 * 8.64e10,
+        // Carbon divides from one unit to the next, and each division rounds.
+        let steps: &[f64] = match unit.trim_end_matches('s') {
+            "Microsecond" => &[],
+            "Millisecond" => &[1e3],
+            "Second" => &[1e3, 1e3],
+            "Minute" => &[1e3, 1e3, 60.0],
+            "Hour" => &[1e3, 1e3, 60.0, 60.0],
+            "Day" if even => &[8.64e10],
+            "Week" if even => &[8.64e10, 7.0],
             _ => return Ok(None),
         };
-        let found = micros as f64 / unit;
+        let found = steps.iter().fold(micros as f64, |found, step| found / step);
         return Ok(Some(Float(if absolute { found.abs() } else { found })));
     }
     Ok(Some(match (name, args) {
@@ -2717,7 +2894,7 @@ pub(super) fn of_time(time: Time, name: &str, args: &[Value]) -> Result<Option<V
         ("toFormattedDateString", []) => formatted("M j, Y")?,
         ("toDayDateTimeString", []) => formatted("D, M j, Y g:i A")?,
         ("rawFormat", [format]) => formatted(&string(format)?)?,
-        ("getTimestampMs", []) => Int(time.as_millisecond()),
+        ("getTimestampMs", []) => Int(rounded(time.as_microsecond() as f64 / 1e3, 0) as i64),
         ("getPreciseTimestamp", [] | [Int(0..=6)]) => {
             let digits = args.first().map_or(Ok(6), int_of)?;
             Float(rounded(time.as_microsecond() as f64 / 10f64.powi(6 - digits as i32), 0))
@@ -2763,7 +2940,6 @@ pub(super) fn part_of_time(time: Time, name: &str) -> Option<Value> {
         "dayOfYear" => clock.day_of_year().into(),
         "daysInMonth" => clock.days_in_month().into(),
         "quarter" => ((clock.month() - 1) / 3 + 1).into(),
-        "timestampMs" => time.as_millisecond(),
         _ => return None,
     }))
 }
@@ -2817,7 +2993,7 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
             items.iter().try_fold(rest.first().cloned().unwrap_or(Null), |carry, (key, item)| invoke(function, vec![carry, item.clone(), key.clone()]))?
         }
         ("chunk", [Int(size)]) if *size > 0 => listed(items.chunks(*size as usize).map(|chunk| Array(chunk.to_vec()))),
-        ("forPage", [Int(page), Int(size)]) => php("array_slice", vec![whole(), Int((page - 1).max(0) * size), Int(*size), Bool(true)])?,
+        ("forPage", [Int(page), Int(size)]) => php("array_slice", vec![whole(), Int(((page - 1) * size).max(0)), Int(*size), Bool(true)])?,
         ("nth", [Int(step), rest @ ..]) if *step > 0 && rest.len() <= 1 => {
             let from = rest.first().map_or(Ok(0), int_of)?;
             listed(items.iter().skip(usize::try_from(from)?).step_by(*step as usize).map(|(_, item)| item.clone()))
@@ -2830,11 +3006,13 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
             listed([Array(passed), Array(failed)])
         }
         ("sort", [function @ Callback(_)]) => Array(sorted_with(items.to_vec(), &|a, b| Ok(int_of(&call(function, vec![a.1.clone(), b.1.clone()])?)?.cmp(&0)))?),
-        ("sortKeysDesc", []) => php("array_reverse", vec![collected(items, "sortKeys", &[])?.ok_or("a list")?, Bool(true)])?,
         ("avg" | "average", [] | [_]) => {
             let mut values = Vec::new();
             for entry in items {
-                let value = part(args.first().unwrap_or(&Null), entry)?;
+                let value = match args.first() {
+                    Some(function @ Callback(_)) => invoke(function, vec![entry.1.clone()])?,
+                    by => part(by.unwrap_or(&Null), entry)?,
+                };
                 if value != Null {
                     values.push((Int(values.len() as i64), value));
                 }
@@ -2893,11 +3071,14 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
             None => default.clone(),
         },
         ("hasAny", [keys]) => {
-            let keys = each_of(keys);
+            let keys = if let Array(keys) = keys { keys.iter().map(|(_, key)| key.clone()).collect() } else { vec![keys.clone()] };
+            let keys: Vec<Value> = keys.iter().map(array_key).collect::<Result<_>>()?;
             Bool(items.iter().any(|(key, _)| keys.contains(key)))
         }
         ("has", keys) if !keys.is_empty() => {
-            Bool(keys.iter().flat_map(each_of).all(|key| items.iter().any(|(known, _)| *known == key)))
+            let keys = keys.iter().flat_map(|key| if let Array(keys) = key { keys.iter().map(|(_, key)| key.clone()).collect() } else { vec![key.clone()] });
+            let keys: Vec<Value> = keys.map(|key| array_key(&key)).collect::<Result<_>>()?;
+            Bool(keys.iter().all(|key| items.iter().any(|(known, _)| known == key)))
         }
         ("mapToGroups", [function @ Callback(_)]) => {
             let mut found: Vec<(Value, Vec<Value>)> = Vec::new();

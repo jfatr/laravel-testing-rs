@@ -49,7 +49,8 @@ function rustString(string $value): string
 {
     // PHP with bytes that no Rust text has: a step that reads it finds an unknown function, and needs PHP.
     if (!mb_check_encoding($value, 'UTF-8')) $value = 'textThatIsNotUtf8()';
-    return '"'.addcslashes($value, "\"\\\n\r\t").'"';
+    // Rust compiles no text with the marks that change the direction of a line.
+    return '"'.preg_replace_callback('/[\x{202A}-\x{202E}\x{2066}-\x{2069}]/u', static fn (array $mark) => sprintf('\u{%x}', mb_ord($mark[0], 'UTF-8')), addcslashes($value, "\"\\\n\r\t")).'"';
 }
 
 const PLAIN_JSON = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION;
@@ -83,8 +84,8 @@ function rustValue(mixed $value): ?string
         is_bool($value) => 'Bool('.($value ? 'true' : 'false').')',
         is_int($value) => "Int($value)",
         is_float($value) => is_finite($value) ? 'Float('.var_export($value, true).')' : null,
-        is_string($value) => 'text('.rustString($value).')',
-        is_array($value) => 'parse_json('.rustString(json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)).'.as_bytes()).unwrap_or(Null)',
+        is_string($value) => mb_check_encoding($value, 'UTF-8') ? 'text('.rustString($value).')' : null,
+        is_array($value) => 'parse_json('.rustString(json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR)).'.as_bytes()).unwrap_or(Null)',
         default => null,
     };
 }
@@ -105,10 +106,13 @@ function stableHash(mixed $plain): string
     return $known[$plain] = $hash;
 }
 
-/** Whether a value is null, a number, a text, or arrays of them: what the evaluator has without PHP's classes. */
+/** Whether a value is null, a number, a text, or arrays of them, which JSON has: what the evaluator has without PHP's classes. */
 function plainValue(mixed $value): bool
 {
+    if (is_string($value)) return mb_check_encoding($value, 'UTF-8');
+    if (is_float($value)) return is_finite($value);
     if (!is_array($value)) return $value === null || is_scalar($value);
+    if (!mb_check_encoding(implode(array_keys($value)), 'UTF-8')) return false;
     foreach ($value as $item) if (!plainValue($item)) return false;
     return true;
 }
@@ -743,7 +747,7 @@ foreach ($classes as $class) {
     };
     $defaults = [];
     foreach ($model->getAttributes() as $column => $value) {
-        $defaults[] = '('.rustString($column).', '.rustString(($json = json_encode($value instanceof BackedEnum ? $value->value : $value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)) === false ? 'null' : $json).')';
+        $defaults[] = '('.rustString($column).', '.rustString(($json = json_encode($value instanceof BackedEnum ? $value->value : $value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION)) === false ? 'not in JSON' : $json).')';
     }
     // The belongsToMany relations, for ->relation()->attach(): relationType() says which methods are.
     $relations = [];
@@ -1413,6 +1417,8 @@ function testUses(string $root, array $testClasses, array $makers, PhpParser\Par
     // What a date answers for the time between two changes with it.
     $carbon = class_exists(Composer\InstalledVersions::class) && Composer\InstalledVersions::isInstalled('nesbot/carbon') ? (int) ltrim((string) Composer\InstalledVersions::getVersion('nesbot/carbon'), 'v') : 0;
     $found = ['constants' => $carbon ? ['the version of Carbon' => (string) $carbon] : [], 'signatures' => [], 'exceptions' => [], 'collections' => [], 'classes' => [], 'functions' => []];
+    // Date::use(CarbonImmutable::class): a method like addDay() of now() makes another date, and doesn't change it.
+    if (class_exists(Illuminate\Support\DateFactory::class) && (new Illuminate\Support\DateFactory)->now() instanceof DateTimeImmutable) $found['constants']['now() is immutable'] = 'true';
     if (!is_dir($root.'/tests')) return $found;
     $finder = new PhpParser\NodeFinder;
     $json = static fn (mixed $value): string|false => plainValue($value) ? json_encode($value, PLAIN_JSON) : false;

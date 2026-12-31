@@ -1032,6 +1032,28 @@ const EXPRESSIONS: &[(&str, &str)] = &[
         "(function ($a) { return <<<'TEXT'\n  $a \\n\n  TEXT; })($a)",
         "s",
     ),
+    ("-0.0 . $a", "s"),
+    ("-$a", "m"),
+    (
+        "(function ($a) { $s = ['x', 'y', 'z']; unset($s['1'], $s[null]); $s[$a] = 1; unset($s[true], $s[$a]); return $s; })($a)",
+        "k",
+    ),
+    (
+        "(function ($a) { unset($a[$b = 1]); unset($a['0']); $a[] = 'n'; $a['z'] = 1; $a[] = 'm'; return $a; })($a)",
+        "l",
+    ),
+    ("ucwords($a, 'a')", "b"),
+    ("range($a, $b, -1)", "ii"),
+    ("strcasecmp($a, $b)", "bb"),
+    ("strncasecmp($a, $b, 2)", "bb"),
+    ("mb_strtoupper($a)", "b"),
+    ("mb_strtolower($a)", "b"),
+    ("strtr($a, ['a' => 'b'])", "b"),
+    (
+        "sprintf('%.2f|%e|%05.1F|%s', $a * 0.0, $a * 0.0, $a * 0.0, $a * 0.0)",
+        "m",
+    ),
+    ("+$a", "m"),
 ];
 
 /// Reads "code, arguments, result" lines and prints the ones where PHP differs.
@@ -1373,6 +1395,521 @@ fn laravel_values_answer_as_theirs() {
         vec![],
     );
     assert_eq!(minutes.unwrap(), Float(1.5));
+}
+
+/// What PHP 8.4 with the Laravel of php/vendor gave for each, written as JSON, and None where the evaluator has to say
+/// that it needs PHP: a wrong answer would pass or fail a test for nothing.
+#[test]
+fn laravel_answers_as_recorded() {
+    let wrong: Vec<String> = RECORDED
+        .iter()
+        .filter_map(|(code, expected)| {
+            let given = rust_backend::php(&format!("json_encode({code})"), vec![]);
+            let right = match (&given, expected) {
+                (Ok(given), Some(expected)) => *given == text(expected),
+                (Err(_), None) => true,
+                _ => false,
+            };
+            (!right).then(|| format!("{code}: {expected:?}, not {given:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const RECORDED: &[(&str, Option<&str>)] = &[
+    // The type of a parameter: an integer is a float for one, and other values depend on strict_types.
+    ("is_float((fn (float $a) => $a)(2))", Some("true")),
+    ("(fn (?int $a) => $a)(null)", Some("null")),
+    ("(fn (int|string $a) => $a)('9')", Some(r#""9""#)),
+    ("(fn (int $a = null) => $a)(null)", Some("null")),
+    ("(fn (int $a) => $a)('9')", None),
+    ("(fn (int $a) => $a)(null)", None),
+    ("(fn (string $a) => $a)(9)", None),
+    ("(fn (string ...$a) => $a)(9)", None),
+    ("(fn (array $a) => $a)('x')", None),
+    // An array with names, spread into the arguments of a call.
+    (
+        "(fn (...$a) => $a)(...[3 => 'x', 1 => 'y'])",
+        Some(r#"["x","y"]"#),
+    ),
+    ("(fn (...$a) => $a)(...['b' => 1])", None),
+    ("(fn ($a, $b) => $a)(...['b' => 1, 'a' => 2])", None),
+    // collect() of one value is a list of it, and of null an empty one.
+    ("collect('x')", Some(r#"["x"]"#)),
+    ("collect(null)", Some("[]")),
+    ("collect(0)->count()", Some("1")),
+    ("collect(false)->all()", Some("[false]")),
+    ("collect([1])", Some("[1]")),
+    // flatMap() merges the arrays: the names stay and the last of each wins.
+    (
+        "collect(['a' => 1, 'b' => 2])->flatMap(fn ($v, $k) => [$k => $v])",
+        Some(r#"{"a":1,"b":2}"#),
+    ),
+    (
+        "collect([['t' => ['x' => 1, 5]], ['t' => ['x' => 2, 6]]])->flatMap(fn ($r) => $r['t'])",
+        Some(r#"{"x":2,"0":5,"1":6}"#),
+    ),
+    ("collect([1, 2])->flatMap(fn ($v) => $v)->all()", Some("[]")),
+    (
+        "collect([[1, 2], [3]])->flatMap(fn ($v) => collect($v))",
+        Some("[1,2,3]"),
+    ),
+    // The order of values of several types is the one of PHP's <=>, and one that depends on where the sort starts needs PHP.
+    ("collect([2, 'b'])->max()", Some(r#""b""#)),
+    ("collect([1, []])->max()", Some("[]")),
+    ("collect(['A', 'b', 1])->min()", Some("1")),
+    ("collect([null, 3, false])->min()", Some("false")),
+    (
+        "collect([['t' => []]])->every('t', '<', '10')",
+        Some("false"),
+    ),
+    (
+        "collect([['n' => 'Ann']])->where('n', '>', 1)",
+        Some(r#"[{"n":"Ann"}]"#),
+    ),
+    (
+        "collect([['n' => null], ['n' => 'b']])->where('n', '<=', 'a')",
+        Some(r#"[{"n":null}]"#),
+    ),
+    (
+        "collect([['n' => 'b'], ['n' => null], ['n' => 'a']])->sortBy('n')->pluck('n')",
+        Some(r#"[null,"a","b"]"#),
+    ),
+    (
+        "collect([['n' => 2], ['n' => null], ['n' => 0]])->sortByDesc('n')->pluck('n')",
+        None,
+    ),
+    (
+        "collect(['b' => 1, 'a' => 2, 10 => 3])->sortKeys()",
+        Some(r#"{"10":3,"a":2,"b":1}"#),
+    ),
+    (
+        "collect(['b' => 1, 'a' => 2])->sortKeysDesc()",
+        Some(r#"{"b":1,"a":2}"#),
+    ),
+    (
+        "collect([1 => 'x', 3 => 'z', 2 => 'y'])->sortKeysDesc()",
+        Some(r#"{"3":"z","2":"y","1":"x"}"#),
+    ),
+    (
+        "collect([true, null, false])->sort()->values()",
+        Some("[null,false,true]"),
+    ),
+    (
+        "collect([['n' => 'b'], ['n' => 3], ['n' => '20']])->sortBy('n')",
+        None,
+    ),
+    // The keys that a collection and Arr read: "1" and true are 1, and null is no key for only() and except().
+    ("collect(['a', 'b'])->only(null)", Some(r#"["a","b"]"#)),
+    ("collect(['a', 'b'])->except(null)", Some(r#"["a","b"]"#)),
+    ("collect(['x', 'y'])->hasAny('1')", Some("true")),
+    ("collect(['x', 'y'])->hasAny(true)", Some("true")),
+    ("collect(['x', 'y'])->has('1', 0)", Some("true")),
+    ("collect(['x', 'y'])->has('1', 7)", Some("false")),
+    (
+        "collect(['a' => ['b' => 1, 'c' => 2]])->except('a.b')",
+        Some(r#"{"a":{"c":2}}"#),
+    ),
+    (
+        "collect(['a' => 1, 'b' => 2])->only(['b', 'z'])",
+        Some(r#"{"b":2}"#),
+    ),
+    (
+        "\\Illuminate\\Support\\Arr::has(['' => 1], null)",
+        Some("false"),
+    ),
+    ("collect(['a', 'b'])->flip()", Some(r#"{"a":0,"b":1}"#)),
+    ("collect([1.5, true])->flip()", None),
+    ("\\Illuminate\\Support\\Arr::only(['b', 'A'], true)", None),
+    (
+        "\\Illuminate\\Support\\Arr::except([10, '0'], ['1', false])",
+        None,
+    ),
+    // Without a path, the whole array; a value that is there and null is no default.
+    (
+        "\\Illuminate\\Support\\Arr::get(['a' => 1], null, 'd')",
+        Some(r#"{"a":1}"#),
+    ),
+    ("data_get(['a' => 1], null, 'd')", Some(r#"{"a":1}"#)),
+    ("data_get('x', null, 'd')", Some(r#""x""#)),
+    ("data_get(['a' => null], 'a', 'd')", Some("null")),
+    ("data_get(['a' => ['b' => null]], 'a.b', 'd')", Some("null")),
+    ("data_get(['a' => 1], 'b', 'd')", Some(r#""d""#)),
+    (
+        "data_get(['a' => 1], 'b', fn () => 'made')",
+        Some(r#""made""#),
+    ),
+    ("data_get(['a' => 1], 'a.b', 'd')", Some(r#""d""#)),
+    ("data_get('x', '*', 'd')", Some(r#""d""#)),
+    (
+        "(function () { $a = 'x'; data_fill($a, 'c', 1); return $a; })()",
+        Some("[]"),
+    ),
+    (
+        "\\Illuminate\\Support\\Arr::string(['a' => 1], null, 'd')",
+        None,
+    ),
+    // data_fill() and data_set() of what is no array, or of null.
+    (
+        "(function () { $a = 'x'; data_fill($a, 'c', 1); return $a; })()",
+        Some("[]"),
+    ),
+    (
+        "(function () { $a = null; data_fill($a, 'a.b', 1); return $a; })()",
+        Some(r#"{"a":[]}"#),
+    ),
+    (
+        "(function () { $a = []; data_fill($a, 'a.b', 1); return $a; })()",
+        Some(r#"{"a":{"b":1}}"#),
+    ),
+    (
+        "(function () { $a = [null, 2]; data_fill($a, '*', 1); return $a; })()",
+        Some("[null,2]"),
+    ),
+    (
+        "(function () { $a = ['a' => 5]; data_set($a, 'a.b', 1); return $a; })()",
+        Some(r#"{"a":{"b":1}}"#),
+    ),
+    (
+        "(function () { $a = [['b' => null], []]; data_fill($a, '*.b', 1); return $a; })()",
+        Some(r#"[{"b":null},{"b":1}]"#),
+    ),
+    // max(), min() and avg() give a function the item alone, and filter() takes no path.
+    ("collect([null, 1, 3])->max(fn ($v) => $v ?? 9)", Some("3")),
+    ("collect([null, 1, 3])->min(fn ($v) => $v ?? 0)", Some("0")),
+    ("collect([null, 1, 3])->avg(fn ($v) => $v ?? 5)", Some("3")),
+    ("collect([1, 3])->max(fn ($v, $k) => $k)", None),
+    ("collect([1, 3])->avg(fn ($v, $k) => $k)", None),
+    ("collect([['id' => 1]])->filter('id')", None),
+    // forPage() starts at the first item for a page before it, and goes back with a negative size.
+    ("collect([1, 2, 3])->forPage(-1, 2)", Some("[1,2]")),
+    ("collect([1, 2, 3])->forPage(3, -1)", Some("[1,2]")),
+    ("collect([1, 2, 3, 4])->forPage(-1, -2)", Some("[]")),
+    ("collect([1, 2, 3])->forPage(2, 2)", Some(r#"{"2":3}"#)),
+    // unique() of values of several types depends on the order that PHP sorts them in.
+    (
+        "collect([1, '1', 2, 'a', 'a'])->unique()",
+        Some(r#"{"0":1,"2":2,"3":"a"}"#),
+    ),
+    (
+        "collect([['a' => 1], ['a' => 1], ['a' => 2]])->unique()",
+        Some(r#"{"0":{"a":1},"2":{"a":2}}"#),
+    ),
+    (
+        "collect([3, null, 'x', 3])->unique()",
+        Some(r#"[3,null,"x"]"#),
+    ),
+    ("collect(['a', '0', false, '9', null])->unique()", None),
+    // A date of Carbon changes with its methods, and one of CarbonImmutable gives another.
+    (
+        "(function () { $a = \\Carbon\\CarbonImmutable::parse('2026-01-31'); $b = $a->addDay(); return $a->toDateString() . $b->toDateString(); })()",
+        Some(r#""2026-01-312026-02-01""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31')->toImmutable(); $b = $a; $b->addDay(); return $a->toDateString(); })()",
+        Some(r#""2026-01-31""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a->copy()->addDay(); return $a->toDateString() . $b->toDateString(); })()",
+        Some(r#""2026-01-312026-02-01""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $a = $a->addDay(); return $a->toDateString(); })()",
+        Some(r#""2026-02-01""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $a->startOfDay(); return $a->toDateString(); })()",
+        Some(r#""2026-01-31""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a->addDay(); return $a->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $a = \\Illuminate\\Support\\Facades\\Date::parse('2026-01-31'); $a->subDays(2); return $a->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a; $b->addDay(); return $a->toDateString(); })()",
+        None,
+    ),
+    // A collection is an object: true also when it is empty, and no array.
+    ("is_array(collect([]))", Some("false")),
+    ("is_object(collect([1]))", Some("true")),
+    ("empty(collect([]))", Some("false")),
+    ("!collect([])", Some("false")),
+    ("collect([]) ? 1 : 0", Some("1")),
+    ("collect([]) && true", Some("true")),
+    (
+        "(function () { $a = collect([]); return is_array($a) || !$a; })()",
+        Some("false"),
+    ),
+    (
+        "collect([1])->map(fn ($v) => $v) instanceof \\Illuminate\\Support\\Collection",
+        Some("true"),
+    ),
+    ("is_array(collect([1])->all())", Some("true")),
+    ("collect([1]) === [1]", Some("false")),
+    ("collect([1]) == [1]", Some("false")),
+    ("collect([]) ?: 'none'", Some("[]")),
+    ("collect([1]) === collect([1])", None),
+    // A date is an object too, whose JSON is another text; the end of a day has microseconds.
+    (
+        "is_string(\\Carbon\\Carbon::parse('2026-07-12'))",
+        Some("false"),
+    ),
+    (
+        "is_object(\\Carbon\\Carbon::parse('2026-07-12'))",
+        Some("true"),
+    ),
+    (
+        "json_encode(\\Carbon\\Carbon::parse('2026-07-12 10:00:00'))",
+        Some(r#""\"2026-07-12T10:00:00.000000Z\"""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-07-12') === '2026-07-12 00:00:00'",
+        Some("false"),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-07-12') instanceof \\DateTimeInterface",
+        Some("true"),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-07-12')->endOfDay()->toJSON()",
+        Some(r#""2026-07-12T23:59:59.999999Z""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-07-12')->endOfMonth()->format('H:i:s.u')",
+        Some(r#""23:59:59.999999""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-07-12')->endOfDay()->toDateTimeString()",
+        Some(r#""2026-07-12 23:59:59""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-07-12')->diffInHours(\\Carbon\\Carbon::parse('2026-07-12')->endOfDay())",
+        Some("23.99999999972222"),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-07-12')->endOfDay()->eq('2026-07-12 23:59:59')",
+        Some("false"),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-07-12')->endOfDay(); return $a->gt('2026-07-12 23:59:59'); })()",
+        Some("true"),
+    ),
+    (
+        "json_encode(['at' => \\Carbon\\Carbon::parse('2026-07-12')])",
+        None,
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-07-12') === \\Carbon\\Carbon::parse('2026-07-12')",
+        None,
+    ),
+    // Carbon divides from one unit to the next, and each division rounds.
+    (
+        "\\Carbon\\Carbon::parse('2026-06-30 23:59:59.999999')->diffInHours('1999-12-31 23:59:59')",
+        Some("-232272.00027777752"),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-01')->diffInWeeks('2026-02-02 07:03:11')",
+        Some("4.613411044973545"),
+    ),
+    // What a date does with an hour past the last one, two signs, half a millisecond and its fraction.
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31 10:20:30')->setTime(25, 61, 61)->toDateTimeString()",
+        Some(r#""2026-02-01 02:02:01""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31 10:20:30')->setTime(-1, 0)->toDateTimeString()",
+        Some(r#""2026-01-30 23:00:00""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31 10:20:30')->modify('+-7 hours')->toDateTimeString()",
+        Some(r#""2026-01-31 03:20:30""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31 10:20:30')->modify('--2 days')->toDateTimeString()",
+        Some(r#""2026-02-02 10:20:30""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-06-30 23:59:59.999999')->getTimestampMs()",
+        Some("1782864000000"),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-06-30 23:59:59.999999') . ''",
+        Some(r#""2026-06-30 23:59:59""#),
+    ),
+    (
+        "(string) \\Carbon\\Carbon::parse('2026-06-30 23:59:59.999999')",
+        Some(r#""2026-06-30 23:59:59""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31 10:20:30')->toDateTimeString('minute')",
+        None,
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31 10:20:30')->timestampMs",
+        None,
+    ),
+    (
+        "\\Illuminate\\Support\\Str::slug('foo_bar baz', 'World')",
+        None,
+    ),
+    // A date that says its offset is told there.
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->toDateTimeString()",
+        None,
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->getTimestamp()",
+        Some("1769847630"),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->eq('2026-01-31 08:20:30')",
+        None,
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->toJSON()",
+        Some(r#""2026-01-31T08:20:30.000000Z""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31 23:30:00-0500')->toDateString()",
+        None,
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31T10:20:30Z')->format('H:i')",
+        Some(r#""10:20""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31T10:20:30+00:00')->format('H:i')",
+        Some(r#""10:20""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->utc()->format('H:i')",
+        Some(r#""08:20""#),
+    ),
+    ("is_null(json_decode('{\"\\\\u0000a\":1}'))", Some("true")),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->format('H:i')",
+        None,
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31T10:20:30+02:00')->addDay()",
+        None,
+    ),
+    // The hour that the clocks repeat is the second one in Madrid and the first one in New York.
+    (
+        "\\Carbon\\Carbon::parse('2026-10-25 02:30', 'Europe/Madrid')->utc()->format('H:i')",
+        Some(r#""01:30""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-10-25 02:30', 'Europe/Madrid')->getTimestamp()",
+        Some("1792891800"),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-11-01 01:30', 'America/New_York')->utc()->format('H:i')",
+        Some(r#""05:30""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-10-25 01:30', 'Europe/London')->getTimestamp()",
+        Some("1792891800"),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-03-29 02:30', 'Europe/Madrid')->getTimestamp()",
+        Some("1774747800"),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-10-28 02:30:01.5', 'Europe/Madrid')->utc()",
+        None,
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-10-28 02:30', 'Europe/Madrid') < \\Carbon\\Carbon::parse('2026-10-28 02:00')",
+        None,
+    ),
+    // A few more that the second replay found.
+    ("data_get(['x.y' => 1], 'x.y', 'd')", Some(r#""d""#)),
+    ("boolval(collect([]))", Some("true")),
+    ("(bool) collect([])", Some("true")),
+    ("sprintf('%.2f', -0.0)", Some(r#""0.00""#)),
+    (
+        "\\Illuminate\\Support\\Arr::integer([1, 0], '1', 'a')",
+        None,
+    ),
+    // pluck() of nothing is the item.
+    ("collect(['b', [1]])->pluck(null)", Some(r#"["b",[1]]"#)),
+    ("collect(['a' => 2])->pluck(null)", Some("[2]")),
+    // A date that a closure, or an array that has it, changes.
+    (
+        "(function () { $d = \\Carbon\\Carbon::parse('2026-01-01'); collect([1, 2])->each(fn ($n) => $d->addDays($n)); return $d->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $d = \\Carbon\\Carbon::parse('2026-01-01'); return collect([1, 2])->map(fn ($n) => $d->addDays($n)->toDateString())->all(); })()",
+        None,
+    ),
+    (
+        "(function () { $d = \\Carbon\\Carbon::parse('2026-01-01'); (function ($to) { $to->addDay(); })($d); return $d->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $a = ['d' => \\Carbon\\Carbon::parse('2026-01-01')]; $a['d']->addDay(); return $a['d']->toDateString(); })()",
+        None,
+    ),
+    // Another one that it makes leaves the first as it was.
+    (
+        "(function () { $d = \\Carbon\\Carbon::parse('2026-01-01'); return collect([1, 2])->map(fn ($n) => $d->copy()->addDays($n)->toDateString())->all(); })()",
+        Some(r#"["2026-01-02","2026-01-03"]"#),
+    ),
+    (
+        "(function () { $d = \\Carbon\\CarbonImmutable::parse('2026-01-01'); return collect([1, 2])->map(fn ($n) => $d->addDays($n)->toDateString())->all(); })()",
+        Some(r#"["2026-01-02","2026-01-03"]"#),
+    ),
+    (
+        "(function () { $a = ['d' => \\Carbon\\Carbon::parse('2026-01-01')]; return $a['d']->copy()->addDay()->toDateString().$a['d']->toDateString(); })()",
+        Some(r#""2026-01-022026-01-01""#),
+    ),
+];
+
+/// What PHPUnit 13 says of `expect($a)->toEqualCanonicalizing($b)`; None where another version says something else.
+#[test]
+fn arrays_are_equal_in_any_order_as_phpunit_has_it() {
+    let equal = |a: &Value, b: &Value| {
+        Ok(!matches!((a, b), (Array(_), _) | (_, Array(_))) && loosely(a, b))
+    };
+    let value = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    for (a, b, expected) in [
+        ("[3, 1, 2]", "[1, 2, 3]", Some(true)),
+        ("[1, 1, 2]", "[2, 2, 1]", Some(false)),
+        ("[0, '10']", "[0, 10]", Some(true)),
+        ("['aB', '0']", "['aB', 0]", Some(true)),
+        ("['x' => 1, 'y' => 2]", "['y' => 2, 'x' => 1]", Some(true)),
+        (
+            "[['id' => 2], ['id' => 1]]",
+            "[['id' => 1], ['id' => 2]]",
+            Some(true),
+        ),
+        ("[[2, 1], [3]]", "[[3], [1, 2]]", Some(true)),
+        ("[1 => 1]", "[1]", None),
+        ("['a' => 1, 'b' => 2]", "[1, 2]", None),
+        ("['10', '1a', '9']", "['9', '10', '1b']", None),
+    ] {
+        let given = rust_backend::language::equal_in_any_order(&value(b), &value(a), &equal);
+        assert_eq!(given.ok(), expected, "{a} and {b}");
+    }
+}
+
+#[test]
+fn a_pattern_is_only_for_a_text() {
+    let matches =
+        |subject: Value| rust_backend::step(21, vec![subject, text("toMatch"), text("/5/")]);
+    assert_eq!(matches(text("15")).unwrap(), Bool(true));
+    assert!(
+        matches(Int(15))
+            .unwrap_err()
+            .to_string()
+            .contains("only for a text")
+    );
 }
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.
