@@ -34,6 +34,7 @@ if shared_work and args.already_warm:
     parser.error("a shared fixture needs a warmup after switching binaries")
 
 results = []
+warmed = {}
 env = dict(os.environ, APP_ENV="testing")
 
 def measure(variant, label, directory, command, expected=None, *, timed=True):
@@ -125,8 +126,9 @@ for turn in range(args.repeats):
                 if phase == "data":
                     # The normal result line comes after the Rust-data counters.
                     expected = r"Factories: [1-9][0-9]* in Rust, [0-9]+ in PHP\. Questions about the rows: [1-9][0-9]* in Rust,[\s\S]*" + expected
-                if shared_work or (turn == 0 and not args.already_warm):
+                if not args.already_warm and warmed.get((directory, phase)) != binary:
                     measure(variant, phase, directory, command, expected, timed=False)
+                    warmed[directory, phase] = binary
                 measure(variant, phase, directory, command, expected)
 
 print("variant,phase,wall_s,user_s,sys_s,max_rss_kib")

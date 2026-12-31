@@ -57,3 +57,7 @@ To reuse compiled Rust dependencies and generated crates, give both variants the
 same work directory and give the binary files different names. The script runs
 an untimed warmup after each switch so that each measured run sees its own
 prepared state through the normal runner commands.
+
+When overriding Cargo’s build directory, give each generated workspace its own
+build directory. The native suite and the repository fixtures use some of the
+same crate names for contents generated from different applications.
