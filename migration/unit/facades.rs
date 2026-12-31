@@ -2,9 +2,10 @@
 // after a request, the session, what a response has, the exceptions that the application reported, the embeddings of
 // laravel/ai and the queries that the test waits for. Compiled inside backend.rs, as models.rs.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use super::answers::*;
+use super::steps::{failed, property};
 
 const SESSION: &str = "Illuminate\\Session\\Store";
 const BROKER: &str = "Illuminate\\Auth\\Passwords\\PasswordBroker";
@@ -44,10 +45,6 @@ pub struct Held {
 
 fn held<T>(read: impl FnOnce(&mut Held) -> T) -> T {
     STATE.with_borrow_mut(|state| read(&mut state.held))
-}
-
-fn failed<T>(why: impl Into<String>) -> Result<T> {
-    Err(Box::new(Failed(why.into())))
 }
 
 /// The value under a key, or under the keys that its dots separate.
@@ -229,14 +226,12 @@ fn seal_session() -> Result<()> {
             continue;
         };
         let old = stored.iter_mut().find(|(key, _)| *key == text("data")).ok_or("the data of a session")?;
-        let mut json = String::new();
         old.1 = if matches!(&old.1, Text(data) if data.starts_with(b"{")) {
-            encode_json(&Array(values.clone()), &mut json)?;
-            text(&std::mem::take(&mut json))
+            text(&json_text(&Array(values.clone()))?)
         } else {
             Text(serialize(&Array(values.clone()))?)
         };
-        encode_json(&Array(stored), &mut json)?;
+        let json = json_text(&Array(stored))?;
         sealed.push((name, url_encode(&encrypt_string(&format!("{prefix}{json}"))?, false)));
     }
     held(|held| held.jar = sealed);
@@ -368,10 +363,7 @@ fn response(target: &Value, response: &Response, name: &str, args: &[Value]) -> 
     };
     let set = || cookies_of(response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())));
     match (name, args) {
-        ("isSuccessful", []) => Ok(Some(Bool((200..300).contains(&response.status)))),
-        ("isOk", []) => Ok(Some(Bool(response.status == 200))),
         ("isRedirect", []) => Ok(Some(Bool(is_redirect(response.status)))),
-        ("isClientError" | "isServerError", []) => Ok(Some(Bool(response.status / 100 == if name == "isClientError" { 4 } else { 5 }))),
         ("assertHeader", [header, rest @ ..]) if rest.len() <= 1 => {
             let header = string(header)?;
             let Some(actual) = response.header(&header) else { return failed(format!("Header [{header}] not present on response.\n{}", shown_body())) };
@@ -531,10 +523,10 @@ static REPORTED: Mutex<Vec<(std::thread::ThreadId, String, String)>> = Mutex::ne
 /// The reporter of a case's application, which its errors go through beside those of its own.
 pub fn reporter() -> impl Fn(&laravel::Error) + Send + Sync + 'static {
     let case = std::thread::current().id();
-    let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut reported = locked(&REPORTED);
     reported.retain(|(owner, ..)| *owner != case);
     move |error| {
-        let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut reported = locked(&REPORTED);
         reported.push((case, error.type_name().to_owned(), error.to_string()));
     }
 }
@@ -542,7 +534,7 @@ pub fn reporter() -> impl Fn(&laravel::Error) + Send + Sync + 'static {
 /// The messages of what the application of this case reported.
 pub fn reported_messages() -> Vec<String> {
     let case = std::thread::current().id();
-    REPORTED.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(owner, ..)| *owner == case).map(|(.., message)| message.clone()).collect()
+    locked(&REPORTED).iter().filter(|(owner, ..)| *owner == case).map(|(.., message)| message.clone()).collect()
 }
 
 fn reported(name: &str, args: &[Value]) -> Result<Value> {
@@ -551,21 +543,21 @@ fn reported(name: &str, args: &[Value]) -> Result<Value> {
         app()?;
         crate::browser_data::quiet_reports();
         let case = std::thread::current().id();
-        REPORTED.lock().unwrap_or_else(PoisonError::into_inner).retain(|(owner, ..)| *owner != case);
+        locked(&REPORTED).retain(|(owner, ..)| *owner != case);
         return if args.iter().all(|classes| wrapped(classes).is_empty()) { Ok(Null) } else { Err("needs PHP (Exceptions::fake() of some exceptions)".into()) };
     }
     if !held(|held| held.exceptions) {
         return Err(format!("needs PHP (Exceptions::{name}() without Exceptions::fake())").into());
     }
     let case = std::thread::current().id();
-    let all: Vec<(String, String)> = REPORTED.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(owner, ..)| *owner == case).map(|(_, kind, message)| (kind.clone(), message.clone())).collect();
+    let all: Vec<(String, String)> = locked(&REPORTED).iter().filter(|(owner, ..)| *owner == case).map(|(_, kind, message)| (kind.clone(), message.clone())).collect();
     let list = || all.iter().map(|(kind, message)| format!("{kind}: {message}")).collect::<Vec<_>>().join("; ");
     match (name, args) {
         ("assertNothingReported", []) => if all.is_empty() { Ok(Null) } else { failed(format!("The following exceptions were reported: {}.", list())) },
         ("assertReportedCount", [count]) => if Int(all.len() as i64) == *count { Ok(Null) } else { failed(format!("The total number of exceptions reported was {} instead of {}.", all.len(), shown(count))) },
         ("assertReported" | "assertNotReported", [wanted]) => {
             let class = match wanted {
-                Callback(id) => id.checked_sub(CLOSURES).and_then(|index| STATE.with_borrow(|state| state.closures.get(index)?.params.first().map(|param| param.kind.clone()))).filter(|kind| !kind.is_empty()).ok_or("needs PHP (the exception that a function takes)")?,
+                Callback(id) => first_type(*id).filter(|kind| !kind.is_empty()).ok_or("needs PHP (the exception that a function takes)")?,
                 class => string(class)?,
             };
             let (mut found, mut unclear) = (false, None);
@@ -695,7 +687,7 @@ pub fn answer_embeddings() -> Result<()> {
         let body = request.body().to_vec();
         let answer = if std::thread::current().id() == case { embed(&body) } else { asks::on_case(&asked, "Embeddings::fake()", move || embed(&body)) };
         answer.unwrap_or_else(|why| {
-            HANDLER_ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push((case, why));
+            locked(&HANDLER_ERRORS).push((case, why));
             laravel::http::client::FakeHandler::from(500)
         })
     });
@@ -801,10 +793,10 @@ fn dispatched(class: &Value, filter: Option<&Value>) -> Result<Value> {
     let recorded = recorded.ok_or("needs PHP (Event::dispatched() without Event::fake())")?;
     let recorded = recorded.into_iter().map(|broadcast| {
         let payload = parse_json(broadcast.payload.to_string().as_bytes()).unwrap_or(Null);
-        let channels = Array(broadcast.channels.iter().enumerate().map(|(index, channel)| (Int(index as i64), text(channel))).collect());
+        let channels = list_of(broadcast.channels.iter().map(|channel| text(channel)));
         array!["name" => broadcast.name.as_str(), "channels" => channels, "payload" => payload, "queued" => Bool(broadcast.queued)]
     });
-    let recorded = Array(recorded.enumerate().map(|(index, broadcast)| (Int(index as i64), broadcast)).collect());
+    let recorded = list_of(recorded);
     let mut found = Vec::new();
     for event in wrapped(&events(vec![recorded])?) {
         if match filter {
@@ -922,7 +914,7 @@ fn before_executing(function: &Value) -> Result<()> {
             // What the function throws is what the query fails with.
             Some(message) => laravel::Error::msg(message.to_owned()),
             None => {
-                HANDLER_ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push((case, why.clone()));
+                locked(&HANDLER_ERRORS).push((case, why.clone()));
                 laravel::Error::msg(why)
             }
         })
@@ -1010,7 +1002,7 @@ fn tell_transaction(case: std::thread::ThreadId, asked: &Option<asks::Case>, eve
 fn on_case(case: std::thread::ThreadId, asked: &Option<asks::Case>, work: impl FnOnce() -> std::result::Result<(), String> + Send + 'static) {
     let told = if std::thread::current().id() == case { work() } else { asks::on_case(asked, "a listener of the transactions", work) };
     if let Err(why) = told {
-        HANDLER_ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push((case, why));
+        locked(&HANDLER_ERRORS).push((case, why));
     }
 }
 
@@ -1242,7 +1234,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             target.clone()
         }
         (PROMPT, "contains", [part]) => {
-            let (part, inputs) = (string(part)?, properties.iter().find(|(name, _)| name == "inputs").map_or(Null, |(_, inputs)| inputs.clone()));
+            let (part, inputs) = (string(part)?, property(&properties, "inputs").clone());
             Bool(!part.is_empty() && array_items(inputs).iter().any(|(_, input)| matches!(input, Text(_)) && string(input).is_ok_and(|input| input.contains(&part))))
         }
         _ => return Ok(None),

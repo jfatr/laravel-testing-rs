@@ -12,9 +12,7 @@ pub fn failed<T>(why: impl Into<String>) -> Result<T> {
     Err(Box::new(Failed(why.into())))
 }
 
-pub fn list_of(items: impl IntoIterator<Item = Value>) -> Value {
-    Array(items.into_iter().enumerate().map(|(index, item)| (Int(index as i64), item)).collect())
-}
+pub use super::answers::list_of;
 
 pub fn property<'a>(properties: &'a [(String, Value)], name: &str) -> &'a Value {
     properties.iter().find(|(key, _)| key == name).map_or(&Null, |(_, value)| value)
@@ -55,9 +53,12 @@ pub fn constant(name: &str) -> Option<Value> {
 }
 
 fn path_parts(path: &str) -> [Option<String>; 4] {
+    if path.is_empty() {
+        return [None, Some(String::new()), None, Some(String::new())];
+    }
     let trimmed = path.trim_end_matches('/');
     let (folder, base) = trimmed.rsplit_once('/').map_or((None, trimmed), |(folder, base)| (Some(folder), base));
-    let folder = folder.map_or(".", |folder| if folder.is_empty() { "/" } else { folder });
+    let folder = folder.map_or(".", |folder| if folder.trim_end_matches('/').is_empty() { "/" } else { folder.trim_end_matches('/') });
     let (stem, extension) = base.rsplit_once('.').map_or((base, None), |(stem, extension)| (stem, Some(extension)));
     [Some(folder.to_owned()), Some(base.to_owned()), extension.map(str::to_owned), Some(stem.to_owned())]
 }
@@ -172,7 +173,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("ob_get_level", []) => Int(STATE.with_borrow(|state| state.buffers.len()) as i64),
         ("is_callable", [Callback(_)]) => Bool(true),
         // What every model of Eloquent has; about any other method PHP answers.
-        ("method_exists", [object, method]) if model(object).is_some() && ["getKey", "getKeyName", "getAttribute", "getTable", "save"].contains(&string(method)?.as_str()) => Bool(true),
+        ("method_exists", [object, method]) if is_model(object) && ["getKey", "getKeyName", "getAttribute", "getTable", "save"].contains(&string(method)?.as_str()) => Bool(true),
         ("method_exists", [object, method]) if model(object).is_some_and(|found| data::class_has_method(&found.class, &string(method).unwrap_or_default())) => Bool(true),
         // `$migration->{$direction}()`, and the class of an object whose methods the [rust] helpers have.
         ("enumCaseMethod", [target, method]) => super::rust_backend::call_method(target, &string(method)?, Vec::new())?,
@@ -217,6 +218,10 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             items.iter().find(|(_, item)| if strict { item == needle } else { loosely(item, needle) }).map_or(Bool(false), |(key, _)| key.clone())
         }
         ("array_diff" | "array_intersect", [Array(items), others @ ..]) if others.iter().all(|other| matches!(other, Array(_))) => {
+            // PHP warns, which Laravel throws.
+            if others.iter().chain([&args[0]]).any(|array| matches!(array, Array(items) if items.iter().any(|(_, item)| matches!(item, Array(_))))) {
+                return Err(format!("{name}(): Array to string conversion").into());
+            }
             let has = |item: &Value| -> Result<bool> {
                 let item = string(item)?;
                 let mut found = others.iter().map(|other| array_items(other.clone()).iter().any(|(_, one)| string(one).is_ok_and(|one| one == item)));
@@ -640,7 +645,7 @@ fn who(name: &str, args: &[Value]) -> Result<Value> {
             super::facades::forget_guards()?;
             Null
         }
-        ("setUser" | "login" | "loginUsingId", [user, ..]) if model(user).is_some() => {
+        ("setUser" | "login" | "loginUsingId", [user, ..]) if is_model(user) => {
             acting_as(user.clone(), list!["*"], &Null)?;
             Null
         }
@@ -922,28 +927,6 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             queries()?;
             list_of(STATE.with_borrow(|state| state.query_log.clone().unwrap_or_default()))
         }
-        ("Str", "kebab", [value]) => {
-            let value = string(value)?;
-            if !value.is_empty() && value.bytes().all(|letter| letter.is_ascii_lowercase()) {
-                return Ok(Some(text(&value)));
-            }
-            // ucwords() without its spaces; then a hyphen before each capital of ASCII.
-            let mut out = String::new();
-            let mut starts = true;
-            for letter in value.chars() {
-                if letter.is_whitespace() {
-                    starts = true;
-                    continue;
-                }
-                let letter = if starts { letter.to_ascii_uppercase() } else { letter };
-                starts = false;
-                if letter.is_ascii_uppercase() && !out.is_empty() {
-                    out.push('-');
-                }
-                out.extend(letter.to_lowercase());
-            }
-            text(&out)
-        }
         ("Assert", name, args) => return assertion(name, args),
         _ => return Ok(None),
     }))
@@ -1006,7 +989,7 @@ fn answers(sequence: &Value) -> Option<Answers> {
 pub fn next_answer(sequence: &Value) -> Option<impl Fn() -> laravel::http::client::FakeHandler + Send + Sync + 'static> {
     let answers = answers(sequence)?;
     Some(move || {
-        let mut answers = answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut answers = locked(&answers);
         let next = answers.0.pop_front();
         next.or_else(|| answers.1.as_ref().and_then(|last| http_handler(last).ok())).unwrap_or_else(laravel::http::client::failed_connection)
     })
@@ -1022,13 +1005,13 @@ fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> 
         "pushResponse" => http_handler(&or(0, Null))?,
         "pushFailedConnection" => laravel::http::client::failed_connection(),
         "whenEmpty" | "dontFailWhenEmpty" => {
-            answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 = Some(or(0, answer(text(""), Int(200), list![])));
+            locked(&answers).1 = Some(or(0, answer(text(""), Int(200), list![])));
             return Ok(target.clone());
         }
-        "isEmpty" => return Ok(Bool(answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.is_empty())),
+        "isEmpty" => return Ok(Bool(locked(&answers).0.is_empty())),
         _ => return Err(format!("->{name}() of a sequence of answers").into()),
     };
-    answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.push_back(next);
+    locked(&answers).0.push_back(next);
     Ok(target.clone())
 }
 
@@ -1140,9 +1123,9 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
         CANONICALIZING => match (name, args) {
             ("evaluate", [value, rest @ ..]) => {
                 let wanted = property(properties, "wanted");
-                let (holds, how) = if class == EQUAL { (equal(wanted, value)?, "") } else { (language::equal_in_any_order(wanted, value, &equal)?, ", in any order,") };
+                let holds = language::equal_in_any_order(wanted, value, &equal)?;
                 if !holds && !rest.get(1).is_some_and(Value::truthy) {
-                    return failed(format!("{} is not equal{how} to {}", shown(value), shown(wanted)));
+                    return failed(format!("{} is not equal, in any order, to {}", shown(value), shown(wanted)));
                 }
                 Bool(holds)
             }
@@ -1235,7 +1218,7 @@ fn listen() -> Result<()> {
         }
         let (sql, time, connection) = (query.sql.clone(), query.elapsed.as_secs_f64() * 1000.0, query.connection.clone());
         let bindings = query.bindings.clone();
-        heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((sql.clone(), time));
+        locked(&heard).push((sql.clone(), time));
         if !listened.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -1243,7 +1226,7 @@ fn listen() -> Result<()> {
         let work = move || super::data::objects::aside(|| tell_listeners(&sql, &bindings, time, &connection));
         let told = if std::thread::current().id() == case { work() } else { super::asks::on_case(&asked, "DB::listen()", work) };
         if let Err(why) = told {
-            throws.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(why);
+            locked(&throws).get_or_insert(why);
         }
     });
     // laravel-rust's listener can't fail its query, as one that throws does in PHP: the next one fails for it.
@@ -1251,11 +1234,11 @@ fn listen() -> Result<()> {
         if own_query(query.location) {
             return Ok(());
         }
-        match threw.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        match locked(&threw).take() {
             Some(why) => Err(match why.strip_prefix('\0') {
                 Some(message) => laravel::Error::msg(message.to_owned()),
                 None => {
-                    super::HANDLER_ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((case, why.clone()));
+                    locked(&super::HANDLER_ERRORS).push((case, why.clone()));
                     laravel::Error::msg(why)
                 }
             }),
@@ -1270,12 +1253,12 @@ fn listen() -> Result<()> {
 #[cfg(rust_data)]
 pub fn unheard<T>(work: impl FnOnce() -> T) -> T {
     let (listened, heard) = STATE.with_borrow(|state| (state.listened.0.clone(), state.queries.clone()));
-    let count = || heard.as_ref().map_or(0, |heard| heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len());
+    let count = || heard.as_ref().map_or(0, |heard| locked(&heard).len());
     let (told, before) = (listened.swap(false, std::sync::atomic::Ordering::Relaxed), count());
     let done = work();
     listened.store(told, std::sync::atomic::Ordering::Relaxed);
     if let Some(heard) = &heard {
-        heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).truncate(before);
+        locked(&heard).truncate(before);
     }
     done
 }
@@ -1337,14 +1320,14 @@ fn tell_listeners(sql: &str, bindings: &[laravel::db::Binding], time: f64, conne
 /// The log has the queries that the application made since the last step.
 pub fn queries() -> Result<()> {
     let Some(heard) = STATE.with_borrow(|state| state.queries.clone()) else { return Ok(()) };
-    let made = std::mem::take(&mut *heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let made = std::mem::take(&mut *locked(&heard));
     STATE.with_borrow_mut(|state| {
         let (listening, signed) = (state.listening, state.actor.is_some());
         if let Some(log) = state.query_log.as_mut().filter(|_| listening) {
             log.extend(made.into_iter().filter(|(sql, _)| !signed || !is_token_use(sql)).map(|(sql, time)| array!["query" => as_php(&sql).unwrap_or(sql), "bindings" => list![], "time" => Float(time)]));
         }
     });
-    match STATE.with_borrow(|state| state.listened.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()) {
+    match STATE.with_borrow(|state| locked(&state.listened.1).take()) {
         None => Ok(()),
         Some(why) => Err(match why.strip_prefix('\0') {
             Some(message) => format!("needs PHP (DB::listen(): its function throws {message:?} after the last query, and laravel-rust can't fail it)").into(),
@@ -1497,8 +1480,7 @@ pub mod mcp {
                         named = named.replace(&format!("{{{}}}", string(&key)?), &string(&value)?);
                     }
                 }
-                let mut quoted = String::new();
-                encode_json(&text(&named), &mut quoted)?;
+                let quoted = json_text(&text(&named))?;
                 let answer = ask(&server, &user, method, &format!("{{\"{member}\":{quoted},\"arguments\":{arguments}}}"))?;
                 object(ANSWER, vec![("response".into(), answer), ("kind".into(), text(kind)), ("primitive".into(), text(&named))])
             }
@@ -1508,8 +1490,7 @@ pub mod mcp {
                 loop {
                     let mut parameters = String::from("{}");
                     if cursor != Null {
-                        parameters.clear();
-                        encode_json(&array!["cursor" => cursor.clone()], &mut parameters)?;
+                        parameters = json_text(&array!["cursor" => cursor.clone()])?;
                     }
                     let answer = ask(&server, &user, &format!("{name}/list"), &parameters)?;
                     items.extend(array_items(descend(&answer, &format!("result.{name}"))).into_iter().map(|(_, item)| item));

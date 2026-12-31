@@ -186,7 +186,7 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
 
 pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let Some((class, properties)) = plain_object(target).filter(|_| !by_hand()) else { return Ok(None) };
-    let property = |name: &str| Ok(Some(properties.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone())));
+    let property = |name: &str| Ok(Some(steps::property(&properties, name).clone()));
     match (class.as_str(), name, args) {
         (MAILER, "getSymfonyTransport", []) => transport().map(Some),
         (TRANSPORT, "messages", []) => property("messages"),

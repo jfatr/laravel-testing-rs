@@ -125,7 +125,7 @@ fn field(value: &Value, kind: &str) -> Result<Json> {
     if let (Some(kind), Array(items)) = (inner("Vec<"), value) {
         return items.iter().map(|(_, item)| field(item, kind)).collect::<Result<Vec<_>>>().map(Json::from);
     }
-    if model(value).is_some() {
+    if is_model(value) {
         return field(&key(value)?, kind);
     }
     let whole = matches!(kind, "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "usize" | "isize");
@@ -133,11 +133,7 @@ fn field(value: &Value, kind: &str) -> Result<Json> {
         Int(_) if kind == "String" => Json::from(string(value)?),
         Text(_) if whole => Json::from(string(value)?.parse::<i64>().map_err(|_| format!("{} as {kind}", shown(value)))?),
         Object(_) => Json::from(string(value)?),
-        value => {
-            let mut out = String::new();
-            encode_json(value, &mut out)?;
-            serde_json::from_str(&out)?
-        }
+        value => serde_json::from_str(&json_text(value)?)?,
     })
 }
 
@@ -435,7 +431,7 @@ fn exception_of(class: &str, error: laravel::Error) -> Result<Box<dyn std::error
         let parents = crate::factories::EXCEPTIONS.iter().find(|(known, ..)| *known == own).map_or(&[][..], |(_, parents, _)| parents);
         classes = std::iter::once(own).chain(parents.iter().copied()).chain(["Exception", "Throwable"]).map(text).collect();
     }
-    let classes = Array(classes.into_iter().enumerate().map(|(index, class)| (Int(index as i64), class)).collect());
+    let classes = list_of(classes);
     Ok(Box::new(ServiceException { binding: None, code: None, classes, message, exception: Null }))
 }
 

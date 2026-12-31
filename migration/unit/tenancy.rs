@@ -51,7 +51,7 @@ fn find(id: &Value) -> Result<Value> {
 /// `tenancy()->initialize($tenant)`.
 pub fn initialize(tenant: &Value) -> Result<()> {
     let known = known().ok_or("the application has no tenants")?;
-    let tenant = if model(tenant).is_some() { tenant.clone() } else {
+    let tenant = if is_model(tenant) { tenant.clone() } else {
         match find(tenant)? {
             Null => {
                 let message = text(&format!("Tenant could not be identified by tenant_id: {}", string(tenant)?));
@@ -282,8 +282,7 @@ pub fn opened(class: &str, attributes: Vec<(String, Value)>) -> Result<Vec<(Stri
 pub fn closed(class: &str, attributes: Vec<(String, Value)>) -> Result<Vec<(String, Value)>> {
     let Some((data, own)) = virtual_of(class) else { return Ok(attributes) };
     let (kept, inside): (Vec<_>, Vec<_>) = attributes.into_iter().filter(|(column, _)| column != data).partition(|(column, _)| own.contains(&column.as_str()));
-    let mut json = String::new();
-    encode_json(&Array(inside.into_iter().map(|(column, value)| (text(&column), value)).collect()), &mut json)?;
+    let json = json_text(&Array(inside.into_iter().map(|(column, value)| (text(&column), value)).collect()))?;
     Ok(kept.into_iter().chain([(data.to_owned(), text(&json))]).collect())
 }
 

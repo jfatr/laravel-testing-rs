@@ -1891,6 +1891,10 @@ fn brief(value: &Value) -> String {
 impl Value {
     /// Whether a matcher of Pest holds. PHP decides on its objects, and on what it compares its own way.
     pub fn holds(&self, matcher: &str, want: &Value) -> Result<bool> {
+        #[cfg(rust_backend)]
+        if let Some(answer) = rust_backend::language::matches_unsized(self, matcher, want)? {
+            return Ok(answer);
+        }
         let in_php = match matcher {
             "toContain" => matches!((self, want), (Object(_), _) | (Text(_), Null | Bool(_) | Int(_) | Float(_) | Array(_) | Object(_))),
             "toHaveKey" if !matches!(self, Array(_)) => {

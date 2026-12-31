@@ -2,6 +2,7 @@
 // `tracing`, as Laravel's logger would tell it. Compiled inside backend.rs.
 
 use super::answers::{list_of, wrapped};
+use super::steps::failed;
 
 const LOG_SPY: &str = "Mockery\\LegacyMockInterface";
 const VERIFICATION: &str = "Mockery\\VerificationDirector";
@@ -15,10 +16,6 @@ pub struct Logs {
     listeners: Vec<Value>,
     /// How many of the lines the listeners had.
     told: usize,
-}
-
-fn failed<T>(why: String) -> Result<T> {
-    Err(Box::new(Failed(why)))
 }
 
 fn log<T>(read: impl FnOnce(&mut Logs) -> T) -> T {
@@ -97,7 +94,7 @@ fn listen(listener: &Value) -> Result<Value> {
     Ok(Null)
 }
 
-pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
+pub fn method(class: &str, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
     match class {
         LOG_SPY if matches!(name, "shouldHaveReceived" | "shouldNotHaveReceived") => received(name, args).map(Some),
         VERIFICATION => verification(properties, name, args).map(Some),
@@ -131,7 +128,7 @@ fn checked(level: Value, asked: Value, least: i64, most: Option<i64>) -> Result<
 }
 
 fn verification(properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
-    let property = |name: &str| properties.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone());
+    let property = |name: &str| steps::property(properties, name).clone();
     let (level, asked, bound) = (property("level"), property("asked"), property("bound"));
     let number = |value: &Value| if let Int(value) = value { Some(*value) } else { None };
     let (least, most) = (number(&property("least")).unwrap_or(1), number(&property("most")));

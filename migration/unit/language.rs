@@ -134,8 +134,8 @@ pub(super) fn constant(name: &str) -> Option<Value> {
         "PREG_SET_ORDER" => 2,
         "SORT_ASC" => 4,
         "SORT_DESC" => 3,
-        "SORT_REGULAR" => 0,
-        "SORT_NUMERIC" => 1,
+        "SORT_REGULAR" | "CASE_LOWER" => 0,
+        "SORT_NUMERIC" | "CASE_UPPER" => 1,
         "SORT_STRING" => 2,
         "SORT_NATURAL" => 6,
         "SORT_FLAG_CASE" => 8,
@@ -223,17 +223,22 @@ pub(super) fn parents_of(class: &str) -> Value {
 }
 
 /// `new RuntimeException('...', 5, $previous)`: an exception whose constructor is PHP's.
-pub(super) fn exception(class: &str, args: &[Value]) -> Option<Value> {
+pub(super) fn exception(class: &str, args: &[Value]) -> Option<Result<Value>> {
     let class = class.trim_start_matches('\\');
     if class == "Illuminate\\Database\\QueryException" {
-        return failed_query(class, args);
+        return failed_query(class, args).map(Ok);
     }
     let plain = EXCEPTIONS.iter().any(|(name, _)| *name == class && *name != "ErrorException") || crate::factories::EXCEPTIONS.iter().any(|(name, _, plain)| *name == class && *plain);
+    // PHP makes a text and a number of others, or throws, as the file declares strict types or not.
+    let typed = matches!(args.first(), None | Some(Text(_))) && matches!(args.get(1), None | Some(Int(_)));
     if !plain || args.len() > 3 {
         return None;
     }
+    if !typed {
+        return Some(Err(format!("new {}() of a message or a code of another type", short(class)).into()));
+    }
     let given = |at: usize, other: Value| args.get(at).cloned().unwrap_or(other);
-    Some(object(class, vec![("message".into(), given(0, text(""))), ("code".into(), given(1, Int(0))), ("previous".into(), given(2, Null))]))
+    Some(Ok(object(class, vec![("message".into(), given(0, text(""))), ("code".into(), given(1, Int(0))), ("previous".into(), given(2, Null))])))
 }
 
 /// `new QueryException($connection, $sql, $bindings, $previous)`, whose message is the previous one with the query.
@@ -266,7 +271,7 @@ pub(super) fn of_flysystem(class: &str, name: &str, args: &[Value]) -> Result<Op
         }
         _ => return Ok(None),
     };
-    Ok(exception(class, &[text(&message), Int(0), previous]))
+    exception(class, &[text(&message), Int(0), previous]).transpose()
 }
 
 pub(super) fn thrown(value: &Value) -> Result<Box<dyn std::error::Error>> {
@@ -515,6 +520,9 @@ pub(super) fn new_of_test(class: &str, args: &[Value]) -> Result<Option<Value>> 
         let next = args.get(1).cloned().unwrap_or(Bool(true));
         return Ok(Some(object(CURSOR, vec![("parameters".into(), parameters.clone()), ("next".into(), next)])));
     }
+    if let (HTML, [] | [Text(_)]) = (class.trim_start_matches('\\'), args) {
+        return Ok(Some(object(HTML, vec![("html".into(), args.first().cloned().unwrap_or_else(|| text("")))])));
+    }
     if let ("ArrayObject", [] | [Array(_)]) = (class.trim_start_matches('\\'), args) {
         return Ok(Some(object("ArrayObject", vec![("storage".into(), args.first().cloned().unwrap_or_else(|| Array(Vec::new())))])));
     }
@@ -580,6 +588,9 @@ fn thrown_class(value: &Value) -> Option<Value> {
 
 pub(super) fn is_kind(actual: &str, class: &str) -> bool {
     let class = class.trim_start_matches('\\');
+    if matches!((actual, short(class)), (STRINGABLE, "Stringable" | "JsonSerializable" | "ArrayAccess") | (HTML, "Stringable" | "Htmlable")) {
+        return true;
+    }
     if known_parents(actual).is_some_and(|parents| parents.iter().any(|parent| parent == class)) {
         return true;
     }
@@ -597,6 +608,13 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
     let Some((class, properties)) = plain_object(target) else { return Ok(None) };
     if class == STRINGABLE {
         return of_stringable(&properties[0].1, name, args).map(Some);
+    }
+    if class == HTML {
+        return match (name, args) {
+            ("toHtml" | "__toString", []) => Ok(Some(properties[0].1.clone())),
+            ("isEmpty" | "isNotEmpty", []) => Ok(Some(Bool(string(&properties[0].1)?.is_empty() == (name == "isEmpty")))),
+            _ => Err(format!("needs PHP (->{name}() of an HtmlString)").into()),
+        };
     }
     if class == CURSOR {
         let [(_, Array(parameters)), (_, next)] = properties.as_slice() else { return Ok(None) };
@@ -858,7 +876,7 @@ pub(super) fn call(callable: &Value, args: Vec<Value>) -> Result<Value> {
 pub(super) fn changes_first(name: &str) -> bool {
     matches!(
         name.trim_start_matches('\\'),
-        "sort" | "rsort" | "usort" | "uasort" | "uksort" | "asort" | "arsort" | "ksort" | "krsort" | "shuffle" | "array_push" | "array_pop" | "array_shift" | "array_unshift" | "array_splice" | "data_set" | "data_fill" | "data_forget"
+        "sort" | "rsort" | "usort" | "uasort" | "uksort" | "asort" | "arsort" | "ksort" | "krsort" | "natsort" | "natcasesort" | "shuffle" | "array_push" | "array_pop" | "array_shift" | "array_unshift" | "array_splice" | "data_set" | "data_fill" | "data_forget"
     )
 }
 
@@ -882,14 +900,16 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
         ("rsort", rest) if rest.len() <= 1 => relist(ordered(items, rest.first(), true)?),
         ("asort", rest) if rest.len() <= 1 => keep(ordered(items, rest.first(), false)?),
         ("arsort", rest) if rest.len() <= 1 => keep(ordered(items, rest.first(), true)?),
+        ("natsort", []) => keep(ordered(items, Some(&Int(6)), false)?),
+        ("natcasesort", []) => keep(ordered(items, Some(&Int(6 | 8)), false)?),
         ("ksort" | "krsort", rest) if rest.len() <= 1 => {
             // By the keys, which carry their items.
             let keys: Vec<(Value, Value)> = items.iter().enumerate().map(|(index, (key, _))| (Int(index as i64), key.clone())).collect();
             keep(ordered(&keys, rest.first(), name == "krsort")?.into_iter().map(|(index, _)| items[int_of(&index).unwrap_or(0) as usize].clone()).collect())
         }
-        ("usort", [function]) => relist(sorted_with(items.clone(), &|a, b| ordering_of(call(function, vec![a.1.clone(), b.1.clone()])?))?),
-        ("uasort", [function]) => keep(sorted_with(items.clone(), &|a, b| ordering_of(call(function, vec![a.1.clone(), b.1.clone()])?))?),
-        ("uksort", [function]) => keep(sorted_with(items.clone(), &|a, b| ordering_of(call(function, vec![a.0.clone(), b.0.clone()])?))?),
+        ("usort", [function]) => relist(sorted_by(items, function, |item| &item.1)?),
+        ("uasort", [function]) => keep(sorted_by(items, function, |item| &item.1)?),
+        ("uksort", [function]) => keep(sorted_by(items, function, |item| &item.0)?),
         ("shuffle", []) => {
             let mut items = items.clone();
             for index in (1..items.len()).rev() {
@@ -933,6 +953,74 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
     })
 }
 
+/// The methods that change the collection they are called on.
+pub(super) fn changes_collection(name: &str) -> bool {
+    matches!(name, "push" | "add" | "unshift" | "prepend" | "put" | "forget" | "pull" | "pop" | "shift" | "splice" | "transform")
+}
+
+/// What such a method gives, none for the collection itself, and the items after it.
+pub(super) fn changing_collection(items: &[(Value, Value)], name: &str, args: &[Value]) -> Result<Option<(Option<Value>, Value)>> {
+    let before = || Array(items.to_vec());
+    let itself = |after: Value| Ok(Some((None, after)));
+    match (name, args) {
+        ("push", added) => {
+            let mut after = before();
+            for item in added {
+                append(&mut after, item.clone())?;
+            }
+            itself(after)
+        }
+        ("add", [_]) => changing_collection(items, "push", args),
+        ("unshift", added) => itself(changing("array_unshift", &before(), added)?.1),
+        ("prepend", [item]) => itself(changing("array_unshift", &before(), std::slice::from_ref(item))?.1),
+        ("prepend", [item, key]) => {
+            let mut after = Array(Vec::new());
+            put_key(&mut after, key.clone(), item.clone())?;
+            for (key, item) in items {
+                if after.plain_entry(key).is_none() {
+                    after.put(key.clone(), item.clone())?;
+                }
+            }
+            itself(after)
+        }
+        ("put", [Null, _]) => changing_collection(items, "push", &args[1..]),
+        ("put", [key, item]) => {
+            let mut after = before();
+            put_key(&mut after, key.clone(), item.clone())?;
+            itself(after)
+        }
+        ("forget", [keys]) => {
+            let gone = if let Array(keys) = keys { keys.iter().map(|(_, key)| array_key(key)).collect::<Result<_>>()? } else { vec![array_key(keys)?] };
+            itself(Array(items.iter().filter(|(key, _)| !gone.contains(key)).cloned().collect()))
+        }
+        // Arr::pull(): a key with dots leads to an entry within.
+        ("pull", [key, rest @ ..]) if rest.len() <= 1 => {
+            let key = array_key(key)?;
+            match items.iter().find(|(own, _)| *own == key) {
+                Some((_, item)) => Ok(Some((Some(item.clone()), Array(items.iter().filter(|(own, _)| *own != key).cloned().collect())))),
+                None if matches!(&key, Text(path) if path.contains(&b'.')) => Err("->pull() of a key with dots".into()),
+                None => match rest.first() {
+                    Some(default @ Callback(_)) => Ok(Some((Some(call(default, Vec::new())?), before()))),
+                    default => Ok(Some((Some(default.cloned().unwrap_or(Null)), before()))),
+                },
+            }
+        }
+        ("pop" | "shift", []) => changing(if name == "pop" { "array_pop" } else { "array_shift" }, &before(), &[]).map(|(item, after)| Some((Some(item), after))),
+        ("pop" | "shift", [Int(1)]) => changing_collection(items, name, &[]),
+        ("pop", [Int(count)]) => {
+            let kept = items.len() - (*count).clamp(0, items.len() as i64) as usize;
+            Ok(Some((Some(listed(items[kept..].iter().rev().map(|(_, item)| item.clone()))), Array(items[..kept].to_vec()))))
+        }
+        ("shift", [Int(count @ 0..)]) => {
+            let (gone, rest) = items.split_at((*count as usize).min(items.len()));
+            Ok(Some((Some(listed(gone.iter().map(|(_, item)| item.clone()))), if gone.is_empty() { before() } else { renumbered(rest.iter().cloned()) })))
+        }
+        ("splice", [_, ..]) if args.len() <= 3 => changing("array_splice", &before(), args).map(|(gone, after)| Some((Some(gone), after))),
+        ("transform", [function @ Callback(_)]) => itself(super::collected(items, "map", std::slice::from_ref(function))?.ok_or("->transform()")?),
+        _ => Ok(None),
+    }
+}
+
 /// The items of an array without the gaps of its numbers; the names stay.
 fn renumbered(items: impl IntoIterator<Item = (Value, Value)>) -> Value {
     let mut numbers = 0..;
@@ -974,12 +1062,16 @@ fn ordered(items: &[(Value, Value)], flag: Option<&Value>, descending: bool) -> 
         Some(Int(1)) => by(&|a, b| a.number()?.partial_cmp(&b.number()?).ok_or_else(|| "a comparison with NAN".into())),
         Some(Int(2)) => by(&|a, b| Ok(bytes_of(a)?.cmp(&bytes_of(b)?))),
         Some(Int(10)) => by(&|a, b| Ok(bytes_of(a)?.to_ascii_lowercase().cmp(&bytes_of(b)?.to_ascii_lowercase()))),
+        Some(Int(flag @ (6 | 14))) => by(&|a, b| Ok(natural(&bytes_of(a)?, &bytes_of(b)?, *flag == 14))),
         Some(other) => Err(format!("a sort with the flag {}", shown(other)).into()),
     }
 }
 
-fn ordering_of(answer: Value) -> Result<std::cmp::Ordering> {
-    Ok(match answer {
+fn ordering_of(answer: Result<Value>) -> Result<std::cmp::Ordering> {
+    if let Some(OnlySign(sign)) = only_sign(&answer) {
+        return Ok(sign.cmp(&0));
+    }
+    Ok(match answer? {
         Int(number) => number.cmp(&0),
         Float(number) => (float_to_int(number)).cmp(&0),
         other => return Err(format!("an order that says {}", shown(&other)).into()),
@@ -1003,6 +1095,19 @@ pub(super) fn sorted_with(mut items: Vec<(Value, Value)>, order: &dyn Fn(&(Value
     out.extend(left);
     out.extend(right);
     Ok(out)
+}
+
+/// The same by a function of the test, which gets the key or the value of each.
+fn sorted_by(items: &[(Value, Value)], function: &Value, part: fn(&(Value, Value)) -> &Value) -> Result<Vec<(Value, Value)>> {
+    let parts: Vec<(Value, Value)> = items.iter().map(|item| (Null, part(item).clone())).collect();
+    let of_one_type = parts.windows(2).all(|pair| std::mem::discriminant(&pair[0].1) == std::mem::discriminant(&pair[1].1));
+    // An array may be a collection here, which PHP can't compare with a number.
+    let is = |kind: fn(&Value) -> bool| parts.iter().any(|(_, part)| kind(part));
+    let may_warn = is(|part| matches!(part, Array(_))) && is(|part| matches!(part, Int(_) | Float(_)));
+    if may_warn || !of_one_type && !one_order(&parts) {
+        return Err("a sort of values whose order contradicts itself".into());
+    }
+    sorted_with(items.to_vec(), &|a, b| ordering_of(call(function, vec![part(a).clone(), part(b).clone()])))
 }
 
 /// `[$offset, $length]` of a list, of a text or of an array: where it starts and ends.
@@ -1171,14 +1276,17 @@ pub(super) fn one_order(items: &[(Value, Value)]) -> bool {
     all.clone().all(|a| all.clone().all(|b| order[a][b] == -order[b][a] && all.clone().all(|c| order[a][b] > 0 || order[b][c] > 0 || order[a][c] == order[a][b].min(order[b][c]))))
 }
 
+/// The number that an operator of PHP reads. A text with something else throws, or warns.
+pub(super) fn operand(value: Value) -> Result<Value> {
+    Ok(match value {
+        Null => Int(0),
+        Bool(flag) => Int(i64::from(flag)),
+        Text(bytes) => Number::read(&bytes).map(|number| if number.exact { Int(number.int) } else { Float(number.float) }).ok_or("the number of a text that is none")?,
+        other => other,
+    })
+}
+
 pub(super) fn power(base: &Value, exponent: &Value) -> Result<Value> {
-    let number = |value: &Value| match value {
-        Int(_) | Float(_) => Ok(value.clone()),
-        Bool(flag) => Ok(Int(i64::from(*flag))),
-        Text(bytes) => Number::read(bytes).map(|number| if number.exact { Int(number.int) } else { Float(number.float) }).ok_or_else(|| "** of a text that is no number".to_owned()),
-        other => Err(format!("** of {}", shown(other))),
-    };
-    let (base, exponent) = (number(base)?, number(exponent)?);
     if let (Int(base), Int(exponent @ 0..)) = (&base, &exponent) {
         // An integer that doesn't fit is a float.
         if let Some(whole) = u32::try_from(*exponent).ok().and_then(|exponent| base.checked_pow(exponent)) {
@@ -1448,6 +1556,136 @@ fn wordwrap(value: &[u8], width: i64, glue: &[u8], cut: bool) -> Result<Vec<u8>>
     }
     out.extend(&value[start..]);
     Ok(out)
+}
+
+/// strcmp(), when the two texts differ in a byte: PHP gives what memcmp() of the C library does, and only its sign is
+/// always the same. glibc gives -1 or 1 on arm64, and on x86-64 the distance of the bytes or another number, as the
+/// processor and the length of the texts have it.
+#[derive(Clone, Copy, Debug)]
+pub struct OnlySign(pub i64);
+
+impl std::fmt::Display for OnlySign {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("needs PHP (the size of what strcmp() gives, which depends on the machine)")
+    }
+}
+
+impl std::error::Error for OnlySign {}
+
+/// strcmp(). PHP itself gives 0 for the same text, and -1 or 1 when one is the start of the other.
+fn byte_order(a: &[u8], b: &[u8]) -> Result<i64> {
+    let order = a.cmp(b) as i64;
+    if a.starts_with(b) || b.starts_with(a) { Ok(order) } else { Err(OnlySign(order).into()) }
+}
+
+/// Whether what an expression gives is a result without its size.
+pub(super) fn only_sign<T>(value: &Result<T>) -> Option<OnlySign> {
+    value.as_ref().err()?.downcast_ref().copied()
+}
+
+const UNSIZED: &str = " the result of strcmp()";
+
+/// Such a result as a value, for a variable or for the next step. Who reads it gets the error again.
+pub(super) fn unsized_value(only: OnlySign) -> Value {
+    object(UNSIZED, vec![("sign".into(), Int(only.0))])
+}
+
+pub fn read_unsized(value: &Value) -> Option<OnlySign> {
+    let Object(id) = value else { return None };
+    STATE.with_borrow(|state| match state.objects.get(id.checked_sub(OBJECTS)? as usize)? {
+        (class, parts) if class == UNSIZED => integer(&parts[0].1).map(OnlySign),
+        _ => None,
+    })
+}
+
+/// `strcmp($a, $b) < 0`: the answer when every size gives the same one.
+pub(super) fn of_any_size(op: &'static str, only: OnlySign, other: &Value, is_left: bool) -> Result<Value> {
+    // An answer changes only where the two are the same.
+    let near = match other {
+        Int(number) => number.saturating_abs(),
+        Float(number) => float_to_int(number.abs()),
+        Null | Bool(_) | Array(_) => 1,
+        _ => return Err(only.into()),
+    };
+    let sizes = [1, near - 1, near, near + 1, i64::from(i32::MAX)].into_iter().filter(|size| (1..=i64::from(i32::MAX)).contains(size));
+    let mut answers = sizes.map(|size| {
+        let (size, other) = (Box::new(Expr::Literal(Int(only.0 * size))), Box::new(Expr::Literal(other.clone())));
+        let (left, right) = if is_left { (size, other) } else { (other, size) };
+        Scope { locals: Vec::new() }.eval(&Expr::Binary(op, left, right))
+    });
+    let first = answers.next().ok_or("a size")??;
+    for answer in answers {
+        if answer? != first {
+            return Err(only.into());
+        }
+    }
+    Ok(first)
+}
+
+/// What a matcher of Pest says of such a result, or None for what isn't one.
+pub fn matches_unsized(value: &Value, matcher: &str, want: &Value) -> Result<Option<bool>> {
+    let Some(only) = read_unsized(value) else {
+        return if let Some(only) = read_unsized(want) { Err(only.into()) } else { Ok(None) };
+    };
+    let compared = |op: &'static str| Ok(Some(of_any_size(op, only, want, true)?.truthy()));
+    Ok(match matcher {
+        "toBe" => return compared("==="),
+        "toBeGreaterThan" => return compared(">"),
+        "toBeGreaterThanOrEqual" => return compared(">="),
+        "toBeLessThan" => return compared("<"),
+        "toBeLessThanOrEqual" => return compared("<="),
+        "toBeInt" | "toBeNumeric" | "toBeScalar" | "toBeTruthy" => Some(true),
+        "toBeNull" | "toBeTrue" | "toBeFalse" | "toBeFalsy" | "toBeEmpty" | "toBeString" | "toBeFloat" | "toBeBool" | "toBeArray" | "toBeObject" | "toBeIterable" => Some(false),
+        _ => return Err(only.into()),
+    })
+}
+
+/// strnatcmp(), as PHP's strnatcmp.c compares: numbers by their value, and no spaces.
+fn natural(a: &[u8], b: &[u8], caseless: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering::Equal;
+    if a.is_empty() || b.is_empty() {
+        return a.len().cmp(&b.len());
+    }
+    let at = |text: &[u8], index: usize| text.get(index).copied().unwrap_or(0);
+    let start = |text: &[u8]| (0..).find(|&index| at(text, index) != b'0' || !at(text, index + 1).is_ascii_digit()).unwrap_or(0);
+    let (mut i, mut j) = (start(a), start(b));
+    loop {
+        let space = |byte: u8| matches!(byte, b' ' | 9..=13);
+        while space(at(a, i)) {
+            i += 1;
+        }
+        while space(at(b, j)) {
+            j += 1;
+        }
+        if at(a, i).is_ascii_digit() && at(b, j).is_ascii_digit() {
+            // After a zero the first digit that differs decides; otherwise the longer number, and then that digit.
+            let fraction = at(a, i) == b'0' || at(b, j) == b'0';
+            let mut first = Equal;
+            loop {
+                let (one, other) = (at(a, i), at(b, j));
+                match (one.is_ascii_digit(), other.is_ascii_digit()) {
+                    (true, true) => first = first.then(one.cmp(&other)),
+                    (false, false) => break,
+                    (longer, _) => return if longer { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less },
+                }
+                if fraction && first != Equal {
+                    return first;
+                }
+                (i, j) = (i + 1, j + 1);
+            }
+            let ends = (i >= a.len()).cmp(&(j >= b.len())).reverse();
+            if first != Equal || ends != Equal || i >= a.len() {
+                return first.then(ends);
+            }
+        }
+        let folded = |byte: u8| if caseless { byte.to_ascii_uppercase() } else { byte };
+        let order = folded(at(a, i)).cmp(&folded(at(b, j)));
+        (i, j) = (i + 1, j + 1);
+        let ends = (i >= a.len()).cmp(&(j >= b.len())).reverse();
+        if order != Equal || ends != Equal || i >= a.len() {
+            return order.then(ends);
+        }
+    }
 }
 
 /// strcasecmp(): how far apart the first two letters that differ are, or 1 and -1 for the longer text.
@@ -2087,8 +2325,7 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             Text(out)
         }
-        // Only the sign says something: some builds of PHP give the difference of the bytes.
-        ("strcmp", [_, _]) => order(bytes(0)?.cmp(&bytes(1)?)),
+        ("strcmp", [_, _]) => Int(byte_order(&bytes(0)?, &bytes(1)?)?),
         ("strcasecmp", [_, _]) => Int(caseless(&bytes(0)?, &bytes(1)?)),
         ("strncmp" | "strncasecmp", [_, _, Int(size @ 0..)]) => {
             let cut = |at: usize| -> Result<Vec<u8>> {
@@ -2097,7 +2334,22 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 Ok(value)
             };
             let (a, b) = (cut(0)?, cut(1)?);
-            if name == "strncmp" { order(a.cmp(&b)) } else { Int(caseless(&a, &b)) }
+            Int(if name == "strncmp" { byte_order(&a, &b)? } else { caseless(&a, &b) })
+        }
+        ("strnatcmp" | "strnatcasecmp", [_, _]) => order(natural(&bytes(0)?, &bytes(1)?, name == "strnatcasecmp")),
+        ("substr_compare", [_, _, Int(offset), rest @ ..]) if rest.len() <= 2 => {
+            let (whole, mut b) = (bytes(0)?, bytes(1)?);
+            let start = if *offset < 0 { (whole.len() as i64 + offset).max(0) } else { *offset } as usize;
+            let mut a = whole.get(start..).ok_or("substr_compare() from past the end, which throws")?.to_vec();
+            match rest.first() {
+                None | Some(Null) => {}
+                Some(Int(size @ 0..)) => {
+                    a.truncate(*size as usize);
+                    b.truncate(*size as usize);
+                }
+                Some(_) => return Err("substr_compare() of a negative length, which throws".into()),
+            }
+            Int(if rest.get(1).is_some_and(Value::truthy) { caseless(&a, &b) } else { byte_order(&a, &b)? })
         }
         ("str_ireplace", [search, replace, _]) if !matches!(search, Array(_)) && !matches!(replace, Array(_)) => {
             let (search, replace, value) = (bytes(0)?.to_ascii_lowercase(), bytes(1)?, bytes(2)?);
@@ -2308,7 +2560,14 @@ fn of_values(name: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (name, args) {
         ("floor", [value]) => Float(numeric(value)?.floor()),
         ("ceil", [value]) => Float(numeric(value)?.ceil()),
-        ("round", [value, rest @ ..]) if rest.len() <= 1 => Float(rounded(numeric(value)?, rest.first().map_or(Ok(0), int_of)?)),
+        ("round", [value, rest @ ..]) if rest.len() <= 1 => {
+            let (number, places) = (numeric(value)?, rest.first().map_or(Ok(0), int_of)?);
+            // Up to PHP 8.3 a number of so many digits stays as it is.
+            if number.fract() != 0.0 && places > 0 && number.abs().log10() + places as f64 >= 15.0 {
+                return Err("round() to more than 15 digits, which depends on the version of PHP".into());
+            }
+            Float(rounded(number, places))
+        }
         ("sqrt", [value]) => Float(numeric(value)?.sqrt()),
         ("dirname", [path, Int(levels)]) if *levels > 0 => {
             let mut path = utf8(path)?;
@@ -2399,6 +2658,23 @@ fn of_values(name: &str, args: &[Value]) -> Result<Option<Value>> {
             Int(0)
         }
         ("hrtime", [flag]) if flag.truthy() => Int(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos() as i64),
+        ("json_validate", [json]) => Bool(parse_json(&bytes_of(json)?).is_some()),
+        ("mb_convert_case", [value, Int(2)]) => {
+            let mut out = String::new();
+            let mut within = false;
+            for letter in utf8(value)?.chars() {
+                // These have rules of their own, or nobody has asked for them.
+                if matches!(letter, 'ß' | '\u{130}' | '\u{1c4}'..='\u{1cc}' | '\u{1f1}'..='\u{1f3}') || letter >= '\u{250}' && !matches!(letter, '\u{2018}' | '\u{2019}' | '\u{3041}'..='\u{3096}' | '\u{4e00}'..='\u{9fff}' | '\u{1f300}'..='\u{1f3fa}' | '\u{1f400}'..='\u{1f64f}') {
+                    return Err(format!("the title case of {letter:?}").into());
+                }
+                if within { out.extend(letter.to_lowercase()) } else { out.extend(letter.to_uppercase()) }
+                // An apostrophe and the like are within a word.
+                if !matches!(letter, '\'' | '.' | ':' | '^' | '`' | '¨' | '\u{ad}' | '¯' | '´' | '·' | '¸' | '\u{2018}' | '\u{2019}') {
+                    within = letter.is_lowercase() || letter.is_uppercase();
+                }
+            }
+            text(&out)
+        }
         ("microtime", [flag]) if flag.truthy() => Float(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64()),
         ("gc_collect_cycles", []) => Int(0),
         ("checkdate", [Int(month), Int(day), Int(year)]) => {
@@ -2514,7 +2790,7 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
             };
             let article = if matches!(name, "array" | "integer") { "an" } else { "a" };
             let message = format!("Array value for key [{}] must be {article} {name}, {is} found.", string(key)?);
-            return Err(thrown(&exception("InvalidArgumentException", &[text(&message)]).ok_or("an exception")?)?);
+            return Err(thrown(&exception("InvalidArgumentException", &[text(&message)]).ok_or("an exception")??)?);
         }
         ("Arr", "wrap", [value]) => match value {
             Null => list![],
@@ -2595,25 +2871,26 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
             Bool(found)
         }
         // Its end is cut of its spaces, and the mark isn't counted.
-        ("Str", "limit", [value, rest @ ..]) if rest.len() <= 2 => {
-            let value = utf8(value)?;
+        ("Str", "limit", [given, rest @ ..]) if rest.len() <= 2 => {
+            let value = utf8(given)?;
             // Laravel counts the columns of a terminal, where some letters take two.
             if !value.chars().all(|letter| (letter as u32) < 0x300) {
                 return Err("Str::limit() of letters that may be two columns wide".into());
             }
             let limit = usize::try_from(rest.first().map_or(Ok(100), int_of)?).map_err(|_| "Str::limit() of a negative number")?;
+            // What it leaves as it was has its type too: a number, or null.
             if value.chars().count() <= limit {
-                return Ok(Some(text(&value)));
+                return Ok(Some(given.clone()));
             }
             let cut: String = value.chars().take(limit).collect();
             text(&format!("{}{}", cut.trim_end_matches([' ', '\t', '\n', '\r', '\0', '\x0b']), rest.get(1).map_or(Ok("...".to_owned()), string)?))
         }
-        ("Str", "after" | "before" | "afterLast" | "beforeLast", [value, mark]) => {
-            let (value, mark) = (utf8(value)?, utf8(mark)?);
-            if mark.is_empty() {
-                return Ok(Some(text(&value)));
-            }
+        ("Str", "after" | "before" | "afterLast" | "beforeLast", [given, mark]) => {
+            let (value, mark) = (utf8(given)?, utf8(mark)?);
             let at = if name.ends_with("Last") { value.rfind(&mark) } else { value.find(&mark) };
+            if mark.is_empty() || at.is_none() && name != "after" {
+                return Ok(Some(given.clone()));
+            }
             text(match at {
                 None => &value,
                 Some(at) if name.starts_with("after") => &value[at + mark.len()..],
@@ -2629,8 +2906,8 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         }
         ("Str", "replace", [search, replace, subject]) => super::function("str_replace", vec![search.clone(), replace.clone(), subject.clone()])?,
         ("Str", "repeat", [value, times]) => super::function("str_repeat", vec![value.clone(), times.clone()])?,
-        ("Str", "trim", [value]) if utf8(value)?.is_ascii() => text(utf8(value)?.trim_matches([' ', '\n', '\r', '\t', '\x0b', '\0'])),
-        ("Str", "squish", [value]) if utf8(value)?.is_ascii() => text(&utf8(value)?.split_ascii_whitespace().collect::<Vec<_>>().join(" ")),
+        ("Str", "trim", [value]) if has_plain_spaces(&utf8(value)?) => text(utf8(value)?.trim_matches([' ', '\n', '\r', '\t', '\x0b', '\0'])),
+        ("Str", "squish", [value]) if has_plain_spaces(&utf8(value)?) => text(&utf8(value)?.split_ascii_whitespace().collect::<Vec<_>>().join(" ")),
         ("Str", "start", [value, prefix]) => {
             let (value, prefix) = (utf8(value)?, utf8(prefix)?);
             if prefix.is_empty() {
@@ -2645,6 +2922,34 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
             }
             text(&format!("{}{end}", value.trim_end_matches(end.as_str())))
         }
+        // The form of an English word.
+        ("Str", "plural", [Text(_)] | [Text(_), Int(_) | Array(_)]) | ("Str", "singular", [Text(_)]) => {
+            let word = utf8(&args[0])?;
+            let count = match args.get(1) {
+                Some(Int(count)) => count.unsigned_abs(),
+                Some(Array(items)) => items.len() as u64,
+                _ => 2,
+            };
+            use laravel::str::Str;
+            let (one, many) = (word.as_str().singular(), word.as_str().plural());
+            if name == "plural" && (count == 1 || matches!(word.to_ascii_lowercase().as_str(), "recommended" | "related")) {
+                return Ok(Some(args[0].clone()));
+            }
+            // Doctrine's rules go on with a word that has the form already (childrens, focu), and these don't.
+            let has_it = if name == "plural" { one != word } else { one == word && word.ends_with(['s', 'S']) || word.to_ascii_lowercase().ends_with("are") || word.to_ascii_lowercase().ends_with("ice") };
+            let last = word.rsplit([' ', '-', '_']).next().unwrap_or_default();
+            if has_it || word.contains('\n') || last.len() < 2 || !last.bytes().all(|letter| letter.is_ascii_alphabetic()) {
+                return Err(format!("Str::{name}() of {word:?}").into());
+            }
+            let made = text(if name == "plural" { &many } else { &one });
+            // In the case that the word has.
+            for of_case in ["mb_strtolower", "mb_strtoupper", "ucfirst", "ucwords"] {
+                if super::function(of_case, vec![args[0].clone()])? == args[0] {
+                    return super::function(of_case, vec![made]).map(Some);
+                }
+            }
+            made
+        }
         ("Str", "isUuid", [Text(value)]) => {
             let bytes = value.as_slice();
             Bool(bytes.len() == 36 && bytes.iter().enumerate().all(|(at, byte)| if matches!(at, 8 | 13 | 18 | 23) { *byte == b'-' } else { byte.is_ascii_hexdigit() }))
@@ -2655,6 +2960,11 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         }
         _ => return Ok(None),
     }))
+}
+
+/// Whether the spaces of a text are those of ASCII: Laravel takes out others, and letters that nobody sees.
+fn has_plain_spaces(value: &str) -> bool {
+    value.chars().all(|letter| letter.is_ascii() || letter < '\u{250}' && letter.is_alphanumeric())
 }
 
 /// `\R` of a pattern, any line break, in the words of the regex crate.
@@ -2814,10 +3124,15 @@ pub(super) fn laid_out(json: &str, flags: i64) -> String {
 // --- Str::of() -----------------------------------------------------------------------
 
 const STRINGABLE: &str = "Illuminate\\Support\\Stringable";
+const HTML: &str = "Illuminate\\Support\\HtmlString";
 
-/// `str('...')` and Str::of(): the text that each method changes.
+/// The text of `str('...')`, of Str::of() and of an HtmlString.
 pub(super) fn stringable(value: &Value) -> Option<Value> {
-    plain_object(value).filter(|(class, _)| class == STRINGABLE).map(|(_, parts)| parts[0].1.clone())
+    plain_object(value).filter(|(class, _)| class == STRINGABLE || class == HTML).map(|(_, parts)| parts[0].1.clone())
+}
+
+pub(super) fn is_html(value: &Value) -> bool {
+    plain_object(value).is_some_and(|(class, _)| class == HTML)
 }
 
 fn stringable_of(value: Value) -> Value {
@@ -2825,21 +3140,31 @@ fn stringable_of(value: Value) -> Value {
 }
 
 fn of_stringable(value: &Value, name: &str, args: &[Value]) -> Result<Value> {
-    let whole = |given: Vec<Value>| -> Vec<Value> { given.into_iter().chain(args.iter().cloned()).collect() };
+    // Where the function of Str has the text: after what it looks for, and what takes its place.
+    let whole = |name: &str| {
+        let at = match name {
+            "is" | "isMatch" | "test" | "match" | "matchAll" | "remove" => 1,
+            name if name.starts_with("replace") => 2,
+            _ => 0,
+        };
+        let mut given = args.to_vec();
+        given.insert(at.min(args.len()), value.clone());
+        given
+    };
     Ok(match (name, args) {
-        ("toString" | "value" | "__toString" | "jsonSerialize" | "toHtmlString", []) => value.clone(),
+        ("toString" | "value" | "__toString" | "jsonSerialize", []) => value.clone(),
+        ("toHtmlString", []) => object(HTML, vec![("html".into(), value.clone())]),
         ("append", parts) => stringable_of(text(&parts.iter().try_fold(string(value)?, |all, part| -> Result<String> { Ok(all + &string(part)?) })?)),
         ("prepend", parts) => stringable_of(text(&(parts.iter().map(string).collect::<Result<String>>()? + &string(value)?))),
         ("explode", [mark]) => super::function("explode", vec![mark.clone(), value.clone()])?,
         ("isEmpty", []) => Bool(string(value)?.is_empty()),
         ("isNotEmpty", []) => Bool(!string(value)?.is_empty()),
-        ("exactly", [other]) => Bool(string(value)? == string(other)?),
+        ("exactly", [other @ (Text(_) | Object(_))]) => Bool(string(value)? == string(other)?),
+        ("exactly", [_]) => Bool(false),
         ("toInteger", []) => super::function("intval", vec![value.clone()])?,
-        // The text goes last in these.
-        ("replace", [search, replace]) => stringable_of(super::static_call("Illuminate\\Support\\Str", "replace", vec![search.clone(), replace.clone(), value.clone()])?),
-        ("pipe", [function @ Callback(_)]) => super::invoke(function, vec![stringable_of(value.clone())])?,
-        _ => match super::static_call("Illuminate\\Support\\Str", name, whole(vec![value.clone()]))? {
-            made @ Text(_) => stringable_of(made),
+        ("pipe", [function @ Callback(_)]) => stringable_of(text(&string(&super::invoke(function, vec![stringable_of(value.clone())])?)?)),
+        _ => match super::static_call("Illuminate\\Support\\Str", name, whole(name))? {
+            made @ Text(_) if !matches!(name, "charAt" | "excerpt" | "when" | "unless") => stringable_of(made),
             other => other,
         },
     })
@@ -2883,6 +3208,228 @@ fn slug(value: &str, separator: &str) -> Option<String> {
     Some(kept.split(|letter: char| letter == mark || letter.is_ascii_whitespace()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(separator))
 }
 
+// --- In the words of PHP ------------------------------------------------------------------
+
+/// What Laravel and Carbon do in a few words of PHP, which the evaluator reads as it reads a step. A parameter has its
+/// type where PHP or Laravel would do another thing with a value of another one.
+pub(super) fn in_php(class: &str, name: &str) -> Option<&'static str> {
+    Some(match (class, name) {
+        ("", "array_keys") => {
+            "function (array $array, $wanted, bool $strict = false) { $all = []; foreach ($array as $key => $value) { if ($strict ? $value === $wanted : $value == $wanted) { $all[] = $key; } } return $all; }"
+        }
+        // From one that can't start a word to one that can't end it.
+        ("", "str_word_count") | ("Str", "wordCount") => "fn (string $text) => preg_match_all('/[A-Za-z\\'\\-]+/', preg_replace('/^[\\'\\-]|-$/', '', $text))",
+        ("", "when") => "function ($given, $then, $else = null) { $given = value($given); return $given ? value($then, $given) : value($else, $given); }",
+        ("Str", "basename") => "fn (string $text, string $end = '') => basename($text, $end)",
+        ("Str", "between") => "fn (string $text, string $from, string $to) => $from === '' || $to === '' ? $text : Str::beforeLast(Str::after($text, $from), $to)",
+        ("Str", "betweenFirst") => "fn (string $text, string $from, string $to) => $from === '' || $to === '' ? $text : Str::before(Str::after($text, $from), $to)",
+        ("Str", "camel") => "fn (string $text) => Str::lcfirst(Str::studly($text))",
+        ("Str", "charAt") => "fn (string $text, int $at) => ($at < 0 ? $at < -mb_strlen($text) : $at > mb_strlen($text) - 1) ? false : mb_substr($text, $at, 1)",
+        ("Str", "chopEnd") => {
+            "function (string $text, $ends) { foreach ((array) $ends as $end) { if ($end !== '' && str_ends_with($text, $end)) { return mb_substr($text, 0, -mb_strlen($end)); } } return $text; }"
+        }
+        ("Str", "chopStart") => {
+            "function (string $text, $starts) { foreach ((array) $starts as $start) { if ($start !== '' && str_starts_with($text, $start)) { return mb_substr($text, mb_strlen($start)); } } return $text; }"
+        }
+        ("Str", "classBasename") => "fn (string $text) => class_basename($text)",
+        ("Str", "containsAll") => {
+            "function (string $text, array $needles, bool $fold = false) { foreach ($needles as $needle) { if (!Str::contains($text, $needle, $fold)) { return false; } } return $needles !== []; }"
+        }
+        ("Str", "deduplicate") => "fn (string $text, string $letters = ' ') => preg_replace('/'.preg_quote($letters, '/').'+/u', $letters, $text)",
+        ("Str", "doesntContain") => "fn (string $text, $needles, bool $fold = false) => !Str::contains($text, $needles, $fold)",
+        ("Str", "doesntEndWith") => "fn (string $text, $needles) => !Str::endsWith($text, $needles)",
+        ("Str", "doesntStartWith") => "fn (string $text, $needles) => !Str::startsWith($text, $needles)",
+        ("Str", "headline") => {
+            "function (string $text) { $words = preg_split('/\\s+/u', $text, -1, PREG_SPLIT_NO_EMPTY); $words = count($words) > 1 ? $words : Str::ucsplit(implode('_', $words)); $all = str_replace(['-', '_', ' '], '_', implode('_', array_map(fn ($word) => Str::title($word), $words))); return implode(' ', array_filter(explode('_', $all))); }"
+        }
+        ("Str", "initials") => {
+            "function (string $text, bool $upper = false) { $all = implode('', array_map(fn ($word) => mb_substr($word, 0, 1), preg_split('/\\s+/u', $text, -1, PREG_SPLIT_NO_EMPTY))); return $upper ? mb_strtoupper($all) : $all; }"
+        }
+        ("Str", "isAscii") => "fn (string $text) => strlen($text) === mb_strlen($text)",
+        ("Str", "isJson") => "fn ($text) => is_string($text) && json_validate($text)",
+        ("Str", "isMatch" | "test") => "function ($patterns, string $text) { foreach ((array) $patterns as $pattern) { if (preg_match($pattern, $text) === 1) { return true; } } return false; }",
+        ("Str", "kebab") => "fn (string $text) => Str::snake($text, '-')",
+        ("Str", "lcfirst") => "fn (string $text) => mb_strtolower(mb_substr($text, 0, 1)).mb_substr($text, 1)",
+        ("Str", "ltrim") => "fn (string $text, string $letters) => ltrim($text, $letters)",
+        ("Str", "mask") => {
+            "function (string $text, string $letter, int $from, ?int $length = null) { $hidden = mb_substr($text, $from, $length); if ($letter === '' || $hidden === '') { return $text; } $size = mb_strlen($text); $start = $from < 0 ? max($size + $from, 0) : $from; return mb_substr($text, 0, $start).str_repeat(mb_substr($letter, 0, 1), mb_strlen($hidden)).mb_substr($text, $start + mb_strlen($hidden)); }"
+        }
+        ("Str", "match") => "function (string $pattern, string $text) { return preg_match($pattern, $text, $found) ? $found[1] ?? $found[0] : ''; }",
+        ("Str", "matchAll") => "function (string $pattern, string $text) { return preg_match_all($pattern, $text, $found) ? collect($found[1] ?? $found[0]) : collect(); }",
+        ("Str", "numbers") => "fn (string $text) => preg_replace('/[^0-9]/', '', $text)",
+        ("Str", "pascal") => "fn (string $text) => Str::studly($text)",
+        ("Str", "position") => "fn (string $text, string $needle) => mb_strpos($text, $needle)",
+        ("Str", "remove") => "fn ($search, $text) => str_replace($search, '', $text)",
+        ("Str", "replaceArray") => {
+            "function (string $search, array $with, string $text) { $parts = explode($search, $text); $all = array_shift($parts); foreach ($parts as $part) { $all .= (array_shift($with) ?? $search).$part; } return $all; }"
+        }
+        ("Str", "replaceEnd") => "fn (string $search, string $with, string $text) => $search !== '' && str_ends_with($text, $search) ? substr($text, 0, -strlen($search)).$with : $text",
+        ("Str", "replaceFirst") => {
+            "function (string $search, string $with, string $text) { $at = $search === '' ? false : strpos($text, $search); return $at === false ? $text : substr($text, 0, $at).$with.substr($text, $at + strlen($search)); }"
+        }
+        ("Str", "replaceLast") => {
+            "function (string $search, string $with, string $text) { $at = $search === '' ? false : strrpos($text, $search); return $at === false ? $text : substr($text, 0, $at).$with.substr($text, $at + strlen($search)); }"
+        }
+        ("Str", "replaceMatches") => {
+            "fn ($pattern, $with, string $text) => $with instanceof Closure ? preg_replace_callback($pattern, $with, $text) : preg_replace($pattern, $with, $text)"
+        }
+        ("Str", "replaceStart") => "fn (string $search, string $with, string $text) => $search !== '' && str_starts_with($text, $search) ? $with.substr($text, strlen($search)) : $text",
+        ("Str", "reverse") => "fn (string $text) => implode('', array_reverse(mb_str_split($text)))",
+        ("Str", "rtrim") => "fn (string $text, string $letters) => rtrim($text, $letters)",
+        ("Str", "snake") => {
+            "function (string $text, string $mark = '_') { if (ctype_lower($text)) { return $text; } $text = preg_replace('/\\s+/u', '', ucwords($text)); return mb_strtolower(mb_substr($text, 0, 1).preg_replace_callback('/[A-Z]/u', fn ($found) => $mark.$found[0], mb_substr($text, 1))); }"
+        }
+        ("Str", "split") => "fn (string $text, $by) => is_int($by) ? mb_str_split($text, $by) : preg_split($by, $text)",
+        ("Str", "studly") => "fn (string $text) => implode('', array_map(fn ($word) => Str::ucfirst($word), preg_split('/\\s+/u', str_replace(['-', '_'], ' ', $text), -1, PREG_SPLIT_NO_EMPTY)))",
+        ("Str", "substrCount") => "fn (string $text, string $needle, int $from = 0, ?int $length = null) => substr_count(mb_substr($text, $from, $length), $needle)",
+        ("Str", "swap") => "fn (array $map, string $text) => strtr($text, $map)",
+        ("Str", "take") => "fn (string $text, int $limit) => $limit < 0 ? mb_substr($text, $limit) : mb_substr($text, 0, $limit)",
+        ("Str", "title") => "fn (string $text) => mb_convert_case($text, 2)",
+        ("Str", "toBase64") => "fn (string $text) => base64_encode($text)",
+        ("Str", "toBoolean") => "fn (string $text) => in_array(strtolower(trim($text)), ['1', 'true', 'on', 'yes'], true)",
+        ("Str", "trim") => "fn (string $text, string $letters) => trim($text, $letters)",
+        ("Str", "ucsplit") => "function (string $text) { preg_match_all('/\\p{Lu}\\P{Lu}*|\\P{Lu}+/u', $text, $found); return $found[0]; }",
+        ("Str", "unless") => "fn (string $text, $given, $then, $else = null) => str($text)->when(!($given instanceof Closure ? $given(str($text)) : $given), $then, $else)",
+        ("Str", "unwrap") => {
+            "function (string $text, string $before, ?string $after = null) { $after ??= $before; $text = Str::startsWith($text, $before) ? mb_substr($text, mb_strlen($before)) : $text; return Str::endsWith($text, $after) ? mb_substr($text, 0, -mb_strlen($after)) : $text; }"
+        }
+        ("Str", "when") => {
+            "function (string $text, $given, $then, $else = null) { $text = str($text); $given = $given instanceof Closure ? $given($text) : $given; $chosen = $given ? $then : $else; return $chosen ? $chosen($text, $given) ?? $text : $text; }"
+        }
+        ("Str", "words") => {
+            "function (string $text, int $words = 100, string $end = '...') { if (!preg_match('/^\\s*(?:\\S+\\s*){1,'.$words.'}/u', $text, $found) || mb_strlen($text) === mb_strlen($found[0])) { return $text; } return rtrim($found[0]).$end; }"
+        }
+        ("Str", "wrap") => "fn (string $text, string $before, ?string $after = null) => $before.$text.($after ?? $before)",
+        ("Arr", "accessible") => "fn ($value) => is_array($value) || $value instanceof \\Illuminate\\Support\\Collection",
+        ("Arr", "add") => "function (array $array, $key, $value) { if (is_null(Arr::get($array, $key))) { Arr::set($array, $key, $value); } return $array; }",
+        ("Arr", "crossJoin") => {
+            "function (...$arrays) { $all = [[]]; foreach ($arrays as $index => $array) { $next = []; foreach ($all as $row) { foreach ($array as $item) { $row[$index] = $item; $next[] = $row; } } $all = $next; } return $all; }"
+        }
+        ("Arr", "every") => "function (array $array, $function) { foreach ($array as $key => $value) { if (!$function($value, $key)) { return false; } } return true; }",
+        ("Arr", "from") => "fn (array $items) => $items",
+        ("Arr", "hasAll") => "function (array $array, $keys) { $keys = (array) $keys; foreach ($keys as $key) { if (!Arr::has($array, $key)) { return false; } } return $array && $keys; }",
+        ("Arr", "join") => {
+            "function (array $array, string $glue, string $last = '') { if ($last === '' || count($array) < 2) { return count($array) === 1 && $last !== '' ? array_values($array)[0] : implode($glue, $array); } $item = array_pop($array); return implode($glue, $array).$last.$item; }"
+        }
+        ("Arr", "keyBy") => "fn (array $array, $by) => collect($array)->keyBy($by)->all()",
+        ("Arr", "partition") => "fn (array $array, $function) => [Arr::where($array, $function), Arr::reject($array, $function)]",
+        ("Arr", "prepend") => "function (array $array, $value, ...$key) { if ($key) { return [$key[0] => $value] + $array; } array_unshift($array, $value); return $array; }",
+        ("Arr", "reject") => "fn (array $array, $function) => Arr::where($array, fn ($value, $key) => !$function($value, $key))",
+        ("Arr", "select") => {
+            "fn (array $array, $keys) => Arr::map($array, function ($item) use ($keys) { $all = []; foreach (Arr::wrap($keys) as $key) { if (is_array($item) && array_key_exists($key, $item)) { $all[$key] = $item[$key]; } } return $all; })"
+        }
+        ("Arr", "some") => "function (array $array, $function) { foreach ($array as $key => $value) { if ($function($value, $key)) { return true; } } return false; }",
+        ("Arr", "sort") => "fn (array $array, $by = null) => collect($array)->sortBy($by)->all()",
+        ("Arr", "sortDesc") => "fn (array $array, $by = null) => collect($array)->sortByDesc($by)->all()",
+        ("Arr", "take") => "fn (array $array, int $limit) => $limit < 0 ? array_slice($array, $limit, abs($limit)) : array_slice($array, 0, $limit)",
+        ("Arr", "toCssClasses") => {
+            "function ($classes) { $all = []; foreach (Arr::wrap($classes) as $class => $given) { if (is_numeric($class)) { $all[] = $given; } elseif ($given) { $all[] = $class; } } return implode(' ', $all); }"
+        }
+        ("Arr", "whereNotNull") => "fn (array $array) => Arr::where($array, fn ($value) => !is_null($value))",
+        // The first one of these is the array of the collection.
+        ("Collection", "chunkWhile") => {
+            "function (array $items, $function) { $all = []; $chunk = []; foreach ($items as $key => $value) { if ($chunk && !$function($value, $key, collect($chunk))) { $all[] = $chunk; $chunk = []; } $chunk[$key] = $value; } if ($chunk) { $all[] = $chunk; } return $all; }"
+        }
+        ("Collection", "containsOneItem" | "hasSole") => "fn (array $items, $function = null) => count($function ? array_filter($items, $function, ARRAY_FILTER_USE_BOTH) : $items) === 1",
+        ("Collection", "containsManyItems") => "fn (array $items) => count($items) > 1",
+        ("Collection", "crossJoin") => "fn (array $items, ...$lists) => Arr::crossJoin($items, ...$lists)",
+        ("Collection", "dot") => "fn (array $items) => Arr::dot($items)",
+        ("Collection", "duplicates") => {
+            "function (array $items, $by = null) { $values = collect($items)->map(fn ($item, $key) => $by === null ? $item : ($by instanceof Closure ? $by($item, $key) : data_get($item, $by)))->all(); $once = collect($values)->unique()->values()->all(); $all = []; foreach ($values as $key => $value) { if ($once && $value == $once[0]) { array_shift($once); } else { $all[$key] = $value; } } return $all; }"
+        }
+        ("Collection", "first") => "fn (array $items, $function, $default = null) => Arr::first($items, $function, $default)",
+        ("Collection", "groupBy") => {
+            "function (array $items, $by, bool $keep) { $all = []; foreach ($items as $key => $value) { $group = $by instanceof Closure ? $by($value, $key) : data_get($value, $by); $group = is_bool($group) ? (int) $group : ($group ?? ''); if ($keep) { $all[$group][$key] = $value; } else { $all[$group][] = $value; } } return $all; }"
+        }
+        ("Collection", "join") => "fn (array $items, string $glue, string $last = '') => Arr::join($items, $glue, $last)",
+        ("Collection", "last") => "fn (array $items, $function, $default = null) => Arr::last($items, $function, $default)",
+        ("Collection", "mapSpread") => "function (array $items, $function) { foreach ($items as $key => $item) { $item[] = $key; $items[$key] = $function(...$item); } return $items; }",
+        ("Collection", "median") => {
+            "function (array $items, $by = null) { $values = collect($by === null ? $items : collect($items)->pluck($by)->all())->reject(fn ($item) => is_null($item))->sort()->values()->all(); $count = count($values); $middle = intdiv($count, 2); return $count === 0 ? null : ($count % 2 ? $values[$middle] : collect([$values[$middle - 1], $values[$middle]])->avg()); }"
+        }
+        ("Collection", "multiply") => "function (array $items, int $times) { $all = []; for ($time = 0; $time < $times; $time++) { $named = false; foreach ($items as $key => $item) { if ($named && is_int($key)) { throw new Error('Cannot use positional argument after named argument during unpacking'); } $named = is_string($key); $all[] = $item; } } return $all; }",
+        ("Collection", "percentage") => "fn (array $items, $function, int $digits = 2) => $items === [] ? null : round(count(array_filter($items, $function, ARRAY_FILTER_USE_BOTH)) / count($items) * 100, $digits)",
+        ("Collection", "select") => "fn (array $items, ...$keys) => is_null($keys[0]) ? $items : Arr::select($items, is_array($keys[0]) ? $keys[0] : $keys)",
+        ("Collection", "sliding") => {
+            "function (array $items, int $size = 2, int $step = 1) { if ($size < 1 || $step < 1) { throw new \\InvalidArgumentException(($size < 1 ? 'Size' : 'Step').' value must be at least 1.'); } $all = []; for ($at = 0; $at + $size <= count($items); $at += $step) { $all[] = array_slice($items, $at, $size, true); } return $all; }"
+        }
+        ("Collection", "split") => {
+            "function (array $items, int $groups) { if ($groups < 1) { throw new \\InvalidArgumentException('Number of groups must be at least 1.'); } $all = []; $start = 0; $size = intdiv(count($items), $groups); for ($group = 0; $group < $groups; $group++) { $next = $size + ($group < count($items) % $groups ? 1 : 0); if ($next) { $all[] = array_slice($items, $start, $next); } $start += $next; } return $all; }"
+        }
+        ("Collection", "splitIn") => {
+            "function (array $items, int $groups) { if ($groups < 1) { throw new \\InvalidArgumentException('Number of groups must be at least 1.'); } return $items === [] ? [] : collect($items)->chunk((int) ceil(count($items) / $groups))->all(); }"
+        }
+        ("Collection", "toJson") => "fn (array $items, int $flags) => json_encode($items, $flags)",
+        ("Collection", "uniqueStrict") => {
+            "function (array $items, $by = null) { $seen = []; $all = []; foreach ($items as $key => $item) { $value = $by === null ? $item : ($by instanceof Closure ? $by($item, $key) : data_get($item, $by)); if (!in_array($value, $seen, true)) { $seen[] = $value; $all[$key] = $item; } } return $all; }"
+        }
+        ("Collection", "whereBetween") => "fn (array $items, string $by, array $ends) => collect($items)->where($by, '>=', array_values($ends)[0])->where($by, '<=', array_values($ends)[count($ends) - 1])->all()",
+        ("Collection", "wrap") => "fn ($value) => Arr::wrap($value)",
+        ("Collection", "zip") => {
+            "function (array $items, ...$lists) { $all = []; $lists = array_map(fn ($list) => array_values($list), [$items, ...$lists]); $most = max(array_map(fn ($list) => count($list), $lists)); for ($at = 0; $at < $most; $at++) { $all[] = array_map(fn ($list) => $list[$at] ?? null, $lists); } return $all; }"
+        }
+        // The first one of these is the date.
+        // They leave out the part of a second.
+        ("Date", "addWeekdays" | "addWeekday") => {
+            "function ($date, int $days = 1) { $date = $date->copy()->startOfSecond(); if ($days < 0) { return $date->subWeekdays(-$days); } while ($days > 0) { $date = $date->copy()->addDays(1); $days -= $date->isWeekend() ? 0 : 1; } return $date; }"
+        }
+        ("Date", "subWeekdays" | "subWeekday") => {
+            "function ($date, int $days = 1) { $date = $date->copy()->startOfSecond(); if ($days < 0) { return $date->addWeekdays(-$days); } while ($days > 0) { $date = $date->copy()->subDays(1); $days -= $date->isWeekend() ? 0 : 1; } return $date; }"
+        }
+        ("Date", "age") => "fn ($date) => (int) $date->diffInYears()",
+        ("Date", "create") => {
+            "fn (int $year = 0, int $month = 1, int $day = 1, int $hour = 0, int $minute = 0, int $second = 0) => \\Carbon\\Carbon::parse('2000-01-01')->setDate($year, $month, $day)->setTime($hour, $minute, $second)"
+        }
+        // In English: call_in_php() asks for the language.
+        ("Date", "dayName" | "englishDayOfWeek") => "fn ($date) => $date->format('l')",
+        ("Date", "shortDayName") => "fn ($date) => $date->format('D')",
+        ("Date", "monthName" | "englishMonth") => "fn ($date) => $date->format('F')",
+        ("Date", "shortMonthName") => "fn ($date) => $date->format('M')",
+        ("Date", "diffForHumans") => {
+            "function ($date, $other = null) { $from = $other === null ? now() : \\Carbon\\Carbon::parse($other); $is_past = $date < $from; $ends = $other === null ? ['from now', 'ago'] : ['after', 'before']; $first = $is_past ? $date : $from; $last = $is_past ? $from : $date; $seconds = (int) $first->diffInSeconds($last); $months = ($last->year - $first->year) * 12 + $last->month - $first->month; if ($months > 0 && $first->day > 28 && $first->day > $last->day) { return $date->diffForHumans($other, 'from a day that some months lack'); } $months -= $months > 0 && $first->copy()->addMonths($months) > $last ? 1 : 0; foreach (['year' => intdiv($months, 12), 'month' => $months, 'week' => intdiv($seconds, 604800), 'day' => intdiv($seconds, 86400), 'hour' => intdiv($seconds, 3600), 'minute' => intdiv($seconds, 60), 'second' => $seconds] as $unit => $count) { if ($count > 0) { return $count.' '.$unit.($count === 1 ? ' ' : 's ').$ends[$is_past ? 1 : 0]; } } return '0 seconds '.$ends[$date > $from ? 0 : 1]; }"
+        }
+        // The months that passed whole, and the part of the next one that its days make.
+        ("Date", "diffInMonths") => {
+            "function ($date, $other = null, bool $absolute = false) { $other = $other === null ? now() : \\Carbon\\Carbon::parse($other); $first = $date <= $other ? $date : $other; $last = $date <= $other ? $other : $date; $count = ($last->year - $first->year) * 12 + $last->month - $first->month; $count -= $count > 0 && $first->format('dHisu') > $last->format('dHisu') ? 1 : 0; $from = $first->copy()->addMonths($count); $sign = $absolute || $date <= $other ? 1 : -1; if ($from >= $last) { return (float) ($sign * $count); } $to = $first->copy()->addMonths($count + 1); $before = $from->diffInDays($last); return $sign * ($count + $before / ($last->diffInDays($to) + $before)); }"
+        }
+        ("Date", "diffInQuarters") => "fn ($date, $other = null, bool $absolute = false) => $date->diffInMonths($other, $absolute) / 3",
+        ("Date", "diffInYears") => {
+            "function ($date, $other = null, bool $absolute = false) { $other = $other === null ? now() : \\Carbon\\Carbon::parse($other); $first = $date <= $other ? $date : $other; $last = $date <= $other ? $other : $date; $count = $last->year - $first->year - ($last->format('mdHisu') < $first->format('mdHisu') ? 1 : 0); $count -= $first->copy()->addYears($count) > $last ? 1 : 0; $from = $first->copy()->addYears($count); $sign = $absolute || $date <= $other ? 1 : -1; if ($from >= $last) { return (float) ($sign * $count); } $to = $first->copy()->addYears($count + 1); $before = $from->diffInDays($last); return $sign * ($count + $before / ($last->diffInDays($to) + $before)); }"
+        }
+        ("Date", "day" | "setDay") => "fn ($date, int $day) => $date->copy()->setDate($date->year, $date->month, $day)",
+        ("Date", "month" | "setMonth") => "fn ($date, int $month) => $date->copy()->setDate($date->year, $month, $date->day)",
+        ("Date", "year" | "setYear") => "fn ($date, int $year) => $date->copy()->setDate($year, $date->month, $date->day)",
+        ("Date", "hour" | "setHour") => "fn ($date, int $hour) => $date->copy()->setTime($hour, $date->minute, $date->second, $date->micro)",
+        ("Date", "minute" | "setMinute") => "fn ($date, int $minute) => $date->copy()->setTime($date->hour, $minute, $date->second, $date->micro)",
+        ("Date", "second" | "setSecond") => "fn ($date, int $second) => $date->copy()->setTime($date->hour, $date->minute, $second, $date->micro)",
+        ("Date", "firstOfMonth") => "fn ($date) => $date->copy()->startOfMonth()",
+        ("Date", "firstOfQuarter") => "fn ($date) => $date->copy()->startOfQuarter()",
+        ("Date", "firstOfYear") => "fn ($date) => $date->copy()->startOfYear()",
+        ("Date", "lastOfMonth") => "fn ($date) => $date->copy()->startOfDay()->setDate($date->year, $date->month, $date->daysInMonth)",
+        ("Date", "lastOfYear") => "fn ($date) => $date->copy()->startOfDay()->setDate($date->year, 12, 31)",
+        ("Date", "endOfHour") => "fn ($date) => $date->copy()->startOfHour()->addHour()->subSecond()",
+        ("Date", "endOfMinute") => "fn ($date) => $date->copy()->startOfMinute()->addMinute()->subSecond()",
+        ("Date", "isCurrentDay") => "fn ($date) => $date->isSameDay(now())",
+        ("Date", "isCurrentMonth") => "fn ($date) => $date->isSameMonth(now())",
+        ("Date", "isCurrentYear") => "fn ($date) => $date->isSameYear(now())",
+        ("Date", "isMonday") => "fn ($date) => $date->dayOfWeek === 1",
+        ("Date", "isTuesday") => "fn ($date) => $date->dayOfWeek === 2",
+        ("Date", "isWednesday") => "fn ($date) => $date->dayOfWeek === 3",
+        ("Date", "isThursday") => "fn ($date) => $date->dayOfWeek === 4",
+        ("Date", "isFriday") => "fn ($date) => $date->dayOfWeek === 5",
+        ("Date", "isSaturday") => "fn ($date) => $date->dayOfWeek === 6",
+        ("Date", "isSunday") => "fn ($date) => $date->dayOfWeek === 0",
+        ("Date", "isLeapYear") => "fn ($date) => $date->year % 4 === 0 && ($date->year % 100 !== 0 || $date->year % 400 === 0)",
+        ("Date", "isStartOfDay") => "fn ($date) => $date->format('H:i:s') === '00:00:00'",
+        ("Date", "isoWeek" | "week" | "weekOfYear") => "fn ($date) => (int) $date->format('W')",
+        ("Date", "next") => "fn ($date, $day = null) => $date->copy()->modify('next '.(is_string($day) ? $day : ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][$day ?? $date->dayOfWeek]))",
+        ("Date", "previous") => "fn ($date, $day = null) => $date->copy()->modify('last '.(is_string($day) ? $day : ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][$day ?? $date->dayOfWeek]))",
+        ("Date", "translatedFormat") => "fn ($date, string $format) => $date->format($format)",
+        ("Date", "setTimeFromTimeString") => "function ($date, string $time) { $parts = explode(':', $time); return $date->copy()->setTime((int) $parts[0], (int) ($parts[1] ?? 0), (int) ($parts[2] ?? 0)); }",
+        _ => return None,
+    })
+}
+
 // --- Dates ---------------------------------------------------------------------------
 
 type Time = laravel::time::Timestamp;
@@ -2892,9 +3439,18 @@ fn time_text(time: Time) -> Value {
     if time.subsec_nanosecond() == 0 { text(&format_time(time)) } else { text(&clock(time).strftime("%Y-%m-%d %H:%M:%S%.6f").to_string()) }
 }
 
+/// A year has four digits here, so this many units are too far from any date.
+pub(super) fn within_the_years(unit: &str, amount: i64) -> Result<()> {
+    let unit = unit.to_ascii_lowercase();
+    let thousand_years = [("year", 1_000), ("quarter", 4_000), ("month", 12_000), ("week", 52_000), ("day", 365_000), ("hour", 8_760_000), ("minute", 525_600_000), ("second", 31_536_000_000)];
+    let most = thousand_years.iter().find(|(name, _)| unit.starts_with(name)).map_or(1 << 50, |(_, most)| *most);
+    if amount.unsigned_abs() > most { Err(format!("a date {amount} {unit} away").into()) } else { Ok(()) }
+}
+
 /// So many units later. None for what is no unit.
 fn moved(time: Time, unit: &str, amount: i64) -> Result<Option<Time>> {
     use laravel::time::ToSpan;
+    within_the_years(unit, amount)?;
     let unit = unit.to_ascii_lowercase();
     let (unit, clips) = match unit.strip_suffix("nooverflow").or_else(|| unit.strip_suffix("withoutoverflow")) {
         Some(unit) => (unit.to_owned(), true),
@@ -2930,6 +3486,52 @@ fn start_of(time: Time, unit: &str) -> Result<Option<Time>> {
         "Day" => day.timestamp(),
         _ => return Ok(None),
     }))
+}
+
+/// `Carbon::createFromFormat()` with numbers: what the format leaves out is as it is now, or zero when it has an hour.
+pub(super) fn from_format(format: &str, value: &str) -> Result<Value> {
+    let whole = format;
+    let other = || format!("Carbon::createFromFormat({whole:?}, {value:?})");
+    let (format, start) = match format.strip_prefix('!') {
+        Some(rest) => (rest, "1970-01-01 00:00:00".to_owned()),
+        None => (format, now()),
+    };
+    let part = |from: usize, to: usize| start[from..to].parse::<i64>();
+    let mut parts = [part(0, 4)?, part(5, 7)?, part(8, 10)?, part(11, 13)?, part(14, 16)?, part(17, 19)?];
+    if format.contains(['H', 'G', 'i', 's']) {
+        parts[3..].fill(0);
+    }
+    let mut rest = value;
+    for letter in format.chars() {
+        let (index, digits) = match letter {
+            '!' | '|' => return Err(other().into()),
+            'Y' => (0, 4),
+            'm' | 'n' => (1, 2),
+            'd' | 'j' => (2, 2),
+            'H' | 'G' => (3, 2),
+            'i' => (4, 2),
+            's' => (5, 2),
+            mark if !mark.is_ascii_alphanumeric() && !matches!(mark, '\\' | '?' | '*' | '+' | '#') => {
+                rest = rest.strip_prefix(mark).ok_or_else(other)?;
+                continue;
+            }
+            _ => return Err(other().into()),
+        };
+        let end = rest.bytes().take(digits).take_while(u8::is_ascii_digit).count();
+        if end == 0 || matches!(letter, 'Y' | 'i' | 's') && end != digits {
+            return Err(other().into());
+        }
+        parts[index] = rest[..end].parse()?;
+        rest = &rest[end..];
+    }
+    let [year, month, day, hour, minute, second] = parts;
+    let small = |number: i64| i8::try_from(number).map_err(|_| other());
+    // PHP goes on to the next month for a day that a month lacks.
+    laravel::time::civil::DateTime::new(i16::try_from(year)?, small(month)?, small(day)?, small(hour)?, small(minute)?, small(second)?, 0).map_err(|_| other())?;
+    if !rest.is_empty() {
+        return Err(other().into());
+    }
+    Ok(text(&format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")))
 }
 
 /// The methods of a date that time_method() lacks.
@@ -3056,6 +3658,7 @@ pub(super) fn part_of_time(time: Time, name: &str) -> Option<Value> {
         "minute" => clock.minute().into(),
         "second" => clock.second().into(),
         "milli" | "millisecond" => clock.millisecond().into(),
+        "micro" | "microsecond" => i64::from(clock.millisecond()) * 1000 + i64::from(clock.microsecond()),
         "dayOfWeek" => clock.weekday().to_sunday_zero_offset().into(),
         "dayOfWeekIso" => clock.weekday().to_monday_one_offset().into(),
         "dayOfYear" => clock.day_of_year().into(),
@@ -3126,7 +3729,7 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
             }
             listed([Array(passed), Array(failed)])
         }
-        ("sort", [function @ Callback(_)]) => Array(sorted_with(items.to_vec(), &|a, b| Ok(int_of(&call(function, vec![a.1.clone(), b.1.clone()])?)?.cmp(&0)))?),
+        ("sort", [function @ Callback(_)]) => Array(sorted_by(items, function, |item| &item.1)?),
         ("avg" | "average", [] | [_]) => {
             let mut values = Vec::new();
             for entry in items {
@@ -3214,7 +3817,6 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
             Array(found.into_iter().map(|(key, group)| (key, listed(group))).collect())
         }
         ("toJson", []) => php("json_encode", vec![whole()])?,
-        ("prepend", [item]) => php("array_merge", vec![list![item.clone()], whole()])?,
         ("collect" | "toBase" | "lazy", []) => whole(),
         _ => return Ok(None),
     }))

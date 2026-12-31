@@ -53,20 +53,20 @@ suite() { "$bin" laravel-test suite "$@"; }
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
-grep -q '22 passed, 0 skipped, 0 failed of 22 cases' php.log
+grep -q '23 passed, 0 skipped, 0 failed of 23 cases' php.log
 # Its build goes with the folder, wherever the caller keeps the others.
 rust() { env -u CARGO_BUILD_BUILD_DIR "$bin" laravel-test suite rust "$@"; }
 rust | tee rust.log
-grep -q 'test result: ok. 22 passed; 0 failed; 0 ignored' rust.log
+grep -q 'test result: ok. 23 passed; 0 failed; 0 ignored' rust.log
 # A case declared as one that doesn't apply is told apart there, and runs in PHP. A name without a case is an error.
 apart() { { cat laravel-testing.toml; printf '\n[[rust.not_applicable]]\ntests = "tests/Feature/FactoryTest.php"\nname = "%s"\nreason = "its events are of PHP"\n' "$1"; } > apart.toml; }
 apart 'goes through the create() of the factory'
 if rust --config apart.toml > apart.log 2>&1; then cat apart.log; exit 1; fi
 grep -q 'matches no case' apart.log
 apart 'it goes through the create() of the factory'
-suite pipeline --config apart.toml --output apart-out | grep '22 passed, 0 skipped, 0 failed of 22 cases'
+suite pipeline --config apart.toml --output apart-out | grep '23 passed, 0 skipped, 0 failed of 23 cases'
 rust --config apart.toml | tee apart.log
-grep -q 'test result: ok. 21 passed; 0 failed; 0 ignored' apart.log
+grep -q 'test result: ok. 22 passed; 0 failed; 0 ignored' apart.log
 grep -q '^- 1 of tests/Feature/FactoryTest.php ("it goes through the create() of the factory"): its events are of PHP' apart.log
 rm app/tests/Feature/FactoryTest.php
 
@@ -87,7 +87,7 @@ grep -q Madrid app/config/app.php && grep -q Madrid app/config/database.php
 suite translate
 suite contexts
 env -u CARGO_BUILD_BUILD_DIR LARAVEL_TESTING_RS_DATA_CHECK=1 "$bin" laravel-test suite test --config data.toml --output data-out | tee data.log
-grep -q '37 passed, 0 skipped, 0 failed of 37 cases' data.log
+grep -q '38 passed, 0 skipped, 0 failed of 38 cases' data.log
 grep -qE '^Factories: [1-9][0-9]* in Rust, 3 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 0 in PHP' data.log
 if grep -q 'Differs' data.log; then exit 1; fi
 rm app/tests/Feature/RowsTest.php
@@ -118,4 +118,4 @@ found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
 found 2 "^it .*: needs PHP \(.* doesn't tell the PHP class of"
 found 2 '^it .*: needs PHP \(.*Bus::fake\(\).* after the application dispatched'
 found 4 "^it .*: needs PHP \(.*(which have one short name|their names don't tell)"
-echo 'Verified 22 cases on PHP and on laravel-rust with PostgreSQL, one that does not apply to Rust, 37 on PHP with their rows in Rust, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP'
+echo 'Verified 23 cases on PHP and on laravel-rust with PostgreSQL, one that does not apply to Rust, 38 on PHP with their rows in Rust, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP'

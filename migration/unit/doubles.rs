@@ -473,7 +473,7 @@ fn of_expectation(target: &Value, properties: &[(String, Value)], name: &str, ar
         ("andThrow" | "andThrows", [thrown @ Object(_)]) => answers(vec![thrown.clone()], true),
         ("andThrow" | "andThrows", [Text(class), rest @ ..]) => {
             let class = String::from_utf8_lossy(class).into_owned();
-            let thrown = super::language::exception(&class, rest).ok_or_else(|| format!("needs PHP (a double that throws a {})", short(&class)))?;
+            let thrown = super::language::exception(&class, rest).ok_or_else(|| format!("needs PHP (a double that throws a {})", short(&class)))??;
             answers(vec![thrown], true)
         }
         ("andThrowExceptions", [Array(several)]) => answers(several.iter().map(|(_, thrown)| thrown.clone()).collect(), true),

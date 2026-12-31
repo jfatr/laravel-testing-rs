@@ -580,6 +580,11 @@ impl Random {
 
 /// An expression and the kind of each of its variables, $a, $b and $c.
 const EXPRESSIONS: &[(&str, &str)] = &[
+    ("strnatcmp($a, $b)", "nn"),
+    ("strnatcasecmp($a, $b)", "ss"),
+    ("strnatcmp($a . $b, $a . $c)", "inn"),
+    ("(function ($a) { natsort($a); return $a; })($a)", "l"),
+    ("(function ($a) { natcasesort($a); return $a; })($a)", "l"),
     (
         "(function ($a) { $r=[]; foreach ([['1'=>'x']] as ['1'=>$v]) $r[] = $v; return $r; })($a)",
         "s",
@@ -1559,6 +1564,267 @@ fn laravel_answers_as_recorded() {
 }
 
 const RECORDED: &[(&str, Option<&str>)] = &[
+    (
+        "[collect(['10', '9.5', 2])->sum(), collect([['total' => '1.10'], ['total' => null]])->sum('total'), array_sum(['10', '9']), collect(['1', '2'])->avg()]",
+        Some(r#"[21.5,1.1,19,1.5]"#),
+    ),
+    (
+        "[isset(['a' => 1]['a']['b']), ['a' => 1]['a']['b'] ?? 'none']",
+        Some(r#"[false,"none"]"#),
+    ),
+    // PHP throws for a collection that a number is compared with.
+    (
+        "collect([1, 2])->chunk(1)->push(1.5)->sort(fn ($a, $b) => $b <=> $a)->values()",
+        None,
+    ),
+    (
+        "collect([1, 2])->chunk(2)->diffAssoc(['a' => 1])->reject(-1)",
+        None,
+    ),
+    // The second of a time before 1970, and what is no collection among collections.
+    (
+        "\\Carbon\\Carbon::parse('1960-01-01 00:00:00.5')->timestamp",
+        Some(r#"-315619200"#),
+    ),
+    (
+        "collect([1])->zip([5])->put('z', null)->filter()->count()",
+        Some(r#"1"#),
+    ),
+    (
+        "collect(['a' => ['id' => 1], 'b' => ['id' => 2]])->groupBy('id')->transform(fn ($all) => gettype($all))",
+        None,
+    ),
+    (
+        "collect([1, 2])->chunk(1)->put('z', 1)->doesntContain(1)",
+        None,
+    ),
+    // What Laravel does in a few words of PHP, which the evaluator reads.
+    (
+        "[str('fooBar baz')->snake(), str('foo_bar')->studly(), str('foo-bar')->camel(), str('HelloWorld')->kebab(), str('emailVerifiedAt')->headline(), str(\"o'neil mc-gee\")->title()]",
+        Some(
+            r#"["foo_bar_baz","FooBar","fooBar","hello-world","Email Verified At","O'neil Mc-Gee"]"#,
+        ),
+    ),
+    (
+        "[\\Illuminate\\Support\\Str::mask('4242424242424242', '*', 0, -4), \\Illuminate\\Support\\Str::mask('ana@example.com', '*', -8, 3), \\Illuminate\\Support\\Str::initials('Ana Bo')]",
+        Some(r#"["************4242","ana@exa***e.com","AB"]"#),
+    ),
+    (
+        "[\\Illuminate\\Support\\Str::plural('category'), \\Illuminate\\Support\\Str::plural('Child'), \\Illuminate\\Support\\Str::plural('item', 1), \\Illuminate\\Support\\Str::singular('POLICIES')]",
+        Some(r#"["categories","Children","item","POLICY"]"#),
+    ),
+    ("\\Illuminate\\Support\\Str::plural('children')", None),
+    (
+        "[str('a-b-c')->replaceFirst('-', '+'), str('a-b-c')->replaceLast('-', '+'), str('a1b22')->replaceMatches('/\\d+/', fn ($found) => \"[$found[0]]\"), str('a?b?')->replaceArray('?', [1, 2])]",
+        Some(r#"["a+b-c","a-b+c","a[1]b[22]","a1b2"]"#),
+    ),
+    (
+        "[str('[a] b')->between('[', ']'), str('a, b, c')->matchAll('/\\w/'), str('id: 5')->match('/\\d/'), str('a b c')->words(2), str('ab')->charAt(5)]",
+        Some(r#"["a",["a","b","c"],"5","a b...",false]"#),
+    ),
+    (
+        "\\Illuminate\\Support\\Str::doesntContain('abc', 'b', false, 'more than the function takes')",
+        None,
+    ),
+    (
+        "[\\Illuminate\\Support\\Arr::add(['a' => 1], 'b.c', 2), \\Illuminate\\Support\\Arr::prepend([1], 0), \\Illuminate\\Support\\Arr::join(['a', 'b', 'c'], ', ', ' and '), \\Illuminate\\Support\\Arr::partition([1, 2], fn ($n) => $n > 1)]",
+        Some(r#"[{"a":1,"b":{"c":2}},[0,1],"a, b and c",[{"1":2},[1]]]"#),
+    ),
+    (
+        "[collect([1, 2, 3])->sliding(2), collect(['a', 'b'])->zip([1]), collect([1, 2, 3])->split(2), collect([1, 1, 2])->duplicates(), collect([3, 1, 2])->median(), collect(['a', 'b', 'c'])->join(', ', ' and ')]",
+        Some(r#"[[[1,2],{"1":2,"2":3}],[["a",1],["b",null]],[[1,2],[3]],{"1":1},2,"a, b and c"]"#),
+    ),
+    (
+        "[\\Carbon\\Carbon::parse('2026-01-31')->month(2), \\Carbon\\Carbon::parse('2026-01-30')->addWeekdays(3), \\Carbon\\Carbon::parse('2026-01-31')->next('friday'), \\Carbon\\Carbon::parse('2026-01-31 10:00')->modify('last day of next month')]",
+        Some(
+            r#"["2026-03-03T00:00:00.000000Z","2026-02-04T00:00:00.000000Z","2026-02-06T00:00:00.000000Z","2026-02-28T10:00:00.000000Z"]"#,
+        ),
+    ),
+    (
+        "(function () { $d = \\Carbon\\Carbon::parse('2026-01-31 10:20:30'); $d->day(1); return $d->toDateTimeString(); })()",
+        Some(r#""2026-01-01 10:20:30""#),
+    ),
+    (
+        "[\\Carbon\\Carbon::createFromFormat('!d/m/Y H:i', '03/02/2026 10:05'), \\Carbon\\Carbon::createFromFormat('!Y-m-d', '2026-02-03'), \\Carbon\\Carbon::create(2026, 2, 3, 4)]",
+        Some(
+            r#"["2026-02-03T10:05:00.000000Z","2026-02-03T00:00:00.000000Z","2026-02-03T04:00:00.000000Z"]"#,
+        ),
+    ),
+    (
+        "\\Carbon\\Carbon::createFromFormat('!Y-m-d', '2026-02-31')",
+        None,
+    ),
+    (
+        "[\\Carbon\\Carbon::parse('2026-01-31')->diffInMonths('2026-03-15'), \\Carbon\\Carbon::parse('2024-02-29')->diffInYears('2026-03-01'), \\Carbon\\Carbon::parse('2026-01-02')->dayName]",
+        Some(r#"[1.4285714285714286,2,"Friday"]"#),
+    ),
+    (
+        "[\\Carbon\\Carbon::parse('2026-01-02')->diffForHumans('2026-01-01'), \\Carbon\\Carbon::parse('2025-01-02')->diffForHumans('2026-02-01'), \\Carbon\\Carbon::parse('2026-01-02')->diffForHumans('2026-01-20')]",
+        Some(r#"["1 day after","1 year before","2 weeks before"]"#),
+    ),
+    (
+        "json_encode(['at' => \\Carbon\\Carbon::parse('2026-07-12'), 'in' => [\\Carbon\\Carbon::parse('2026-07-12')->endOfDay()]])",
+        Some(
+            r#""{\"at\":\"2026-07-12T00:00:00.000000Z\",\"in\":[\"2026-07-12T23:59:59.999999Z\"]}""#,
+        ),
+    ),
+    // An operator reads the number of a text, and what is none throws.
+    (
+        "['5' + '1.5', '10' * 2, '10' > 9, null + 1, '7' % 4]",
+        Some(r#"[6.5,20,true,1,3]"#),
+    ),
+    ("'abc' * 1", None),
+    // The numbers add up in their order.
+    (
+        "collect([10, 9, 2, 33, 9.99, 3])->sum()",
+        Some(r#"66.99000000000001"#),
+    ),
+    (
+        "collect(['B', 1, true, 'A', 2, false])->sort(fn ($a, $b) => $b <=> $a)->values()",
+        None,
+    ),
+    // An error within a write is no array that starts here.
+    (
+        "collect(['a' => ['b' => 1], 'd' => []])->unless(false, fn ($c) => $c->push(1))->uniqueStrict()",
+        None,
+    ),
+    // The slash at the end is no name.
+    (
+        "[class_basename('a/b/'), class_basename('App\\\\Models\\\\User')]",
+        Some(r#"["b","User"]"#),
+    ),
+    // From PHP 8.4 on it rounds beyond 15 digits too.
+    ("round(508052625829.39606, 4)", None),
+    // The end of a unit has its microseconds in a list, in what a function returns and after other methods.
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31')->endOfDay()->jsonSerialize()",
+        Some(r#""2026-01-31T23:59:59.999999Z""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31')->max(\\Carbon\\Carbon::parse('2024-02-29'))",
+        Some(r#""2026-01-31T00:00:00.000000Z""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31')->max(\\Carbon\\Carbon::parse('2024-02-29')) instanceof \\Carbon\\CarbonInterface",
+        Some(r#"true"#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2026-01-31')->addYears(30000)->year",
+        None,
+    ),
+    // What PHP warns of, Laravel throws.
+    ("['a' => 1]['b']", None),
+    ("is_null(collect(['a' => 1])['b'])", None),
+    (
+        "[['a' => 1]['b'] ?? 5, isset(['a' => 1]['b']), empty(['a' => 1]['b'])]",
+        Some(r#"[5,false,true]"#),
+    ),
+    ("collect([1, 2])->diff([[1], [2]])", None),
+    ("collect([1, 2])->intersect([[1], [2]])", None),
+    ("array_unique([1, [1]])", None),
+    // isset() of what the evaluator can't tell.
+    ("isset(collect([1])->unknown()['a'])", None),
+    // What a function of Str leaves as it was keeps its type.
+    (
+        "[\\Illuminate\\Support\\Str::limit(5), \\Illuminate\\Support\\Str::limit(12345, 2), \\Illuminate\\Support\\Str::afterLast(null, '/'), \\Illuminate\\Support\\Str::before(false, '/')]",
+        Some(r#"[5,"12...",null,false]"#),
+    ),
+    (
+        "(function () { parse_str('1=a&x[2]=3&x[]=4&y[]=1&y[5]=2&y[]=3', $o); return $o; })()",
+        Some(r#"{"1":"a","x":{"2":"3","3":"4"},"y":{"0":"1","5":"2","6":"3"}}"#),
+    ),
+    (
+        "(function () { try { throw new \\RuntimeException('no', '5'); } catch (\\RuntimeException $e) { return $e->getCode(); } })()",
+        None,
+    ),
+    // A collection of collections: each is an object, and true.
+    (
+        "collect([1, 2, 3])->chunk(2)->map(fn ($part) => [gettype($part), is_array($part), (bool) $part])",
+        Some(r#"[["object",false,true],["object",false,true]]"#),
+    ),
+    (
+        "collect([1, 2])->partition(fn ($n) => $n > 0)->filter()->count()",
+        Some(r#"2"#),
+    ),
+    ("collect([1, 2])->chunk(1)->contains(1)", None),
+    (
+        "(function () { $c = collect([1, 2, 3])->intersect([1]); $c->push(4); return $c; })()",
+        None,
+    ),
+    // The text goes after the pattern, and the result of pipe() is another Stringable.
+    (
+        "[str('abc')->pipe(fn ($text) => $text->length())->append('!')]",
+        Some(r#"["3!"]"#),
+    ),
+    // A method that changes the collection of a variable. Another that has the same one needs PHP.
+    (
+        "(function () { $c = collect([1]); $c->push(2); $c->push(3)->push(4); return $c; })()",
+        Some(r#"[1,2,3,4]"#),
+    ),
+    (
+        "(function () { $c = collect(['a' => 1]); $c->put('b', 2); $c['c'] = 3; $c->forget('a'); return [$c, $c->count()]; })()",
+        Some(r#"[{"b":2,"c":3},2]"#),
+    ),
+    (
+        "(function () { $c = collect([1, 2, 3]); return [$c->pop(), $c->shift(), $c]; })()",
+        Some(r#"[3,1,[2]]"#),
+    ),
+    (
+        "(function () { $c = collect([1, 2, 3, 4]); $d = $c->splice(1, 2); $c->transform(fn ($n) => $n * 2); return [$c, $d]; })()",
+        Some(r#"[[2,8],[2,3]]"#),
+    ),
+    (
+        "(function () { $c = collect([1, 2]); $c->prepend(0); $c->prepend('z', 'k'); $c->unshift(5); return $c; })()",
+        Some(r#"{"0":5,"k":"z","1":0,"2":1,"3":2}"#),
+    ),
+    (
+        "(function () { $c = collect(); foreach ([1, 2] as $n) { $c->push($n); } $d = $c->map(fn ($n) => $n); $d->push(3); return [$c, $d]; })()",
+        Some(r#"[[1,2],[1,2,3]]"#),
+    ),
+    (
+        "(function () { $a = ['x' => collect([1])]; $a['x']->push(2); return $a; })()",
+        Some(r#"{"x":[1,2]}"#),
+    ),
+    (
+        "(function () { $c = collect([1, 2]); $c->forget(1); $c->push(3); return $c; })()",
+        None,
+    ),
+    (
+        "(function () { $c = collect([1]); $d = $c; $c->push(2); return $d; })()",
+        None,
+    ),
+    (
+        "(function () { $c = collect(); collect([1, 2])->each(fn ($n) => $c->push($n)); return $c; })()",
+        None,
+    ),
+    (
+        "(function () { $c = collect([1]); $count = fn () => $c->count(); $c->push(2); return $count(); })()",
+        None,
+    ),
+    ("tap(collect([1]), fn ($c) => $c->push(2))", None),
+    (
+        "[collect([1, 2, 3])->pop(2), collect([1, 2, 3])->shift(2), collect(['a' => 1])->pull('b', fn () => 7)]",
+        Some(r#"[[3,2],[1,2],7]"#),
+    ),
+    (
+        "[collect(['a' => 1])->prepend(3, 'a'), collect([1])->put(null, 3)]",
+        Some(r#"[{"a":3},[1,3]]"#),
+    ),
+    // An HtmlString is an object, whose text is not in its JSON.
+    ("str('<b>')->toHtmlString()", Some("{}")),
+    ("new \\Illuminate\\Support\\HtmlString('<b>')", Some("{}")),
+    ("is_object(str('<b>')->toHtmlString())", Some("true")),
+    ("str('<b>')->toHtmlString()->toHtml()", Some(r#""<b>""#)),
+    ("str('<b>')->toHtmlString().'!'", Some(r#""<b>!""#)),
+    ("str('<b>')->toHtmlString() == '<b>'", Some("true")),
+    (
+        "str('<b>')->toHtmlString() instanceof \\Illuminate\\Contracts\\Support\\Htmlable",
+        Some("true"),
+    ),
+    (
+        "[e(str('&')->toHtmlString()), e(str('&'))]",
+        Some(r#"["&","&amp;"]"#),
+    ),
     // The type of a parameter: an integer is a float for one, and other values depend on strict_types.
     ("is_float((fn (float $a) => $a)(2))", Some("true")),
     ("(fn (?int $a) => $a)(null)", Some("null")),
@@ -1851,7 +2117,7 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ),
     (
         "json_encode(['at' => \\Carbon\\Carbon::parse('2026-07-12')])",
-        None,
+        Some(r#""{\"at\":\"2026-07-12T00:00:00.000000Z\"}""#),
     ),
     (
         "\\Carbon\\Carbon::parse('2026-07-12') === \\Carbon\\Carbon::parse('2026-07-12')",
@@ -2248,6 +2514,126 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ),
 ];
 
+/// Of strcmp() PHP gives what memcmp() of the C library does: -1 or 1 on arm64, and other numbers on x86-64. The
+/// comparisons that read the sign have the same answer on all of them, and those that read the size need PHP.
+#[test]
+fn the_size_of_what_strcmp_gives_needs_php() {
+    for (code, expected) in [
+        ("strcmp('b', 'a') > 0", Some("true")),
+        ("strcmp('a', 'b') < 0 && 0 > strcmp('a', 'b')", Some("true")),
+        ("strcmp('a', 'b') <=> 0", Some("-1")),
+        (
+            "strcmp('a', 'b') === 0 || strcmp('a', 'b') == 1",
+            Some("false"),
+        ),
+        ("strcmp('a', 'b') ? 'other' : 'same'", Some("\"other\"")),
+        ("!strcmp('a', 'b')", Some("false")),
+        ("-strcmp('a', 'b') > 0", Some("true")),
+        (
+            "(function () { $a = strcmp('a', 'b'); return $a < 0; })()",
+            Some("true"),
+        ),
+        // PHP itself gives these.
+        (
+            "[strcmp('a', 'a'), strcmp('abc', 'a'), strcmp('a', 'abc')]",
+            Some("[0,1,-1]"),
+        ),
+        (
+            "[strncmp('abc', 'abd', 2), substr_compare('hello', 'llo', -3)]",
+            Some("[0,0]"),
+        ),
+        (
+            "['b' <=> 'a', 'a' <=> 'z', strcasecmp('A', 'd'), strncasecmp('Ab', 'ad', 2)]",
+            Some("[1,-1,-3,-2]"),
+        ),
+        (
+            "[substr_compare('HELLO', 'la', 3, 2, true), strnatcmp('a10', 'a9'), strnatcasecmp('A1', 'b1')]",
+            Some("[14,1,-1]"),
+        ),
+        // The size of these is the one of the machine.
+        ("strcmp('a', 'b')", None),
+        ("strcmp('a', 'b') === -1", None),
+        ("strcmp('a', 'c') < -1", None),
+        ("strcmp('a', 'b') + 1", None),
+        ("[strncmp('b', 'a', 1)]", None),
+        ("substr_compare('hello', 'help', 0)", None),
+        ("strcmp('a', 'b') + 5 > 0", None),
+        ("abs(strcmp('a', 'b')) < 0", None),
+        (
+            "array_map(fn ($text) => strcmp($text, 'b'), ['a']) < 0",
+            None,
+        ),
+        (
+            "(function () { switch (strcmp('a', 'b')) { case -1: return 1; } return 2; })() < 0",
+            None,
+        ),
+        (
+            "(function () { $a = strcmp('a', 'b'); return $a; })()",
+            None,
+        ),
+    ] {
+        let given = evaluated_json(code);
+        match expected {
+            Some(expected) => assert_eq!(given.as_deref(), Ok(expected), "{code}"),
+            None => assert!(
+                given
+                    .as_ref()
+                    .is_err_and(|error| error.contains("needs PHP")),
+                "{code}: {given:?}"
+            ),
+        }
+    }
+    // The next step has the result of this one.
+    within_an_application("the size of strcmp()", || {
+        let kept = rust_backend::evaluated("strcmp('a', 'b')", vec![])?;
+        let next = |code: &str| rust_backend::evaluated(code, vec![kept.clone()]);
+        assert_eq!(next("$order < 0\0order")?, Bool(true));
+        assert!(next("$order + 1\0order").is_err());
+        let says = |matcher: &str, want: i64| {
+            rust_backend::language::matches_unsized(&kept, matcher, &Int(want))
+        };
+        assert_eq!(says("toBeLessThan", 0)?, Some(true));
+        assert_eq!(says("toBeInt", 0)?, Some(true));
+        assert_eq!(says("toBe", 0)?, Some(false));
+        assert!(says("toBe", -1).is_err());
+        Ok(())
+    });
+}
+
+/// The dates that a step gives to the test, which has them whole.
+#[test]
+fn the_end_of_a_unit_keeps_its_microseconds() {
+    let parsed = "\\Carbon\\Carbon::parse('2026-01-31')";
+    for (code, expected) in [
+        (
+            "['at' => DATE->endOfDay()]",
+            "['at' => '2026-01-31 23:59:59.999999']",
+        ),
+        (
+            "(function () { $d = DATE; $e = $d->copy()->endOfMonth(); return [$d, $e]; })()",
+            "[0 => '2026-01-31 00:00:00', 1 => '2026-01-31 23:59:59.999999']",
+        ),
+        (
+            "DATE->endOfYear()->copy()->addDay()",
+            "'2027-01-01 23:59:59.999999'",
+        ),
+        ("DATE->endOfYear()->utc()", "'2026-12-31 23:59:59.999999'"),
+        (
+            "DATE->endOfDay()->modify('+1 day')",
+            "'2026-02-01 23:59:59.999999'",
+        ),
+        ("DATE->endOfDay()->startOfDay()", "'2026-01-31 00:00:00'"),
+    ] {
+        let given = rust_backend::evaluated(&code.replace("DATE", parsed), vec![]).unwrap();
+        assert_eq!(written_value(&given), expected, "{code}");
+    }
+    // The same date, which has changed though its text here has not. Of min() nothing says whether it is.
+    let changed = "(function () { $d = DATE->setTime(23, 59, 59); $e = $d->endOfDay(); return $e->diffInDays($d); })()";
+    let given = |date: &str| rust_backend::evaluated(&changed.replace("DATE", date), vec![]);
+    assert_eq!(given(parsed).unwrap(), Float(0.0));
+    assert!(given(&format!("{parsed}->min({parsed})")).is_err());
+}
+
 /// What PHPUnit 13 says of `expect($a)->toEqualCanonicalizing($b)`; None where another version says something else.
 #[test]
 fn arrays_are_equal_in_any_order_as_phpunit_has_it() {
@@ -2419,6 +2805,96 @@ fn the_evaluator_gives_what_php_gives() {
         "The evaluator answers too few cases of: {}",
         unread.join(", ")
     );
+}
+
+/// A value in the words of written() in migration/record.php.
+fn written_value(value: &Value) -> String {
+    match value {
+        Null => "null".into(),
+        Bool(flag) => flag.to_string(),
+        Int(number) => number.to_string(),
+        Float(number) => format!("float {:016x}", number.to_bits()),
+        Text(bytes) => {
+            let mut out = String::from("'");
+            for &byte in bytes {
+                match byte {
+                    7..=13 => out.extend(['\\', b"abtnvfr"[usize::from(byte) - 7] as char]),
+                    b'\'' | b'\\' => out.extend(['\\', byte as char]),
+                    b' '..=b'~' => out.push(byte as char),
+                    _ => out.push_str(&format!("\\{byte:03o}")),
+                }
+            }
+            out + "'"
+        }
+        Array(items) => {
+            let items: Vec<String> = items
+                .iter()
+                .map(|(key, item)| format!("{} => {}", written_value(key), written_value(item)))
+                .collect();
+            format!("[{}]", items.join(", "))
+        }
+        Callback(_) => "a function".into(),
+        other => match rust_backend::plain_object(other) {
+            Some((class, parts))
+                if ["Stringable", "HtmlString"].contains(&rust_backend::short(&class)) =>
+            {
+                format!(
+                    "{} {}",
+                    rust_backend::short(&class),
+                    written_value(&parts[0].1)
+                )
+            }
+            Some((class, parts)) => {
+                let parts = parts
+                    .into_iter()
+                    .map(|(name, part)| (text(&name), part))
+                    .collect();
+                let class = rust_backend::short(&class);
+                format!("{class} {}", written_value(&Array(parts)))
+            }
+            None => format!("{other:?}"),
+        },
+    }
+}
+
+/// The expressions of a file, which have what PHP says after a tab: migration/record.php writes it.
+#[test]
+#[ignore = "migration/record.php runs it"]
+fn the_evaluator_gives_what_was_recorded() {
+    within_an_application("what was recorded", || {
+        let recorded = std::fs::read_to_string(std::env::var("RECORDED")?)?;
+        let mut answers = String::new();
+        for line in recorded.lines() {
+            let (code, expected) = line.split_once('\t').unwrap();
+            rust_backend::php(
+                "\\Carbon\\Carbon::setTestNow('2026-03-15 10:20:30')",
+                vec![],
+            )?;
+            let given = std::panic::catch_unwind(|| rust_backend::evaluated(code, vec![]))
+                .unwrap_or_else(|_| Ok(text("a panic")));
+            let given =
+                given.and_then(|value| match rust_backend::language::read_unsized(&value) {
+                    Some(only) => Err(only.into()),
+                    None => Ok(value),
+                });
+            let (kind, given) = match given {
+                Ok(value) => (None, written_value(&value)),
+                // What PHP throws, where it does.
+                Err(error) if error.is::<ServiceException>() => {
+                    let throws = expected.starts_with("throws ");
+                    (
+                        Some(if throws { "right" } else { "wrong" }),
+                        error.to_string(),
+                    )
+                }
+                Err(error) => (Some("needs PHP"), error.to_string()),
+            };
+            let kind = kind.unwrap_or(if given == expected { "right" } else { "wrong" });
+            let given = given.replace(['\n', '\t'], " ");
+            answers.push_str(&format!("{kind}\t{code}\t{expected}\t{given}\n"));
+        }
+        Ok(std::fs::write(std::env::var("ANSWERS")?, answers)?)
+    });
 }
 
 /// What the evaluator reads of Carbon, which `php -n` doesn't have: PHP's own dates do the same.

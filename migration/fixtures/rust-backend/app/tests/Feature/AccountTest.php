@@ -204,3 +204,16 @@ it('compares values as PHPUnit does', function () {
         ->and(['a', '1'])->toEqualCanonicalizing([1, 'a'])
         ->and([1, 1, 2])->not->toEqualCanonicalizing([1, 2, 2]);
 });
+
+it('keeps what a step puts in a collection', function () {
+    $some = collect([1]);
+    $same = $some;
+    $other = collect([1]);
+    $some->push(2);
+    $last = $same->pop();
+    $some->prepend(0);
+
+    expect($last)->toBe(2)
+        ->and($same->all())->toBe([0, 1])
+        ->and($other->all())->toBe([1]);
+});
