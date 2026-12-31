@@ -94,8 +94,12 @@ for turn in range(args.repeats):
                 filename = "database/factories/Entry000Factory.php" if phase == "factories" else "app/Models/Entry000.php"
                 path = directory / "app" / filename
                 content = path.read_text()
+                if phase == "factories":
+                    edited = content.replace("'score' => 3", "'score' => 4", 1)
+                else:
+                    edited = content.replace("    protected $casts", "    protected $hidden = ['score'];\n    protected $casts", 1)
                 try:
-                    modify(path, content, content + "\n// One source file changed.\n")
+                    modify(path, content, edited)
                     measure(f"{phase}-edited", directory, command)
                 finally:
                     path.write_text(content)
