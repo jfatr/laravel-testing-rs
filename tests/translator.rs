@@ -1896,3 +1896,47 @@ if ($limits['A']!==['user-application',2] || $limits['B']!==[WRITE_GROUP,1] || $
 "#).arg(permits).status().unwrap();
     assert!(status.success());
 }
+
+// `fn () => expect(…)` gives the expectation to the function that calls it. Only one that drops it can stay in PHP
+// with the check in Rust: another could look at the object, which PHP does not have.
+#[test]
+fn a_check_in_an_arrow_function_is_of_rust_when_its_caller_drops_what_it_gives() {
+    let written = |body: &str, call: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("VisitTest.php");
+        let out = dir.path().join("out");
+        write(
+            &file,
+            &format!(
+                "<?php\nfunction visitNumber(int $n, Closure $verify): mixed {{ {body} }}\n\
+                 test('through a function', function () {{ {call}; }});\n"
+            ),
+        );
+        let output = Command::new("php")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("migration/unit.php"))
+            .args([&file, &out])
+            .output()
+            .unwrap();
+        let report = std::fs::read_to_string(out.join("report.json")).unwrap_or_default();
+        let code = std::fs::read_to_string(out.join("tests.rs")).unwrap_or_default();
+        assert_eq!(
+            output.status.success(),
+            code.contains(r#"check("toBe", &Int(4))"#),
+            "{report}{output:?}"
+        );
+        output.status.success()
+    };
+    let drops = "$verify($n); return $n;";
+    assert!(written(
+        drops,
+        "visitNumber(4, fn (int $n) => expect($n)->toBe(4))"
+    ));
+    assert!(written(
+        drops,
+        "visitNumber(verify: fn (int $n) => expect($n)->toBe(4), n: 4)"
+    ));
+    assert!(!written(
+        "return $verify($n);",
+        "visitNumber(4, fn (int $n) => expect($n)->toBe(4))"
+    ));
+}
