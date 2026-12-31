@@ -18,6 +18,8 @@ final class RustData
     private static ?\WeakMap $later = null;
     /** @var resource|\Socket|null */
     private static $socket = null;
+    /** The process that opened the socket for SQLite. */
+    private static ?int $process = null;
     private static ?\PDO $lent = null;
     private static bool $off = false;
     /** Steps that Rust refused: their code => the reason. */
@@ -504,16 +506,7 @@ final class RustData
         if (!$pdo instanceof \PDO || $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME)!=='sqlite' || !$pdo->inTransaction()) {
             return $refuse('the SQLite write PDO has no active case transaction');
         }
-        if (!self::$socket) {
-            if (!function_exists('socket_create')) return $refuse('SQLite data requires the PHP sockets extension');
-            $socket = socket_create(AF_UNIX,SOCK_STREAM,0);
-            if (!$socket) return $refuse('could not open a socket for the SQLite data process');
-            if (!@socket_connect($socket,$path)) {
-                socket_close($socket);
-                return $refuse('the SQLite data process did not answer');
-            }
-            self::$socket = $socket;
-        }
+        if ($why = self::connectSqlite($path)) return $refuse($why);
         try {
             $answer = self::ask(['step'=>$step,'table'=>$args[0],'prefix'=>$connection->getTablePrefix(),'columns'=>$columns],1024*1024);
         } catch (NeedsPhp $why) {
@@ -525,6 +518,22 @@ final class RustData
         $value = $step===3 ? (int)array_change_key_case($result)['aggregate'] : (bool)$result['exists'];
         self::note('rust',$name,'','reads');
         return [$value];
+    }
+
+    /** Opens the socket of this process. Returns why it can't. A fork has the one of its parent, whose answers would mix. */
+    private static function connectSqlite(string $path): ?string
+    {
+        if (self::$socket && self::$process===getmypid()) return null;
+        self::close();
+        if (!function_exists('socket_create')) return 'SQLite data requires the PHP sockets extension';
+        $socket = socket_create(AF_UNIX,SOCK_STREAM,0);
+        if (!$socket) return 'could not open a socket for the SQLite data process';
+        if (!@socket_connect($socket,$path)) {
+            socket_close($socket);
+            return 'the SQLite data process did not answer';
+        }
+        [self::$socket,self::$process] = [$socket,getmypid()];
+        return null;
     }
 
     /**
