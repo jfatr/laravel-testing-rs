@@ -41,6 +41,8 @@ pub struct Memory {
     begun: Vec<(String, usize)>,
     /// What the listeners of the application, and the test through the same functions, keep in Laravel's context.
     context: Vec<(Value, Value)>,
+    /// How many listeners of the application run now, one inside another.
+    running: usize,
 }
 
 const OBSERVABLE: &[&str] =
@@ -177,10 +179,13 @@ fn listen(class: &str, source: &str, args: Vec<Value>) -> Result<Value> {
         let function = php(source, Vec::new())?;
         invoke(&function, args)
     };
+    memory(|memory| memory.running += 1);
     #[cfg(rust_data)]
     let done = data::objects::aside(work);
     #[cfg(not(rust_data))]
     let done = work();
+    // A step that runs again starts with a memory of its own.
+    memory(|memory| memory.running = memory.running.saturating_sub(1));
     done.map_err(|error| if thrown(&error) || error.to_string().contains("needs PHP") { error } else { format!("needs PHP ({}: {error})", short(class)).into() })
 }
 
@@ -188,9 +193,18 @@ fn method_source(class: &str, name: &str) -> Option<&'static str> {
     crate::factories::OBSERVER_METHODS.iter().find(|(owner, method, _)| *owner == class && *method == name).map(|(.., source)| *source)
 }
 
+/// A method of another class of the application that a listener asks. A test that names the same one asks for what
+/// the application in Rust does, and gets none of this.
+fn asked_source(class: &str, name: &str) -> Option<&'static str> {
+    if memory(|memory| memory.running) == 0 {
+        return None;
+    }
+    crate::factories::LISTENER_METHODS.iter().find(|(owner, method, _)| *owner == class && *method == name).map(|(.., source)| *source)
+}
+
 /// `$this->notify($issue)` of an observer. None: it has no such method, or one that the evaluator can't read.
 pub fn observer_method(class: &str, name: &str, observer: &Value, args: &[Value]) -> Result<Option<Value>> {
-    let Some(source) = method_source(class, name) else { return Ok(None) };
+    let Some(source) = method_source(class, name).or_else(|| asked_source(class, name)) else { return Ok(None) };
     listen(class, source, std::iter::once(observer.clone()).chain(args.iter().cloned()).collect()).map(Some)
 }
 
@@ -1240,6 +1254,11 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("DB", "afterCommit", [function @ Callback(_)]) => return after_commit(function.clone()).map(|()| Some(Null)),
         _ => {}
     }
+    let owner = class.trim_start_matches('\\');
+    // The project's own form of the method goes first.
+    if let Some(source) = asked_source(owner, &format!("::{name}")).filter(|_| helper(&format!("{}::{name}", short(owner))).is_none()) {
+        return listen(owner, source, args.to_vec()).map(Some);
+    }
     if !OBSERVABLE.contains(&name) && !matches!(name, "flushEventListeners" | "boot") {
         return Ok(None);
     }
@@ -1335,6 +1354,16 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             }
             target.clone()
         }
+        // As the row has them, with no cast.
+        ("setRawAttributes", [Array(columns), rest @ ..]) if rest.len() <= 1 => {
+            let mut found = found;
+            found.attributes = columns.iter().map(|(column, value)| Ok((string(column)?, value.clone()))).collect::<Result<_>>()?;
+            if rest.first().is_some_and(Value::truthy) {
+                found.original = found.attributes.clone();
+            }
+            replace(target, found);
+            target.clone()
+        }
         ("syncOriginal", []) => {
             synced(target);
             target.clone()
@@ -1361,7 +1390,9 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         }
         ("relationLoaded", [relation]) => {
             let relation = string(relation)?;
-            Bool(memory(|memory| memory.loaded.contains(&(id, relation))))
+            // The row that relates it comes with it, as a relation that is loaded.
+            let has_pivot = STATE.with_borrow(|state| state.pivots.iter().any(|(model, accessor, _)| model == target && *accessor == relation));
+            Bool(has_pivot || memory(|memory| memory.loaded.contains(&(id, relation))))
         }
         ("replicate", rest) if rest.len() <= 1 => {
             let mut left: Vec<String> = match rest.first() {

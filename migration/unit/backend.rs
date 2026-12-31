@@ -9600,9 +9600,17 @@ pub mod rust_backend {
                         let passed = args.iter().zip(&values).map(|(arg, value)| self.dates_in(arg, value)).collect();
                         STATE.with_borrow_mut(|state| state.passed = Some(passed));
                     }
+                    let shared = |at: usize| closure.as_ref().and_then(|closure| closure.params.get(at)).is_some_and(|param| param.by_reference && !param.variadic);
+                    let places = |arg: &Expr| matches!(arg, Expr::Variable(..) | Expr::Property(..) | Expr::Index(..));
+                    GIVES_BACK.set((0..args.len()).any(shared) && args.iter().enumerate().all(|(at, arg)| places(arg) || !shared(at)));
                     let value = language::call(&function, values);
+                    GIVES_BACK.set(false);
                     STATE.with_borrow_mut(|state| state.passed = None);
+                    let written = WRITTEN.take();
                     let value = value?;
+                    for (position, value) in written {
+                        self.assign(args.get(position).ok_or("an argument by reference")?, value)?;
+                    }
                     #[cfg(rust_data)]
                     data::objects::answered(closure.as_ref().map(|closure| &closure.body), &value);
                     value
@@ -9891,6 +9899,8 @@ pub mod rust_backend {
     thread_local! {
         /// Whether who calls the next function takes what it leaves in its first parameter.
         static TAKES_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Whether it gives what the next function leaves in its parameters by reference to the variables of its call.
+        static GIVES_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// The first argument after a call: as it was, unless the function takes it by reference.
@@ -9908,6 +9918,7 @@ pub mod rust_backend {
     /// What a function gives, and what its first parameter is when it ends.
     fn invoke_seen(function: &Value, args: Vec<Value>) -> Result<(Value, Option<Value>)> {
         let takes_back = TAKES_BACK.replace(false);
+        let gives_back = GIVES_BACK.replace(false);
         let passed = STATE.with_borrow_mut(|state| state.passed.take()).unwrap_or_default();
         let Callback(id) = function else { return Err(format!("a call of {}", shown(function)).into()) };
         // Below the closures' range: a callback of the case's Rust (`app.register(...)`).
@@ -9994,9 +10005,13 @@ pub mod rust_backend {
                 *held = left;
             }
         }
-        for param in closure.params.iter().skip(usize::from(takes_back)).filter(|param| param.by_reference) {
+        for (at, param) in closure.params.iter().enumerate().skip(usize::from(takes_back)).filter(|(_, param)| param.by_reference) {
             let after = scope.locals.iter().find(|(name, _)| *name == param.name).map(|(_, value)| in_cell(value));
             if value.is_ok() && after != given.iter().find(|(name, _)| *name == param.name).map(|(_, value)| value.clone()) {
+                if let Some(after) = after.filter(|_| gives_back) {
+                    write_argument(at, after);
+                    continue;
+                }
                 return Err(format!("needs PHP (a function that changes ${}, which it takes by reference)", param.name).into());
             }
         }
@@ -10425,6 +10440,23 @@ pub mod rust_backend {
             #[cfg(rust_data)]
             ("traitFixture", [name, Array(_)]) if data::case_has(&format!("::{}", string(name)?)) || data::case_has(&string(name)?) => {
                 method(&Object(u64::MAX), &Expr::Literal(Null), &string(name)?, Vec::new())?
+            }
+            // `Closure::bind(fn () => $this->{$method}(...$args), $service, Service::class)()`: a method of the application.
+            ("boundApplicationCall", [_, subject, Text(method), Array(given)]) if args[3].is_list() => {
+                let value = call_method(subject, &String::from_utf8_lossy(method), given.iter().map(|(_, value)| value.clone()).collect())?;
+                // The arguments were copies.
+                WRITTEN.take();
+                value
+            }
+            // What the method gives, and its arguments as it leaves them.
+            #[cfg(rust_data)]
+            ("invokeWith", [reflected, on, Array(given)]) if args[2].is_list() => {
+                let mut values: Vec<Value> = given.iter().map(|(_, value)| value.clone()).collect();
+                let value = call_method(reflected, "invoke", std::iter::once(on.clone()).chain(values.iter().cloned()).collect())?;
+                for (position, left) in WRITTEN.take() {
+                    *values.get_mut(position).ok_or("an argument by reference")? = left;
+                }
+                list![value, answers::list_of(values)]
             }
             // A row of a provider of the tests, by its key.
             ("fixtureRow", [class, provider, _, key, Int(size)]) => {

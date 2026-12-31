@@ -545,6 +545,11 @@ fn file(name: &Value, content: Vec<u8>, mime: Value) -> Value {
     object(FILE, vec![("name".into(), name.clone()), ("content".into(), Text(content)), ("mime".into(), mime)])
 }
 
+/// A fake file whose size is only said: what PHP has in it, and stores, is another content.
+fn sized(name: &Value, content: Vec<u8>, mime: Value, stored: Value) -> Value {
+    object(FILE, vec![("name".into(), name.clone()), ("content".into(), Text(content)), ("mime".into(), mime), ("stored".into(), stored)])
+}
+
 /// Content of a size that reads as its type. PHP's fake file says that it is of the type it is asked for, or of the one
 /// of its name, whatever it has; the application in Rust gets only the content.
 fn content_of(mime: &str, size: usize) -> Vec<u8> {
@@ -571,7 +576,7 @@ fn factory(name: &str, args: &[Value]) -> Result<Value> {
             let kilobytes = rest.first().map(Value::number).transpose()?.unwrap_or(0.0);
             let mime = rest.get(1).cloned().unwrap_or(Null);
             let kind = if mime == Null { mime_type(&string(name)?).to_owned() } else { string(&mime)? };
-            file(name, content_of(&kind, (kilobytes * 1024.0) as usize), mime)
+            sized(name, content_of(&kind, (kilobytes * 1024.0) as usize), mime, text(""))
         }
         ("image", [name, rest @ ..]) => {
             let side = |at: usize| rest.get(at).map(int_of).transpose().map(|side| side.unwrap_or(10));
@@ -1303,21 +1308,32 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             }
             _ => return Ok(None),
         },
-        FILE => match (name, args) {
-            ("getClientOriginalName" | "name", []) => property(properties, "name").clone(),
-            ("getContent" | "get", []) => property(properties, "content").clone(),
-            ("getSize", []) => Int(bytes_of(property(properties, "content"))?.len() as i64),
-            ("getClientOriginalExtension" | "extension", []) => text(&path_parts(&string(property(properties, "name"))?)[2].clone().unwrap_or_default()),
-            ("getMimeType" | "getClientMimeType", []) if *property(properties, "mime") != Null => property(properties, "mime").clone(),
-            ("getRealPath" | "path" | "getPathname", []) => {
-                let path = own_file("")?;
-                std::fs::write(&path, bytes_of(property(properties, "content"))?)?;
-                text(&path.display().to_string())
+        FILE => {
+            let stored = || Some(property(properties, "stored")).filter(|stored| **stored != Null).unwrap_or_else(|| property(properties, "content")).clone();
+            match (name, args) {
+                ("getClientOriginalName" | "name", []) => property(properties, "name").clone(),
+                ("getContent" | "get", []) => property(properties, "content").clone(),
+                ("getSize", []) => Int(bytes_of(property(properties, "content"))?.len() as i64),
+                ("getClientOriginalExtension" | "extension", []) => text(&path_parts(&string(property(properties, "name"))?)[2].clone().unwrap_or_default()),
+                ("getMimeType" | "getClientMimeType", []) if *property(properties, "mime") != Null => property(properties, "mime").clone(),
+                ("getRealPath" | "path" | "getPathname", []) => {
+                    let path = own_file("")?;
+                    std::fs::write(&path, bytes_of(property(properties, "content"))?)?;
+                    text(&path.display().to_string())
+                }
+                ("size", [kilobytes]) => sized(property(properties, "name"), vec![0; (kilobytes.number()? * 1024.0) as usize], property(properties, "mime").clone(), stored()),
+                ("mimeType", [mime]) => sized(property(properties, "name"), bytes_of(property(properties, "content"))?, mime.clone(), stored()),
+                ("storeAs", [folder @ Text(_), given @ Text(_), rest @ ..]) if matches!(rest, [] | [Text(_) | Null]) => {
+                    let path = text(format!("{}/{}", string(folder)?, string(given)?).trim_matches('/'));
+                    match rest.first() {
+                        Some(disk @ Text(_)) => super::rust_backend::evaluated("\\Illuminate\\Support\\Facades\\Storage::disk($value0)->put($value1, $value2)", vec![disk.clone(), path.clone(), stored()])?,
+                        _ => super::rust_backend::evaluated("\\Illuminate\\Support\\Facades\\Storage::put($value0, $value1)", vec![path.clone(), stored()])?,
+                    };
+                    path
+                }
+                _ => return Err(format!("->{name}() of an uploaded file").into()),
             }
-            ("size", [kilobytes]) => file(property(properties, "name"), vec![0; (kilobytes.number()? * 1024.0) as usize], property(properties, "mime").clone()),
-            ("mimeType", [mime]) => file(property(properties, "name"), bytes_of(property(properties, "content"))?, mime.clone()),
-            _ => return Err(format!("->{name}() of an uploaded file").into()),
-        },
+        }
         APPLICATION => match (name, args) {
             ("make" | "get", [class]) => super::rust_backend::function("resolve", vec![class.clone()])?,
             ("make" | "makeWith", [class, given]) => super::rust_backend::function("resolve", vec![class.clone(), given.clone()])?,

@@ -2685,6 +2685,13 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             }
             return Ok(Int(update_rows(&table, &changes, &conditions)?));
         }
+        ("increment" | "decrement", [column @ Text(_), rest @ ..]) if matches!(rest, [] | [Int(_) | Float(_)] | [Int(_) | Float(_), Array(_)]) => {
+            let by = string(rest.first().unwrap_or(&Int(1)))?;
+            let sql = format!("{} {} {by}", quoted(&string(column)?)?, if name == "increment" { "+" } else { "-" });
+            let mut changes = vec![(column.clone(), super::object(super::language::EXPRESSION, vec![("value".into(), text(&sql))]))];
+            changes.extend(array_items(rest.get(1).cloned().unwrap_or(list![])));
+            return query_method(query, "update", &[Array(changes)]);
+        }
         // The first row that has these columns, or a new one with all of them.
         ("updateOrInsert", [Array(attributes), rest @ ..]) if matches!(rest, [] | [Array(_)]) => {
             let query = query_method(query, "where", &args[..1])?;
@@ -3509,6 +3516,16 @@ pub fn own_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
             return Ok(Some(Array(casts.map(|(_, column, cast)| (text(column), text(cast.strip_prefix("enum:").unwrap_or(cast)))).collect())));
         }
         ("getKeyName", []) => return Ok(Some(text(info(&found.class)?.key))),
+        ("usesTimestamps" | "getCreatedAtColumn" | "getUpdatedAtColumn", []) if !has_own(info(&found.class)?, name) => {
+            let info = info(&found.class)?;
+            let is_stamped = info.created_at.is_some() || info.updated_at.is_some();
+            return match name {
+                "usesTimestamps" => Ok(Some(Bool(is_stamped && super::events::stamps(Some(target))))),
+                _ if !is_stamped => Err(format!("needs PHP (->{name}() of a model without its dates)").into()),
+                "getCreatedAtColumn" => Ok(Some(info.created_at.map_or(Null, text))),
+                _ => Ok(Some(info.updated_at.map_or(Null, text))),
+            };
+        }
         ("hasManyThrough", _) => return has_many_through(target, args).map(Some),
         ("getKeyType", []) => return Ok(Some(text(if info(&found.class)?.key_type == "int" { "int" } else { "string" }))),
         ("getMorphClass", []) => return Ok(Some(text(morph_name(&found.class)?))),
@@ -5509,7 +5526,7 @@ pub mod objects {
         "format", "isoFormat", "translatedFormat", "toDateString", "toDateTimeString", "toTimeString", "toIso8601String", "toISOString", "toIsoString", "toJSON", "toString", "diffForHumans", "getTimestamp", "timestamp", "value",
         "name", "implode", "join", "getKey", "getRouteKey",
     ];
-    const ARRAYS: &[&str] = &["raw", "getBindings", "files", "allFiles", "directories", "allDirectories", "first", "firstWhere", "last", "sole", "all", "toArray", "getAttributes", "getOriginal", "getChanges", "getDirty", "modelKeys", "json", "attributesToArray", "validated", "getTo", "getCc", "getArrayCopy", "errors"];
+    const ARRAYS: &[&str] = &["raw", "getBindings", "files", "allFiles", "directories", "allDirectories", "first", "firstWhere", "last", "sole", "all", "toArray", "getAttributes", "getOriginal", "getChanges", "getDirty", "modelKeys", "json", "attributesToArray", "validated", "getTo", "getCc", "getArrayCopy", "errors", "getTranslations", "getMessages"];
 
     fn returned(class: &str, name: &str) -> Option<Kind> {
         let method = format!("{}::{name}", class.trim_start_matches('\\'));
@@ -5578,7 +5595,7 @@ pub mod objects {
             Expr::Static(class, name, _) if *value != Null && case_of(class, name).is_some() => Kind::Case(case_of(class, name)?),
             Expr::Static(class, name, _) if fits(of_service(Some(class), name)) => of_service(Some(class), name)?,
             Expr::Property(_, name, _) if matches!(name.as_str(), "value" | "name" | "timestamp") && last() != Kind::Plain && !is_array => Kind::Plain,
-            Expr::Property(..) => last(),
+            Expr::Property(..) | Expr::DynamicProperty(..) => last(),
             // `(fn () => $this->type)->call($notification)`: what the closure reads.
             Expr::Method(function, name, ..) if name == "call" && matches!(&**function, Expr::Lambda(..)) => match &**function {
                 Expr::Lambda(_, body) => return kind_of(body, value),
@@ -5595,6 +5612,8 @@ pub mod objects {
             Expr::Method(items, name, args, _) if is_array && name == "get" && args.len() == 1 && matches!(&**items, Expr::Method(_, pluck, ..) if pluck == "pluck") => Kind::Plain,
             // The entry of a collection, and not the rows of a query: those are a list.
             Expr::Method(_, name, args, _) if is_array && name == "get" && args.first().is_some_and(|key| !matches!(key, Expr::Array(_))) && !value.is_list() => Kind::Plain,
+            // `->errors()->get('name')`: the messages of a field.
+            Expr::Method(bag, name, args, _) if is_array && name == "get" && args.len() == 1 && matches!(&**bag, Expr::Method(_, errors, none, _) if none.is_empty() && matches!(errors.as_str(), "errors" | "getMessageBag")) => Kind::Plain,
             Expr::Method(_, name, ..) if is_array => {
                 if let Some(kind) = declared(name) {
                     kind

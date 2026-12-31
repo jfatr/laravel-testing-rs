@@ -24,7 +24,7 @@ skeleton() (
     rm -rf tests/Unit/* tests/Feature/*
     composer remove --dev phpunit/phpunit --no-interaction --quiet
     composer config allow-plugins.pestphp/pest-plugin true
-    composer require laravel/octane:^2 staudenmeir/eloquent-json-relations --no-interaction --quiet
+    composer require laravel/octane:^2 staudenmeir/eloquent-json-relations franzose/closure-table --no-interaction --quiet
     composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 -W --no-interaction --quiet
 )
 skeleton &
@@ -51,7 +51,7 @@ cp app/.env app/.env.testing
 
 suite() { "$bin" laravel-test suite "$@"; }
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=67 rows=73
+cases=74 rows=80
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log

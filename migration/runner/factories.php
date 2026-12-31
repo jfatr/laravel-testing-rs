@@ -1149,6 +1149,8 @@ foreach (array_keys($observers) as $class) foreach (observerMethods($class, $par
 }
 preg_match_all('/\\\\(App\\\\[\w\\\\]+)::\w+\(/', $heard, $asked);
 foreach (array_diff(array_unique($asked[1]), array_keys($observers), array_keys($models)) as $class) foreach (contextMethods($class, $parser, $translator) as $name => $source) $rust .= '    '.rustTuple($class, '::'.$name, $source).",\n";
+$rust .= "];\n\n/// What the listeners and the observers ask of the other classes of the application (`::` before the static ones), in PHP, with the object as their first argument: only while one of them runs.\npub static LISTENER_METHODS: &[(&str, &str, &str)] = &[\n";
+foreach (listenerMethods($heard, array_keys($observers), array_keys($models), $parser, $translator) as [$class, $name, $source]) $rust .= '    '.rustTuple($class, $name, $source).",\n";
 foreach (array_keys($observers) as $class) {
     $said = said((string) (new ReflectionClass($class))->getFileName(), $parser, $kept);
     foreach ($said['reads'] ?? [] as $node) $used['signatures'] += signatures($node, $said['names'], array_keys($models));
@@ -2377,6 +2379,73 @@ function queuedListeners(): array
     return array_keys($classes);
 }
 
+/** Whether a listener of this file is what franzose/closure-table does for the rows of a tree. */
+function isClosureTable(string $class, string $file): bool
+{
+    $entity = 'Franzose\\ClosureTable\\Models\\Entity';
+    return is_subclass_of($class, $entity) && $file === (new ReflectionClass($entity))->getFileName();
+}
+
+/**
+ * What franzose/closure-table does on an event of a row of a tree, asked of the public queries of the models: its own code
+ * keeps what it needs in private properties and in SQL. The row takes its place among its siblings before it is saved, and
+ * the table of its ancestors follows its parent.
+ */
+function closureTableListener(string $class, string $event): ?string
+{
+    $entity = new $class;
+    $closure = (fn () => $this->closure)->call($entity);
+    [$parent, $position, $key] = array_map(static fn ($name) => var_export($name, true), [$entity->getParentIdColumn(), $entity->getPositionColumn(), $entity->getKeyName()]);
+    [$ancestor, $descendant, $depth] = array_map(static fn ($name) => var_export($name, true), [$closure->getAncestorColumn(), $closure->getDescendantColumn(), $closure->getDepthColumn()]);
+    $rows = '\\Illuminate\\Support\\Facades\\DB::table('.var_export(placed($closure), true).')';
+    return match ($event) {
+        'saving' => "function (\$entity) {
+            if (! \$entity->isDirty($position) && \$entity->exists) {
+                return;
+            }
+            \$last = \\$class::query()->where($parent, \$entity->getAttribute($parent))->max($position) ?? -1;
+            \$entity->setAttribute($position, \$entity->isDirty($position) ? max(0, min((int) \$entity->getAttribute($position), \$last)) : \$last + 1);
+        }",
+        'created' => "function (\$entity) {
+            foreach ({$rows}->where($descendant, \$entity->getAttribute($parent) ?? \$entity->getKey())->get() as \$above) {
+                {$rows}->insert([$ancestor => \$above->{$closure->getAncestorColumn()}, $descendant => \$entity->getKey(), $depth => \$above->{$closure->getDepthColumn()} + 1]);
+            }
+            {$rows}->insert([$ancestor => \$entity->getKey(), $descendant => \$entity->getKey(), $depth => 0]);
+        }",
+        // What a row was before is unknown to the package in the object that created it.
+        'saved' => "function (\$entity) {
+            \$moved = \$entity->isDirty($parent);
+            if (! \$moved && ! \$entity->isDirty($position)) {
+                return;
+            }
+            \$id = \$entity->getKey();
+            \$under = \$entity->getAttribute($parent);
+            \$place = \$entity->getAttribute($position);
+            \$before = \$entity->wasRecentlyCreated && ! \$entity->isDirty($position) ? null : \$entity->getOriginal($position);
+            if (\$before !== null) {
+                \$from = \$entity->wasRecentlyCreated && ! \$moved ? null : \$entity->getOriginal($parent);
+                \\$class::query()->where($key, '<>', \$id)->where($position, '>', \$before)->where($parent, \$from)->decrement($position);
+            }
+            \\$class::query()->where($parent, \$under)->where($key, '<>', \$id)->where($position, '>=', \$place)->increment($position);
+            if (! \$moved || \$under === \$id) {
+                return;
+            }
+            \$below = {$rows}->where($ancestor, \$id)->get();
+            \$above = {$rows}->where($descendant, \$id)->where($ancestor, '<>', \$id)->pluck($ancestor)->all();
+            {$rows}->whereIn($descendant, \$below->pluck($descendant)->all())->whereIn($ancestor, \$above)->delete();
+            if (\$under === null) {
+                return;
+            }
+            foreach ({$rows}->where($descendant, \$under)->get() as \$over) {
+                foreach (\$below as \$row) {
+                    {$rows}->insert([$ancestor => \$over->{$closure->getAncestorColumn()}, $descendant => \$row->{$closure->getDescendantColumn()}, $depth => \$over->{$closure->getDepthColumn()} + \$row->{$closure->getDepthColumn()} + 1]);
+                }
+            }
+        }",
+        default => null,
+    };
+}
+
 /** @return list<array{string, string}> the model's events with a listener of the application: event, where. */
 function modelListeners(string $class, string $root): array
 {
@@ -2393,6 +2462,10 @@ function modelListeners(string $class, string $root): array
             if ($listener instanceof Closure) {
                 $function = new ReflectionFunction($listener);
                 $file = (string) $function->getFileName();
+                if (isClosureTable($class, $file)) {
+                    if (closureTableListener($class, $event) !== null) $out[] = [$event, "closure-table.php:$event"];
+                    continue;
+                }
                 if (!str_starts_with($file, $root.'/app/')) continue;
                 $where = substr($file, strlen($root) + 1).':'.$function->getStartLine();
             } else {
@@ -2426,6 +2499,11 @@ function listenerSources(string $class, string $root, PhpParser\Parser $parser, 
         $candidates = $listeners[$name] ?? [];
         foreach ($wildcards as $pattern => $given) if (Illuminate\Support\Str::is($pattern, $name)) array_push($candidates, ...$given);
         [$file, $line] = explode(':', $where);
+        if ($file === 'closure-table.php') {
+            $node = $parser->parse('<?php '.closureTableListener($class, $event).';')[0]->expr;
+            if (($source = listenerSource($node, [], $class, $translator)) !== null) $found[$where] = $source;
+            continue;
+        }
         foreach ($candidates as $listener) {
             if (!$listener instanceof Closure) continue;
             $function = new ReflectionFunction($listener);
@@ -2485,6 +2563,41 @@ function contextMethods(string $class, PhpParser\Parser $parser, FactoryTranslat
         $others = array_filter($calls, static fn (Node $call) => !$call instanceof E\StaticCall || !$call->class instanceof Node\Name || $call->class->toString() !== Illuminate\Support\Facades\Context::class);
         if (!$calls || $others || ($source = $translator->portable('__context', $node->params, $node->stmts ?? [], $class, true)) === null) continue;
         $found[$method->name] = str_replace('\\Illuminate\\Support\\Facades\\Context::', '\\Illuminate\\Log\\Context\\Repository::', $source);
+    }
+    return $found;
+}
+
+/**
+ * The methods of the classes that a listener asks, by their name or through a property of its own, and those that
+ * they ask in turn. Of a class with something to keep, a constructor or a property, only the static ones: its object
+ * is one that the container makes.
+ *
+ * @param string $heard what the listeners and the observers do, in PHP
+ * @param list<class-string> $observers
+ * @param list<class-string> $models
+ * @return list<array{string, string, string}>
+ */
+function listenerMethods(string $heard, array $observers, array $models, PhpParser\Parser $parser, FactoryTranslator $translator): array
+{
+    $found = $seen = [];
+    $asks = static function (string $source, array $given) use (&$waiting): void {
+        preg_match_all('/\\\\(App\\\\[\w\\\\]+)::(\w+)\(/', $source, $static, PREG_SET_ORDER);
+        foreach ($static as [, $class, $name]) $waiting[] = [$class, $name, true];
+        preg_match_all('/->(\w+)\(/', $source, $called);
+        foreach ($given as $class) foreach (array_unique($called[1]) as $name) $waiting[] = [$class, $name, false];
+    };
+    $waiting = [];
+    $asks($heard, array_merge(...array_map(static fn (string $class): array => array_values(observerProperties($class)), $observers)));
+    while ([$class, $name, $static] = array_shift($waiting)) {
+        if (isset($seen["$class::$name"]) || in_array($class, $observers, true) || in_array($class, $models, true) || enum_exists($class) || !class_exists($class) || !method_exists($class, $name)) continue;
+        $seen["$class::$name"] = true;
+        $reflection = new ReflectionClass($class);
+        $method = $reflection->getMethod($name);
+        if ($method->isAbstract() || !str_starts_with((string) $method->getFileName(), app_path().'/')) continue;
+        if (!$method->isStatic() && ($static || $reflection->getConstructor() || array_filter($reflection->getProperties(), static fn (ReflectionProperty $property): bool => !$property->isStatic()))) continue;
+        if (!($node = methodNode($method, $parser)) || ($source = $translator->portable('__observer', $node->params, $node->stmts ?? [], $class, $method->isStatic())) === null) continue;
+        $found[] = [$class, ($method->isStatic() ? '::' : '').$name, $source];
+        $asks($source, $method->isStatic() ? [] : [$class]);
     }
     return $found;
 }

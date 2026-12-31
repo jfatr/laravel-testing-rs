@@ -436,8 +436,30 @@ mod factories {
         ),
         (
             "App\\Observers\\TicketObserver",
+            "labels",
+            "function ($__observer, $ticket) { $__observer->marker->mark($ticket); $ticket->slug = \\App\\Support\\Label::of($ticket); }",
+        ),
+        (
+            "App\\Observers\\TicketObserver",
             "deleted",
             "function ($__observer, $ticket) { $ticket->log .= 'gone,'; \\App\\Support\\Shelf::clear($ticket); }",
+        ),
+    ];
+    pub static LISTENER_METHODS: &[(&str, &str, &str)] = &[
+        (
+            "App\\Support\\Label",
+            "::of",
+            "function ($ticket) { return \\App\\Support\\Label::short($ticket->title) . '/'; }",
+        ),
+        (
+            "App\\Support\\Label",
+            "::short",
+            "function ($title) { return substr($title, 0, 2); }",
+        ),
+        (
+            "App\\Support\\Marker",
+            "mark",
+            "function ($__observer, $ticket) { $ticket->log .= 'marked,'; }",
         ),
     ];
     pub static MODEL_PROPERTIES: &[(&str, &str, &str)] = &[
@@ -1542,6 +1564,11 @@ fn laravel_values_answer_as_theirs() {
             "(function () { $all = []; $f = function (string $x) use (&$all) { $all[] = $x; }; $f('a'); $all[] = 'b'; array_map($f, ['c', 'd']); $before = $all; $f('e'); return json_encode([$all, $before]); })()",
             r#"[["a","b","c","d","e"],["a","b","c","d"]]"#,
         ),
+        // A parameter by reference changes the variable of the call, also through another function.
+        (
+            "(function () { $stack = ['n' => 1]; $add = function (int $by, array &$to) { $to['n'] += $by; }; $twice = function (int $by, array &$to) use ($add) { $add($by, $to); $add($by, $to); }; $twice(3, $stack); $rows = ['a' => ['n' => 5]]; $add(1, $rows['a']); return json_encode([$stack, $rows]); })()",
+            r#"[{"n":7},{"a":{"n":6}}]"#,
+        ),
         (
             "json_encode([countedByItself('a'), countedByItself('b')])",
             r#"["a1","b2"]"#,
@@ -1756,6 +1783,10 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     (
         "collect([1, 2])->chunk(2)->diffAssoc(['a' => 1])->reject(-1)",
         None,
+    ),
+    (
+        "[\\Carbon\\Carbon::parse('2026-03-31')->isValid(), \\Carbon\\Carbon::parse('2026-03-31 10:00', 'Europe/Madrid')->isValid()]",
+        Some("[true,true]"),
     ),
     // The second of a time before 1970, and what is no collection among collections.
     (
@@ -3847,6 +3878,27 @@ mod events_of_models {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_listener_runs_what_it_asks_of_other_classes_and_a_test_does_not() {
+        let value = ticket(&[("title", "Title"), ("slug", ""), ("log", "")], true);
+        let class = "App\\Observers\\TicketObserver";
+        let marker = rust_backend::object("App\\Support\\Marker", vec![]);
+        let observer = rust_backend::object(class, vec![("marker".to_owned(), marker.clone())]);
+        assert!(
+            events::observer_method(class, "labels", &observer, std::slice::from_ref(&value))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            of("$value0->slug . $value0->log", &value),
+            text("Ti/marked,")
+        );
+        assert!(
+            rust_backend::php("\\App\\Support\\Label::of($value0)", vec![value.clone()]).is_err()
+        );
+        assert!(rust_backend::php("$value0->mark($value1)", vec![marker, value]).is_err());
     }
 
     #[test]

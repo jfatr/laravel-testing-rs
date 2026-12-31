@@ -50,6 +50,9 @@ final class TenantTables
     public static function sql(string $sql): string
     {
         if (!self::shared(null)) return $sql;
-        return preg_replace_callback('/"([^"]+)"\."(?=[^"]+")/', static fn (array $found) => self::name(null, $found[1].'.x') === 'x' ? '"' : $found[0], $sql);
+        // `"latest"."id"` is of the query's own table or alias, which is no schema.
+        preg_match_all('/\bas "([^"]+)"|\b(?:from|join|into|update) "([^"]+)"(?!\.)/i', $sql, $own);
+        $own = array_flip([...$own[1], ...$own[2]]);
+        return preg_replace_callback('/"([^"]+)"\."(?=[^"]+")/', static fn (array $found) => !isset($own[$found[1]]) && self::name(null, $found[1].'.x') === 'x' ? '"' : $found[0], $sql);
     }
 }

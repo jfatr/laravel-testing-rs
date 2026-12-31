@@ -4329,7 +4329,7 @@ pub fn elsewhere(written: &str, name: &str, args: &[Value]) -> Result<Value> {
         ("getTimezone", []) => zone_told(written).map(|named| zone_of_php(&named)).ok_or_else(|| refused().into()),
         ("startOfDay" | "endOfDay", []) => end_of_its_day(written, time, name == "endOfDay")?.ok_or_else(|| refused().into()),
         // The same moment wherever it is told.
-        ("toJSON" | "toISOString" | "toIsoString" | "jsonSerialize" | "toIso8601ZuluString" | "isPast" | "isFuture", [])
+        ("toJSON" | "toISOString" | "toIsoString" | "jsonSerialize" | "toIso8601ZuluString" | "isPast" | "isFuture" | "isValid", [])
         | ("eq" | "equalTo" | "ne" | "notEqualTo" | "gt" | "greaterThan" | "gte" | "greaterThanOrEqualTo" | "lt" | "lessThan" | "lte" | "lessThanOrEqualTo" | "isBefore" | "isAfter", [_]) => {
             super::rust_backend::call_method(&time_text(time), name, args.to_vec())
         }
@@ -4524,6 +4524,8 @@ pub(super) fn of_time(time: Time, name: &str, args: &[Value]) -> Result<Option<V
             let days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
             Bool(name.strip_prefix("is") == days.get(clock(time).weekday().to_monday_zero_offset() as usize).copied())
         }
+        // Carbon takes only the year 0 for no date.
+        ("isValid", []) => Bool(clock(time).year() != 0),
         ("isWeekend" | "isWeekday", []) => Bool((clock(time).weekday().to_monday_zero_offset() > 4) == (name == "isWeekend")),
         ("between" | "isBetween", [a, b]) => {
             let (a, b) = (other(a)?, other(b)?);

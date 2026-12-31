@@ -185,7 +185,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         (ADDRESS, "getAddress", []) => Some(property(&properties, "address").clone()),
         (VALIDATOR, "fails", []) => Some(Bool(!array_items(property(&properties, "errors").clone()).is_empty())),
         (VALIDATOR, "passes", []) => Some(Bool(array_items(property(&properties, "errors").clone()).is_empty())),
-        (VALIDATOR, "errors" | "messages", []) => Some(object(ERRORS, vec![("errors".into(), property(&properties, "errors").clone())])),
+        (VALIDATOR, "errors" | "messages" | "getMessageBag", []) => Some(object(ERRORS, vec![("errors".into(), property(&properties, "errors").clone())])),
         (ERRORS, "first", [key]) => Some(property(&properties, "errors").plain_entry(key).and_then(|of| of.plain_entry(&Int(0))).cloned().unwrap_or_else(|| text(""))),
         (ERRORS, "get", [key]) => Some(property(&properties, "errors").plain_entry(key).cloned().unwrap_or(list![])),
         (ERRORS, "has", [key]) => Some(Bool(property(&properties, "errors").plain_entry(key).is_some())),
@@ -282,12 +282,22 @@ fn validator(data: &Value, rules: &Value) -> Result<Value> {
             Array(items) => !items.is_empty(),
             _ => true,
         });
+        let named = rules.iter().filter(|rule| matches!(rule, Text(_))).map(string).collect::<Result<Vec<_>>>()?;
+        let has = |known: &[&str]| named.iter().any(|rule| known.contains(&rule.split(':').next().unwrap_or(rule)));
+        // Only `required` and those like it look at an empty text, and at a null when the field may be one.
+        let seen = value.filter(|value| match value {
+            Null => !has(&["nullable"]),
+            Text(_) => is_present,
+            _ => true,
+        });
         let mut messages = list![];
-        for rule in rules {
-            // Only `required` and those like it look at an empty value.
-            let message = match (&rule, value) {
-                (Text(_), value) => plain_rule(&string(&rule)?, &name, value.filter(|_| is_present))?,
-                (_, Some(value)) if is_present => {
+        for rule in &rules {
+            let written = if let Text(_) = rule { string(rule)? } else { String::new() };
+            let is_implicit = matches!(written.split(':').next(), Some("required" | "required_without"));
+            let message = match (rule, seen) {
+                (Text(_), _) if is_implicit => if is_present { None } else { missing(&written, &name, data)? },
+                (Text(_), seen) => plain_rule(&written, &name, seen, &has)?,
+                (_, Some(value)) => {
                     let class = plain_object(&rule).ok_or("needs PHP (a rule of a validator that is an object of PHP)")?.0;
                     let helper = helper(&format!("{}->validate", short(&class))).ok_or_else(|| format!("needs PHP (the rule {class}, without a helper)"))?;
                     match helper(vec![rule.clone(), field.clone(), value.clone()])? {
@@ -299,6 +309,10 @@ fn validator(data: &Value, rules: &Value) -> Result<Value> {
             };
             if let Some(message) = message {
                 append(&mut messages, text(&message))?;
+                // What is missing has no more to say.
+                if is_implicit {
+                    break;
+                }
             }
         }
         if !array_items(messages.clone()).is_empty() {
@@ -308,29 +322,121 @@ fn validator(data: &Value, rules: &Value) -> Result<Value> {
     Ok(object(VALIDATOR, vec![("errors".into(), errors)]))
 }
 
-/// The message of a rule that the value of a field doesn't follow; the value is None when it is empty.
-fn plain_rule(rule: &str, field: &str, value: Option<&Value>) -> Result<Option<String>> {
+/// The message of `required`, or of `required_without:other`, for a field that has nothing.
+fn missing(rule: &str, field: &str, data: &Value) -> Result<Option<String>> {
+    let Some((name, others)) = rule.split_once(':') else { return said(rule, field, &[]) };
+    let others: Vec<&str> = others.split(',').collect();
+    if others.iter().any(|other| other.contains(['.', '*', '"', '\\'])) {
+        return Err(format!("needs PHP (the rule {rule:?} of a validator)").into());
+    }
+    let is_filled = |value: &Value| match value {
+        Null => false,
+        Text(written) => !written.trim_ascii().is_empty(),
+        Array(items) => !items.is_empty(),
+        _ => true,
+    };
+    if others.iter().all(|other| data.plain_entry(&text(other)).is_some_and(is_filled)) {
+        return Ok(None);
+    }
+    let others = others.iter().map(|other| attribute_name(other)).collect::<Result<Vec<_>>>()?.join(" / ");
+    said(name, field, &[("values", &others)])
+}
+
+/// The values of a rule, `"diesel","gas"`, where a quote inside is written twice.
+fn listed(given: &str) -> Option<Vec<String>> {
+    if given.contains('\\') {
+        return None;
+    }
+    let mut found = Vec::new();
+    let mut rest = given;
+    loop {
+        let (value, after) = match rest.strip_prefix('"') {
+            None => {
+                let end = rest.find(',').unwrap_or(rest.len());
+                (rest[..end].to_owned(), &rest[end..])
+            }
+            Some(quoted) => {
+                let (mut value, mut quoted) = (String::new(), quoted);
+                loop {
+                    let end = quoted.find('"')?;
+                    value.push_str(&quoted[..end]);
+                    quoted = &quoted[end + 1..];
+                    let Some(more) = quoted.strip_prefix('"') else { break (value, quoted) };
+                    value.push('"');
+                    quoted = more;
+                }
+            }
+        };
+        if value.contains('"') && !rest.starts_with('"') {
+            return None;
+        }
+        found.push(value);
+        if after.is_empty() {
+            return Some(found);
+        }
+        rest = after.strip_prefix(',')?;
+    }
+}
+
+/// How a size is against its limit: whole numbers, or others that a Float has exactly enough.
+fn against(size: &str, limit: &str) -> Option<std::cmp::Ordering> {
+    if let (Ok(size), Ok(limit)) = (size.parse::<i64>(), limit.parse::<i64>()) {
+        return Some(size.cmp(&limit));
+    }
+    let plain = |number: &str| (number.len() <= 15 && number.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'-'))).then(|| number.parse::<f64>().ok()).flatten();
+    plain(size)?.partial_cmp(&plain(limit)?)
+}
+
+/// The message of a rule that the value of a field doesn't follow; the value is None when no rule but the implicit ones
+/// looks at it. `has` says whether the field has one of some rules.
+fn plain_rule(rule: &str, field: &str, value: Option<&Value>, has: &dyn Fn(&[&str]) -> bool) -> Result<Option<String>> {
     let (name, given) = rule.split_once(':').map_or((rule, None), |(name, given)| (name, Some(given)));
     let unknown = || Err(format!("needs PHP (the rule {rule:?} of a validator)").into());
     let Some(value) = value else {
         return match name {
-            "required" => said("required", field, &[]),
-            "nullable" | "string" | "boolean" | "array" | "max" | "url" | "regex" | "sometimes" => Ok(None),
+            "nullable" | "string" | "boolean" | "array" | "max" | "min" | "url" | "regex" | "sometimes" | "integer" | "numeric" | "in" => Ok(None),
             _ => unknown(),
         };
     };
     let follows = match (name, value) {
-        ("required" | "nullable" | "sometimes", _) => true,
+        ("nullable" | "sometimes", _) => true,
+        ("integer", Int(_)) if given.is_none() => true,
+        ("integer", value @ Text(_)) if given.is_none() => super::rust_backend::function("filter_var", vec![value.clone(), Int(257)])? != Bool(false),
+        ("integer" | "numeric", Null | Array(_)) => false,
+        ("numeric", Int(_) | Float(_)) if given.is_none() => true,
+        ("numeric", value @ Text(written)) if given.is_none() => !written.iter().any(|byte| matches!(byte, 0x0b | 0x0c)) && super::rust_backend::function("is_numeric", vec![value.clone()])? == Bool(true),
+        ("in", Array(_)) if !has(&["array"]) => false,
+        ("in", value @ (Null | Bool(_) | Int(_) | Text(_))) => {
+            let Some(values) = listed(given.unwrap_or_default()) else { return unknown() };
+            let value = if *value == Null { String::new() } else { string(value)? };
+            if values.contains(&value) {
+                return Ok(None);
+            }
+            let message = said("in", field, &[])?;
+            // The language files may have a name for each value.
+            return if message.as_ref().is_some_and(|message| message.to_ascii_lowercase().contains(":values")) { unknown() } else { Ok(message) };
+        }
         ("string", value) => matches!(value, Text(_)),
         ("array", value) => matches!(value, Array(_)),
         ("boolean", value) => matches!(value, Bool(_) | Int(0 | 1)) || [text("0"), text("1")].contains(value),
-        ("max", value @ Text(_)) => {
-            let most = given.and_then(|most| most.parse::<usize>().ok()).ok_or("the rule max has a number")?;
-            if string(value)?.chars().count() > most {
-                return said("max.string", field, &[("max", &most.to_string())]);
+        ("max" | "min", value) => {
+            let is_number = has(&["integer", "numeric", "decimal"]);
+            let size = match value {
+                Null => "0".to_owned(),
+                Array(items) => items.len().to_string(),
+                Int(_) | Text(_) if is_number && super::rust_backend::function("is_numeric", vec![value.clone()])? == Bool(true) => string(value)?.trim_ascii().to_owned(),
+                Int(_) | Text(_) => string(value)?.chars().count().to_string(),
+                _ => return unknown(),
+            };
+            let limit = given.unwrap_or_default();
+            let Some(found) = against(&size, limit.trim_ascii()) else { return unknown() };
+            if found == if name == "max" { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less } {
+                let kind = if is_number { "numeric" } else if has(&["array"]) { "array" } else { "string" };
+                return said(&format!("{name}.{kind}"), field, &[(name, limit)]);
             }
             true
         }
+        ("regex" | "url", Null | Bool(_) | Array(_)) => false,
         ("regex", value @ Text(_)) => {
             super::rust_backend::function("preg_match", vec![text(given.unwrap_or_default()), value.clone()])? == Int(1)
         }
@@ -352,16 +458,21 @@ fn plain_rule(rule: &str, field: &str, value: Option<&Value>) -> Result<Option<S
     if follows { Ok(None) } else { said(name, field, &[]) }
 }
 
+/// The name of a field in a message: that of the language files, or its own in words.
+fn attribute_name(field: &str) -> Result<String> {
+    let named = super::rust_backend::function("__", vec![text(&format!("validation.attributes.{field}"))])?;
+    let is_known = matches!(named, Text(_)) && !string(&named)?.starts_with("validation.attributes");
+    if is_known { string(&named) } else { Ok(field.replace('_', " ")) }
+}
+
 /// The message of the language files, with the name of the field as Laravel writes it.
 fn said(rule: &str, field: &str, given: &[(&str, &str)]) -> Result<Option<String>> {
     let translated = |key: &str| super::rust_backend::function("__", vec![text(key)]);
     let own = translated(&format!("validation.custom.{field}.{}", rule.split('.').next().unwrap_or(rule)))?;
-    let named = translated(&format!("validation.attributes.{field}"))?;
-    let known = |value: &Value, key: &str| matches!(value, Text(_)) && string(value).is_ok_and(|value| !value.starts_with(key));
-    if known(&own, "validation.custom") {
+    if matches!(own, Text(_)) && !string(&own)?.starts_with("validation.custom") {
         return Err("needs PHP (a message of a validator for one field)".into());
     }
-    let attribute = if known(&named, "validation.attributes") { string(&named)? } else { field.replace('_', " ") };
+    let attribute = attribute_name(field)?;
     let mut message = string(&translated(&format!("validation.{rule}"))?)?;
     if message.starts_with("validation.") {
         return Err(format!("needs PHP (the message {message} is in no language file)").into());
