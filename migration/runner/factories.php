@@ -172,13 +172,22 @@ final class Kept
     /** @var array<string, string> */
     private array $contents = [];
     private string $version;
+    private ?string $checksum = null;
 
     public function __construct(private string $file)
     {
         $parser = Composer\InstalledVersions::isInstalled('nikic/php-parser') ? Composer\InstalledVersions::getVersion('nikic/php-parser').Composer\InstalledVersions::getReference('nikic/php-parser') : '';
         $this->version = hash('sha256', PHP_VERSION.$parser.hash_file('sha256', __FILE__));
-        [$version, $sum, $kept] = explode("\n", (string) @file_get_contents($file), 3) + ['', '', ''];
-        if ($version === $this->version && $sum === hash('sha256', $kept)) $this->before = unserialize($kept);
+        $input = @fopen($file, 'rb');
+        if (!$input) return;
+        $version = fgets($input, 66);
+        $sum = fgets($input, 66);
+        $kept = $version === $this->version."\n" ? stream_get_contents($input) : false;
+        fclose($input);
+        if ($kept !== false && $sum === ($checksum = hash('sha256', $kept))."\n") {
+            $this->before = unserialize($kept);
+            $this->checksum = $checksum;
+        }
     }
 
     /** What $read gives of a file, whose answer comes from its text alone. */
@@ -209,9 +218,19 @@ final class Kept
     /** It only saves time: a run that can't write it reads everything the next time. */
     public function save(): void
     {
+        // A whole serialized cache can be tens of megabytes. Write its header separately.
+        $this->before = [];
         $kept = serialize($this->now);
+        $checksum = hash('sha256', $kept);
+        if ($checksum === $this->checksum) return;
+        $header = $this->version."\n".$checksum."\n";
         $new = $this->file.'.'.getmypid();
-        if (@file_put_contents($new, $this->version."\n".hash('sha256', $kept)."\n".$kept) === false || !@rename($new, $this->file)) @unlink($new);
+        $output = @fopen($new, 'wb');
+        if (!$output) return;
+        $whole = @fwrite($output, $header) === strlen($header)
+            && @fwrite($output, $kept) === strlen($kept);
+        $closed = @fclose($output);
+        if (!$whole || !$closed || !@rename($new, $this->file)) @unlink($new);
     }
 }
 
