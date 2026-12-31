@@ -50,6 +50,14 @@ fn id_of(value: &Value) -> u64 {
     if let Object(id) = value { *id } else { u64::MAX }
 }
 
+impl Memory {
+    /// The listeners that the test itself gives to an event.
+    fn of_test<'a>(&'a self, class: &'a str, event: &'a str) -> impl Iterator<Item = &'a Value> {
+        let is_told = self.told.iter().any(|(told, _)| *told == event);
+        self.heard.iter().filter(move |(owner, name, _)| !is_told && owner == class && name == event).map(|(.., function)| function)
+    }
+}
+
 fn memory<T>(work: impl FnOnce(&mut Memory) -> T) -> T {
     STATE.with_borrow_mut(|state| work(&mut state.events))
 }
@@ -63,14 +71,13 @@ fn quiet() -> bool {
     memory(|memory| memory.faked)
 }
 
-/// The listeners that the test itself gives to an event.
 fn of_test(class: &str, event: &str) -> Vec<Value> {
-    memory(|memory| memory.heard.iter().filter(|(owner, name, _)| owner == class && name == event && !memory.told.iter().any(|(told, _)| told == name)).map(|(.., function)| function.clone()).collect())
+    memory(|memory| memory.of_test(class, event).cloned().collect())
 }
 
 /// Whether the test listens to one of these events of the model.
 pub fn of_test_any(info: &ModelInfo, events: &[&str]) -> bool {
-    !quiet() && events.iter().any(|event| !of_test(info.class, event).is_empty())
+    !quiet() && memory(|memory| events.iter().any(|event| memory.of_test(info.class, event).next().is_some()))
 }
 
 // --- Running them ------------------------------------------------------------------
@@ -453,21 +460,23 @@ pub fn unheard() -> Result<()> {
     if memory(|memory| memory.kept) {
         skip("Event::fake(): the listeners of the application in Rust hear its events".into());
     }
-    let heard = memory(|memory| memory.heard.iter().map(|(class, event, _)| (class.clone(), event.clone())).collect::<Vec<_>>());
-    for (class, event) in heard {
-        #[cfg(all(rust_data, not(php_application)))]
-        if event == "retrieved" {
-            reads(&class)?;
-            continue;
-        }
-        #[cfg(all(rust_data, not(php_application)))]
-        if WRITES.contains(&event.as_str()) {
-            writes(&class)?;
-            continue;
-        }
-        return Err(untold(&class, &event).into());
+    heard_events().iter().try_for_each(|(class, event)| hook(class, event))
+}
+
+/// The class and the event of each listener that the test added.
+fn heard_events() -> Vec<(String, String)> {
+    memory(|memory| memory.heard.iter().map(|(class, event, _)| (class.clone(), event.clone())).collect())
+}
+
+/// Lets the listeners of an event hear the queries of the application.
+fn hook(class: &str, event: &str) -> Result<()> {
+    #[cfg(all(rust_data, not(php_application)))]
+    match event {
+        "retrieved" => return reads(class),
+        event if WRITES.contains(&event) => return writes(class),
+        _ => {}
     }
-    Ok(())
+    Err(untold(class, event).into())
 }
 
 fn untold(class: &str, event: &str) -> String {
@@ -478,14 +487,8 @@ fn untold(class: &str, event: &str) -> String {
 /// is only told when the case fails, as many services write none of what the test listens to.
 #[cfg(all(rust_data, not(php_application)))]
 pub fn heard_by_service() {
-    let heard = memory(|memory| memory.heard.iter().map(|(class, event, _)| (class.clone(), event.clone())).collect::<Vec<_>>());
-    for (class, event) in heard {
-        let hooked = match event.as_str() {
-            "retrieved" => reads(&class),
-            event if WRITES.contains(&event) => writes(&class),
-            _ => Err(untold(&class, &event).into()),
-        };
-        if let Err(why) = hooked {
+    for (class, event) in heard_events() {
+        if let Err(why) = hook(&class, &event) {
             skip(why.to_string().trim_start_matches("needs PHP (").trim_end_matches(')').to_owned());
         }
     }
@@ -536,7 +539,7 @@ fn reads(class: &str) -> Result<()> {
     let key = key_name(info)?;
     let read = Read::default();
     memory(|memory| memory.reads.push((class.to_owned(), read.clone())));
-    let (listened, case, asked) = (class.to_owned(), std::thread::current().id(), super::asks::sender());
+    let (listened, home) = (class.to_owned(), super::asks::Home::here());
     connection.listen(move |query| {
         if steps::own_query(query.location) || !reads_rows(&query.sql, info.table) {
             return;
@@ -561,8 +564,7 @@ fn reads(class: &str) -> Result<()> {
         known(&read).classes.push((listened.clone(), rows));
         let asking = read.clone();
         let work = move || super::data::objects::aside(|| Ok::<(), String>(tell(&asking)));
-        let told = if std::thread::current().id() == case { work() } else { super::asks::on_case(&asked, "retrieved()", work) };
-        if let Err(why) = told {
+        if let Err(why) = home.run("retrieved()", work) {
             known(&read).untold.get_or_insert(why);
         }
     });
@@ -693,8 +695,8 @@ fn writes(class: &str) -> Result<()> {
     let write = Write::default();
     memory(|memory| memory.writes.push((class.to_owned(), write.clone())));
     let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
-    let (case, on_case) = (std::thread::current().id(), on_case());
-    let (note, ask) = (write.clone(), on_case.clone());
+    let home = super::asks::Home::here();
+    let (note, asked) = (write.clone(), home.clone());
     connection.before_executing(move |query| {
         if steps::own_query(query.location) {
             return Ok(());
@@ -704,7 +706,7 @@ fn writes(class: &str) -> Result<()> {
         }
         let Some(wrote) = writes_model(&query.sql, info) else { return Ok(()) };
         let note = note.clone();
-        ask(Box::new(move || super::doubles::for_application(|| about_to_write(info, &wrote, &note))))
+        on_case(&asked, move || about_to_write(info, &wrote, &note))
     });
     connection.listen(move |query| {
         if steps::own_query(query.location) {
@@ -715,19 +717,19 @@ fn writes(class: &str) -> Result<()> {
             let mut noted = noted(&write);
             (noted.keys.take(), noted.rows.take(), noted.learns.take())
         };
-        let done: Box<dyn FnOnce() -> laravel::Result<()> + Send> = match (wrote, keys, rows) {
+        let done: Box<dyn FnOnce() -> Result<()> + Send> = match (wrote, keys, rows) {
             (Wrote::Insert, Some(before), _) => {
                 let place = noted(&write).inserts;
-                Box::new(move || super::doubles::for_application(|| inserted(info, &before, place)))
+                Box::new(move || inserted(info, &before, place))
             }
             (Wrote::Update(_), _, Some(before)) if learns.is_some() => {
-                Box::new(move || super::doubles::for_application(|| learnt(info, &before, learns.unwrap_or_default())))
+                Box::new(move || learnt(info, &before, learns.unwrap_or_default()))
             }
-            (Wrote::Update(_), _, Some(before)) => Box::new(move || super::doubles::for_application(|| updated(info, &before))),
-            (Wrote::Delete, _, Some(before)) => Box::new(move || super::doubles::for_application(|| deleted(info, &before))),
+            (Wrote::Update(_), _, Some(before)) => Box::new(move || updated(info, &before)),
+            (Wrote::Delete, _, Some(before)) => Box::new(move || deleted(info, &before)),
             _ => return,
         };
-        if let Err(error) = on_case(done) {
+        if let Err(error) = on_case(&home, done) {
             noted(&write).threw.get_or_insert(error);
         }
     });
@@ -736,17 +738,11 @@ fn writes(class: &str) -> Result<()> {
 
 /// Runs a listener on the thread of the case, whichever one the application asks from.
 #[cfg(all(rust_data, not(php_application)))]
-fn on_case() -> impl Fn(Box<dyn FnOnce() -> laravel::Result<()> + Send>) -> laravel::Result<()> + Clone + Send + Sync + 'static {
-    let (case, asked) = (std::thread::current().id(), super::asks::sender());
-    move |work| {
-        if std::thread::current().id() == case {
-            return work();
-        }
-        super::asks::on_case(&asked, "a listener of a model", move || Ok(work())).unwrap_or_else(|why| {
-            locked(&HANDLER_ERRORS).push((case, why.clone()));
-            Err(laravel::Error::msg(why))
-        })
-    }
+fn on_case(home: &super::asks::Home, work: impl FnOnce() -> Result<()> + Send + 'static) -> laravel::Result<()> {
+    home.run("a listener of a model", move || Ok(super::doubles::for_application(work))).unwrap_or_else(|why| {
+        home.fail(&why);
+        Err(laravel::Error::msg(why))
+    })
 }
 
 /// `app()->afterResolving(StoreRequest::class, fn)`: Laravel resolves a form request once it is valid, and the
@@ -760,7 +756,7 @@ pub fn after_resolving(class: &str, function: &Value) -> Result<()> {
     if looks_at_its_model(function) {
         return Err(format!("needs PHP (app()->afterResolving() that reads the {})", short(class)).into());
     }
-    let (function, on_case, ran) = (function.clone(), on_case(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let (function, home, ran) = (function.clone(), super::asks::Home::here(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
     STATE.with_borrow_mut(|state| state.after_resolving.push((short(class).to_owned(), ran.clone())));
     let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
     // What comes before may write too, as whoever signs in does, but outside of the transaction of the action.
@@ -770,7 +766,7 @@ pub fn after_resolving(class: &str, function: &Value) -> Result<()> {
             return Ok(());
         }
         let function = function.clone();
-        on_case(Box::new(move || super::doubles::for_application(|| invoke(&function, Vec::new()).map(|_| ()))))
+        on_case(&home, move || invoke(&function, Vec::new()).map(|_| ()))
     });
     Ok(())
 }
@@ -802,7 +798,7 @@ enum Wrote {
 /// row back, or an update with other conditions than the key.
 #[cfg(all(rust_data, not(php_application)))]
 fn writes_model(sql: &str, info: &ModelInfo) -> Option<Wrote> {
-    let sql = sql.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let sql = super::relay::wire::plain_sql(sql);
     if let Some(rest) = sql.strip_prefix("insert into ") {
         // The helper `Attachment::written_by_hand` says that the application writes in SQL the insert that PHP makes with
         // the model, so without asking for the row.
@@ -1068,7 +1064,7 @@ fn tell(read: &Read) {
                 }
             };
             let wanted = keys.as_ref().map_or(String::new(), |_| "->whereKey($keys)".to_owned());
-            let given = keys.iter().map(|keys| Array(keys.iter().enumerate().map(|(at, key)| (Int(at as i64), text(key))).collect())).collect();
+            let given = keys.iter().map(|keys| super::answers::list_of(keys.iter().map(|key| text(key)))).collect();
             let rows = without(&["retrieved"], || php(&format!("\\{class}::query()->withoutGlobalScopes(){wanted}->get()"), given))?;
             let rows: Vec<Value> = array_items(rows).into_iter().map(|(_, row)| row).collect();
             // Each time that the query gave the row, in its order.
@@ -1148,7 +1144,7 @@ pub fn has_read(model: &Value, column: &str) -> Result<()> {
 /// Whether the body of a listener has the model that it gets.
 #[cfg(all(rust_data, not(php_application)))]
 fn looks_at_its_model(function: &Value) -> bool {
-    let Some(closure) = closure_of(function) else { return true };
+    let Some(closure) = super::data::closure_of(function) else { return true };
     let Some(param) = closure.params.first() else { return false };
     let mut names = Vec::new();
     collect_variables(&closure.body, &mut names);
@@ -1165,20 +1161,13 @@ fn only_throws(function: &Value) -> bool {
             _ => false,
         }
     }
-    !looks_at_its_model(function) && closure_of(function).is_some_and(|closure| throws(&closure.body))
-}
-
-#[cfg(all(rust_data, not(php_application)))]
-fn closure_of(function: &Value) -> Option<Closure> {
-    let Callback(id) = function else { return None };
-    let index = id.checked_sub(CLOSURES)?;
-    STATE.with_borrow(|state| state.closures.get(index).cloned())
+    !looks_at_its_model(function) && super::data::closure_of(function).is_some_and(|closure| throws(&closure.body))
 }
 
 /// Whether the query reads rows of the table, and doesn't count them or only ask for one.
 #[cfg(all(rust_data, not(php_application)))]
 fn reads_rows(sql: &str, table: &str) -> bool {
-    let sql = sql.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let sql = super::relay::wire::plain_sql(sql);
     let Some(columns) = sql.strip_prefix("select ") else { return false };
     let mut depth = 0;
     let from = columns.char_indices().find(|(at, letter)| {

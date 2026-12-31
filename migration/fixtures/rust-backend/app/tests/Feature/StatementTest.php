@@ -16,6 +16,15 @@ it('runs SQL of its own with its values', function () {
         ->and(DB::connection()->affectingStatement('delete from notes_of_the_test where id in (?, ?)', [1, 2]))->toBe(2);
 });
 
+it('gets the values of a query as PDO gives them', function () {
+    expect(DB::scalar('select 1.50::numeric'))->toBe('1.50')
+        ->and(DB::scalar('select sum(n) from (values (2::bigint), (3)) as t(n)'))->toBe('5')
+        ->and(DB::scalar("select timestamp '2026-02-03 04:05:06'"))->toBe('2026-02-03 04:05:06')
+        ->and(DB::scalar("select date '2026-02-03'"))->toBe('2026-02-03')
+        ->and(DB::scalar("select '{\"a\": 1}'::jsonb"))->toBe('{"a": 1}')
+        ->and(DB::selectOne("select 7 as whole, 2::numeric as exact, '[1]'::json as list, null::numeric as nothing"))->toEqual((object) ['whole' => 7, 'exact' => '2', 'list' => '[1]', 'nothing' => null]);
+});
+
 it('gets the exception of a statement that the server refuses', function () {
     DB::statement('select * from no_table_of_the_test where id = ?', [1]);
 })->throws(QueryException::class);

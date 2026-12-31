@@ -44,6 +44,16 @@ try {
     require_once __DIR__.'/junit.php';
     require_once __DIR__.'/rows.php';
     require_once __DIR__.'/outline.php';
+    require_once __DIR__.'/source.php';
+    $name = static fn(string $name): string => $name;
+    $steps = new RustSteps($name,$name);
+    $lowered = $steps->apply('let ok = php!(app, "$args[0]->assertOk()", response)?;'
+        .'let created = php!(app, "$args[0]->assertCreated()", response)?;');
+    [$body,$declarations] = $steps->finish($lowered,$name,$name);
+    check(str_contains($body,'response.as_php().assert_ok().now()') &&
+        str_contains($body,'response.as_php().assert_created().now()') &&
+        str_contains($declarations,'assert_ok();') && str_contains($declarations,'assert_created();'),
+        'PHP status methods must use the bridge when they return a value');
     mkdir("$dir/tests");
     mkdir("$dir/src");
     $sample = '<?php it("same",function(){visit("/")->assertSee("A");});';

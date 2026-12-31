@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const USAGE: &str = "Usage: cargo laravel-test suite init|doctor|test|translate|contexts|impact|build|run|pipeline|bisect|rust|browser|data [TEST_FILE_OR_FOLDER]... \
-[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--timeout SECONDS] [--failed] [--retries N] [--shuffle] [--seed N] [--order FILE] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
+[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--case NAME] [--timeout SECONDS] [--failed] [--retries N] [--shuffle] [--seed N] [--order FILE] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -280,6 +280,8 @@ struct Options {
     report: Option<PathBuf>,
     /// Test files and folders. Empty: the whole suite.
     only: Vec<String>,
+    /// An exact Pest case name for `suite browser`.
+    browser_case: Option<String>,
     /// Only the cases that failed the last time they ran.
     failed: bool,
     /// Where `test` keeps the cases that failed.
@@ -373,6 +375,10 @@ fn options(args: &[String]) -> Result<Options> {
             "--cache" => o.cache = Some(value.into()),
             "--timings" => o.timings = Some(value.into()),
             "--report" => o.report = Some(value.into()),
+            "--case" if o.phase == "browser" => {
+                ensure!(o.browser_case.is_none(), "suite browser takes one --case");
+                o.browser_case = Some(value.clone());
+            }
             "--timeout" => o.timeout = Some(value.parse()?),
             "--retries" => o.retries = value.parse()?,
             "--seed" => o.seed = Some(value.parse()?),
@@ -1610,6 +1616,14 @@ impl Build<'_> {
                 .chain([krate.to_owned()])
                 .collect::<Vec<_>>()
         };
+        let library_command = |krate: &str| {
+            let mut command = command(BATCH_COMMAND, krate);
+            // The group link consumes ordinary objects. Forge's archives use its own format.
+            if !self.rustc.is_forge() {
+                command.push("-Cembed-bitcode=no".into());
+            }
+            command
+        };
         // A partial run has its own output directory (only-...), but may have exactly
         // the same source as a full run. Check both library keys before compiling directly.
         let mut krate = crate_name(&name);
@@ -1620,7 +1634,7 @@ impl Build<'_> {
         if alone && let Some(cache) = &self.cache {
             for candidate in std::iter::once(name.as_str()).chain(name.strip_prefix("only-")) {
                 let id = crate_name(candidate);
-                let key = self.compile_key(&source, &command(BATCH_COMMAND, &id), &inputs)?;
+                let key = self.compile_key(&source, &library_command(&id), &inputs)?;
                 let library = artifacts.join(format!("lib{id}.rlib"));
                 if let Some(sum) = reuse(&cache.join(&key[..32]), &key, &library) {
                     krate = id;
@@ -1635,11 +1649,11 @@ impl Build<'_> {
             (true, None, sum)
         } else {
             // Keep a directly linked executable private until the PHP passes its checks.
-            let flags = if standalone {
+            let command = if standalone {
                 artifact = artifacts.join("standalone");
-                LINK_COMMAND
+                command(LINK_COMMAND, &krate)
             } else {
-                BATCH_COMMAND
+                library_command(&krate)
             };
             let mut runtime = std::ffi::OsString::from("unit_runtime=");
             runtime.push(&self.runtime);
@@ -1647,7 +1661,7 @@ impl Build<'_> {
                 &name,
                 &source,
                 &artifact,
-                &command(flags, &krate),
+                &command,
                 &["--extern".into(), runtime],
                 &inputs,
             )?
@@ -4609,7 +4623,13 @@ pub fn main(args: &[String]) -> Result<()> {
         }
         "browser" => {
             ensure!(
-                browser::run(&suite, &o.only, o.workers, o.report.clone())?,
+                browser::run(
+                    &suite,
+                    &o.only,
+                    o.browser_case.as_deref(),
+                    o.workers,
+                    o.report.clone()
+                )?,
                 "Browser tests failed, or the two applications differ"
             );
             return Ok(());

@@ -14,6 +14,7 @@ case "$1" in
     *factories.php) : > "$last" ;;
     *browser-app.php) mkdir -p "$last" && : > "$last/app.rs" && : > "$last/typed.rs" ;;
     *models.php) mkdir -p "$last" ;;
+    *databases.php) printf "$DATABASES" ;;
 esac
 "#;
 
@@ -82,6 +83,7 @@ fn suite_rust(base: &Path, file: &str) -> Command {
         .env_remove("STARTED")
         .env_remove("WAIT_FOR")
         .env_remove("CALLS")
+        .env_remove("DATABASES")
         .args(["suite", "rust", file])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -303,6 +305,86 @@ fn cases_that_do_not_apply_to_rust_are_told_and_do_not_run() {
         assert!(
             !passed && stderr.contains(error) && !stdout.contains("ran "),
             "{stdout}{stderr}"
+        );
+    }
+}
+
+/// Of a server, the database of the models is made again when it is gone, and what a run wrote stays when it is there.
+#[test]
+fn a_database_of_the_models_that_is_gone_is_made_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    write(&base.join("bin/pg_dump"), "#!/bin/sh\n");
+    std::fs::set_permissions(
+        base.join("bin/pg_dump"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let config = base.join("laravel-testing.toml");
+    let text = std::fs::read_to_string(&config).unwrap() + "\n[env]\nDB_CONNECTION = \"pgsql\"\n";
+    write(&config, &text);
+    let calls = base.join("calls");
+    let run = |databases: &str| {
+        let _ = std::fs::remove_file(&calls);
+        let output = suite_rust(base, "tests/Alpha.php")
+            .env("CALLS", &calls)
+            .env("DATABASES", databases)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success(),
+            "{said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(calls.matches("databases.php").count(), 1, "{calls}");
+        (said, calls.contains("browser-schema.php"))
+    };
+
+    assert!(run("missing\n").1);
+    assert!(!run("there\n").1);
+    let (said, made) = run("missing\n");
+    assert!(
+        made && said.contains("its database app_testing_models is gone"),
+        "{said}"
+    );
+    assert!(!run("there\n").1);
+}
+
+/// Without `[rust] schema` the tables come from the suite's database: one without any is told, with how to fill it.
+#[test]
+fn a_suite_database_without_tables_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let config = base.join("laravel-testing.toml");
+    let text = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("schema = \"schema.sql\"\n", "")
+        + "\n[env]\nDB_CONNECTION = \"pgsql\"\n";
+    write(&config, &text);
+    for (databases, says) in [
+        (
+            "there\nempty\n",
+            "The suite's database app_testing has no table",
+        ),
+        (
+            "missing\nmissing\n",
+            "The suite's database app_testing does not exist",
+        ),
+    ] {
+        let output = suite_rust(base, "tests/Alpha.php")
+            .env("DATABASES", databases)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success()
+                && error.contains(says)
+                && error.contains("DB_DATABASE=app_testing php artisan migrate"),
+            "{error}"
         );
     }
 }

@@ -41,20 +41,24 @@ pub fn watch(process: u32) {
     }
 }
 
-/// This column of the rows that the last query with this SQL gave. None: the relay didn't see it, or it has no such column.
-pub fn column_read(process: u32, sql: &str, column: &str) -> Option<Vec<String>> {
+/// What `read` finds in the last query with this SQL. None: the relay didn't see it.
+fn last_read<T>(process: u32, sql: &str, read: impl FnOnce(&Read) -> Option<T>) -> Option<T> {
     let watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
     let (_, reads) = watched.iter().find(|(known, _)| *known == process)?;
-    let read = reads.iter().rev().find(|read| read.sql == sql)?;
-    let at = read.columns.iter().position(|(name, _)| name == column)?;
-    read.rows.iter().map(|row| shown(row.get(at)?.as_deref()?, read.columns[at].1, read.in_text)).collect()
+    read(reads.iter().rev().find(|read| read.sql == sql)?)
+}
+
+/// This column of the rows that the last query with this SQL gave. None: the relay didn't see it, or it has no such column.
+pub fn column_read(process: u32, sql: &str, column: &str) -> Option<Vec<String>> {
+    last_read(process, sql, |read| {
+        let at = read.columns.iter().position(|(name, _)| name == column)?;
+        read.rows.iter().map(|row| shown(row.get(at)?.as_deref()?, read.columns[at].1, read.in_text)).collect()
+    })
 }
 
 /// How many rows the last query with this SQL gave.
 pub fn rows_read(process: u32, sql: &str) -> Option<usize> {
-    let watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_, reads) = watched.iter().find(|(known, _)| *known == process)?;
-    reads.iter().rev().find(|read| read.sql == sql).map(|read| read.rows.len())
+    last_read(process, sql, |read| Some(read.rows.len()))
 }
 
 /// The name of a column, its type as `kind_of` tells it, and its value.
@@ -62,18 +66,17 @@ type Shown = (String, &'static str, Option<String>);
 
 /// The rows that the last query with this SQL gave, each with the columns that are of a type that is read here.
 pub fn rows_shown(process: u32, sql: &str) -> Option<Vec<Vec<Shown>>> {
-    let watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_, reads) = watched.iter().find(|(known, _)| *known == process)?;
-    let read = reads.iter().rev().find(|read| read.sql == sql)?;
-    let rows = read.rows.iter().map(|row| {
-        let columns = read.columns.iter().zip(row);
-        let columns = columns.filter_map(|((name, kind), value)| match value {
-            Some(value) => shown(value, *kind, read.in_text).map(|value| (name.clone(), kind_of(*kind), Some(value))),
-            None => Some((name.clone(), kind_of(*kind), None)),
+    last_read(process, sql, |read| {
+        let rows = read.rows.iter().map(|row| {
+            let columns = read.columns.iter().zip(row);
+            let columns = columns.filter_map(|((name, kind), value)| match value {
+                Some(value) => shown(value, *kind, read.in_text).map(|value| (name.clone(), kind_of(*kind), Some(value))),
+                None => Some((name.clone(), kind_of(*kind), None)),
+            });
+            columns.collect()
         });
-        columns.collect()
-    });
-    Some(rows.collect())
+        Some(rows.collect())
+    })
 }
 
 /// Whether the server has a type as a boolean, a whole number or a text.
@@ -92,37 +95,35 @@ pub fn given_to(process: u32, sql: &str, place: usize) -> Option<Option<String>>
 
 /// The same value, with whether the server takes it as a text, a whole number or a boolean.
 pub fn typed(process: u32, sql: &str, place: usize) -> Option<(&'static str, Option<String>)> {
-    let watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_, reads) = watched.iter().find(|(known, _)| *known == process)?;
-    let read = reads.iter().rev().find(|read| read.sql == sql)?;
-    let (value, kind, in_text) = read.given.get(place.checked_sub(1)?)?;
-    let is = kind_of(*kind);
-    match value {
-        // A boolean in text is one letter.
-        Some(value) if *in_text && *kind == BOOLEAN => Some((is, Some((value == b"t" || value == b"true").to_string()))),
-        Some(value) => shown(value, *kind, *in_text).map(|value| (is, Some(value))),
-        None => Some((is, None)),
-    }
+    last_read(process, sql, |read| {
+        let (value, kind, in_text) = read.given.get(place.checked_sub(1)?)?;
+        let is = kind_of(*kind);
+        match value {
+            // A boolean in text is one letter.
+            Some(value) if *in_text && *kind == BOOLEAN => Some((is, Some((value == b"t" || value == b"true").to_string()))),
+            Some(value) => shown(value, *kind, *in_text).map(|value| (is, Some(value))),
+            None => Some((is, None)),
+        }
+    })
 }
 
 /// The elements of the value of `$place`, when the server takes it as an array of one dimension: Laravel binds each one of
 /// an `in (?, ?)`.
 pub fn listed(process: u32, sql: &str, place: usize) -> Option<(&'static str, Vec<Option<String>>)> {
-    let watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_, reads) = watched.iter().find(|(known, _)| *known == process)?;
-    let read = reads.iter().rev().find(|read| read.sql == sql)?;
-    let (value, kind, in_text) = read.given.get(place.checked_sub(1)?)?;
-    let of = match kind {
-        1005 => 21,
-        1007 => 23,
-        1016 => 20,
-        1009 | 1015 => 25,
-        2951 => UUID,
-        _ => return None,
-    };
-    let value = value.as_deref()?;
-    let elements = if *in_text { elements_of(std::str::from_utf8(value).ok()?) } else { elements(value, of) };
-    elements.map(|elements| (kind_of(of), elements))
+    last_read(process, sql, |read| {
+        let (value, kind, in_text) = read.given.get(place.checked_sub(1)?)?;
+        let of = match kind {
+            1005 => 21,
+            1007 => 23,
+            1016 => 20,
+            1009 | 1015 => 25,
+            2951 => UUID,
+            _ => return None,
+        };
+        let value = value.as_deref()?;
+        let elements = if *in_text { elements_of(std::str::from_utf8(value).ok()?) } else { elements(value, of) };
+        elements.map(|elements| (kind_of(of), elements))
+    })
 }
 
 /// `{1,2}`. None for one that has quotes or another array.
@@ -143,27 +144,19 @@ fn elements(value: &[u8], of: u32) -> Option<Vec<Option<String>>> {
     if number(value, 0)? != 1 {
         return None;
     }
-    let mut found = Vec::new();
-    let mut rest = value.get(20..)?;
-    for _ in 0..number(value, 12)? {
-        let length = number(rest, 0)?;
-        rest = rest.get(4..)?;
-        if length == u32::MAX {
-            found.push(None);
-            continue;
-        }
-        let (element, after) = rest.split_at_checked(length as usize)?;
-        found.push(Some(shown(element, of, false)?));
-        rest = after;
-    }
-    Some(found)
+    let found = fields(value.get(20..)?, number(value, 12)? as usize)?;
+    found.into_iter().map(|element| element.map_or(Some(None), |element| shown(&element, of, false).map(Some))).collect()
+}
+
+/// A query without its quotes, in small letters and with one space where there are more.
+pub fn plain_sql(sql: &str) -> String {
+    sql.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
 }
 
 /// The place of the value that a query asks the key of this table to have, so that it reads no other row of it:
 /// `WHERE id = $1`, with or without a cast and the name of the table, alone or with more conditions that all hold.
 pub fn keyed_by(sql: &str, table: &str, key: &str) -> Option<usize> {
-    let sql = sql.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-    let sql = outermost(&uncast(&sql));
+    let sql = outermost(&uncast(&plain_sql(sql)));
     let (_, rest) = sql.split_once(&format!(" from {table} "))?;
     let (sources, conditions) = if let Some(alone) = rest.strip_prefix("where ") { ("", alone) } else { rest.split_once(" where ")? };
     if [" or ", " union "].iter().any(|word| conditions.contains(word)) {
@@ -287,8 +280,8 @@ pub struct Wire {
     /// The name of each statement that the application bound, with its values.
     bound: VecDeque<Bound>,
     simple: Option<String>,
+    /// The query that is being read, of a connection that a case watches.
     reading: Option<Read>,
-    keeps: bool,
 }
 
 /// The text up to its zero byte, and what follows it.
@@ -335,9 +328,12 @@ fn bind(body: &[u8]) -> Option<Bound> {
 
 /// DataRow: of each column, its length, which is -1 for null, and its value.
 fn values(body: &[u8]) -> Option<Values> {
-    let mut rest = body.get(2..)?;
+    fields(body.get(2..)?, short(body, 0)?)
+}
+
+fn fields(mut rest: &[u8], count: usize) -> Option<Values> {
     let mut found = Vec::new();
-    for _ in 0..short(body, 0)? {
+    for _ in 0..count {
         let length = number(rest, 0)?;
         rest = rest.get(4..)?;
         if length == u32::MAX {
@@ -377,18 +373,15 @@ pub fn ask_before(process: u32, asked: Option<Asked>) {
 }
 
 /// The message of the application, or one that fails with the error that the test gives in its place.
-pub fn allowed(process: Option<u32>, message: Vec<u8>) -> Vec<u8> {
-    if message.first() != Some(&b'Q') {
-        return message;
+pub fn allowed(process: Option<u32>, given: Vec<u8>) -> Vec<u8> {
+    if given.first() != Some(&b'Q') {
+        return given;
     }
     let asked = ENDINGS.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(known, _)| Some(*known) == process).map(|(_, asked)| asked.clone());
-    let sql = String::from_utf8_lossy(message.get(5..message.len() - 1).unwrap_or_default()).into_owned();
-    let Some(why) = asked.and_then(|asked| asked(&sql)) else { return message };
+    let sql = String::from_utf8_lossy(given.get(5..given.len() - 1).unwrap_or_default()).into_owned();
+    let Some(why) = asked.and_then(|asked| asked(&sql)) else { return given };
     let refused = format!("DO $refused$ BEGIN RAISE EXCEPTION USING MESSAGE = '{}'; END $refused$\0", why.replace('\'', "''"));
-    let mut message = vec![b'Q'];
-    message.extend((refused.len() as u32 + 4).to_be_bytes());
-    message.extend(refused.as_bytes());
-    message
+    message(b'Q', refused.as_bytes())
 }
 
 /// Whether the condition of an update only says that a column that it sets had another value: `(name != $5 or …)`.
@@ -448,8 +441,7 @@ impl Wire {
                     }
                 }
                 (None, Some(sql)) => {
-                    self.reading = Some(Read { sql: sql.clone(), columns: columns(body).unwrap_or_default(), rows: Vec::new(), in_text: true, given: Vec::new() });
-                    self.keeps = self.is_watched();
+                    self.reading = self.is_watched().then(|| Read { sql: sql.clone(), columns: columns(body).unwrap_or_default(), rows: Vec::new(), in_text: true, given: Vec::new() });
                 }
                 (None, None) => {}
             },
@@ -457,20 +449,19 @@ impl Wire {
                 self.described.pop_front();
             }
             b'2' => {
-                self.reading = self.bound.pop_front().and_then(|(name, given)| {
+                self.reading = self.bound.pop_front().filter(|_| self.is_watched()).and_then(|(name, given)| {
                     let statement = self.statements.iter().find(|known| known.name == name)?;
                     let given = given.into_iter().zip(&statement.takes).map(|((value, in_text), kind)| (value, *kind, in_text)).collect();
                     Some(Read { sql: statement.sql.clone(), columns: statement.columns.clone(), rows: Vec::new(), in_text: false, given })
                 });
-                self.keeps = self.is_watched();
             }
-            b'D' if self.keeps => {
-                if let (Some(read), Some(row)) = (&mut self.reading, values(body)) {
-                    read.rows.push(row);
+            b'D' => {
+                if let Some(read) = &mut self.reading {
+                    read.rows.extend(values(body));
                 }
             }
             b'C' => {
-                let Some(read) = self.reading.take().filter(|_| self.keeps) else { return };
+                let Some(read) = self.reading.take() else { return };
                 let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some((_, reads)) = watched.iter_mut().find(|(known, _)| Some(*known) == self.process) {
                     reads.push_back(read);

@@ -1,6 +1,7 @@
 // The files that spatie/laravel-medialibrary keeps for the models: their rows and what is in their disk. Compiled inside
 // backend.rs, as packages.rs. What the application says in PHP of its files (the class of their places, their collections)
 // comes in `MEDIA`, written by browser-app.php.
+use super::answers::property as of;
 use super::data::has_own;
 
 const ADDER: &str = "Spatie\\MediaLibrary\\MediaCollections\\FileAdder";
@@ -114,10 +115,6 @@ fn adder(target: &Value, properties: &[(String, Value)], name: &str, args: &[Val
         ("toMediaCollection" | "toMediaLibrary", rest) if rest.len() <= 2 => added(properties, rest),
         _ => Err(format!("needs PHP (->{name}() of a file that is added)").into()),
     }
-}
-
-fn of<'a>(properties: &'a [(String, Value)], name: &str) -> &'a Value {
-    properties.iter().find(|(known, _)| known == name).map_or(&Null, |(_, value)| value)
 }
 
 fn added(given: &[(String, Value)], args: &[Value]) -> Result<Value> {

@@ -5,6 +5,7 @@
 //!
 //! - `evaluator/`: the runtime, `backend.rs` (which answers the steps with the application in Rust), the
 //!   factories generated from the PHP ones and the project's Rust helpers.
+//! - `relay/`: what is between the cases and PostgreSQL, compiled once.
 //! - `files/`: the test files, a few in each crate, so that a change of one compiles only those.
 //! - `tests/suite.rs`: the cases of the selected files, and the tables of `facts.rs`.
 use super::{Suite, workers};
@@ -210,7 +211,8 @@ const BUILD: &str = r#"fn main() {
     println!("cargo:rustc-cfg=rust_data");
     // The macros of the runtime are those of the crates of the tests.
     println!("cargo:rustc-cfg=unit_runtime");
-    for name in ["rust_backend", "rust_data", "php_application", "rust_events", "unit_runtime"] {
+    println!("cargo:rustc-cfg=relay_crate");
+    for name in ["rust_backend", "rust_data", "php_application", "relay_crate", "rust_events", "unit_runtime"] {
         println!("cargo::rustc-check-cfg=cfg({name})");
     }
     println!("cargo::rerun-if-changed=build.rs");
@@ -438,6 +440,7 @@ pub(super) fn run(
     );
     let laravel = format!("{{ package = \"laravel-rust\", {laravel}, default-features = false }}");
     write_evaluator_manifest(&home, backend, &app, &laravel)?;
+    write_relay(&home)?;
     // The application's versions of the crates they share, again whenever its lockfile changes.
     if krate.join("Cargo.lock").is_file() {
         let digest = super::digest(&krate.join("Cargo.lock"))?;
@@ -479,7 +482,13 @@ pub(super) fn run(
     let mut facts = String::new();
     evaluator.push_str(&linked(&tests.functions, "tests", &mut facts)?);
     write_if_changed(&home.join("evaluator/src/lib.rs"), evaluator.as_bytes())?;
-    for name in ["factories", "app", "signatures"] {
+    let factories = fs::read_to_string(home.join("factories.rs"))?;
+    let declarations = linked_factories(&factories, &mut facts)?;
+    write_if_changed(
+        &home.join("evaluator/factories.rs"),
+        declarations.as_bytes(),
+    )?;
+    for name in ["app", "signatures"] {
         let whole = fs::read_to_string(home.join(format!("{name}.rs")))?;
         let types = linked(&whole, name, &mut facts)?;
         write_if_changed(&home.join(format!("evaluator/{name}.rs")), types.as_bytes())?;
@@ -578,10 +587,6 @@ pub(super) fn run(
     if !notifies(&krate) {
         command.env("UNIT_NO_NOTIFICATIONS", "1");
     }
-    // Each application in Rust has fake disks of its own, as each PHP worker with its token: their cases don't wait for one another.
-    command
-        .env("UNIT_OCTANE_DISKS", "token")
-        .env("UNIT_OCTANE_DIR", &home);
     // The PHP of a step is evaluated recursively, in a debug build: more than the 2 MiB of a test's thread.
     if std::env::var_os("RUST_MIN_STACK").is_none() {
         command.env("RUST_MIN_STACK", (16 << 20).to_string());
@@ -593,12 +598,16 @@ pub(super) fn run(
     Ok(passed)
 }
 
-/// The Rust helpers of the project, or none.
+/// The Rust helpers of the project, or none, and their file: the queries that they make are no query of the application.
 pub(super) fn helpers_module(path: Option<&Path>) -> String {
-    match path {
-        Some(path) => format!("#[path = {:?}]\npub mod helpers;\n", path.display().to_string()),
+    let file = path
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let module = match path {
+        Some(_) => format!("#[path = {file:?}]\npub mod helpers;\n"),
         None => "pub mod helpers {\n    pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {\n        Vec::new()\n    }\n}\n".into(),
-    }
+    };
+    format!("{module}pub const HELPERS_FILE: &str = {file:?};\n")
 }
 
 /// A database on the server that this environment of PHP names.
@@ -1205,9 +1214,27 @@ fn workspace_manifest(
         .map(|(name, version)| format!("{name} = {version}\n"))
         .collect();
     format!(
-        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = false\n\n[dependencies]\nlaravel = {laravel}\n\n[dev-dependencies]\napp = {app}\nlaravel-test-evaluator = {{ path = \"evaluator\" }}\n{files}\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the evaluator and the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n{}\n[workspace]\n\n[workspace.dependencies]\n{given}",
+        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = false\n\n[dependencies]\nlaravel = {laravel}\n\n[dev-dependencies]\napp = {app}\nlaravel-test-evaluator = {{ path = \"evaluator\" }}\n{files}\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the evaluator and the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n{}{RELAY_PROFILE}\n[workspace]\n\n[workspace.dependencies]\n{given}",
         super::jobs::PROFILE,
     )
+}
+
+/// Each byte between a case and its database goes through the relay (unit/relay.rs). Nothing in it is of the project, so
+/// it compiles once, and optimized it costs a case a fraction.
+const RELAY_PROFILE: &str =
+    "\n[profile.dev.package.laravel-test-relay]\nopt-level = 3\ncodegen-units = 1\n";
+
+/// The crate of the relay in `home`.
+fn write_relay(home: &Path) -> Result<()> {
+    write_if_changed(
+        &home.join("relay/src/lib.rs"),
+        format!("// Written by `cargo laravel-test suite rust`.\n{ATTRIBUTES}include!(\"../../relay.rs\");\n").as_bytes(),
+    )?;
+    write_if_changed(
+        &home.join("relay/Cargo.toml"),
+        b"# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-relay\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\ntokio = { version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }\n",
+    )?;
+    write_if_changed(&home.join("relay/build.rs"), BUILD.as_bytes())
 }
 
 fn write_evaluator_manifest(
@@ -1222,7 +1249,7 @@ fn write_evaluator_manifest(
         .map(|name| format!("{name} = {{ workspace = true }}\n"))
         .collect();
     let cargo = format!(
-        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-evaluator\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\nlaravel_test_jobs = {{ package = \"laravel-test-jobs\", path = \"../jobs\" }}\napp = {app}\nlaravel = {laravel}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nlaravel_core = {{ package = \"laravel-rust-core\", version = \"*\" }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\ntracing = \"0.1\"\n{given}"
+        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-evaluator\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\nlaravel_test_jobs = {{ package = \"laravel-test-jobs\", path = \"../jobs\" }}\nlaravel_test_relay = {{ package = \"laravel-test-relay\", path = \"../relay\" }}\napp = {app}\nlaravel = {laravel}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nlaravel_core = {{ package = \"laravel-rust-core\", version = \"*\" }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\ntracing = \"0.1\"\n{given}"
     );
     write_if_changed(&home.join("evaluator/Cargo.toml"), cargo.as_bytes())?;
     write_if_changed(&home.join("evaluator/build.rs"), BUILD.as_bytes())
@@ -1256,6 +1283,29 @@ fn linked(code: &str, file: &str, facts: &mut String) -> Result<String> {
     }
     types.push_str(&code[from..]);
     Ok(types)
+}
+
+/// The harness owns the generated factory functions and their model table. The evaluator sees the
+/// same model and factory types it defines, through the Rust linker symbols for those statics.
+fn linked_factories(code: &str, facts: &mut String) -> Result<String> {
+    let mut declarations = String::from("pub mod factories {\nuse crate::rust_backend::*;\n");
+    let mut from = 0;
+    for table in source::statics(code)? {
+        let symbol = format!("laravel_test_factories_{}", table.name);
+        writeln!(
+            declarations,
+            "unsafe extern \"Rust\" {{ #[link_name = {symbol:?}] pub safe static {}: {}; }}",
+            table.name,
+            table.kind.replace('&', "&'static ")
+        )?;
+        facts.push_str(&code[from..table.range.start]);
+        writeln!(facts, "#[unsafe(export_name = {symbol:?})]")?;
+        facts.push_str(&code[table.range.clone()]);
+        from = table.range.end;
+    }
+    facts.push_str(&code[from..]);
+    declarations.push_str("}\n");
+    Ok(declarations)
 }
 
 /// The PHP functions of the files, which the evaluator runs when it reads all they do.
@@ -1608,6 +1658,25 @@ mod tests {
         let grouped = says("use laravel::{\n    db,\n    notification,\n};");
         fs::remove_dir_all(&base).unwrap();
         assert!(!own && whole && grouped);
+    }
+
+    #[test]
+    fn factory_edits_leave_evaluator_declarations_unchanged() {
+        let split = |answer: i32| {
+            let code = format!(
+                "pub mod factories {{\npub static MODELS: &[fn() -> i32] = &[factory];\nfn factory() -> i32 {{ {answer} }}\n}}\n"
+            );
+            let mut facts = String::new();
+            let declarations = linked_factories(&code, &mut facts).unwrap();
+            (declarations, facts)
+        };
+        let (before, before_facts) = split(1);
+        let (after, after_facts) = split(2);
+        assert_eq!(before, after);
+        assert!(after.contains("pub safe static MODELS: &'static [fn() -> i32]"));
+        assert!(after_facts.contains("#[unsafe(export_name = \"laravel_test_factories_MODELS\")]"));
+        assert!(before_facts.contains("fn factory() -> i32 { 1 }"));
+        assert!(after_facts.contains("fn factory() -> i32 { 2 }"));
     }
 
     #[test]

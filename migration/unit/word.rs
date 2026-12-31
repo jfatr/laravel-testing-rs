@@ -3,6 +3,8 @@
 // fonts and the other parts that never change are left out. Compiled inside backend.rs, with the application's data or
 // without it.
 
+use super::answers::{list_of, property, property_of};
+
 const DOCUMENT: &str = "PhpOffice\\PhpWord\\PhpWord";
 const WRITER: &str = "PhpOffice\\PhpWord\\Writer\\Word2007";
 const SECTION: &str = "PhpOffice\\PhpWord\\Element\\Section";
@@ -28,15 +30,14 @@ fn is(class: &str, of: &str) -> bool {
 }
 
 fn within(value: &Value, name: &str) -> Vec<Value> {
-    let items = plain_object(value).and_then(|(_, properties)| properties.into_iter().find(|(key, _)| key == name));
-    if let Some((_, Array(items))) = items { items.into_iter().map(|(_, item)| item).collect() } else { Vec::new() }
+    if let Array(items) = property_of(value, name) { items.into_iter().map(|(_, item)| item).collect() } else { Vec::new() }
 }
 
 /// A new element at the end of a list of another one.
 fn added(to: &Value, name: &str, class: &str, properties: Vec<(&str, Value)>) -> Value {
     let made = object(class, properties.into_iter().map(|(name, value)| (name.to_owned(), value)).collect());
-    let items = within(to, name).into_iter().chain([made.clone()]).enumerate();
-    super::set_property(to, name, Array(items.map(|(at, item)| (Int(at as i64), item)).collect()));
+    let items = within(to, name).into_iter().chain([made.clone()]);
+    super::set_property(to, name, list_of(items));
     made
 }
 
@@ -69,7 +70,7 @@ pub(super) fn static_call_of(class: &str, name: &str, args: &[Value]) -> Option<
 
 pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let Some((class, properties)) = plain_object(target) else { return Ok(None) };
-    let of = |name: &str| properties.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone());
+    let of = |name: &str| property(&properties, name).clone();
     let list = || Array(Vec::new());
     Ok(Some(match (class.as_str(), name, args) {
         (DOCUMENT, "addSection", []) => added(target, "sections", SECTION, vec![("elements", list()), ("headers", list()), ("footers", list())]),
@@ -193,7 +194,7 @@ fn content(container: &Value) -> Result<String> {
 /// A text as it is: PHPWord escapes nothing unless it is told to.
 fn words(element: &Value) -> Result<String> {
     let (_, properties) = plain_object(element).ok_or("a text of a document")?;
-    let words = string(properties.iter().find(|(name, _)| name == "text").map_or(&Null, |(_, value)| value))?;
+    let words = string(property(&properties, "text"))?;
     if words.chars().any(|letter| letter < ' ' && !matches!(letter, '\t' | '\n' | '\r')) {
         return Err("needs PHP (a control character in a document of Word)".into());
     }
@@ -202,13 +203,12 @@ fn words(element: &Value) -> Result<String> {
 
 fn table(table: &Value) -> Result<String> {
     let rows: Vec<Vec<Value>> = within(table, "rows").iter().map(|row| within(row, "cells")).collect();
-    let part = |cell: &Value, name: &str| plain_object(cell).and_then(|(_, all)| all.into_iter().find(|(key, _)| key == name)).map_or(Null, |(_, value)| value);
     // The columns are those of the first of the longest rows.
     let Some(count) = rows.iter().map(Vec::len).max() else { return Ok(String::new()) };
     let longest = rows.iter().find(|row| row.len() == count).ok_or("the rows of a table")?;
     let mut columns = String::new();
     for cell in longest {
-        columns += &match part(cell, "width") {
+        columns += &match property_of(cell, "width") {
             Null => "<w:gridCol/>".to_owned(),
             width => format!("<w:gridCol w:w=\"{}\" w:type=\"dxa\"/>", string(&width)?),
         };
@@ -221,10 +221,10 @@ fn table(table: &Value) -> Result<String> {
         xml += "<w:tr><w:trPr/>";
         for cell in row {
             xml += "<w:tc><w:tcPr>";
-            if let width @ Int(_) = part(cell, "width") {
+            if let width @ Int(_) = property_of(cell, "width") {
                 xml += &format!("<w:tcW w:w=\"{}\" w:type=\"dxa\"/>", string(&width)?);
             }
-            if let span @ Int(_) = part(cell, "span") {
+            if let span @ Int(_) = property_of(cell, "span") {
                 xml += &format!("<w:gridSpan w:val=\"{}\"/>", string(&span)?);
             }
             xml += &format!("<w:noWrap/></w:tcPr>{}</w:tc>", content(cell)?);
@@ -267,7 +267,7 @@ fn variables(path: &str) -> Result<Value> {
             }
         }
     }
-    Ok(Array(names.into_iter().enumerate().map(|(at, name)| (Int(at as i64), name)).collect()))
+    Ok(list_of(names))
 }
 
 /// The variables that Word wrote in pieces, `$</w:t>…<w:t>{name}`, without the tags in between.

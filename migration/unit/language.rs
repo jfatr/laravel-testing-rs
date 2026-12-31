@@ -3,9 +3,7 @@
 
 use std::sync::Arc;
 
-fn listed(values: impl IntoIterator<Item = Value>) -> Value {
-    make_list(values.into_iter().collect())
-}
+use super::answers::{list_of, property};
 
 /// The items of a list, or a value alone, as the functions that take one or many read it.
 fn each_of(given: &Value) -> Vec<Value> {
@@ -161,6 +159,8 @@ pub(super) fn constant(name: &str) -> Option<Value> {
         "FILTER_NULL_ON_FAILURE" => 134_217_728,
         "FILTER_FLAG_IPV4" => 1_048_576,
         "FILTER_FLAG_IPV6" => 2_097_152,
+        "FILTER_FLAG_NO_RES_RANGE" => 4_194_304,
+        "FILTER_FLAG_NO_PRIV_RANGE" => 8_388_608,
         "E_WARNING" => 2,
         "E_PARSE" => 4,
         "E_NOTICE" => 8,
@@ -242,6 +242,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("League\\Flysystem\\UnableToListContents", "RuntimeException"),
     ("LogicException", "Exception"),
     ("PDOException", "RuntimeException"),
+    ("Illuminate\\Contracts\\Filesystem\\FileNotFoundException", "Exception"),
     ("Illuminate\\Database\\QueryException", "PDOException"),
     ("BadFunctionCallException", "LogicException"),
     ("BadMethodCallException", "BadFunctionCallException"),
@@ -267,7 +268,7 @@ const NOT_FOUND: &str = "Illuminate\\Database\\Eloquent\\ModelNotFoundException"
 
 /// `->setModel()`, `->getModel()` and `->getIds()` of a ModelNotFoundException.
 fn not_found(target: &Value, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
-    let property = |wanted: &str| properties.iter().find(|(name, _)| name == wanted).map_or(Null, |(_, value)| value.clone());
+    let property = |wanted: &str| property(properties, wanted).clone();
     Ok(Some(match (name, args) {
         ("setModel", [model, ids @ ..]) if ids.len() <= 1 => {
             let ids = match ids.first() {
@@ -307,7 +308,7 @@ pub(super) fn known_parents(class: &str) -> Option<Vec<String>> {
 pub(super) fn parents_of(class: &str) -> Value {
     let class = class.trim_start_matches('\\');
     match known_parents(class) {
-        Some(classes) => listed(classes.iter().map(|class| text(class))),
+        Some(classes) => list_of(classes.iter().map(|class| text(class))),
         None => list![class, "Exception", "Throwable"],
     }
 }
@@ -342,8 +343,28 @@ pub fn of_package(class: &str, name: &str, args: &[Value]) -> Result<Option<Valu
             let snake = super::static_call("Illuminate\\Support\\Str", "snake", vec![value.clone()])?;
             Ok(Some(text(&string(&snake)?.replace('-', "_"))))
         }
+        // PhpSpreadsheet reads the clocks of the timezone that the date has.
+        ("PhpOffice\\PhpSpreadsheet\\Shared\\Date", "dateTimeToExcel" | "PHPToExcel", [given]) if date_of(given).is_some() => {
+            let date = string(&date_of(given).ok_or("a date")?)?;
+            let time = parse_time(&date)?;
+            let clock = if super::rust_backend::told_with_offset(date.as_bytes()) { there(&date, time)? } else { clock(time) };
+            excel_serial(&clock).map(|serial| Some(Float(serial)))
+        }
         _ => Ok(None),
     }
+}
+
+/// A moment as a sheet of Excel has it, whose calendar starts in 1900: its days, with a February 29 that 1900 never had.
+fn excel_serial(clock: &laravel::time::ZonedDateTime) -> Result<f64> {
+    let first = laravel::time::civil::date(1899, 12, 31);
+    let days = i64::from(clock.date().since(first)?.get_days());
+    if days < 1 {
+        return Err("needs PHP (a date before 1900 in a sheet)".into());
+    }
+    let leap = i64::from(days >= 60);
+    let seconds = f64::from(clock.second()) + f64::from(clock.subsec_nanosecond() / 1000) / 1e6;
+    let time = (f64::from(clock.hour()) * 3600.0 + f64::from(clock.minute()) * 60.0 + seconds) / 86400.0;
+    Ok((days + leap) as f64 + time)
 }
 
 /// What `DB::raw()` gives, whose SQL a query takes as it is.
@@ -479,7 +500,7 @@ pub fn raw_method(name: &str, args: &[Value]) -> Result<Option<(&'static str, Ve
         }
         _ => return Err(format!("->{name}() of a DB::raw()").into()),
     };
-    Ok(Some(("whereRaw", vec![text(&made), listed(values)])))
+    Ok(Some(("whereRaw", vec![text(&made), list_of(values)])))
 }
 
 /// `new HttpException(422, 'No.')`: those of Symfony, where the status or a header may come before the message.
@@ -580,7 +601,7 @@ pub(super) fn of_validation(class: &str, name: &str, args: &[Value]) -> Result<O
         }
         all.extend(own.iter().cloned());
         if !own.is_empty() {
-            errors.push((field.clone(), listed(own.into_iter())));
+            errors.push((field.clone(), list_of(own.into_iter())));
         }
     }
     let message = match all.split_first() {
@@ -796,7 +817,7 @@ pub(super) fn instance(class: &Arc<Class>, args: Vec<Value>, _outside: &[(String
         if let Some(extended) = extended {
             let own = lineage.iter().find(|class| class.method("__construct").is_some());
             // A constructor of its own says what goes to that of the parent, if anything does.
-            let arguments = if own.is_some() { list![] } else { listed(args.iter().cloned()) };
+            let arguments = if own.is_some() { list![] } else { list_of(args.iter().cloned()) };
             let this = object(&class.name, std::iter::once(("arguments".to_owned(), arguments)).chain(property_values(class)?).collect());
             if let Some(own) = own {
                 construct(own, &this, args)?;
@@ -852,7 +873,7 @@ pub(super) fn of_parent(this: &Value, class: &str, name: &str, args: &[Value]) -
             return Ok(None);
         }
         if name.eq_ignore_ascii_case("__construct") {
-            set_property(this, "arguments", listed(args.iter().cloned()));
+            set_property(this, "arguments", list_of(args.iter().cloned()));
             return Ok(Some(Null));
         }
         return of_extended(this, class, name, args);
@@ -923,7 +944,7 @@ pub(super) fn of_application(class: &str, args: &[Value]) -> Result<Option<Value
     }
     let method = format!("{}->", short(class));
     let known = super::rust_backend::helpers().iter().any(|(name, _)| name.starts_with(&method));
-    Ok(known.then(|| object(class.trim_start_matches('\\'), vec![("arguments".into(), listed(args.iter().cloned()))])))
+    Ok(known.then(|| object(class.trim_start_matches('\\'), vec![("arguments".into(), list_of(args.iter().cloned()))])))
 }
 
 /// The object that Laravel's container makes of a class of the tests: what `given` names, the default of the rest,
@@ -1332,7 +1353,7 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
     }
     let Array(items) = before else { return Err(format!("{name}() of {}", shown(before)).into()) };
     let keep = |items: Vec<(Value, Value)>| (Bool(true), Array(items));
-    let relist = |items: Vec<(Value, Value)>| (Bool(true), listed(items.into_iter().map(|(_, item)| item)));
+    let relist = |items: Vec<(Value, Value)>| (Bool(true), list_of(items.into_iter().map(|(_, item)| item)));
     Ok(match (name, args) {
         ("sort", rest) if rest.len() <= 1 => relist(ordered(items, rest.first(), false)?),
         ("rsort", rest) if rest.len() <= 1 => relist(ordered(items, rest.first(), true)?),
@@ -1448,11 +1469,11 @@ pub(super) fn changing_collection(items: &[(Value, Value)], name: &str, args: &[
         ("pop" | "shift", [Int(1)]) => changing_collection(items, name, &[]),
         ("pop", [Int(count)]) => {
             let kept = items.len() - (*count).clamp(0, items.len() as i64) as usize;
-            Ok(Some((Some(listed(items[kept..].iter().rev().map(|(_, item)| item.clone()))), Array(items[..kept].to_vec()))))
+            Ok(Some((Some(list_of(items[kept..].iter().rev().map(|(_, item)| item.clone()))), Array(items[..kept].to_vec()))))
         }
         ("shift", [Int(count @ 0..)]) => {
             let (gone, rest) = items.split_at((*count as usize).min(items.len()));
-            Ok(Some((Some(listed(gone.iter().map(|(_, item)| item.clone()))), if gone.is_empty() { before() } else { renumbered(rest.iter().cloned()) })))
+            Ok(Some((Some(list_of(gone.iter().map(|(_, item)| item.clone()))), if gone.is_empty() { before() } else { renumbered(rest.iter().cloned()) })))
         }
         ("splice", [_, ..]) if args.len() <= 3 => changing("array_splice", &before(), args).map(|(gone, after)| Some((Some(gone), after))),
         ("transform", [function @ Callback(_)]) => itself(super::collected(items, "map", std::slice::from_ref(function))?.ok_or("->transform()")?),
@@ -1662,11 +1683,11 @@ fn arranged(items: &[(Value, Value)], by_type: bool) -> Result<Vec<Value>> {
 fn canonical_form(value: &Value) -> Result<Value> {
     let Array(items) = value else { return Ok(value.clone()) };
     let items: Vec<(Value, Value)> = items.iter().map(|(key, item)| Ok((key.clone(), canonical_form(item)?))).collect::<Result<_>>()?;
-    Ok(Array(if value.is_list() {
-        arranged(&items, true)?.into_iter().enumerate().map(|(at, item)| (Int(at as i64), item)).collect()
+    Ok(if value.is_list() {
+        list_of(arranged(&items, true)?)
     } else {
-        sorted_with(items, &|(a, _), (b, _)| Ok(spaceship(a, b)?.cmp(&0)))?
-    }))
+        Array(sorted_with(items, &|(a, _), (b, _)| Ok(spaceship(a, b)?.cmp(&0)))?)
+    })
 }
 
 fn typed_order(a: &Value, b: &Value) -> Result<std::cmp::Ordering> {
@@ -2254,14 +2275,14 @@ pub(super) fn match_all(pattern: &str, subject: &[u8], order: i64) -> Result<(Va
     let found = matches_of(&regex, subject)?;
     let count = Int(found.len() as i64);
     if order == 2 {
-        return Ok((count, listed(found.iter().map(|captures| groups(&regex, captures)))));
+        return Ok((count, list_of(found.iter().map(|captures| groups(&regex, captures)))));
     }
     if order != 1 {
         return Err(format!("preg_match_all() with the flags {order}").into());
     }
     let mut lists = Vec::new();
     for (index, name) in regex.capture_names().enumerate() {
-        let list = listed(found.iter().map(|captures| Text(captures.get(index).map_or(Vec::new(), |group| group.as_bytes().to_vec()))));
+        let list = list_of(found.iter().map(|captures| Text(captures.get(index).map_or(Vec::new(), |group| group.as_bytes().to_vec()))));
         if let Some(name) = name {
             lists.push((text(name), list.clone()));
         }
@@ -2278,8 +2299,8 @@ fn preg_split(pattern: &str, subject: &[u8], limit: i64, flags: i64) -> Result<V
     // '//u': each character.
     if let (Some("" | "u"), -1 | 0, true) = (pattern.strip_prefix("//"), limit, some) {
         return Ok(match pattern {
-            "//" => listed(subject.iter().map(|byte| Text(vec![*byte]))),
-            _ => listed(std::str::from_utf8(subject).map_err(|_| "a text that isn't UTF-8")?.chars().map(|letter| text(&letter.to_string()))),
+            "//" => list_of(subject.iter().map(|byte| Text(vec![*byte]))),
+            _ => list_of(std::str::from_utf8(subject).map_err(|_| "a text that isn't UTF-8")?.chars().map(|letter| text(&letter.to_string()))),
         });
     }
     let regex = pcre(pattern, subject)?;
@@ -2307,7 +2328,7 @@ fn preg_split(pattern: &str, subject: &[u8], limit: i64, flags: i64) -> Result<V
     if !some || start < subject.len() {
         parts.push(Text(subject[start..].to_vec()));
     }
-    Ok(listed(parts))
+    Ok(list_of(parts))
 }
 
 fn preg_quote(value: &[u8], delimiter: Option<u8>) -> Vec<u8> {
@@ -2394,7 +2415,7 @@ pub(super) fn expectation_method(target: &Value, name: &str, args: &[Value]) -> 
             }
             return Ok(Some(expect(&value, false)));
         }
-        ("toEqualWithDelta", [want, delta, ..]) => vec![(name, listed([want.clone(), delta.clone()]))],
+        ("toEqualWithDelta", [want, delta, ..]) => vec![(name, list_of([want.clone(), delta.clone()]))],
         // What is left of the arguments is a message.
         _ => match super::super::Expectation::takes(name) {
             Some(0) => vec![(name, Null)],
@@ -2516,7 +2537,7 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("array_chunk", [Array(items), Int(size @ 1..), rest @ ..]) if rest.len() <= 1 => {
             let keep = rest.first().is_some_and(Value::truthy);
-            listed(items.chunks(*size as usize).map(|part| if keep { Array(part.to_vec()) } else { listed(part.iter().map(|(_, item)| item.clone())) }))
+            list_of(items.chunks(*size as usize).map(|part| if keep { Array(part.to_vec()) } else { list_of(part.iter().map(|(_, item)| item.clone())) }))
         }
         ("array_pad", [Array(items), Int(size), value]) => {
             let missing = vec![(Int(0), value.clone()); (size.unsigned_abs() as usize).saturating_sub(items.len())];
@@ -2567,9 +2588,9 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
             let mut out = Vec::new();
             for index in 0..size {
                 let row: Vec<Value> = arrays.iter().map(|items| items.get(index).map_or(Null, |(_, item)| item.clone())).collect();
-                out.push(if *function == Null { listed(row) } else { call(function, row)? });
+                out.push(if *function == Null { list_of(row) } else { call(function, row)? });
             }
-            listed(out)
+            list_of(out)
         }
         ("array_filter", [Array(items), function, rest @ ..]) if rest.len() <= 1 => {
             let mode = rest.first().map_or(Ok(0), int_of)?;
@@ -2656,7 +2677,7 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             best.clone()
         }
-        ("max" | "min", [_, _, ..]) => return function(name, &[listed(args.iter().cloned())]),
+        ("max" | "min", [_, _, ..]) => return function(name, &[list_of(args.iter().cloned())]),
         ("range", [Int(from), Int(to), Int(step)]) if *step != 0 => {
             if from < to && *step < 0 {
                 return Err("range() of a negative step that goes up, which throws".into());
@@ -2666,7 +2687,7 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 return Err("range() with a step larger than it, which throws".into());
             }
             let size = from.abs_diff(*to) / step.unsigned_abs();
-            listed((0..=size as i64).map(|index| Int(if from <= to { from + index * step } else { from - index * step })))
+            list_of((0..=size as i64).map(|index| Int(if from <= to { from + index * step } else { from - index * step })))
         }
         ("range", [Text(from), Text(to), rest @ ..]) if from.len() == 1 && to.len() == 1 && !from[0].is_ascii_digit() && !to[0].is_ascii_digit() && rest.len() <= 1 => {
             let step = rest.first().map_or(Ok(1), int_of)?.unsigned_abs() as usize;
@@ -2675,7 +2696,7 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             let (from, to) = (from[0], to[0]);
             let letters: Vec<u8> = if from <= to { (from..=to).step_by(step).collect() } else { (to..=from).rev().step_by(step).collect() };
-            listed(letters.into_iter().map(|letter| Text(vec![letter])))
+            list_of(letters.into_iter().map(|letter| Text(vec![letter])))
         }
         ("count" | "sizeof", [Array(items)]) => Int(items.len() as i64),
         ("count", [Array(_), Int(1)]) => {
@@ -2685,7 +2706,7 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
             Int(all(&args[0]))
         }
         ("iterator_to_array", [Array(items), rest @ ..]) => {
-            if rest.first().is_none_or(Value::truthy) { args[0].clone() } else { listed(items.iter().map(|(_, item)| item.clone())) }
+            if rest.first().is_none_or(Value::truthy) { args[0].clone() } else { list_of(items.iter().map(|(_, item)| item.clone())) }
         }
         ("head", [Array(items)]) => items.first().map_or(Bool(false), |(_, item)| item.clone()),
         ("last", [Array(items)]) => items.last().map_or(Bool(false), |(_, item)| item.clone()),
@@ -2777,10 +2798,10 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
             Text([fill(before), value.concat(), fill(missing - before)].concat())
         }
         ("str_split", [_, rest @ ..]) if rest.len() <= 1 => {
-            listed(bytes(0)?.chunks(size(rest.first(), 1)?).map(|part| Text(part.to_vec())))
+            list_of(bytes(0)?.chunks(size(rest.first(), 1)?).map(|part| Text(part.to_vec())))
         }
         ("mb_str_split", [value, rest @ ..]) if rest.len() <= 1 => {
-            listed(utf8(value)?.chars().collect::<Vec<_>>().chunks(size(rest.first(), 1)?).map(|part| text(&part.iter().collect::<String>())))
+            list_of(utf8(value)?.chars().collect::<Vec<_>>().chunks(size(rest.first(), 1)?).map(|part| text(&part.iter().collect::<String>())))
         }
         ("chunk_split", [_, rest @ ..]) if rest.len() <= 2 => {
             let size = size(rest.first(), 76)?;
@@ -2911,7 +2932,7 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
                     parts.push(rest);
                 }
             }
-            listed(parts.into_iter().map(Text))
+            list_of(parts.into_iter().map(Text))
         }
         ("implode" | "join", [Array(items)]) => super::function("implode", vec![text(""), Array(items.clone())])?,
         ("implode" | "join", [Array(_), glue @ Text(_)]) => super::function("implode", vec![glue.clone(), args[0].clone()])?,
@@ -3423,7 +3444,7 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         ("Arr", "collapse", [Array(items)]) => collected(items, "collapse", &[])?.ok_or("a list")?,
         ("Arr", "pluck", [Array(items), rest @ ..]) => match rest {
             [path, by] => collected(items, "pluck", &[path.clone(), by.clone()])?.ok_or("a list")?,
-            [path] => listed(items.iter().map(|(_, item)| super::function("data_get", vec![item.clone(), path.clone()])).collect::<Result<Vec<_>>>()?),
+            [path] => list_of(items.iter().map(|(_, item)| super::function("data_get", vec![item.clone(), path.clone()])).collect::<Result<Vec<_>>>()?),
             _ => return Ok(None),
         },
         ("Arr", "where", [items, function]) => super::function("array_filter", vec![items.clone(), function.clone(), Int(1)])?,
@@ -3446,8 +3467,8 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         ("Collection", "times", [Int(count), rest @ ..]) if rest.len() <= 1 => {
             let numbers = (1..=*count).map(Int);
             match rest.first() {
-                None | Some(Null) => listed(numbers),
-                Some(function) => listed(numbers.map(|number| call(function, vec![number])).collect::<Result<Vec<_>>>()?),
+                None | Some(Null) => list_of(numbers),
+                Some(function) => list_of(numbers.map(|number| call(function, vec![number])).collect::<Result<Vec<_>>>()?),
             }
         }
         ("Str", "contains", [value, needles, rest @ ..]) if rest.len() <= 1 => {
@@ -3599,6 +3620,7 @@ pub(super) fn decoded(json: &[u8], rest: &[Value]) -> Result<Option<Value>> {
     if found.is_none() || !json.contains(&b'{') {
         return Ok(found);
     }
+    const NAMELESS: &str = "a property that starts with \\0";
     struct Seen;
     impl<'de> serde::de::DeserializeSeed<'de> for Seen {
         type Value = Value;
@@ -3635,14 +3657,14 @@ pub(super) fn decoded(json: &[u8], rest: &[Value]) -> Result<Option<Value>> {
             while let Some(item) = items.next_element_seed(Seen)? {
                 found.push(item);
             }
-            Ok(listed(found))
+            Ok(list_of(found))
         }
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut items: A) -> std::result::Result<Value, A::Error> {
             let mut found: Vec<(String, Value)> = Vec::new();
             while let Some(name) = items.next_key::<String>()? {
                 // PHP has no property with such a name, and gives null for the whole.
                 if name.starts_with('\0') {
-                    return Err(serde::de::Error::custom("a property that starts with \\0"));
+                    return Err(serde::de::Error::custom(NAMELESS));
                 }
                 let value = items.next_value_seed(Seen)?;
                 match found.iter_mut().find(|(known, _)| *known == name) {
@@ -3654,7 +3676,12 @@ pub(super) fn decoded(json: &[u8], rest: &[Value]) -> Result<Option<Value>> {
         }
     }
     use serde::de::DeserializeSeed as _;
-    Ok(Seen.deserialize(&mut serde_json::Deserializer::from_slice(json)).ok())
+    match Seen.deserialize(&mut serde_json::Deserializer::from_slice(json)) {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if error.to_string().starts_with(NAMELESS) => Ok(None),
+        // A number that no float holds, or too many levels.
+        Err(error) => Err(format!("needs PHP (json_decode(): {error})").into()),
+    }
 }
 
 pub(super) const JSON_FORCE_OBJECT: i64 = 16;
@@ -3743,7 +3770,7 @@ fn of_stringable(value: &Value, name: &str, args: &[Value]) -> Result<Value> {
     // Where the function of Str has the text: after what it looks for, and what takes its place.
     let whole = |name: &str| {
         let at = match name {
-            "is" | "isMatch" | "test" | "match" | "matchAll" | "remove" => 1,
+            "is" | "isMatch" | "test" | "match" | "matchAll" | "remove" | "swap" => 1,
             name if name.starts_with("replace") => 2,
             _ => 0,
         };
@@ -3916,9 +3943,9 @@ pub(super) fn in_php(class: &str, name: &str) -> Option<&'static str> {
         ("Str", "match") => "function (string $pattern, string $text) { return preg_match($pattern, $text, $found) ? $found[1] ?? $found[0] : ''; }",
         ("Str", "matchAll") => "function (string $pattern, string $text) { return preg_match_all($pattern, $text, $found) ? collect($found[1] ?? $found[0]) : collect(); }",
         ("Str", "numbers") => "fn (string $text) => preg_replace('/[^0-9]/', '', $text)",
-        // One of each kind at least, and the order of chance.
+        // One of each kind while they fit, and the order of chance.
         ("Str", "password") => {
-            "function (int $length = 32, bool $letters = true, bool $numbers = true, bool $symbols = true, bool $spaces = false) { $kinds = array_filter([$letters ? 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ' : '', $numbers ? '0123456789' : '', $symbols ? '~!#$%^&*()-_.,<>?/\\\\{}[]|:;' : '', $spaces ? ' ' : '']); $all = implode('', $kinds); $made = []; foreach ($kinds as $kind) { $made[] = substr($kind, random_int(0, strlen($kind) - 1), 1); } while (count($made) < $length) { $made[] = substr($all, random_int(0, strlen($all) - 1), 1); } return collect($made)->shuffle()->implode(''); }"
+            "function (int $length = 32, bool $letters = true, bool $numbers = true, bool $symbols = true, bool $spaces = false) { $kinds = array_filter([$letters ? 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ' : '', $numbers ? '0123456789' : '', $symbols ? '~!#$%^&*()-_.,<>?/\\\\{}[]|:;' : '', $spaces ? ' ' : '']); if ($kinds === []) { throw new \\InvalidArgumentException('At least one character pool must be enabled.'); } $all = implode('', $kinds); $made = []; foreach (collect($kinds)->shuffle()->take(max(0, $length)) as $kind) { $made[] = substr($kind, random_int(0, strlen($kind) - 1), 1); } while (count($made) < $length) { $made[] = substr($all, random_int(0, strlen($all) - 1), 1); } return collect($made)->shuffle()->implode(''); }"
         }
         ("Str", "pascal") => "fn (string $text) => Str::studly($text)",
         ("Str", "position") => "fn (string $text, string $needle) => mb_strpos($text, $needle)",
@@ -4084,7 +4111,7 @@ pub(super) fn in_php(class: &str, name: &str) -> Option<&'static str> {
         ("Date", "isSunday") => "fn ($date) => $date->dayOfWeek === 0",
         ("Date", "isLeapYear") => "fn ($date) => $date->year % 4 === 0 && ($date->year % 100 !== 0 || $date->year % 400 === 0)",
         ("Date", "isStartOfDay") => "fn ($date) => $date->format('H:i:s') === '00:00:00'",
-        ("Date", "isoWeek" | "week" | "weekOfYear") => "fn ($date) => (int) $date->format('W')",
+        ("Date", "isoWeek" | "weekOfYear") => "fn ($date) => (int) $date->format('W')",
         ("Date", "next") => "fn ($date, $day = null) => $date->copy()->modify('next '.(is_string($day) ? $day : ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][$day ?? $date->dayOfWeek]))",
         ("Date", "previous") => "fn ($date, $day = null) => $date->copy()->modify('last '.(is_string($day) ? $day : ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][$day ?? $date->dayOfWeek]))",
         ("Date", "translatedFormat") => "fn ($date, string $format) => $date->format($format)",
@@ -4242,18 +4269,65 @@ pub fn told_in(time: Time, name: &str) -> Result<Value> {
     if other.to_offset(time).seconds() % 60 != 0 {
         return Err("needs PHP (a date of a timezone from before its offset was of whole minutes)".into());
     }
-    Ok(text(&time.to_zoned_datetime(other).strftime("%Y-%m-%d %H:%M:%S%:z").to_string()))
+    let named = other.iana_name().ok_or("a timezone without a name")?.to_owned();
+    Ok(told(&time.to_zoned_datetime(other).strftime("%Y-%m-%d %H:%M:%S%:z").to_string(), &named))
+}
+
+/// Keeps which timezone a date is of, as its text has only the offset.
+pub fn told(date: &str, named: &str) -> Value {
+    let known = (date.to_owned(), named.to_owned());
+    STATE.with_borrow_mut(|state| {
+        if !state.zones.contains(&known) {
+            state.zones.push(known);
+        }
+    });
+    text(date)
+}
+
+/// The name of the timezone of a date that `told()` made. Two timezones may tell a moment with one text.
+fn zone_told(date: &str) -> Option<String> {
+    let date = &date.replace(".999999", "");
+    STATE.with_borrow(|state| {
+        let mut named = state.zones.iter().filter(|(known, _)| known == date).map(|(_, named)| named);
+        named.next().filter(|_| named.next().is_none()).cloned()
+    })
+}
+
+/// The first or the last second of the day of a date, by the clocks of its timezone.
+fn end_of_its_day(date: &str, time: Time, last: bool) -> Result<Option<Value>> {
+    let Some(named) = zone_told(date) else { return Ok(None) };
+    let there = there(date, time)?;
+    // `+09:00` and `Z` are no names of the list: their clocks never change.
+    let fixed = named == "Z" || named.starts_with(['+', '-']);
+    let zone = if fixed { there.time_zone().clone() } else { laravel::time::tz::TimeZone::get(&named)? };
+    let local = if last { there.date().at(23, 59, 59, 0) } else { there.date().at(0, 0, 0, 0) };
+    let found = zone.to_ambiguous_timestamp(local);
+    if matches!(found.offset(), laravel::time::tz::AmbiguousOffset::Fold { .. }) {
+        return Err("needs PHP (an hour that the change of the clocks repeats in another timezone)".into());
+    }
+    let written = found.compatible()?.to_zoned_datetime(zone).strftime("%Y-%m-%d %H:%M:%S%:z").to_string();
+    // As a text it has no more than its seconds: what reads the rest finds it here.
+    STATE.with_borrow_mut(|state| {
+        if last && !state.day_ends.contains(&written) {
+            state.day_ends.push(written.clone());
+        }
+    });
+    Ok(Some(told(&written, &named)))
 }
 
 /// What a date has that is told with the offset of its clocks: what these say, and what is the same moment anywhere.
-/// The name of its timezone isn't there, so what goes over a change of the clocks needs PHP.
+/// What goes over a change of the clocks needs PHP.
 pub fn elsewhere(written: &str, name: &str, args: &[Value]) -> Result<Value> {
+    let is_end = STATE.with_borrow(|state| state.day_ends.iter().any(|end| end == written));
+    let written = &if is_end { [&written[..19], ".999999", &written[19..]].concat() } else { written.to_owned() };
     let time = parse_time(written)?;
     let refused = || format!("needs PHP (->{name}() of a date of another timezone)");
     match (name, args) {
         ("setTimezone" | "timezone" | "tz", [to]) => told_in(time, &zone_name(to)?),
         ("utc", []) => told_in(time, "UTC"),
         ("getTimestamp", []) => Ok(Int(time.as_second())),
+        ("getTimezone", []) => zone_told(written).map(|named| zone_of_php(&named)).ok_or_else(|| refused().into()),
+        ("startOfDay" | "endOfDay", []) => end_of_its_day(written, time, name == "endOfDay")?.ok_or_else(|| refused().into()),
         // The same moment wherever it is told.
         ("toJSON" | "toISOString" | "toIsoString" | "jsonSerialize" | "toIso8601ZuluString" | "isPast" | "isFuture", [])
         | ("eq" | "equalTo" | "ne" | "notEqualTo" | "gt" | "greaterThan" | "gte" | "greaterThanOrEqualTo" | "lt" | "lessThan" | "lte" | "lessThanOrEqualTo" | "isBefore" | "isAfter", [_]) => {
@@ -4340,8 +4414,7 @@ pub fn date_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<
     }
     let Some(date) = date_of(target) else { return Ok(None) };
     match name {
-        "format" | "getTimestamp" => super::rust_backend::call_method(&date, name, args.to_vec()).map(Some),
-        "getTimezone" if super::rust_backend::offset_of(&string(&date)?).is_none() => super::rust_backend::call_method(&date, name, args.to_vec()).map(Some),
+        "format" | "getTimestamp" | "getTimezone" => super::rust_backend::call_method(&date, name, args.to_vec()).map(Some),
         "modify" | "setTime" | "setDate" | "setTimezone" => {
             let date = super::rust_backend::call_method(&date, name, args.to_vec())?;
             if class == "DateTimeImmutable" {
@@ -4572,22 +4645,22 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
         ("slice", [_, ..]) if args.len() <= 2 => php("array_slice", vec![whole(), args[0].clone(), args.get(1).cloned().unwrap_or(Null), Bool(true)])?,
         ("take", [Int(count)]) => php("array_slice", vec![whole(), Int(*count), Null, Bool(true)])?,
         ("skip", [count]) => php("array_slice", vec![whole(), count.clone(), Null, Bool(true)])?,
-        ("modelKeys", []) => listed(items.iter().map(|(_, item)| super::key(item)).collect::<Result<Vec<_>>>()?),
+        ("modelKeys", []) => list_of(items.iter().map(|(_, item)| super::key(item)).collect::<Result<Vec<_>>>()?),
         ("reduce", [function @ Callback(_), rest @ ..]) if rest.len() <= 1 => {
             items.iter().try_fold(rest.first().cloned().unwrap_or(Null), |carry, (key, item)| invoke(function, vec![carry, item.clone(), key.clone()]))?
         }
-        ("chunk", [Int(size)]) if *size > 0 => listed(items.chunks(*size as usize).map(|chunk| Array(chunk.to_vec()))),
+        ("chunk", [Int(size)]) if *size > 0 => list_of(items.chunks(*size as usize).map(|chunk| Array(chunk.to_vec()))),
         ("forPage", [Int(page), Int(size)]) => php("array_slice", vec![whole(), Int(((page - 1) * size).max(0)), Int(*size), Bool(true)])?,
         ("nth", [Int(step), rest @ ..]) if *step > 0 && rest.len() <= 1 => {
             let from = rest.first().map_or(Ok(0), int_of)?;
-            listed(items.iter().skip(usize::try_from(from)?).step_by(*step as usize).map(|(_, item)| item.clone()))
+            list_of(items.iter().skip(usize::try_from(from)?).step_by(*step as usize).map(|(_, item)| item.clone()))
         }
         ("partition", [by, rest @ ..]) if rest.is_empty() => {
             let (mut passed, mut failed) = (Vec::new(), Vec::new());
             for entry in items {
                 if part(by, entry)?.truthy() { passed.push(entry.clone()) } else { failed.push(entry.clone()) }
             }
-            listed([Array(passed), Array(failed)])
+            list_of([Array(passed), Array(failed)])
         }
         ("sort", [function @ Callback(_)]) => Array(sorted_by(items, function, |item| &item.1)?),
         ("avg" | "average", [] | [_]) => {
@@ -4674,7 +4747,7 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
                     None => found.push((key, vec![value])),
                 }
             }
-            Array(found.into_iter().map(|(key, group)| (key, listed(group))).collect())
+            Array(found.into_iter().map(|(key, group)| (key, list_of(group))).collect())
         }
         ("toJson", []) => php("json_encode", vec![whole()])?,
         ("collect" | "toBase" | "lazy", []) => whole(),
@@ -4699,7 +4772,7 @@ pub fn reflection(class: &str, args: &[Value]) -> Option<Value> {
 
 pub fn reflected(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let Some((class, properties)) = plain_object(target) else { return Ok(None) };
-    let held = |wanted: &str| properties.iter().find(|(name, _)| name == wanted).map_or(Null, |(_, value)| value.clone());
+    let held = |wanted: &str| property(&properties, wanted).clone();
     Ok(match (class.as_str(), name, args) {
         (REFLECTED_OBJECT, "getProperty", [property @ Text(_)]) => Some(object(REFLECTED_PROPERTY, vec![("name".into(), property.clone())])),
         (REFLECTED_PROPERTY, "setAccessible", [_]) => Some(Null),
@@ -5121,7 +5194,7 @@ fn row_of_csv(bytes: &[u8], from: usize, marks: &Marks) -> (Option<Value>, usize
     if bytes.get(at) == Some(&b'\r') && bytes.get(at + 1) == Some(&b'\n') {
         at += 1;
     }
-    (Some(listed(fields)), (at + 1).min(bytes.len()))
+    (Some(list_of(fields)), (at + 1).min(bytes.len()))
 }
 
 /// The line that fputcsv() writes of a row.

@@ -14,11 +14,7 @@ pub fn failed<T>(why: impl Into<String>) -> Result<T> {
     Err(Box::new(Failed(why.into())))
 }
 
-pub use super::answers::list_of;
-
-pub fn property<'a>(properties: &'a [(String, Value)], name: &str) -> &'a Value {
-    properties.iter().find(|(key, _)| key == name).map_or(&Null, |(_, value)| value)
-}
+pub use super::answers::{list_of, property};
 
 // --- Functions ----------------------------------------------------------------------
 
@@ -323,6 +319,16 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("is_callable", [Array(items)]) if items.len() != 2 || items.iter().any(|(key, _)| !matches!(key, Int(0 | 1))) => Bool(false),
         // A method of a class that the [rust] helpers have, which is what a call of it asks for.
         ("is_callable", [Array(items)]) if matches!(items.as_slice(), [(_, Text(class)), (_, Text(method))] if helper(&format!("{}::{}", short(&String::from_utf8_lossy(class)), String::from_utf8_lossy(method))).is_some()) => Bool(true),
+        ("class_exists", [Text(name)] | [Text(name), _]) if data::class_line(&String::from_utf8_lossy(name)).is_some() => Bool(data::class_line(&String::from_utf8_lossy(name)).is_some_and(|line| !line.is_empty())),
+        ("is_a" | "is_subclass_of", [Text(given), Text(class), rest @ ..]) => {
+            // By a name alone only when it is asked for, which for is_subclass_of() is the usual.
+            if !rest.first().map_or(name == "is_subclass_of", Value::truthy) {
+                return Ok(Some(Bool(false)));
+            }
+            let (given, class) = (String::from_utf8_lossy(given), String::from_utf8_lossy(class));
+            let line = data::class_line(&given).ok_or_else(|| format!("needs PHP (whether {given} is a {class})"))?;
+            Bool(line.iter().skip(usize::from(name == "is_subclass_of")).any(|one| one.eq_ignore_ascii_case(class.trim_start_matches('\\'))))
+        }
         ("mb_strlen", [value]) => Int(string(value)?.chars().count() as i64),
         ("value", [value]) if !matches!(value, Callback(_)) => value.clone(),
         ("withEntry", [items, Array(keys), value]) => with_entry(items, &keys.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>(), Some(value))?,
@@ -789,16 +795,24 @@ pub fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value
             _ => run.expects_question(string(question)?, string(answer)?),
         };
     }
-    let reported = super::facades::reported_messages().len();
-    let absent = |said: &str| said.contains("unrecognized subcommand") || said.contains("unexpected argument") || said.contains("unknown command");
-    let lacks = |said: &str| format!("needs PHP (the application in Rust has no command `{}`: {})", line.join(" "), said.lines().next().unwrap_or_default());
+    let reported = super::facades::reported_count();
+    let unknown = |said: &str| said.contains("unrecognized subcommand") || said.contains("unknown command");
+    let absent = |said: &str| unknown(said) || said.contains("unexpected argument");
+    // The test needs nothing of PHP to run a command that the application doesn't have yet.
+    let lacks = |said: &str| -> Box<dyn std::error::Error> {
+        let first = said.lines().next().unwrap_or_default();
+        if unknown(said) {
+            return Box::new(Failed(format!("{NO_COMMAND} `{}`, which the application in PHP has", line.first().map_or("", String::as_str))));
+        }
+        format!("needs PHP (the command `{}` of the application in Rust takes other arguments: {first})", line.join(" ")).into()
+    };
     // A command that isn't there asks nothing either, and what the test awaits it to ask ends the case before its answer.
     let done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wait(std::future::IntoFuture::into_future(run)))) {
         Ok(done) => done,
         Err(unmet) => {
             let said = unmet.downcast_ref::<String>().cloned().unwrap_or_default();
             match said.lines().find(|line| absent(line)) {
-                Some(line) => return Err(lacks(line).into()),
+                Some(line) => return Err(lacks(line)),
                 None => std::panic::resume_unwind(unmet),
             }
         }
@@ -806,12 +820,12 @@ pub fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value
     events::heard()?;
     let said = format!("{}{}", done.output(), done.error_output());
     if done.exit_code() != 0 && absent(&said) {
-        return Err(lacks(&said).into());
+        return Err(lacks(&said));
     }
     STATE.with_borrow_mut(|state| (state.output, state.requested) = (said.clone(), true));
     // The error that ends a command reaches the test in PHP: of these, a constraint that a row breaks has its exception.
     if done.exit_code() != 0 {
-        for message in super::facades::reported_messages().into_iter().skip(reported) {
+        for message in super::facades::reported_after(reported) {
             let is_the_end = message.lines().next().is_some_and(|line| done.error_output().contains(line));
             let thrown = super::data::database_error(laravel::Error::msg(message));
             if is_the_end && thrown.is::<ServiceException>() {
@@ -1014,8 +1028,6 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
         ("DB", "listen", [listener @ Callback(_)]) => {
             queries()?;
             listen()?;
-            // A listener that waits for a query as Eloquent writes it may never hear it.
-            skip("DB::listen(): it hears the SQL of the application in Rust".into());
             STATE.with_borrow_mut(|state| state.query_listeners.push(listener.clone()));
             STATE.with_borrow(|state| state.listened.0.store(true, std::sync::atomic::Ordering::Relaxed));
             Null
@@ -1023,15 +1035,14 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
         ("DB", "enableQueryLog", []) => {
             queries()?;
             listen()?;
-            STATE.with_borrow_mut(|state| {
-                state.query_log.get_or_insert_with(Vec::new);
-            });
-            skip("DB::enableQueryLog(): the queries are those of the application in Rust, with its own SQL".into());
+            STATE.with_borrow_mut(|state| (state.logs_queries, _) = (true, state.query_log.get_or_insert_with(Vec::new)));
+            STATE.with_borrow(|state| state.listened.0.store(true, std::sync::atomic::Ordering::Relaxed));
             Null
         }
         ("DB", "disableQueryLog", []) => {
             queries()?;
-            STATE.with_borrow_mut(|state| state.listening = false);
+            STATE.with_borrow_mut(|state| state.logs_queries = false);
+            STATE.with_borrow(|state| state.listened.0.store(!state.query_listeners.is_empty(), std::sync::atomic::Ordering::Relaxed));
             Null
         }
         ("DB", "flushQueryLog", []) => {
@@ -1039,7 +1050,7 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             STATE.with_borrow_mut(|state| state.query_log = state.query_log.take().map(|_| Vec::new()));
             Null
         }
-        ("DB", "getQueryLog" | "getRawQueryLog", []) => {
+        ("DB", "getQueryLog", []) => {
             queries()?;
             list_of(STATE.with_borrow(|state| state.query_log.clone().unwrap_or_default()))
         }
@@ -1310,6 +1321,16 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
         APPLICATION => match (name, args) {
             ("make" | "get", [class]) => super::rust_backend::function("resolve", vec![class.clone()])?,
             ("make" | "makeWith", [class, given]) => super::rust_backend::function("resolve", vec![class.clone(), given.clone()])?,
+            // What the application in Rust or the test has for it is bound. What neither has may be so in PHP alone.
+            ("bound" | "has", [class @ Text(_)]) => {
+                let named = string(class)?;
+                let known = super::rust_backend::doubles::resolved(&named).is_some();
+                // resolve() also makes a class that nobody bound.
+                if !known && (named.contains('\\') || super::rust_backend::function("resolve", vec![class.clone()]).is_err()) {
+                    return Err(format!("needs PHP (app()->{name}({}))", shown(class)).into());
+                }
+                Bool(true)
+            }
             ("call", [callable]) if jobs::called(callable)?.is_some() => Null,
             ("runningUnitTests", []) => Bool(true),
             ("environment", []) => environment(),
@@ -1345,6 +1366,8 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
         COMMAND => command(target, properties, name, args)?,
         schedule::SCHEDULE => schedule::events(name, args)?,
         schedule::EVENT => schedule::event(properties, name, args)?,
+        // A project without that helper may have its own for these classes.
+        resources::SERVERS | resources::SERVER | resources::SCHEMAS | resources::SCHEMA if super::rust_backend::helper("Server::resources").is_some() => resources::of(class, properties, name, args)?,
         mcp::PENDING => mcp::pending(target, name, args)?,
         mcp::ANSWER => mcp::answered(target, properties, name, args)?,
         mcp::LISTED => mcp::listed(target, properties, name, args)?,
@@ -1354,11 +1377,13 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
 
 // --- Queries that the test listens to -----------------------------------------------------
 
-pub type Heard = std::sync::Arc<std::sync::Mutex<Vec<(String, f64)>>>;
+pub type Heard = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 /// Whether the evaluator made this query, or a helper of the project.
 pub fn own_query(location: &std::panic::Location) -> bool {
-    ["backend.rs", "language.rs", "models.rs", "steps.rs", "events.rs", "jobs.rs", "facades.rs", "forms.rs", "mailer.rs", "disks.rs", "doubles.rs", "connections.rs", "bindings.rs", "fixtures.rs", "cases.rs", "helpers.rs"].iter().any(|own| location.file().ends_with(own))
+    // The files of the evaluator are in one folder, which has nothing of the application.
+    let folder = |file| std::path::Path::new(file).parent();
+    folder(location.file()) == folder(file!()) || location.file() == crate::HELPERS_FILE
 }
 
 thread_local! {
@@ -1402,29 +1427,32 @@ fn listen() -> Result<()> {
     let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
     super::bindings::watch(server_process());
     let (listened, threw) = STATE.with_borrow(|state| state.listened.clone());
-    let (case, asked) = (std::thread::current().id(), super::asks::sender());
+    let home = super::asks::Home::here();
     let throws = threw.clone();
     let (ahead, made) = (AHEAD.get(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
     let threw_at = std::sync::Arc::new(std::sync::Mutex::new(None));
     THREW_AT.set(threw_at.clone());
     let transactions = super::facades::transaction_counter();
-    let (now, asking, hears) = (made.clone(), asked.clone(), listened.clone());
+    let (now, asked, hears) = (made.clone(), home.clone(), listened.clone());
     connection.listen(move |query| {
         // Those of the application: the evaluator's own have no place in PHP's.
         if own_query(query.location) {
             return;
         }
+        // PHP begins and ends a transaction by itself, and tells nobody.
+        if super::facades::is_of_transaction(&query.sql) {
+            return;
+        }
         let (sql, time, connection) = (query.sql.clone(), query.elapsed.as_secs_f64() * 1000.0, query.connection.clone());
         let bindings = query.bindings.clone();
-        locked(&heard).push((sql.clone(), time));
+        locked(&heard).push(sql.clone());
         let place = now.load(std::sync::atomic::Ordering::SeqCst);
-        if !listened.load(std::sync::atomic::Ordering::Relaxed) || ahead == Some(place) && !super::facades::is_of_transaction(&sql) {
+        if !listened.load(std::sync::atomic::Ordering::Relaxed) || ahead == Some(place) {
             return;
         }
         // They run now, in the transaction of the query: what they write is there for the next one.
         let work = move || super::data::objects::aside(|| tell_listeners(&sql, &bindings, Some(time), &connection));
-        let told = if std::thread::current().id() == case { work() } else { super::asks::on_case(&asked, "DB::listen()", work) };
-        if let Err(why) = told {
+        if let Err(why) = asked.run("DB::listen()", work) {
             *locked(&threw_at) = Some((place, transactions() > 0));
             locked(&throws).get_or_insert(why);
         }
@@ -1438,21 +1466,12 @@ fn listen() -> Result<()> {
         if is_ahead {
             let (sql, bindings, connection) = (query.sql.clone(), query.bindings.clone(), query.connection.clone());
             let work = move || super::data::objects::aside(|| tell_listeners(&sql, &bindings, None, &connection));
-            let told = if std::thread::current().id() == case { work() } else { super::asks::on_case(&asking, "DB::listen()", work) };
-            if let Err(why) = told {
+            if let Err(why) = home.run("DB::listen()", work) {
                 locked(&threw).get_or_insert(why);
             }
         }
-        match locked(&threw).take() {
-            Some(why) => Err(match why.strip_prefix('\0') {
-                Some(message) => laravel::Error::msg(message.to_owned()),
-                None => {
-                    locked(&super::HANDLER_ERRORS).push((case, why.clone()));
-                    laravel::Error::msg(why)
-                }
-            }),
-            None => Ok(()),
-        }
+        let threw = locked(&threw).take();
+        threw.map_or(Ok(()), |why| Err(super::refusal(&home, why)))
     });
     Ok(())
 }
@@ -1477,7 +1496,7 @@ pub type Listened = (std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::A
 
 /// The use of a token, which an application notes once a second.
 fn is_token_use(sql: &str) -> bool {
-    let sql = sql.replace('"', "").split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let sql = super::relay::wire::plain_sql(sql);
     sql.starts_with("update personal_access_tokens set last_used_at")
 }
 
@@ -1518,16 +1537,17 @@ pub fn tell_update(table: &str, key: (&str, &Value), changed: &[(String, Value)]
     let stamp = stamp.filter(|stamp| !changed.iter().any(|(column, _)| column == stamp)).map(|stamp| (stamp.to_owned(), text(&now())));
     let written: Vec<&(String, Value)> = changed.iter().chain(&stamp).collect();
     let columns = written.iter().map(|(column, _)| format!("\"{column}\" = ?")).collect::<Vec<_>>().join(", ");
-    let bindings = written.iter().map(|(_, value)| value).chain([key.1]).enumerate().map(|(index, value)| (Int(index as i64), value.clone())).collect();
+    let bindings = list_of(written.iter().map(|(_, value)| value).chain([key.1]).cloned());
     let event = object("Illuminate\\Database\\Events\\QueryExecuted", vec![
         ("sql".into(), text(&format!("update \"{table}\" set {columns} where \"{}\" = ?", key.0))),
-        ("bindings".into(), Array(bindings)),
+        ("bindings".into(), bindings),
         ("time".into(), Float(0.0)),
         ("connectionName".into(), text(&laravel::db::manager().default_connection_name())),
     ]);
     for listener in STATE.with_borrow(|state| state.query_listeners.clone()) {
         invoke(&listener, vec![event.clone()])?;
     }
+    logged(&event);
     Ok(())
 }
 
@@ -1538,28 +1558,43 @@ fn tell_listeners(ran: &str, bindings: &[laravel::db::Binding], time: Option<f64
     }
     let own = as_eloquent(ran);
     let sql = as_php(ran)?;
+    let (spread, bindings) = super::bindings::spread(&own, ran, &super::bindings::list(bindings, time.map(|_| ran)));
+    // The one that a helper gives is of PHP already.
+    let sql = if sql == own { &spread } else { &sql };
+    let event = vec![("sql".into(), text(sql)), ("bindings".into(), bindings), ("time".into(), Float(time.unwrap_or_default())), ("connectionName".into(), text(connection))];
+    let event = object("Illuminate\\Database\\Events\\QueryExecuted", event);
+    STATE.with_borrow_mut(|state| state.told_queries += 1);
     for listener in STATE.with_borrow(|state| state.query_listeners.clone()) {
-        let (spread, bindings) = super::bindings::spread(&own, ran, &super::bindings::list(bindings, time.map(|_| ran)));
-        // The one that a helper gives is of PHP already.
-        let sql = if sql == own { &spread } else { &sql };
-        let event = vec![("sql".into(), text(sql)), ("bindings".into(), bindings), ("time".into(), Float(time.unwrap_or_default())), ("connectionName".into(), text(connection))];
-        let event = object("Illuminate\\Database\\Events\\QueryExecuted", event);
-        catching(|| invoke(&listener, vec![event]).and_then(|_| super::bindings::ended())).map_err(|error| match error.downcast_ref::<ServiceException>() {
-            Some(thrown) => {
-                super::remember_thrown(thrown);
-                format!("\0{}", string(&thrown.message).unwrap_or_default())
-            }
-            None => error.to_string(),
-        })?;
+        catching(|| invoke(&listener, vec![event.clone()]).and_then(|_| super::bindings::ended())).map_err(super::told_of)?;
     }
+    logged(&event);
     Ok(())
+}
+
+/// Laravel logs a query once its listeners heard it.
+fn logged(event: &Value) {
+    let Some((_, told)) = plain_object(event) else { return };
+    let of = |wanted: &str| told.iter().find(|(name, _)| name == wanted).map_or(Null, |(_, value)| value.clone());
+    STATE.with_borrow_mut(|state| {
+        if let Some(log) = state.query_log.as_mut().filter(|_| state.logs_queries) {
+            log.push(array!["query" => of("sql"), "bindings" => of("bindings"), "time" => of("time")]);
+        }
+    });
+}
+
+/// What to say first of a failure in a case that heard queries of the application in Rust: their number and their text
+/// are its own, so the test may be right about PHP and the application right too. That is for the project to decide.
+pub fn heard_queries() -> String {
+    match STATE.with_borrow(|state| state.told_queries) {
+        0 => String::new(),
+        count => format!("the test looks at the queries, and the {count} that it heard are those of the application in Rust: "),
+    }
 }
 
 /// `$this->expectsDatabaseQueryCount($count)`: those from here to the end of the case.
 pub fn expect_queries(count: i64) -> Result<()> {
     queries()?;
     listen()?;
-    skip("$this->expectsDatabaseQueryCount(): the queries are those of the application in Rust, with its own SQL".into());
     STATE.with_borrow_mut(|state| state.query_counts.push((count, 0)));
     Ok(())
 }
@@ -1583,16 +1618,15 @@ fn threw_in_transaction() -> Option<usize> {
     found.filter(|(_, in_transaction)| *in_transaction).map(|(place, _)| place)
 }
 
-/// The log has the queries that the application made since the last step.
+/// Counts the queries that the application made since the last step, and gives what a listener of the test threw.
 pub fn queries() -> Result<()> {
     let Some(heard) = STATE.with_borrow(|state| state.queries.clone()) else { return Ok(()) };
     let made = std::mem::take(&mut *locked(&heard));
     STATE.with_borrow_mut(|state| {
-        let counted = made.iter().filter(|(sql, _)| state.actor.is_none() || !is_token_use(sql)).count();
+        let counted = made.iter().filter(|sql| state.actor.is_none() || !is_token_use(sql)).count();
         state.query_counts.iter_mut().for_each(|(_, count)| *count += counted as i64);
-        let (listening, signed) = (state.listening, state.actor.is_some());
-        if let Some(log) = state.query_log.as_mut().filter(|_| listening) {
-            log.extend(made.into_iter().filter(|(sql, _)| !signed || !is_token_use(sql)).map(|(sql, time)| array!["query" => as_php(&sql).unwrap_or(sql), "bindings" => list![], "time" => Float(time)]));
+        if !state.query_counts.is_empty() {
+            state.told_queries += counted;
         }
     });
     match STATE.with_borrow(|state| locked(&state.listened.1).take()) {
@@ -1620,16 +1654,21 @@ pub mod schedule {
     pub const EVENT: &str = "Illuminate\\Console\\Scheduling\\Event";
     /// How laravel-rust writes a command of the application, and how Laravel does.
     const COMMAND: (&str, &str) = ("app ", "'php' 'artisan' ");
+    /// The name that the list of the application gives a task, which its helpers get.
+    const LISTED: &str = "__listed";
 
     pub fn events(name: &str, args: &[Value]) -> Result<Value> {
         if (name, args.len()) != ("events", 0) {
             return Err(format!("needs PHP (Schedule->{name}())").into());
         }
+        Ok(list_of(tasks()?.into_iter().map(|(_, task)| told(&task)).collect::<Result<Vec<_>>>()?))
+    }
+
+    fn tasks() -> Result<Vec<(Value, Value)>> {
         let (status, listed) = super::run_command(&text("schedule:list"), &array!["--json" => true], &[])?;
         // The warnings of the command come before the list.
         let listed = listed.lines().find(|line| line.starts_with('[')).filter(|_| status == 0).ok_or("needs PHP (the application in Rust doesn't list its schedule)")?;
-        let tasks = parse_json(listed.as_bytes()).ok_or("the list of the schedule")?;
-        Ok(list_of(array_items(tasks).into_iter().map(|(_, task)| told(&task)).collect::<Result<Vec<_>>>()?))
+        Ok(array_items(parse_json(listed.as_bytes()).ok_or("the list of the schedule")?))
     }
 
     fn told(task: &Value) -> Result<Value> {
@@ -1655,7 +1694,48 @@ pub mod schedule {
                 }
             }
         }
+        // What an application has otherwise than the list says, such as an hour that it reads on the clock of a zone.
+        for (name, value) in helper("Schedule::told").map(|helper| helper(vec![text(&shown)])).transpose()?.map(array_items).unwrap_or_default() {
+            let name = string(&name)?;
+            match properties.iter_mut().find(|(known, _)| *known == name) {
+                Some((_, known)) => *known = value,
+                None => properties.push((name, value)),
+            }
+        }
+        properties.push((LISTED.to_owned(), text(&shown)));
         Ok(object(EVENT, properties))
+    }
+
+    /// Whether the scheduler of the application would run the task at this moment, of its own clock.
+    fn is_due(task: &str) -> Result<bool> {
+        match helper("Schedule::due").map(|helper| helper(vec![text(task)])).transpose()? {
+            Some(Bool(due)) => Ok(due),
+            _ => Err(format!("needs PHP (when {task} is due, which the helper Schedule::due doesn't know)").into()),
+        }
+    }
+
+    /// `$event->nextRunDate($from, $nth)`: the times that the application lists, of which only those count at which its
+    /// scheduler runs the task.
+    #[cfg(rust_data)]
+    fn next_run(task: &str, from: laravel::time::Timestamp, nth: i64) -> Result<Value> {
+        const TRIES: usize = 20_000;
+        let mut moment = from;
+        let mut left = nth;
+        for _ in 0..TRIES {
+            app()?.travel_to(moment);
+            let listed = tasks()?.into_iter().find(|(_, listed)| listed.plain_entry(&text("command")) == Some(&text(task)));
+            let next = listed.and_then(|(_, listed)| listed.plain_entry(&text("next_due_date")).cloned()).ok_or("a task that is no longer listed")?;
+            moment = laravel::time::Timestamp::strptime("%Y-%m-%d %H:%M:%S %:z", string(&next)?)?;
+            app()?.travel_to(moment);
+            if !is_due(task)? {
+                continue;
+            }
+            if left == 0 {
+                return super::super::language::told_in(moment, "UTC");
+            }
+            left -= 1;
+        }
+        Err(format!("needs PHP (->nextRunDate() of {task}, which doesn't run in the next {TRIES} times of its schedule)").into())
     }
 
     pub fn event(properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
@@ -1670,8 +1750,61 @@ pub mod schedule {
                 (_, Some(helper)) if helper(vec![task.clone()])? == Bool(true) => Ok(Null),
                 _ => Err(format!("needs PHP (the scheduled {}, which the helper Schedule::run doesn't know)", super::shown(task)).into()),
             },
+            ("isDue", [_]) => Ok(Bool(is_due(&string(property(properties, LISTED))?)?)),
+            #[cfg(rust_data)]
+            ("nextRunDate", [from, rest @ ..]) if matches!(rest, [] | [Int(0..)]) => {
+                let nth = rest.first().map_or(Ok(0), int_of)?;
+                let (task, from) = (string(property(properties, LISTED))?, parse_time(&string(from)?)?);
+                let stopped = laravel::now().timestamp();
+                let found = next_run(&task, from, nth);
+                // The clock of the case goes on from where it was.
+                app()?.travel_to(stopped);
+                found
+            }
             _ => Err(format!("needs PHP (->{name}() of a scheduled task)").into()),
         }
+    }
+}
+
+// --- The resources of JSON:API -------------------------------------------------------------
+
+/// `resolve(Repository::class)->server('v1')->schemas()` of laravel-json-api: the resources that the helper
+/// `Server::resources` reads from the server of the application in Rust, given its name.
+pub mod resources {
+    use super::*;
+
+    pub const SERVERS: &str = "LaravelJsonApi\\Contracts\\Server\\Repository";
+    pub const SERVER: &str = "LaravelJsonApi\\Contracts\\Server\\Server";
+    pub const SCHEMAS: &str = "LaravelJsonApi\\Contracts\\Schema\\Container";
+    pub const SCHEMA: &str = "LaravelJsonApi\\Eloquent\\Schema";
+    const PAGINATOR: &str = "LaravelJsonApi\\Contracts\\Pagination\\Paginator";
+
+    pub fn of(class: &str, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
+        let has = |name: &str| property(properties, name).clone();
+        Ok(match (class, name, args) {
+            (SERVERS, "server", [server @ Text(_)]) => {
+                let resources = helper("Server::resources").ok_or("the helper Server::resources")?(vec![server.clone()])?;
+                if !matches!(resources, Array(_)) {
+                    return Err(format!("needs PHP (the JSON:API server {}, which the helper Server::resources doesn't know)", shown(server)).into());
+                }
+                object(SERVER, vec![("resources".to_owned(), resources)])
+            }
+            (SERVER, "schemas", []) => object(SCHEMAS, properties.to_vec()),
+            (SCHEMAS, "types", []) => list_of(array_items(has("resources")).into_iter().map(|(kind, _)| kind)),
+            (SCHEMAS, "exists", [kind]) => Bool(has("resources").plain_entry(kind).is_some()),
+            (SCHEMAS, "schemaFor", [kind]) => match has("resources").plain_entry(kind) {
+                Some(pages) => object(SCHEMA, vec![("type".to_owned(), kind.clone()), ("pages".to_owned(), pages.clone())]),
+                None => return Err(format!("needs PHP (->schemaFor({}), a type that the application in Rust doesn't register)", shown(kind)).into()),
+            },
+            (SCHEMA, "type", []) => has("type"),
+            (SCHEMA, "pagination", []) => if has("pages") == Null { Null } else { object(PAGINATOR, Vec::new()) },
+            // The page of a request that asks for none.
+            (SCHEMA, "defaultPagination", []) => match has("pages") {
+                Null | Bool(_) => Null,
+                size => array!["size" => size],
+            },
+            _ => return Err(format!("needs PHP (->{name}() of the resources of a JSON:API server)").into()),
+        })
     }
 }
 

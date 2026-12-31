@@ -65,7 +65,9 @@ const EVALUATOR: &[&str] = &[
     "disks.rs",
     "connections.rs",
     "bindings.rs",
+    "relay.rs",
     "wire.rs",
+    "checkout.rs",
     "fixtures.rs",
     "spreadsheets.rs",
     "word.rs",
@@ -86,7 +88,7 @@ const RUNTIME: [&str; 4] = ["runtime.rs", "testing.rs", "backend.rs", "language.
 
 const BUILD: &str = r#"fn main() {
     println!("cargo::rerun-if-changed=build.rs");
-    for name in ["rust_backend", "rust_data", "php_application", "direct_engine", "rust_events", "unit_runtime"] {
+    for name in ["rust_backend", "rust_data", "php_application", "direct_engine", "relay_crate", "rust_events", "unit_runtime"] {
         println!("cargo::rustc-check-cfg=cfg({name})");
     }
     println!("cargo::rustc-cfg=rust_backend");
@@ -166,9 +168,28 @@ struct Outcome {
     seconds: f64,
 }
 
+struct RunFiles {
+    log: PathBuf,
+    results: PathBuf,
+}
+
+impl RunFiles {
+    fn new(home: &Path, side: Side) -> Self {
+        Self {
+            log: home.join(format!("run-{}.log", side.name())),
+            results: home.join(format!("results-{}.jsonl", side.name())),
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({"log": self.log.to_string_lossy(), "results": self.results.to_string_lossy()})
+    }
+}
+
 pub(super) fn run(
     suite: &Suite,
     given: &[String],
+    case_name: Option<&str>,
     threads: Option<usize>,
     report: Option<PathBuf>,
 ) -> Result<bool> {
@@ -190,9 +211,10 @@ pub(super) fn run(
     let _lock = rust::lock(suite, "browser")?;
     let project = Project::new(suite, browser.clone(), home.clone(), "browser")?;
     project.models()?;
-    let cases = project.translate(&suite.select(&browser.tests)?, &suite.select(only)?)?;
-    summary(&cases);
-    let files = project.translated(&cases)?;
+    let compiled = project.translate(&suite.select(&browser.tests)?, &suite.select(only)?)?;
+    let cases = select_case(&compiled, case_name)?;
+    summary(cases);
+    let files = project.translated(&compiled)?;
     let chosen: Vec<&Case> = cases
         .iter()
         .filter(|case| case.kind == Kind::Rust)
@@ -204,18 +226,23 @@ pub(super) fn run(
         .max(1);
     // Both are built before any runs: a build takes the processor that the times would need.
     for &side in sides {
-        project.write_crate(side, &cases)?;
+        // Keep the compiled suite for the selected files reusable when only the case name changes.
+        project.write_crate(side, &compiled)?;
         if !chosen.is_empty() {
             project.build(side)?;
         }
     }
     let mut outcomes = BTreeMap::new();
+    let mut runs = BTreeMap::new();
     for &side in sides {
         let started = Instant::now();
         let found = if chosen.is_empty() {
             BTreeMap::new()
         } else {
-            project.execute(side, &chosen, threads)?
+            let files = RunFiles::new(&home, side);
+            let found = project.execute(side, &chosen, threads, &files)?;
+            runs.insert(side.name(), files.json());
+            found
         };
         let count = |status: &str| found.values().filter(|one| one.status == status).count();
         println!(
@@ -252,9 +279,9 @@ pub(super) fn run(
     }
     if let Some(path) = report {
         let list: Vec<Value> = rows.iter().map(Row::json).collect();
-        fs::write(
+        super::write_report(
             &path,
-            serde_json::to_vec_pretty(&json!({"mode": mode, "engine": engine()?, "workers": threads, "totals": totals, "files": files, "cases": list}))?,
+            &json!({"mode": mode, "engine": engine()?, "workers": threads, "totals": totals, "files": files, "cases": list, "runs": runs}),
         )
         .with_context(|| format!("Cannot write {}", path.display()))?;
     }
@@ -266,7 +293,7 @@ pub(super) fn run(
         println!("{} cases: {}", rows.len(), line.join(", "));
     }
     ensure!(
-        project.translated(&cases)? == files,
+        project.translated(&compiled)? == files,
         "A translated file changed while it ran: the results are not of one test"
     );
     // Only a case that passed everywhere it had to is a pass; what can't be compared was said, and isn't one.
@@ -461,6 +488,27 @@ fn table(rows: &[Row]) {
     }
 }
 
+fn select_case<'a>(cases: &'a [Case], name: Option<&str>) -> Result<&'a [Case]> {
+    let Some(name) = name else {
+        return Ok(cases);
+    };
+    let mut matching = cases
+        .iter()
+        .enumerate()
+        .filter(|(_, case)| case.name == name);
+    let (index, first) = matching
+        .next()
+        .with_context(|| format!("No browser case named {name:?} in the selected files"))?;
+    if let Some((_, other)) = matching.next() {
+        bail!(
+            "Browser case {name:?} is ambiguous in {} and {}",
+            first.file,
+            other.file
+        );
+    }
+    Ok(&cases[index..=index])
+}
+
 fn summary(cases: &[Case]) {
     let count = |kind: Kind| cases.iter().filter(|case| case.kind == kind).count();
     println!(
@@ -511,6 +559,8 @@ pub(super) struct Project<'a> {
     remote: bool,
     /// The tables of `[rust] schema`, for an application whose migrations don't run.
     schema: Option<PathBuf>,
+    /// The tables are those of the suite's database, which must have them: `suite rust` without `[rust] schema`.
+    suite_tables: bool,
 }
 
 impl<'a> Project<'a> {
@@ -540,6 +590,7 @@ impl<'a> Project<'a> {
             template,
             remote,
             schema: None,
+            suite_tables: false,
         })
     }
 
@@ -562,6 +613,7 @@ impl<'a> Project<'a> {
         write_if_changed(&home.join(".gitignore"), b"*\n")?;
         let mut project = Self::new(suite, browser, home, "models")?;
         project.schema = backend.schema.as_ref().map(|path| suite.resolve(path));
+        project.suite_tables = project.schema.is_none();
         project.models()?;
         Ok(project)
     }
@@ -636,6 +688,7 @@ impl<'a> Project<'a> {
     /// The database, the models in Rust and what the evaluator knows of the application, written again
     /// when the PHP that they come from is other. A change is found by content, and never left alone.
     fn models(&self) -> Result<()> {
+        let template_exists = self.template_exists()?;
         let record = self.home.join("inputs.txt");
         let state = inputs::state(&self.suite.root);
         let read = self.home.join("sources.txt");
@@ -678,7 +731,7 @@ impl<'a> Project<'a> {
         }
         let whole = changed.is_some()
             || !same
-            || !self.template_exists()
+            || !template_exists
             || others.iter().any(|path| !path.starts_with("tests/"));
         if !whole && others.is_empty() {
             return Ok(());
@@ -688,7 +741,11 @@ impl<'a> Project<'a> {
             changed
                 .or_else(|| others.first().map(|path| (*path).to_owned()))
                 .filter(|_| same)
-                .unwrap_or_else(|| "its first time, or another version of this command".into())
+                .unwrap_or_else(|| if same {
+                    format!("its database {} is gone", self.template)
+                } else {
+                    "its first time, or another version of this command".into()
+                })
         );
         // Until everything is written nothing says that it is.
         let _ = fs::remove_file(&mark);
@@ -796,8 +853,46 @@ impl<'a> Project<'a> {
         Ok(())
     }
 
-    fn template_exists(&self) -> bool {
-        self.driver != "sqlite" || Path::new(&self.template).is_file()
+    /// Whether the database of the models is there: somebody may have dropped it, or made the server again. With
+    /// `suite_tables` it is an error that the suite's database has none.
+    fn template_exists(&self) -> Result<bool> {
+        if self.driver == "sqlite" {
+            return Ok(Path::new(&self.template).is_file());
+        }
+        let suite = &self.suite.config.database;
+        let mut command = Command::new("php");
+        command
+            .arg(self.suite.asset("runner/databases.php"))
+            .args([&self.driver, &self.template]);
+        if self.suite_tables {
+            command.arg(suite);
+        }
+        for name in ["DB_HOST", "DB_PORT", "DB_USERNAME", "DB_PASSWORD"] {
+            if let Some(value) = self.env.get(name) {
+                command.env(name, value);
+            }
+        }
+        let output = command
+            .stderr(Stdio::inherit())
+            .output()
+            .context("Cannot start php")?;
+        ensure!(
+            output.status.success(),
+            "Cannot ask the database server of the tests ({}) for its databases. See the error above",
+            self.driver
+        );
+        let answer = String::from_utf8_lossy(&output.stdout);
+        let mut lines = answer.lines();
+        let there = lines.next() == Some("there");
+        let lacks = match lines.next() {
+            Some("missing") => "does not exist",
+            Some("empty") => "has no table",
+            _ => return Ok(there),
+        };
+        bail!(
+            "The suite's database {suite} {lacks}, and `suite rust` takes the tables of the application from it. Fill it with the application's migrations (in {}: DB_DATABASE={suite} php artisan migrate --env=testing, with --seed if its tests start with rows), or give the tables in [rust] schema",
+            self.suite.root.display()
+        )
     }
 
     fn migrate(&self) -> Result<()> {
@@ -1233,7 +1328,11 @@ impl<'a> Project<'a> {
         write_if_changed(&home.join("build.rs"), BUILD.as_bytes())?;
         write_if_changed(
             &home.join("src/main.rs"),
-            b"// Written by `cargo laravel-test suite`: the models of the application, for the rows of its tests.\n#![allow(private_interfaces, dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, unused_must_use, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\ninclude!(\"../signatures.rs\");\n#[path = \"../app_jobs.rs\"]\npub mod app_jobs;\n#[path = \"../data.rs\"]\nmod data;\nuse data::browser_data;\nfn main() -> Result<()> {\n    data::main()\n}\n#[path = \"../app.rs\"]\nmod app_facts;\nuse app as php_models;\nuse app::models;\nmod helpers {\n    pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {\n        Vec::new()\n    }\n}\npub static PHP_FUNCTIONS: &[&str] = &[];\n",
+            &[
+                &b"// Written by `cargo laravel-test suite`: the models of the application, for the rows of its tests.\n#![allow(private_interfaces, dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, unused_must_use, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\ninclude!(\"../signatures.rs\");\n#[path = \"../app_jobs.rs\"]\npub mod app_jobs;\n#[path = \"../data.rs\"]\nmod data;\nuse data::browser_data;\nfn main() -> Result<()> {\n    data::main()\n}\n#[path = \"../app.rs\"]\nmod app_facts;\nuse app as php_models;\nuse app::models;\npub static PHP_FUNCTIONS: &[&str] = &[];\n"[..],
+                rust::helpers_module(None).as_bytes(),
+            ]
+            .concat(),
         )?;
         let feature = self.feature();
         let laravel = self.models_crate(feature)?;
@@ -1663,27 +1762,26 @@ impl<'a> Project<'a> {
         side: Side,
         cases: &[&Case],
         threads: usize,
+        files: &RunFiles,
     ) -> Result<BTreeMap<String, Outcome>> {
-        let results = self.home.join(format!("results-{}.jsonl", side.name()));
-        let _ = fs::remove_file(&results);
-        fs::write(&results, b"")?;
+        let _ = fs::remove_file(&files.results);
+        fs::write(&files.results, b"")?;
         let mut command = self.cargo(side)?;
         command.args(["--", "--exact", &format!("--test-threads={threads}")]);
         command.args(cases.iter().filter_map(|case| case.test.as_ref()));
-        command.env("LARAVEL_TEST_RESULTS", &results);
+        command.env("LARAVEL_TEST_RESULTS", &files.results);
         if std::env::var_os("RUST_MIN_STACK").is_none() {
             command.env("RUST_MIN_STACK", (16 << 20).to_string());
         }
         // Its output is of the failures, which the results have too: kept whole for who looks for more.
-        let log = self.home.join(format!("run-{}.log", side.name()));
-        let output = fs::File::create(&log)?;
+        let output = fs::File::create(&files.log)?;
         let status = command
             .stdout(output.try_clone()?)
             .stderr(output)
             .status()
             .context("Cannot start cargo")?;
         let mut found = BTreeMap::new();
-        for line in fs::read_to_string(&results)?.lines() {
+        for line in fs::read_to_string(&files.results)?.lines() {
             // A line that the end of the process cut is no result.
             let Ok(row) = serde_json::from_str::<Value>(line) else {
                 continue;
@@ -1717,11 +1815,11 @@ impl<'a> Project<'a> {
         let failed = found
             .values()
             .any(|one| matches!(one.status.as_str(), "failed" | "needs_php" | "not_run"));
-        if status.success() == failed || found.len() < known.len() {
+        if !status.success() || failed || found.len() < known.len() {
             println!(
                 "The run against {} ended with {status}: its output is in {}",
                 side.application(),
-                log.display()
+                files.log.display()
             );
         }
         ensure!(
@@ -1732,7 +1830,7 @@ impl<'a> Project<'a> {
             status.success() || failed || found.len() < known.len(),
             "The tests against {} ended with {status} and no failed case: see {}",
             side.application(),
-            log.display()
+            files.log.display()
         );
         Ok(found)
     }
@@ -2263,6 +2361,29 @@ mod tests {
         assert_eq!(heard("Order", source), ["creating", "deleted"].into());
         assert_eq!(heard("OrderLine", source), ["updating"].into());
         assert_eq!(heard("Line", source), BTreeSet::new());
+    }
+
+    #[test]
+    fn a_browser_case_name_is_exact_and_unique() {
+        let case = |file: &str, name: &str| Case {
+            file: file.into(),
+            name: name.into(),
+            test: None,
+            reason: None,
+            kind: Kind::Review,
+            engine: String::new(),
+        };
+        let cases = [
+            case("OrdersTest.php", "it checks an order"),
+            case("OrdersTest.php", "it checks an order with (closed)"),
+            case("StockTest.php", "it checks an order"),
+        ];
+        assert_eq!(select_case(&cases, None).unwrap().len(), 3);
+        let selected = select_case(&cases, Some("it checks an order with (closed)")).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert!(std::ptr::eq(&selected[0], &cases[1]));
+        assert!(select_case(&cases, Some("checks an order")).is_err());
+        assert!(select_case(&cases, Some("it checks an order")).is_err());
     }
 
     #[test]

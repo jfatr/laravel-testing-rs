@@ -12,6 +12,22 @@ class VisitFactory extends Factory
 
     public function definition(): array
     {
-        return ['id' => fake()->unique()->uuid(), 'user_id' => Member::factory(), 'payload' => '', 'last_activity' => 1];
+        return ['id' => fake()->unique()->uuid(), 'user_id' => Member::factory(), 'user_agent' => fake()->word(), 'payload' => '', 'last_activity' => 1];
+    }
+
+    public function noted(): static
+    {
+        return $this->state(fn (array $attributes) => ['payload' => 'with '.$attributes['user_agent']]);
+    }
+
+    // Whoever it is of, in another column too.
+    public function numbered(): static
+    {
+        return $this->state(fn (array $attributes) => ['last_activity' => $attributes['user_id']]);
+    }
+
+    public function signed(): static
+    {
+        return $this->state(fn (array $attributes, ?Member $member) => ['payload' => $attributes['user_agent'].' of '.($member->email ?? 'nobody')]);
     }
 }

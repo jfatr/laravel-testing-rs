@@ -213,7 +213,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("mock" | "spy", [class @ Text(_)]) => made(class, spy, None)?,
         ("mock" | "spy", [class @ Text(_), configure @ Callback(_)]) => made(class, spy, Some(configure))?,
         ("any" | "type" | "on" | "subset" | "pattern" | "capture" | "anyOf" | "notAnyOf" | "not" | "contains" | "hasKey" | "hasValue" | "ducktype" | "mustBe", _) => {
-            object(MATCHER, vec![("kind".into(), text(name)), ("given".into(), listed(args))])
+            object(MATCHER, vec![("kind".into(), text(name)), ("given".into(), super::answers::list_of(args.iter().cloned()))])
         }
         // One of an object that the test has: the application meets it only where a facade gets it.
         ("mock", [of @ (Object(_) | Array(_))]) => {
@@ -314,12 +314,8 @@ pub fn bound(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>
     }))
 }
 
-fn listed(values: &[Value]) -> Value {
-    Array(values.iter().enumerate().map(|(index, value)| (Int(index as i64), value.clone())).collect())
-}
-
 fn property(properties: &[(String, Value)], name: &str) -> Value {
-    properties.iter().find(|(key, _)| key == name).map_or(Null, |(_, value)| value.clone())
+    super::answers::property(properties, name).clone()
 }
 
 fn id(value: &Value) -> u64 {
@@ -530,14 +526,14 @@ fn of_expectation(target: &Value, properties: &[(String, Value)], name: &str, ar
     let count = |count: i64| change(target, move |expectation| expectation.limited(count));
     match (name, args) {
         ("with", args) => {
-            let asked = listed(args);
+            let asked = super::answers::list_of(args.iter().cloned());
             change(target, move |expectation| expectation.asked = Some(asked))
         }
         ("withArgs", [asked @ (Array(_) | Callback(_))]) => {
             let asked = asked.clone();
             change(target, move |expectation| expectation.asked = Some(asked))
         }
-        ("withNoArgs", []) => change(target, |expectation| expectation.asked = Some(listed(&[]))),
+        ("withNoArgs", []) => change(target, |expectation| expectation.asked = Some(list![])),
         ("withAnyArgs", []) => change(target, |expectation| expectation.asked = None),
         ("andReturn" | "andReturns", _) => answers(args.to_vec(), false),
         ("andReturnValues", [Array(_)]) => answers(array_items(args[0].clone()).into_iter().map(|(_, value)| value).collect(), false),
@@ -703,7 +699,12 @@ pub fn count() -> i64 {
 /// `Mockery::close()`, and the end of each case: every double got the calls that it expects.
 pub fn verify() -> Result<()> {
     let expected = expected(std::mem::take);
-    let Some(missed) = expected.expectations.iter().find_map(Expectation::missed) else { return Ok(()) };
+    // Those of byDefault() count while there is no other of the method.
+    let replaced = |default: &Expectation| {
+        let others = || expected.expectations.iter().filter(|one| !one.by_default && one.double == default.double);
+        default.by_default && default.names.iter().all(|name| others().any(|one| one.names.contains(name)))
+    };
+    let Some(missed) = expected.expectations.iter().filter(|one| !replaced(one)).find_map(Expectation::missed) else { return Ok(()) };
     if !expected.called {
         return Err(format!("needs PHP (a double that expects a call, which the application in Rust doesn't call); {missed}").into());
     }
@@ -729,7 +730,7 @@ pub fn for_application<T>(work: impl FnOnce() -> Result<T>) -> laravel::Result<T
         }
         None => {
             let why = error.to_string();
-            HANDLER_ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((std::thread::current().id(), why.clone()));
+            failed_answer(std::thread::current().id(), &why);
             laravel::Error::msg(why)
         }
     })
@@ -738,21 +739,25 @@ pub fn for_application<T>(work: impl FnOnce() -> Result<T>) -> laravel::Result<T
 /// A double, or an object of the test, that the application can call from whatever thread it runs on: the test's own
 /// PHP answers each call on the thread of the case.
 #[cfg(rust_data)]
+#[derive(Clone)]
 pub struct Double {
     value: Value,
-    thread: std::thread::ThreadId,
-    case: Option<asks::Case>,
+    home: asks::Home,
 }
 
 #[cfg(rust_data)]
 impl Double {
+    pub fn new(value: &Value) -> Self {
+        Self { value: value.clone(), home: asks::Home::here() }
+    }
+
     pub fn of(value: &Value) -> Self {
-        Self { value: value.clone(), thread: std::thread::current().id(), case: asks::sender() }
+        Self::new(value)
     }
 
     /// Another double that this one gave, asked on the same thread.
     pub fn to(&self, value: Value) -> Self {
-        Self { value, thread: self.thread, case: self.case.clone() }
+        Self { value, home: self.home.clone() }
     }
 
     /// What it answers; none for a partial double that leaves the call to the application.
@@ -770,10 +775,7 @@ impl Double {
                 Ok(answer.map(|answer| data::objects::opened(&answer)))
             })
         };
-        if std::thread::current().id() == self.thread {
-            return answer();
-        }
-        asks::on_case(&self.case, &format!("->{name}() of a double"), move || Ok(answer())).unwrap_or_else(|why| {
+        self.home.run(&format!("->{name}() of a double"), move || Ok(answer())).unwrap_or_else(|why| {
             self.fail(&why);
             Err(laravel::Error::msg(why))
         })
@@ -782,15 +784,18 @@ impl Double {
     /// What the test says of the double, read on the thread of the case.
     fn of_case<T: Send + 'static>(&self, read: impl FnOnce(&Value) -> T + Send + 'static) -> laravel::Result<T> {
         let value = self.value.clone();
-        if std::thread::current().id() == self.thread {
-            return Ok(read(&value));
-        }
-        asks::on_case(&self.case, "a double", move || Ok(read(&value))).map_err(laravel::Error::msg)
+        self.home.run("a double", move || Ok(read(&value))).map_err(laravel::Error::msg)
+    }
+
+    /// What `answer` says of the double. Nothing when it could not: the case fails with why, whatever the application does.
+    pub fn ask<T: Send + 'static>(&self, answer: impl FnOnce(Value) -> Result<T> + Send + 'static) -> Option<T> {
+        let value = self.value.clone();
+        self.home.run("the double of a test", move || answer(value).map_err(|error| error.to_string())).map_err(|why| self.fail(&why)).ok()
     }
 
     /// Fails the case for an answer that the place of the application has no way to give.
     pub fn fail(&self, why: &str) {
-        failed_answer(self.thread, why);
+        self.home.fail(why);
     }
 }
 
@@ -808,26 +813,13 @@ pub mod queue {
     pub const SETTING: &str = "a double of the bus";
 
     /// Who the jobs of the application are given to.
-    trait Bus: Send + Sync {
-        fn double(&self) -> &Double;
-    }
-
     struct Given(Double);
-
-    impl Bus for Given {
-        fn double(&self) -> &Double {
-            &self.0
-        }
-    }
 
     /// The setting of the application that a case goes on in, whose queue tells the test each job before it runs it.
     const HEARD: &str = "a queue that a test listens to";
 
     /// The case that listens.
-    struct Listener {
-        thread: std::thread::ThreadId,
-        case: Option<asks::Case>,
-    }
+    struct Listener(asks::Home);
 
     thread_local! {
         static LISTENERS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
@@ -856,7 +848,7 @@ pub mod queue {
     /// The application that the case is in now tells it of the jobs.
     pub fn follow() {
         if let Some(app) = app().ok().filter(|_| !LISTENERS.with_borrow(Vec::is_empty)) {
-            app.swap_as(Arc::new(Listener { thread: std::thread::current().id(), case: asks::sender() }));
+            app.swap_as(Arc::new(Listener(asks::Home::here())));
         }
     }
 
@@ -877,10 +869,9 @@ pub mod queue {
 
         async fn push(&self, _: &str, payload: String, _: Duration) -> laravel::Result<()> {
             let listener = laravel::resolve::<Listener>().await?;
-            let told = if std::thread::current().id() == listener.thread { tell_job() } else { asks::on_case(&listener.case, "Event::listen(JobProcessing)", tell_job) };
-            told.map_err(laravel::Error::msg)?;
+            listener.0.run("Event::listen(JobProcessing)", tell_job).map_err(laravel::Error::msg)?;
             // On the heap: the state of a job is that of all that it does.
-            Box::pin(crate::app_jobs::run_queued(&payload)).await.inspect_err(|error| failed_answer(listener.thread, &error.to_string()))
+            Box::pin(crate::app_jobs::run_queued(&payload)).await.inspect_err(|error| listener.0.fail(&error.to_string()))
         }
 
         async fn reserve(&self, _: &[String]) -> laravel::Result<Option<Never>> {
@@ -907,7 +898,7 @@ pub mod queue {
             return Err(if *double != Null && !had && is_sync { again_with(SETTING, Bool(true)) } else { error });
         }
         if *double != Null {
-            app()?.swap_as(Arc::new(Given(Double::of(double))) as Arc<dyn Bus>);
+            app()?.swap_as(Arc::new(Given(Double::new(double))));
         }
         Ok(Null)
     }
@@ -943,10 +934,10 @@ pub mod queue {
 
         async fn push(&self, _: &str, payload: String, _: Duration) -> laravel::Result<()> {
             // Before the test binds its double.
-            let Ok(bus) = laravel::resolve::<dyn Bus>().await else {
+            let Ok(given) = laravel::resolve::<Given>().await else {
                 return Box::pin(crate::app_jobs::run_queued(&payload)).await;
             };
-            let double = bus.double();
+            let double = &given.0;
             let sent = payload;
             let payload = parse_json(sent.as_bytes()).unwrap_or(Null);
             // PHP's broadcaster gives its events to the queue itself, without the bus.

@@ -566,12 +566,26 @@ final class PestCompiler
         $static=$base instanceof E\StaticCall && $base->class instanceof Name && $base->name instanceof Identifier;
         // The dispatch() of a component under test sends it an event.
         if ($this->isComponent($x)) return false;
-        if ((!$static && !called($base,['dispatch'])) || $base->isFirstClassCallable()) return false;
+        $dispatches=['dispatch','dispatchIf','dispatchUnless'];
+        $receiver=null;
+        if (!$static && !called($base,['dispatch'])) {
+            // An application object can also return PendingDispatch. Evaluate its
+            // receiver once, then discard the method's result in PHP.
+            if (!$x instanceof E\MethodCall || !in_array((string)$x->name,$dispatches,true)) return false;
+            $base=$x;
+            $receiver=$x->var;
+            $links=$names=[];
+        }
+        if ($base->isFirstClassCallable()) return false;
         $names[]=(string)$base->name;
-        if (!array_intersect($names,['dispatch','dispatchIf','dispatchUnless'])) return false;
+        if (!array_intersect($names,$dispatches)) return false;
         foreach ($names as $name) must(!preg_match('/^(assert|expect|test|mock|should)/i',$name),$x,'test helper');
-        $values=[];
-        $target=$static ? $this->name($base->class).'::'.$base->name : '\\dispatch';
+        $values=$receiver===null ? [] : [$this->value($receiver)];
+        $target=match (true) {
+            $receiver!==null => '$args[0]->'.$base->name,
+            $static => $this->name($base->class).'::'.$base->name,
+            default => '\\dispatch',
+        };
         $expression=$target.'('.$this->arguments($base,$values).')';
         foreach (array_reverse($links) as $link) {
             $expression.='->'.$link->name.'('.$this->arguments($link,$values).')';
@@ -2138,7 +2152,7 @@ final class PestCompiler
                 return $this->invoke('testFailure('.($x->args ? '$args[0]' : '""').')',$x->args ? [$this->value(argsOf($x,1)[0])] : []);
             // $service->expectedTotal() is of the application: what checks is expect(), expects() or expectException().
             must($x instanceof E\PropertyFetch || in_array($member,['shouldSend','__serialize','__unserialize'],true) ||
-                !preg_match('/^(assert|expect(?!(?-i:(ed|ations)[A-Z]))|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation: '.$member);
+                !preg_match('/^(?:(?:assert|expects?|mock|should|markTest)(?![a-z])|(?i:fail$|__|toHave|toBe|toContain|toMatch))/',$member),$x,'test operation: '.$member);
             if ($this->browserPage && $x instanceof E\MethodCall && $x->var instanceof E\Variable &&
                 $x->var->name==='this' && !$x->isFirstClassCallable()) {
                 return $this->pageHelper($x);
@@ -2157,7 +2171,7 @@ final class PestCompiler
                 return $this->call('fakeMethod($args[0],'.var_export($member,true).')',$x,[$object]);
             }
             if ($x instanceof E\MethodCall && $x->isFirstClassCallable()) {
-                $owner=$this->fixtureReceivers[$this->callbackKey($x->var)] ?? $this->factoryOwner($x->var);
+                $owner=$this->fixtureReceivers[$this->callbackKey($x->var) ?? ''] ?? $this->factoryOwner($x->var);
                 if (!$x->getAttribute('containerCalls') && (!$owner || str_starts_with($owner,'App\\')))
                     must(!isset($this->referenceMethods()[strtolower($member)]),$x,'method callable with possible reference parameters');
                 return $this->invoke('$args[0]->'.$member.'(...)',[$object]);
@@ -5667,7 +5681,9 @@ final class PestCompiler
         $providerRows = [];
         if ($known = $x->getAttribute('pestRow')) {
             $this->context = true;
-            $known = $this->invoke('\\PestRustUnit\\Suite::row('.implode(',',array_map(static fn($v)=>var_export($v,true),$known)).')',[]);
+            [$rowTest,$rowLabel,$rowCount,$rowBytes] = $known;
+            $argument = $rowBytes===null ? var_export($rowLabel,true) : 'hex2bin('.var_export($rowBytes,true).')';
+            $known = $this->invoke('\\PestRustUnit\\Suite::row('.var_export($rowTest,true).','.$argument.','.$rowCount.')',[]);
         }
         foreach ($body->params as $j=>$param) {
             $type = $param->type;
@@ -5993,13 +6009,8 @@ final class PestCompiler
             array_unshift($this->lines,'let mut app = MappedFixture::start()?;');
         }
         if ($this->fakeDisk || $this->testingLinks) {
-            // Laravel suffixes Storage::fake roots with the parallel token. Explicit
-            // testing paths and symlinks may still be shared, so always lock those.
-            $lock = 'FAKE_DISK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)';
-            if (!$this->testingLinks) {
-                $lock = '(std::env::var("UNIT_OCTANE_DISKS").as_deref() != Ok("token") || '.
-                    'std::env::var_os("UNIT_OCTANE_DIR").is_none()).then(|| '.$lock.')';
-            }
+            // Explicit testing paths and symlinks may be shared where the fakes are not.
+            $lock = $this->testingLinks ? 'FAKE_DISK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)' : 'fake_disk_guard()';
             array_unshift($this->lines,'let _disk_guard = '.$lock.';');
         }
         if ($preflight) array_unshift($this->lines,...$preflight);

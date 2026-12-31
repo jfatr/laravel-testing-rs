@@ -1453,7 +1453,7 @@ fn arguments(code: &str) -> Result<Vec<&str>> {
     bail!("Unclosed macro")
 }
 
-/// A `pub static` of generated code whose type is plain data: texts, numbers, and lists of them.
+/// A `pub static` declaration and initializer of generated code.
 pub struct Table<'a> {
     pub name: &'a str,
     pub kind: &'a str,
@@ -1463,11 +1463,19 @@ pub struct Table<'a> {
 
 /// The tables of generated code. One with a type of its own, or with functions, is not among them.
 pub fn tables(code: &str) -> Result<Vec<Table<'_>>> {
-    const START: &str = "pub static ";
-    let plain = |kind: &str| {
-        kind.split(|c: char| "&[](), ".contains(c))
+    let mut found = statics(code)?;
+    found.retain(|entry| {
+        entry
+            .kind
+            .split(|c: char| "&[](), ".contains(c))
             .all(|word| ["", "str", "bool", "i64", "u64", "usize", "f64"].contains(&word))
-    };
+    });
+    Ok(found)
+}
+
+/// The public statics of a generated module, including ones whose values call for its Rust types.
+pub fn statics(code: &str) -> Result<Vec<Table<'_>>> {
+    const START: &str = "pub static ";
     let (mut found, mut at) = (Vec::new(), 0);
     while at < code.len() {
         if let Some(end) = skip(code, at)? {
@@ -1489,14 +1497,12 @@ pub fn tables(code: &str) -> Result<Vec<Table<'_>>> {
             let next = code[end..].chars().next().context("Unclosed static")?;
             end = skip(code, end)?.unwrap_or(end + next.len_utf8());
         }
-        if plain(kind) {
-            found.push(Table {
-                name,
-                kind,
-                value: &code[value..end],
-                range: at..end + 1,
-            });
-        }
+        found.push(Table {
+            name,
+            kind,
+            value: &code[value..end],
+            range: at..end + 1,
+        });
         at = end + 1;
     }
     Ok(found)

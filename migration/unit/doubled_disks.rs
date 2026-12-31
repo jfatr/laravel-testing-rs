@@ -68,7 +68,7 @@ pub fn configure(config: &mut laravel::config::Config, overrides: &[(String, Val
             public = Some(String::from_utf8_lossy(own).into_owned());
         }
         // The one of Laravel Cloud: its requests are plain, and it needs no feature of the framework.
-        let mut disk = LaravelCloudDisk::new(bucket, format!("http://127.0.0.1:{port}/{number}/{}", encoded(&name)), "key", "secret");
+        let mut disk = LaravelCloudDisk::new(bucket, format!("http://127.0.0.1:{port}/{number}/{}", url_encode(&name, false)), "key", "secret");
         disk.public_url = public;
         config.filesystems.add_disk(&name, disk);
     }
@@ -251,10 +251,6 @@ fn escaped(value: &str) -> String {
     value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn encoded(value: &str) -> String {
-    value.bytes().map(|byte| if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) { char::from(byte).to_string() } else { format!("%{byte:02X}") }).collect()
-}
-
 fn decoded(value: &str) -> String {
     url_decode(&value.replace('+', "%2B"))
 }
@@ -427,7 +423,7 @@ fn by_double(double: &Value, asked: &Asked) -> Result<Reply> {
         "DELETE" => done(doubles::call(double, "delete", &[path])?),
         "POST" => {
             let keys = deleted(&asked.body);
-            let given = Array(keys.iter().enumerate().map(|(at, key)| (Int(at as i64), text(key))).collect());
+            let given = super::answers::list_of(keys.iter().map(|key| text(key)));
             if doubles::call(double, "delete", &[given])?.truthy() {
                 return Ok(Reply::of(b"<DeleteResult></DeleteResult>".to_vec()));
             }

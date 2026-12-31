@@ -24,6 +24,16 @@ pub struct User {
     pub updated_at: laravel::time::Timestamp,
 }
 
+#[model(table = "stamps")]
+pub struct Stamp {
+    pub id: i64,
+    pub name: String,
+    pub plan: String,
+    pub color: String,
+    pub created_at: laravel::time::Timestamp,
+    pub updated_at: laravel::time::Timestamp,
+}
+
 impl ReceivesMail for User {
     fn mail_address(&self) -> Option<Address> {
         Some(Address::new(&self.email).with_name(&self.name))

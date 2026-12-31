@@ -95,7 +95,7 @@ pub fn method(target: &Value, class: &str, name: &str, args: &[Value]) -> Result
     };
     let classes = if let Array(_) = classes { classes.clone() } else { list![classes.clone()] };
     let parameters = array_items(parameters.unwrap_or(Null));
-    let command = plain_object(target).and_then(|(_, properties)| properties.into_iter().find(|(name, _)| name == "command")).map_or(Null, |(_, value)| value);
+    let command = super::answers::property_of(target, "command");
     for (_, class) in array_items(classes) {
         run(&string(&class)?, &command, &parameters)?;
     }

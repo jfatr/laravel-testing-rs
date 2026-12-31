@@ -5,7 +5,7 @@
 use std::sync::Mutex;
 
 use super::answers::*;
-use super::steps::{failed, property};
+use super::steps::failed;
 
 const SESSION: &str = "Illuminate\\Session\\Store";
 const BROKER: &str = "Illuminate\\Auth\\Passwords\\PasswordBroker";
@@ -542,24 +542,28 @@ fn response(target: &Value, response: &Response, name: &str, args: &[Value]) -> 
 
 // --- What the application reported ------------------------------------------------------------
 
-/// The errors that each case's application reported, by the thread of the case: the type and the message.
-static REPORTED: Mutex<Vec<(std::thread::ThreadId, String, String)>> = Mutex::new(Vec::new());
+type Reported = std::sync::Arc<Mutex<Vec<(String, String)>>>;
+
+thread_local! {
+    /// The errors that the application of this case reported: the type and the message.
+    static REPORTED: Reported = Reported::default();
+}
 
 /// The reporter of a case's application, which its errors go through beside those of its own.
 pub fn reporter() -> impl Fn(&laravel::Error) + Send + Sync + 'static {
-    let case = std::thread::current().id();
-    let mut reported = locked(&REPORTED);
-    reported.retain(|(owner, ..)| *owner != case);
-    move |error| {
-        let mut reported = locked(&REPORTED);
-        reported.push((case, error.type_name().to_owned(), error.to_string()));
-    }
+    let reported = REPORTED.with(Clone::clone);
+    locked(&reported).clear();
+    move |error| locked(&reported).push((error.type_name().to_owned(), error.to_string()))
 }
 
-/// The messages of what the application of this case reported.
-pub fn reported_messages() -> Vec<String> {
-    let case = std::thread::current().id();
-    locked(&REPORTED).iter().filter(|(owner, ..)| *owner == case).map(|(.., message)| message.clone()).collect()
+/// How many errors the application of this case has reported.
+pub fn reported_count() -> usize {
+    REPORTED.with(|reported| locked(reported).len())
+}
+
+/// The messages of those that it reported after so many.
+pub fn reported_after(count: usize) -> Vec<String> {
+    REPORTED.with(|reported| locked(reported).iter().skip(count).map(|(_, message)| message.clone()).collect())
 }
 
 fn reported(name: &str, args: &[Value]) -> Result<Value> {
@@ -567,15 +571,13 @@ fn reported(name: &str, args: &[Value]) -> Result<Value> {
         held(|held| held.exceptions = true);
         app()?;
         crate::browser_data::quiet_reports();
-        let case = std::thread::current().id();
-        locked(&REPORTED).retain(|(owner, ..)| *owner != case);
+        REPORTED.with(|reported| locked(reported).clear());
         return if args.iter().all(|classes| wrapped(classes).is_empty()) { Ok(Null) } else { Err("needs PHP (Exceptions::fake() of some exceptions)".into()) };
     }
     if !held(|held| held.exceptions) {
         return Err(format!("needs PHP (Exceptions::{name}() without Exceptions::fake())").into());
     }
-    let case = std::thread::current().id();
-    let all: Vec<(String, String)> = locked(&REPORTED).iter().filter(|(owner, ..)| *owner == case).map(|(_, kind, message)| (kind.clone(), message.clone())).collect();
+    let all = REPORTED.with(|reported| locked(reported).clone());
     let list = || all.iter().map(|(kind, message)| format!("{kind}: {message}")).collect::<Vec<_>>().join("; ");
     match (name, args) {
         ("assertNothingReported", []) => if all.is_empty() { Ok(Null) } else { failed(format!("The following exceptions were reported: {}.", list())) },
@@ -710,13 +712,11 @@ pub fn answer_embeddings() -> Result<()> {
     if STATE.with_borrow(|state| state.http_patterns) {
         return Err("needs PHP (Embeddings::fake() after Http::fake() with addresses)".into());
     }
-    let case = std::thread::current().id();
-    let asked = asks::sender();
+    let home = asks::Home::here();
     let handler = laravel::http::client::FakeHandler::from(move |request: &laravel::http::client::Request| -> laravel::http::client::FakeHandler {
         let body = request.body().to_vec();
-        let answer = if std::thread::current().id() == case { embed(&body) } else { asks::on_case(&asked, "Embeddings::fake()", move || embed(&body)) };
-        answer.unwrap_or_else(|why| {
-            locked(&HANDLER_ERRORS).push((case, why));
+        home.run("Embeddings::fake()", move || embed(&body)).unwrap_or_else(|why| {
+            home.fail(&why);
             laravel::http::client::FakeHandler::from(500)
         })
     });
@@ -944,8 +944,7 @@ fn before_executing(function: &Value) -> Result<()> {
 pub fn before_queries(function: &Value, picks: impl Fn(&str) -> bool + Send + Sync + 'static) -> Result<()> {
     let Callback(id) = function else { return Err("needs PHP (a function for a query, without a function)".into()) };
     let id = *id;
-    let case = std::thread::current().id();
-    let asked = asks::sender();
+    let home = asks::Home::here();
     laravel::db::default_connection().map_err(|error| error.to_string())?.before_executing(move |query| {
         // The evaluator's own queries have no place in PHP's.
         if steps::own_query(query.location) || !picks(&query.sql) {
@@ -955,23 +954,9 @@ pub fn before_queries(function: &Value, picks: impl Fn(&str) -> bool + Send + Sy
         let work = move || -> std::result::Result<(), String> {
             let connection = object(CONNECTION, vec![("getName()".into(), text(&connection))]);
             let sql = text(&as_built(&sql));
-            data::objects::aside(|| catching(|| invoke(&Callback(id), vec![sql, super::bindings::list(&bindings, None), connection]).and_then(|_| super::bindings::ended()))).map(|_| ()).map_err(|error| match error.downcast_ref::<ServiceException>() {
-                Some(thrown) => {
-                    super::remember_thrown(thrown);
-                    format!("\0{}", string(&thrown.message).unwrap_or_default())
-                }
-                None => error.to_string(),
-            })
+            data::objects::aside(|| catching(|| invoke(&Callback(id), vec![sql, super::bindings::list(&bindings, None), connection]).and_then(|_| super::bindings::ended()))).map(|_| ()).map_err(told_of)
         };
-        let done = if std::thread::current().id() == case { work() } else { asks::on_case(&asked, "DB::beforeExecuting()", work) };
-        done.map_err(|why| match why.strip_prefix('\0') {
-            // What the function throws is what the query fails with.
-            Some(message) => laravel::Error::msg(message.to_owned()),
-            None => {
-                locked(&HANDLER_ERRORS).push((case, why.clone()));
-                laravel::Error::msg(why)
-            }
-        })
+        home.run("DB::beforeExecuting()", work).map_err(|why| refusal(&home, why))
     });
     Ok(())
 }
@@ -1025,14 +1010,13 @@ pub fn watch_transactions() {
     TRANSACTIONS.set((transactions.clone(), Vec::new()));
     // A case without a database has none.
     let Ok(connection) = laravel::db::default_connection() else { return };
-    let case = std::thread::current().id();
-    let asked = asks::sender();
+    let home = asks::Home::here();
     connection.listen(move |query| {
         use std::sync::atomic::Ordering::SeqCst;
         let Some((opened, event)) = transaction_event(&query.sql) else { return };
         let open = transactions.open.fetch_add(opened, SeqCst);
         if transactions.has_emails_told.load(SeqCst) {
-            on_case(case, &asked, move || mailer::sent_until_now(open).map_err(|error| error.to_string()));
+            on_case(&home, move || mailer::sent_until_now(open).map_err(|error| error.to_string()));
         }
         if !transactions.has_listeners.load(SeqCst) {
             return;
@@ -1041,11 +1025,11 @@ pub fn watch_transactions() {
             transactions.begun.fetch_add(1, SeqCst);
             return;
         }
-        tell_transaction(case, &asked, event, &query.connection);
+        tell_transaction(&home, event, &query.connection);
     });
 }
 
-fn tell_transaction(case: std::thread::ThreadId, asked: &Option<asks::Case>, event: &'static str, connection: &str) {
+fn tell_transaction(home: &asks::Home, event: &'static str, connection: &str) {
     let name = connection.to_owned();
     let work = move || {
         data::objects::aside(|| {
@@ -1057,14 +1041,13 @@ fn tell_transaction(case: std::thread::ThreadId, asked: &Option<asks::Case>, eve
             Ok(())
         })
     };
-    on_case(case, asked, work);
+    on_case(home, work);
 }
 
 /// Runs what a transaction tells on the thread of the case, whose error it is.
-fn on_case(case: std::thread::ThreadId, asked: &Option<asks::Case>, work: impl FnOnce() -> std::result::Result<(), String> + Send + 'static) {
-    let told = if std::thread::current().id() == case { work() } else { asks::on_case(asked, "a listener of the transactions", work) };
-    if let Err(why) = told {
-        locked(&HANDLER_ERRORS).push((case, why));
+fn on_case(home: &asks::Home, work: impl FnOnce() -> std::result::Result<(), String> + Send + 'static) {
+    if let Err(why) = home.run("a listener of the transactions", work) {
+        home.fail(&why);
     }
 }
 
@@ -1080,10 +1063,10 @@ fn hear_transactions(event: &str, listener: &Value) -> Result<bool> {
         (transactions.clone(), transactions.has_listeners.swap(true, std::sync::atomic::Ordering::SeqCst))
     });
     if !heard {
-        let (case, asked) = (std::thread::current().id(), asks::sender());
+        let home = asks::Home::here();
         laravel::db::default_connection().map_err(|error| error.to_string())?.before_executing(move |query| {
             for _ in 0..transactions.begun.swap(0, std::sync::atomic::Ordering::SeqCst) {
-                tell_transaction(case, &asked, BEGINNING, &query.connection);
+                tell_transaction(&home, BEGINNING, &query.connection);
             }
             Ok(())
         });
@@ -1109,7 +1092,7 @@ pub fn commits_with(double: &Value) -> Result<()> {
         return Ok(());
     }
     let process = steps::server_process().ok_or("needs PHP (a double of the connection, without the relay of the database)")?;
-    let (transactions, double) = (TRANSACTIONS.with_borrow(|(transactions, _)| transactions.clone()), super::doubles::Double::of(double));
+    let (transactions, double) = (TRANSACTIONS.with_borrow(|(transactions, _)| transactions.clone()), super::doubles::Double::new(double));
     let asked = move |sql: &str| {
         let is_outermost = transactions.open.load(std::sync::atomic::Ordering::SeqCst) == 1;
         if !is_outermost || !matches!(transaction_event(sql), Some((_, COMMITTED))) {
@@ -1243,11 +1226,6 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             let connection = super::data::connection()?;
             wait(connection.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(super::data::refused_statement)?;
             Bool(true)
-        }
-        // The only column of the first row, on the connection of the case.
-        ("DB", "scalar", [sql]) if cfg!(not(php_application)) => {
-            let found = query_json(&format!("SELECT to_json(q.v)::text FROM ({}) AS q(v) LIMIT 1", string(sql)?), Vec::new())?;
-            found.into_iter().next().unwrap_or(Null)
         }
         ("Schema", "drop" | "dropIfExists", [table]) if cfg!(not(php_application)) => {
             let known = if name == "drop" { "" } else { "if exists " };

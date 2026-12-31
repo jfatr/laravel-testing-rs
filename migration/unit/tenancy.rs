@@ -109,9 +109,18 @@ pub fn end() -> Result<()> {
     Ok(())
 }
 
+/// The column of a shared table that says whose row it is.
+fn tenant_column() -> Result<Value> {
+    read_config("tenancy.models.tenant_key_column", Some(&text("tenant_id")))
+}
+
 /// Before a new row of a table that the tenants share, which the package gives to the tenant that there is.
 pub fn fills(class: &str, given: &[(Value, Value)]) -> Result<()> {
-    if tenant() == Null || !known().is_some_and(|known| known.shared) || given.iter().any(|(column, value)| *column == text("tenant_id") && *value != Null) {
+    if tenant() == Null || !known().is_some_and(|known| known.shared) {
+        return Ok(());
+    }
+    let own = tenant_column()?;
+    if given.iter().any(|(column, value)| *column == own && *value != Null) {
         return Ok(());
     }
     let scoped = crate::factories::SCOPES.iter().any(|(known, scope, _)| *known == class && *scope == "Stancl\\Tenancy\\Database\\TenantScope");
@@ -241,7 +250,7 @@ fn manager(name: &str, args: &[Value]) -> Result<Value> {
         }
         ("find", [id]) => find(id)?,
         ("query", []) => static_call(known().ok_or("the application has no tenants")?.model, "query", Vec::new())?,
-        ("tenantKeyColumn", []) => read_config("tenancy.models.tenant_key_column", Some(&text("tenant_id")))?,
+        ("tenantKeyColumn", []) => tenant_column()?,
         _ => return Err(format!("needs PHP (tenancy()->{name}())").into()),
     })
 }

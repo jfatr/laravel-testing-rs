@@ -1,6 +1,8 @@
 // DOMDocument and DOMXPath, with which a test reads the XML that the application wrote. A document is read once, and its
 // elements are plain objects. What is asked of them besides this needs PHP. Compiled inside backend.rs.
 
+use super::answers::{list_of, property_of as of};
+
 const DOCUMENT: &str = "DOMDocument";
 const ELEMENT: &str = "DOMElement";
 const ATTRIBUTE: &str = "DOMAttr";
@@ -17,16 +19,6 @@ fn wrong() -> Box<dyn std::error::Error> {
     "needs PHP (XML that isn't plain, or isn't well formed)".into()
 }
 
-fn list(items: Vec<Value>) -> Value {
-    Array(items.into_iter().enumerate().map(|(at, item)| (Int(at as i64), item)).collect())
-}
-
-/// A property of one of these objects, whether or not PHP has it.
-fn of(node: &Value, name: &str) -> Value {
-    let found = plain_object(node).and_then(|(_, properties)| properties.into_iter().find(|(key, _)| key == name));
-    found.map_or(Null, |(_, value)| value)
-}
-
 fn said(node: &Value, name: &str) -> Result<String> {
     match of(node, name) {
         Null => Ok(String::new()),
@@ -39,7 +31,7 @@ fn is(node: &Value, class: &str) -> bool {
 }
 
 fn nodes(found: Vec<Value>) -> Value {
-    object(LIST, vec![("length".into(), Int(found.len() as i64)), ("getIterator()".into(), list(found))])
+    object(LIST, vec![("length".into(), Int(found.len() as i64)), ("getIterator()".into(), list_of(found))])
 }
 
 pub(super) fn construct(class: &str, args: &[Value]) -> Option<Value> {
@@ -48,7 +40,7 @@ pub(super) fn construct(class: &str, args: &[Value]) -> Option<Value> {
             Some(object(DOCUMENT, vec![("preserveWhiteSpace".into(), Bool(true)), ("documentElement".into(), Null)]))
         }
         (XPATH, [document]) if is(document, DOCUMENT) => {
-            Some(object(XPATH, vec![("document".into(), document.clone()), ("__namespaces".into(), list(Vec::new()))]))
+            Some(object(XPATH, vec![("document".into(), document.clone()), ("__namespaces".into(), list![])]))
         }
         _ => None,
     }
@@ -109,7 +101,7 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
         (LIST | MAP, "count", []) => of(target, "length"),
         (XPATH, "registerNamespace", [prefix, space]) => {
             let mut known = of(target, "__namespaces");
-            known.push_item(list(vec![prefix.clone(), space.clone()]))?;
+            known.push_item(list![prefix.clone(), space.clone()])?;
             set_property(target, "__namespaces", known);
             Bool(true)
         }
@@ -402,8 +394,8 @@ impl<'a> Parser<'a> {
                 ("nodeValue".into(), text(&content)),
                 ("textContent".into(), text(&content)),
                 ("attributes".into(), object(MAP, vec![("length".into(), Int(listed.len() as i64)), ("getIterator()".into(), Array(listed))])),
-                ("__children".into(), list(inside)),
-                ("__scope".into(), list(scope.iter().map(|(prefix, space)| list(vec![text(prefix), text(space)])).collect())),
+                ("__children".into(), list_of(inside)),
+                ("__scope".into(), list_of(scope.iter().map(|(prefix, space)| list![text(prefix), text(space)]))),
                 ("__at".into(), place),
             ],
         ))

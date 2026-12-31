@@ -2,9 +2,30 @@
 
 use App\Enums\Plan;
 use App\Enums\Seat;
+use App\Exceptions\NotEnoughSeats;
+use App\Models\Stamp;
 use App\Models\Member;
+use App\Models\Subscriber;
 use App\Models\User;
 use App\Models\Visit;
+use Illuminate\Contracts\Filesystem\FileNotFoundException;
+use Illuminate\Database\Eloquent\Factories\Sequence;
+use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Hash;
+
+function planOf(User $user): Plan
+{
+    $name = User::query()->whereKey($user->id)->value('name');
+
+    return $name === 'Ada' ? Plan::Team : Plan::Free;
+}
+
+function plansByAddress(): array
+{
+    return Subscriber::query()->get()
+        ->mapWithKeys(fn (Subscriber $member): array => [$member->email => ['text' => $member->name->value, 'plan' => $member->name]])
+        ->sortKeys()->all();
+}
 
 it('goes through the create() of the factory', function () {
     $ada = User::factory()->create(['name' => 'Ada', 'email' => 'ada@example.org']);
@@ -26,6 +47,94 @@ it('gives a state the attributes before it', function () {
         ->and(User::factory()->titled()->create()->name)->toStartWith('Dr. ');
 });
 
+it('gives a state what the test gave before it, in any way', function () {
+    expect(User::factory(['name' => 'Ada'])->titled()->create()->name)->toBe('Dr. Ada')
+        ->and(User::factory()->set('name', 'Ada')->titled()->create()->name)->toBe('Dr. Ada')
+        ->and(User::factory()->state(['name' => 'Ada'])->titled()->titled()->create()->name)->toBe('Dr. Dr. Ada')
+        ->and(User::factory()->state(['name' => 'Ada'])->titled()->make()->name)->toBe('Dr. Ada')
+        ->and(User::factory()->state(['name' => 'Ada'])->titled()->raw()['name'])->toBe('Dr. Ada')
+        // What create(), make() and raw() take is the last state.
+        ->and(User::factory()->titled()->create(['name' => 'Ada'])->name)->toBe('Ada')
+        ->and(User::factory()->titled()->make(['name' => 'Ada'])->name)->toBe('Ada')
+        ->and(User::factory()->titled()->raw(['name' => 'Ada'])['name'])->toBe('Ada');
+
+    $users = User::factory()->titled()->createMany([['name' => 'Ada'], ['email' => 'grace@example.org']]);
+    expect($users[0]->name)->toBe('Ada')->and($users[1]->name)->toStartWith('Dr. ');
+});
+
+it('gives a state what the test gave, and not what the model makes of it', function () {
+    $user = User::factory()->state(['password' => 'open sesame'])->hinted()->create();
+
+    expect($user->remember_token)->toBe('like open sesame')
+        ->and(Hash::check('open sesame', $user->password))->toBeTrue()
+        ->and(User::factory()->state(['password' => 'open'])->hinted()->raw())->toMatchArray(['password' => 'open', 'remember_token' => 'like open']);
+
+    $at = now()->addDay()->startOfDay();
+    expect(User::factory()->state(['email_verified_at' => $at])->raw()['email_verified_at']->equalTo($at))->toBeTrue();
+});
+
+it('computes a column that the test gives as a function', function () {
+    $slug = fn (array $attributes) => $attributes['name'].' at home';
+
+    expect(User::factory()->create(['name' => 'Ada', 'remember_token' => $slug])->remember_token)->toBe('Ada at home')
+        ->and(User::factory()->state(['remember_token' => $slug])->create(['name' => 'Ada'])->remember_token)->toBe('Ada at home')
+        ->and(User::factory()->state(['remember_token' => $slug])->raw(['name' => 'Ada'])['remember_token'])->toBe('Ada at home')
+        ->and(User::factory()->make(['name' => 'Ada', 'remember_token' => $slug])->remember_token)->toBe('Ada at home');
+});
+
+it('goes on with a sequence, which knows the attributes', function () {
+    $names = [['name' => 'Ada'], ['name' => 'Grace']];
+
+    expect(User::factory()->count(3)->sequence(...$names)->titled()->create()->pluck('name')->all())->toBe(['Dr. Ada', 'Dr. Grace', 'Dr. Ada'])
+        ->and(User::factory()->count(2)->state(new Sequence(...$names))->titled()->make()->pluck('name')->all())->toBe(['Dr. Ada', 'Dr. Grace'])
+        ->and(array_column(User::factory()->count(2)->sequence(...$names)->titled()->raw(), 'name'))->toBe(['Dr. Ada', 'Dr. Grace'])
+        ->and(User::factory()->forEachSequence(...$names)->titled()->create()->pluck('name')->all())->toBe(['Dr. Ada', 'Dr. Grace'])
+        ->and(User::factory()->sequence(...$names)->titled()->createMany([[], []])->pluck('name')->all())->toBe(['Dr. Ada', 'Dr. Grace']);
+
+    $numbered = User::factory()->count(2)->state(['name' => 'Ada'])
+        ->sequence(fn (Sequence $sequence, array $attributes) => ['name' => $attributes['name'].' '.$sequence->index.' of '.$sequence->count]);
+    expect($numbered->create()->pluck('name')->all())->toBe(['Ada 0 of 1', 'Ada 1 of 1'])
+        ->and($numbered->create()->pluck('name')->all())->toBe(['Ada 2 of 1', 'Ada 3 of 1']);
+});
+
+it('gives the rows of a relation what the test gave to them, and the one that they are of', function () {
+    $member = Member::factory()->state(['email' => 'ada@example.org'])
+        ->has(Visit::factory()->count(2)->sequence(['user_agent' => 'one'], ['user_agent' => 'two'])->noted())
+        ->create();
+    expect($member->visits()->orderBy('payload')->pluck('payload')->all())->toBe(['with one', 'with two']);
+
+    $member = Member::factory()->has(Visit::factory()->state(['user_agent' => 'phone'])->signed())->create(['email' => 'grace@example.org']);
+    expect($member->visits()->value('payload'))->toBe('phone of grace@example.org')
+        ->and(Visit::factory()->state(['user_agent' => 'phone'])->signed()->create()->payload)->toBe('phone of nobody');
+
+    $members = Member::factory()->count(2)->has(Visit::factory()->sequence(['user_agent' => 'one'], ['user_agent' => 'two']))->create();
+    expect($members->map(fn (Member $member) => $member->visits()->value('user_agent'))->all())->toBe(['one', 'two']);
+
+    $visit = Visit::factory()->for($member)->numbered()->create();
+    expect($visit->user_id)->toBe($member->id)->and($visit->last_activity)->toBe($member->id);
+    $visit = Visit::factory()->state(['user_id' => $member])->numbered()->create();
+    expect($visit->last_activity)->toBe($member->id);
+});
+
+it('makes no row for a parent that something else takes the place of', function () {
+    $member = Member::factory()->create();
+    Visit::factory()->state(['user_id' => Member::factory()])->create(['user_id' => $member->id]);
+    Visit::factory()->state(['user_id' => Member::factory()])->state(fn (array $attributes) => ['user_id' => $member->id])->create();
+
+    $this->assertDatabaseCount('users', 1);
+});
+
+it('does what afterMaking() says to what the test gave', function () {
+    $factory = User::factory()->state(['name' => 'Ada'])->titled()->afterMaking(function (User $user): void {
+        $user->name .= ' of London';
+    });
+
+    expect($factory->create()->name)->toBe('Dr. Ada of London')
+        ->and($factory->make()->name)->toBe('Dr. Ada of London')
+        ->and($factory->raw()['name'])->toBe('Dr. Ada')
+        ->and($factory->create(['name' => 'Grace'])->fresh()->name)->toBe('Grace of London');
+});
+
 it('begins with what Pest.php does before each case', function () {
     expect($this->opened)->toBe(['Feature']);
 });
@@ -36,7 +145,9 @@ it('asks a case of an enum with arguments', function () {
         ->and(Plan::Free->allows('invite'))->toBeNull()
         ->and(Plan::Team->called('Hello'))->toBe('Hello, Team')
         ->and(Seat::Team->allows('invite'))->toBe('a seat to invite')
-        ->and(Seat::Team->module())->toBe('seats');
+        ->and(Seat::Team->module())->toBe('seats')
+        ->and(Plan::withModule())->toContain(Plan::Team)->not->toContain(Plan::Free)
+        ->and(Plan::cases())->toContain(Plan::Team, Plan::Free);
 
     $price = function (Plan $plan, string $name, ?Plan $before = null): string {
         if ($plan === Plan::Free) {
@@ -48,6 +159,13 @@ it('asks a case of an enum with arguments', function () {
     expect($price(Plan::Free, 'free'))->toBe('FREE')
         ->and($price(Plan::Team, 'team'))->toBe('team')
         ->and($price(Plan::Free, 'free', Plan::Team))->toBe('FREE again');
+
+    User::factory()->create(['name' => 'free', 'email' => 'ada@example.org']);
+    User::factory()->create(['name' => 'team', 'email' => 'grace@example.org']);
+    expect(plansByAddress())->toBe([
+        'ada@example.org' => ['text' => 'free', 'plan' => Plan::Free],
+        'grace@example.org' => ['text' => 'team', 'plan' => Plan::Team],
+    ]);
 });
 
 it('takes in a loop the enum that the file imports, and not another of its name', function () {
@@ -135,6 +253,22 @@ it('knows the name of a case that a data set gives', function (Plan $plan, strin
     expect(strtolower($plan->name))->toBe($name);
 })->with([[Plan::Free, 'free'], [Plan::Team, 'team']]);
 
+it('gives the case that a function says it gives', function () {
+    $ada = User::factory()->create(['name' => 'Ada']);
+
+    expect(planOf($ada))->toBe(Plan::Team)
+        ->and(planOf(User::factory()->create(['name' => 'Grace'])))->toBe(Plan::Free);
+});
+
+it('compares each case of an enum with another', function () {
+    foreach (Plan::cases() as $plan) {
+        expect("{$plan->value}!")->toBe(match ($plan) {
+            Plan::Free => 'free!',
+            default => 'team!',
+        })->and($plan === Plan::Team)->toBe($plan->value === 'team');
+    }
+});
+
 it('makes the model of a class that a variable names', function () {
     foreach ([Member::class, User::class] as $model) {
         $made = $model::factory()->create(['name' => 'Ada']);
@@ -142,4 +276,24 @@ it('makes the model of a class that a variable names', function () {
         expect($made)->toBeInstanceOf($model)
             ->and(['name' => $made->getRawOriginal('name'), 'plan' => Plan::from('team')->value])->toBe(['name' => 'Ada', 'plan' => 'team']);
     }
+});
+
+it('throws what a method of the exception makes', function () {
+    throw NotEnoughSeats::for('team', ['Grace', 'Ada']);
+})->throws(NotEnoughSeats::class, 'The plan team has no seat for [Ada, Grace].');
+
+it('reads the files of the application', function () {
+    $written = File::get(database_path('factories/UserFactory.php'));
+
+    expect($written)->toContain('function titled()')
+        ->and(File::exists(base_path('routes/web.php')))->toBeTrue()
+        ->and(File::exists(base_path('routes/none.php')))->toBeFalse()
+        ->and(fn () => File::get(base_path('routes/none.php')))->toThrow(FileNotFoundException::class, 'File does not exist at path');
+});
+
+it('gives a column the default of its model before the one of its table', function () {
+    $stamp = Stamp::create(['name' => 'Founder'])->refresh();
+
+    expect($stamp->plan)->toBe('team')
+        ->and($stamp->color)->toBe('blue');
 });

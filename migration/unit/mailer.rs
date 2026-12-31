@@ -34,7 +34,7 @@ fn addressed(email: &str, name: &str) -> Value {
 
 /// An email as Symfony keeps it.
 pub fn email(email: &laravel::mail::Email) -> Value {
-    let all = |addresses: &[laravel::mail::Address]| Array(addresses.iter().enumerate().map(|(index, one)| (Int(index as i64), address(one))).collect());
+    let all = |addresses: &[laravel::mail::Address]| super::answers::list_of(addresses.iter().map(address));
     let body = |body: Option<&str>| body.map_or(Null, text);
     object(
         EMAIL,
@@ -163,11 +163,6 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         outbox(|_| ())?;
     }
     Ok(Some(object(MAILER, Vec::new())))
-}
-
-/// Whether a mailable is sent with the mailer of the tests.
-pub fn is_mailer(value: &Value) -> bool {
-    plain_object(value).is_some_and(|(class, _)| class == MAILER)
 }
 
 /// Whether the mails of the case are those that it sends itself with `Mail::raw()`: forms.rs keeps them.

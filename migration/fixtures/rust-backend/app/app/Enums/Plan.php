@@ -19,6 +19,12 @@ enum Plan: string
         return "{$greeting}, {$this->name}";
     }
 
+    /** @return list<self> */
+    public static function withModule(): array
+    {
+        return array_values(array_filter(self::cases(), fn (self $plan): bool => $plan->module() !== null));
+    }
+
     private function module(): ?string
     {
         return match ($this) {

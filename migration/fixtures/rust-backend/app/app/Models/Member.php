@@ -6,6 +6,7 @@ use App\Enums\Plan;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use LogicException;
 
 // The accounts again, with what a model does in its own way.
@@ -28,6 +29,11 @@ class Member extends Model
     protected function password(): Attribute
     {
         return Attribute::make(get: fn (): Plan => Plan::Free);
+    }
+
+    public function visits(): HasMany
+    {
+        return $this->hasMany(Visit::class, 'user_id');
     }
 
     public function save(array $options = []): bool

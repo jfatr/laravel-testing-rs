@@ -7,15 +7,9 @@ use super::data::{delete_rows, has_own, model_property, put_row, query_method};
 const SCOPED: &str = "Laravel\\Pennant\\PendingScopedFeatureInteraction";
 
 /// `collect($given)->flatten()`.
-fn flat(values: &[Value], all: &mut Vec<Value>) {
-    for value in values {
-        match plain_array(value) {
-            Some(items) => {
-                flat(&items.iter().map(|(_, item)| item.clone()).collect::<Vec<_>>(), all);
-            }
-            None => all.push(value.clone()),
-        }
-    }
+fn flat(values: &[Value]) -> Result<Vec<Value>> {
+    let items: Vec<_> = values.iter().map(|value| (Null, value.clone())).collect();
+    Ok(super::answers::wrapped(&collected(&items, "flatten", &[])?.ok_or("a list")?))
 }
 
 /// An exception of a package, which says it in the language of the application.
@@ -233,10 +227,8 @@ fn permissions(target: &Value, guards: &(&'static str, &'static str, &'static [&
     let (class, relation) = if matches!(name, "assignRole" | "syncRoles" | "removeRole") { (role, "roles") } else { (permission, "permissions") };
     // The keys of those that the call names, whose guard is one of the model's.
     let collected = |values: &[Value]| -> Result<Vec<Value>> {
-        let mut given = Vec::new();
-        flat(values, &mut given);
         let mut keys = Vec::new();
-        for value in given {
+        for value in flat(values)? {
             if value == Null || value == text("") {
                 continue;
             }
@@ -327,8 +319,7 @@ fn permissions(target: &Value, guards: &(&'static str, &'static str, &'static [&
         ("checkPermissionTo", [value, given @ ..]) => Bool(checked(value, &guard_of(given.first())?)?),
         ("hasDirectPermission", [value]) => Bool(holds(value, &guard, false)?),
         ("hasAnyPermission" | "hasAllPermissions", values) => {
-            let mut wanted = Vec::new();
-            flat(values, &mut wanted);
+            let wanted = flat(values)?;
             let any = name == "hasAnyPermission";
             for value in &wanted {
                 if checked(value, &guard)? == any {
@@ -436,9 +427,7 @@ fn catalogue(class: &'static str, permission: bool, name: &str, args: &[Value]) 
 
 /// The names of the features that a call gives: their classes, or those that these say.
 fn names_of(value: &Value) -> Result<Vec<String>> {
-    let mut all = Vec::new();
-    flat(std::slice::from_ref(value), &mut all);
-    all.iter().map(|name| Ok(name_of(&string(name)?))).collect()
+    flat(std::slice::from_ref(value))?.iter().map(|name| Ok(name_of(&string(name)?))).collect()
 }
 
 fn name_of(feature: &str) -> String {
@@ -575,8 +564,7 @@ fn keep(name: &str, scope: &Value, answer: &dyn Fn() -> Result<Value>) -> Result
 
 /// `Feature::for($user)->activate(...)`: the rows that the application in Rust reads too.
 fn features(properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
-    let mut scopes = Vec::new();
-    flat(&properties.iter().map(|(_, scope)| scope.clone()).collect::<Vec<_>>(), &mut scopes);
+    let scopes = flat(&properties.iter().map(|(_, scope)| scope.clone()).collect::<Vec<_>>())?;
     let (table, _) = crate::app_facts::PENNANT[0];
     let each = |names: &Value, work: &dyn Fn(&[(Value, Value)]) -> Result<()>| -> Result<Value> {
         for name in names_of(names)? {

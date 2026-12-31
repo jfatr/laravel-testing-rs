@@ -134,7 +134,7 @@ trait BrowserPortable
             preg_match_all('/\bapp\.(?:call|scalar)\((?:"[^"]*", )?(\d+)/',$function.implode('',array_filter($recursive,static fn($code,$name)=>str_contains($function,$name),ARRAY_FILTER_USE_BOTH)),$used);
             foreach ($used[1] as $id) $why??=($this->needsPhp)($steps[0][(int)$id] ?? $steps[1][(int)$id] ?? '');
             // The older translation doesn't tell these apart from a step of the application.
-            if (!$this->served) foreach (['app.register('=>'a closure that PHP keeps','FAKE_DISK'=>'a disk of the test process','PEST_FRONTEND'=>'a frontend of its own','_frontend('=>'a frontend of its own'] as $code=>$reason)
+            if (!$this->served) foreach (['app.register('=>'a closure that PHP keeps','FAKE_DISK'=>'a disk of the test process','fake_disk_guard('=>'a disk of the test process','PEST_FRONTEND'=>'a frontend of its own','_frontend('=>'a frontend of its own'] as $code=>$reason)
                 if (str_contains($function,$code)) $why??=$reason;
             // assertDatabaseHas() and the like are steps of testing.rs, not calls.
             $row['data']=$why!==null ? 'php' : ($calls ? 'rust' : 'none');

@@ -93,7 +93,7 @@ pub fn list(bindings: &[Binding], ran: Option<&str>) -> Value {
             stand_in(kind)
         })
     };
-    Array(bindings.iter().enumerate().map(|(index, binding)| (Int(index as i64), one(index, binding))).collect())
+    super::answers::list_of(bindings.iter().enumerate().map(|(index, binding)| one(index, binding)))
 }
 
 /// Whether the query compares a column with any of the list that it gets at this place.
@@ -116,7 +116,7 @@ pub fn spread(sql: &str, ran: &str, bindings: &Value) -> (String, Value) {
         sizes.push(given.as_ref().map(Vec::len));
         all.extend(given.unwrap_or_else(|| vec![value]));
     }
-    let values = Array(all.into_iter().enumerate().map(|(index, value)| (Int(index as i64), value)).collect());
+    let values = make_list(all);
     (super::answers::spread_marks(sql, &sizes), values)
 }
 
@@ -134,6 +134,32 @@ pub fn is_in(value: &Value) -> bool {
             Array(items) => items.iter().any(|(key, item)| is_in(key) || is_in(item)),
             _ => false,
         }
+}
+
+/// Whether a stand-in is anywhere but among the bindings of an entry of the query log. A test may keep the log as it is, to
+/// count it or to look at its SQL, and only what takes the bindings out of an entry reads one.
+pub fn is_out(value: &Value) -> bool {
+    let named = |items: &[(Value, Value)], name: &str| items.iter().any(|(key, _)| matches!(key, Text(key) if key == name.as_bytes()));
+    GIVEN.get()
+        && match value {
+            Array(items) if ["query", "bindings", "time"].iter().all(|name| named(items, name)) => {
+                items.iter().any(|(key, item)| !matches!(key, Text(key) if key == b"bindings") && is_in(item))
+            }
+            Array(items) => items.iter().any(|(key, item)| is_in(key) || is_out(item)),
+            value => is_in(value),
+        }
+}
+
+/// For what the test takes out of a value that it kept.
+pub fn taken(value: Value) -> Result<Value> {
+    if is_out(&value) { Err(needs("the test")) } else { Ok(value) }
+}
+
+/// For an assertion about a value that the test kept. How many there are, and that there are some, is known without them.
+pub fn asserted(value: &Value, matcher: &str, want: &Value) -> Result<()> {
+    let counts = matches!(matcher, "toHaveCount" | "toBeEmpty" | "toBeArray" | "toBeIterable") || matches!((matcher, want), ("toBe" | "toEqual", Array(none)) if none.is_empty());
+    let opened = GIVEN.get().then(|| super::data::objects::collection(value)).flatten();
+    if !counts && (is_in(opened.as_ref().unwrap_or(value)) || is_in(want)) { Err(needs(matcher)) } else { Ok(()) }
 }
 
 pub fn begin() {
@@ -197,7 +223,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             return Ok(Some(Bool(is)));
         }
     }
-    let moves = matches!(name, "count" | "sizeof" | "is_array" | "array_values" | "array_merge" | "array_slice" | "array_reverse" | "array_map" | "collect");
+    let moves = matches!(name, "count" | "sizeof" | "is_array" | "array_values" | "array_merge" | "array_slice" | "array_reverse" | "array_map" | "array_filter" | "array_column" | "collect");
     if moves && args.iter().all(|value| hidden(value).is_none()) { Ok(None) } else { Err(needs(&format!("{name}()"))) }
 }
 
@@ -206,8 +232,8 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<()> {
     if !is_in(target) && !args.iter().any(is_in) {
         return Ok(());
     }
-    let moves = matches!(name, "count" | "all" | "values" | "push" | "add")
-        || matches!((name, args), ("map" | "each" | "filter" | "reject" | "contains" | "first" | "last", [Callback(_)]) | ("first" | "last", []));
+    let moves = matches!(name, "count" | "all" | "values" | "push" | "add" | "isEmpty" | "isNotEmpty" | "pluck")
+        || matches!((name, args), ("map" | "each" | "filter" | "reject" | "contains" | "every" | "first" | "last", [Callback(_)]) | ("first" | "last", []));
     if moves && hidden(target).is_none() { Ok(()) } else { Err(needs(&format!("->{name}()"))) }
 }
 

@@ -1916,9 +1916,16 @@ fn brief(value: &Value) -> String {
 impl Value {
     /// Whether a matcher of Pest holds. PHP decides on its objects, and on what it compares its own way.
     pub fn holds(&self, matcher: &str, want: &Value) -> Result<bool> {
+        #[cfg(rust_data)]
+        rust_backend::bindings::asserted(self, matcher, want)?;
         #[cfg(rust_backend)]
         if let Some(answer) = rust_backend::language::matches_unsized(self, matcher, want)? {
             return Ok(answer);
+        }
+        // A list that a method of the enum gives has its cases by their values, as expect() compares them.
+        #[cfg(rust_data)]
+        if matcher == "toContain" && matches!(self, Array(_)) && rust_backend::data::objects::is_case(want) {
+            return rust_backend::data::objects::opened(self).check(matcher, &rust_backend::data::objects::opened(want));
         }
         let in_php = match matcher {
             "toContain" => matches!((self, want), (Object(_), _) | (Text(_), Null | Bool(_) | Int(_) | Float(_) | Array(_) | Object(_))),
@@ -1944,6 +1951,10 @@ impl Value {
         }
         let holds = self.check(matcher, want)?;
         #[cfg(rust_data)]
+        if !holds && matcher == "toBe" && rust_backend::data::objects::may_be_cases(self, want) {
+            return Err("needs PHP (toBe of arrays that differ in what may be a case of an enum or its value)".into());
+        }
+        #[cfg(rust_data)]
         if !holds {
             browser_data::unlike(format!("{matcher}: found {}, expected {}", shown(self), shown(want)));
         }
@@ -1956,7 +1967,7 @@ impl Value {
         let key = key.into();
         #[cfg(rust_data)]
         if let Some(items) = rust_backend::data::objects::collection(self) {
-            return items.get(&key);
+            return items.get(&key).and_then(rust_backend::bindings::taken);
         }
         #[cfg(rust_data)]
         if let Some(value) = rust_backend::http_request_entry(self, &key) {
@@ -1964,6 +1975,9 @@ impl Value {
         }
         match self {
             Object(_) => Php::function("offsetValue", vec![("", Php::from(self)), ("", Php::from(key))]).result(),
+            #[cfg(rust_data)]
+            _ => self.get(&key).and_then(rust_backend::bindings::taken),
+            #[cfg(not(rust_data))]
             _ => self.get(&key),
         }
     }
@@ -1995,6 +2009,9 @@ impl Value {
                 return walk.next().or_raise();
             }
             match &pull {
+                #[cfg(rust_data)]
+                None => items.next().map(|(key, item)| (key, rust_backend::bindings::taken(item).or_raise())),
+                #[cfg(not(rust_data))]
                 None => items.next(),
                 Some(pull) => match pull.apply(Vec::new()).now() {
                     Array(pair) => {
@@ -2074,6 +2091,8 @@ impl Value {
         let Array(keys) = keys else { return Err("expected a list of keys".into()) };
         let keys: Vec<Value> = keys.into_iter().map(|(_, key)| key).collect();
         if let Some(value) = self.peek(op, &keys) {
+            #[cfg(rust_data)]
+            let value = rust_backend::bindings::taken(value)?;
             return Ok(value);
         }
         let entry = keys.into_iter().fold(Php::from(self), |php, key| php.entry(key));

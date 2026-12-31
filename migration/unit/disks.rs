@@ -65,6 +65,18 @@ fn as_symfony_writes(said: &str) -> String {
     format!("{kind}; filename={name}{}", rest.replacen("filename*=UTF-8''", "filename*=utf-8''", 1))
 }
 
+/// How the application writes a link to a file of this disk: its path, when it expires and the options.
+fn link_of(disk: &str) -> Result<regex::Regex> {
+    static LINKS: std::sync::Mutex<Vec<(String, regex::Regex)>> = std::sync::Mutex::new(Vec::new());
+    let mut links = locked(&LINKS);
+    if let Some((_, link)) = links.iter().find(|(known, _)| known == disk) {
+        return Ok(link.clone());
+    }
+    let link = regex::Regex::new(&format!(r#"https?://[^/\s"'<>\\]+/{}/([^\s"'<>\\?]+)\?expires=(\d+)&operation=download([^\s"'<>\\]*)"#, regex::escape(disk)))?;
+    links.push((disk.to_owned(), link.clone()));
+    Ok(link)
+}
+
 /// What the application said, with the links of the test in the place of its own.
 pub fn signed(said: Vec<u8>) -> Result<Vec<u8>> {
     const MARK: &[u8] = b"&operation=download";
@@ -74,7 +86,7 @@ pub fn signed(said: Vec<u8>) -> Result<Vec<u8>> {
     }
     let Ok(mut said) = String::from_utf8(said.clone()) else { return Ok(said) };
     for (disk, builder) in signers {
-        let link = regex::Regex::new(&format!(r#"https?://[^/\s"'<>\\]+/{}/([^\s"'<>\\?]+)\?expires=(\d+)&operation=download([^\s"'<>\\]*)"#, regex::escape(&disk)))?;
+        let link = link_of(&disk)?;
         let mut written = String::new();
         let mut last = 0;
         for found in link.captures_iter(&said) {

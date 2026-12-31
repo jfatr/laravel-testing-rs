@@ -51,7 +51,5 @@ pub fn set(stored: &Value, locale: &str, value: &Value) -> Result<Value> {
         texts.put(locale, value)?;
         kept = texts;
     }
-    let mut json = String::new();
-    encode_json(&kept, &mut json)?;
-    Ok(text(&json))
+    Ok(text(&json_text(&kept)?))
 }

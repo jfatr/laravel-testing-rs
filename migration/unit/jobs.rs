@@ -30,7 +30,7 @@ pub fn signature(callee: &str) -> Option<Vec<(String, String)>> {
 
 /// `SendInvoiceJob` and `SendInvoice` are one name.
 fn plain(name: &str) -> String {
-    let name: String = name.rsplit("::").next().unwrap_or(name).chars().filter(|letter| *letter != '_').flat_map(char::to_lowercase).collect();
+    let name: String = short_name(name).chars().filter(|letter| *letter != '_').flat_map(char::to_lowercase).collect();
     name.strip_suffix("job").filter(|name| !name.is_empty()).map(str::to_owned).unwrap_or(name)
 }
 
@@ -84,11 +84,26 @@ pub fn php_classes(fake: &QueueFake, queued: Vec<String>) -> Result<Vec<String>>
     Ok(classes)
 }
 
+/// The name of a type of Rust without its modules.
+pub fn short_name(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+/// The fields of a job as a value.
+pub fn in_value(fields: &Json) -> Result<Value> {
+    Ok(parse_json(fields.to_string().as_bytes()).ok_or("a job")?)
+}
+
+/// The queue of a job as PHP has it: null for the default one.
+fn queue_of(queue: &str) -> Value {
+    if queue == "default" { Null } else { text(queue) }
+}
+
 /// Whose fields these are, of the classes that a job stands for.
 fn told_by_fields(classes: &[&'static str], stored: &serde_json::Value) -> Result<Option<&'static str>> {
     for class in classes {
         let Some(params) = helper(&format!("{}::params", short(class))) else { continue };
-        if params(vec![parse_json(stored.to_string().as_bytes()).ok_or("a job")?])? != Null {
+        if params(vec![in_value(stored)?])? != Null {
             return Ok(Some(class));
         }
     }
@@ -542,16 +557,14 @@ const FIELDS: &str = "fields in Rust";
 /// one, which nobody tells of an email.
 pub fn recorded_sends(by_queue: bool) -> Result<Vec<(Value, Value)>> {
     let of = helper("SendQueuedNotifications::of").ok_or("needs PHP (the project has Notification::jobs, and no helper SendQueuedNotifications::of)")?;
-    let told = |value: Value| -> Result<Vec<(String, Value)>> { array_items(value).into_iter().map(|(name, value)| Ok((string(&name)?, value))).collect() };
     let mut found = Vec::new();
     for job in super::rust_backend::forms::notice_jobs() {
         let records = FAKES.with_borrow(|fakes| fakes.queue.as_ref().map(|fake| (job.recorded)(fake))).transpose();
         for (fields, queue, _) in records.map_err(|error| error.to_string())?.unwrap_or_default() {
-            let fields = fields.to_string();
-            let queue = if queue == "default" { Null } else { text(&queue) };
-            let mut properties = told(of(vec![text(job.name.rsplit("::").next().unwrap_or(job.name)), parse_json(fields.as_bytes()).ok_or("a job")?])?)?;
+            let queue = queue_of(&queue);
+            let mut properties = by_name(array_items(of(vec![text(short_name(job.name)), in_value(&fields)?])?))?;
             properties.push((SENT_BY.into(), text(job.name)));
-            properties.push((FIELDS.into(), text(&fields)));
+            properties.push((FIELDS.into(), text(&fields.to_string())));
             properties.push(("queue".into(), queue.clone()));
             found.push((held_as(Some(job), SENDS, properties)?, queue));
         }
@@ -561,7 +574,7 @@ pub fn recorded_sends(by_queue: bool) -> Result<Vec<(Value, Value)>> {
             if by_queue {
                 return Err("needs PHP (the queue of a notification that the application in Rust sends as an email)".into());
             }
-            found.push((object(SENDS, told(mail)?), Null));
+            found.push((object(SENDS, by_name(array_items(mail))?), Null));
         }
     }
     Ok(found)
@@ -672,7 +685,11 @@ pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name:
             set_property(target, "queue", queue.clone());
             Ok(Some(target.clone()))
         }
-        ("backoff", []) => Ok(Some(property(properties, "backoff").clone())),
+        // The options of the job in Rust say it: without one there is nothing to ask.
+        ("backoff", []) => match properties.iter().find(|(own, _)| own == "backoff") {
+            Some((_, value)) => Ok(Some(value.clone())),
+            None => in_rust(class).map(|_| Some(Null)),
+        },
         // laravel-rust says for how long a job is tried again, from when it is queued: now.
         ("retryUntil", []) if (in_rust(class)?.options)().retry_for.is_some() => {
             let lasts = (in_rust(class)?.options)().retry_for.map_or(Null, seconds);
@@ -693,7 +710,7 @@ pub fn recorded(fake: &QueueFake, class: &str) -> Result<Vec<(Value, Value)>> {
     let mut found = Vec::new();
     for (index, (stored, queue, delay)) in (job.recorded)(fake).map_err(|error| error.to_string())?.into_iter().enumerate() {
         let Some(mut properties) = in_php(class, params, &stored, delay)? else { continue };
-        let queue = if queue == "default" { Null } else { text(&queue) };
+        let queue = queue_of(&queue);
         properties.push(("queue".into(), queue.clone()));
         properties.push(("chained".into(), list_of(chains.get(index).map(chained).transpose()?.unwrap_or_default())));
         found.push((held(class, properties)?, queue));
@@ -727,12 +744,12 @@ pub const SENDS_MAIL: &str = "Illuminate\\Mail\\SendQueuedMailable";
 pub fn recorded_mails(carriers: impl Iterator<Item = &'static AppJob>) -> Result<Vec<(Value, Value)>> {
     let mut found = Vec::new();
     for job in carriers {
-        let mail = helper(&format!("{}::mail", job.name.rsplit("::").next().unwrap_or(job.name))).ok_or("a helper")?;
+        let mail = helper(&format!("{}::mail", short_name(job.name))).ok_or("a helper")?;
         let recorded = FAKES.with_borrow(|fakes| fakes.queue.as_ref().map(|fake| (job.recorded)(fake))).transpose();
         for (fields, queue, _) in recorded.map_err(|error| error.to_string())?.unwrap_or_default() {
-            let mailable = mail(vec![parse_json(fields.to_string().as_bytes()).ok_or("a job")?])?;
+            let mailable = mail(vec![in_value(&fields)?])?;
             if mailable != Null {
-                let queue = if queue == "default" { Null } else { text(&queue) };
+                let queue = queue_of(&queue);
                 found.push((held_as(Some(job), SENDS_MAIL, vec![("mailable".into(), mailable), ("queue".into(), queue.clone())])?, queue));
             }
         }
@@ -744,7 +761,7 @@ pub fn recorded_mails(carriers: impl Iterator<Item = &'static AppJob>) -> Result
 fn in_php(class: &str, params: &[(&'static str, &'static str, &'static str)], stored: &Json, delay: u64) -> Result<Option<Vec<(String, Value)>>> {
     let read = |field: &str| stored.get(field).map(|value| parse_json(value.to_string().as_bytes()).unwrap_or(Null));
     let told = match helper(&format!("{}::params", short(class))) {
-        Some(helper) => match helper(vec![parse_json(stored.to_string().as_bytes()).ok_or("a job")?])? {
+        Some(helper) => match helper(vec![in_value(stored)?])? {
             Null => return Ok(None),
             told => array_items(told),
         },

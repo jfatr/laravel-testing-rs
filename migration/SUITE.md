@@ -999,6 +999,8 @@ A step that Rust cannot make runs in PHP, as without `rust_data`. This is the ca
 
 - a factory whose `definition()` `models` does not translate (`report.json` says why), and a state that it does
   not translate and does more than give values, such as one with `afterCreating()`;
+- a state that reads a column which the test gave before it, when the row has it in another way: a password that
+  the model hashes, a date or a decimal. A state reads what the test gave, not what the database keeps;
 - a model with a `$dateFormat` of its own, on another connection than the default one, or with a global scope
   that limits its queries at that moment;
 - a case that counts, logs or listens to its queries, listens to the events of models, replaces the database with
@@ -1326,6 +1328,15 @@ test application (`laravel::Application::scope`): a request step goes through
   tell whether a task may overlap, so the helper `Schedule::overlap` gets its name and gives the minutes of its lock,
   false when it takes none, or null when it doesn't know it. `$event->run(app())` runs the command, or a task without
   one by the helper `Schedule::run`, which says whether it knew the task.
+  `$event->isDue(app())` and `$event->nextRunDate($from, $nth)` ask the helper `Schedule::due` whether the scheduler runs
+  the task at the time of the test's clock, with its `when()` and `skip()`: it gets the name of the task and gives a
+  boolean, or null when it doesn't know it. A task that a last `.skip()` stops tells it without running. The helper
+  `Schedule::told` gives, by name, the properties that the application has in another place than the list, such as an hour
+  of another time zone or `runInBackground`.
+- **Resources of JSON:API.** `resolve(Repository::class)->server('v1')->schemas()`, of laravel-json-api, has the types that
+  the application in Rust registers, with the helper `Server::resources`: it gets the name of the server and gives, by
+  type, how many resources a request without `page` gets, false when it gets them all unless it asks for a page, or null
+  when the type has no pages. It has to read them from the server of the application, not from a list of its own.
 - **Documents of Word.** `new PhpWord` with its sections, headers, footers, tables and texts without a style, saved by
   `IOFactory::createWriter()` or `save()`, is a file whose text, headers and footers are those of PHPWord; it has no theme
   and no fonts. `(new TemplateProcessor($path))->getVariables()` reads the variables of one. The rest of PHPWord needs PHP.
@@ -1352,6 +1363,7 @@ test application (`laravel::Application::scope`): a request step goes through
   model given as the identifier of `jsonApi('type')`. A failed assertion fails the case; it is
   not PHP to run.
 
+A test that runs a command which the application in Rust doesn't have needs no PHP: its case fails and names the command.
 A step the evaluator cannot do fails its case with `needs PHP (why): code`. A request to a route
 the Rust application does not serve answers 404, as it would in production: a case that asserts
 that 404 passes without testing anything, so leave it out of `cases` until the route exists. Use
@@ -1418,14 +1430,15 @@ of its own on the PHP suite's server, `<database>_rust`. The `array` drivers of 
 and `APP_KEY` is that of the PHP tests. Tests run with the crate's own
 `Cargo.lock`, in a target folder of their own, `.laravel-test/rust/target` (ignored by git), whose
 dependencies, the application included, build optimized (`opt-level = 3`): only the tests build
-unoptimized, and a case runs several times faster than in a debug build. The cases share one
-Tokio runtime. The crate's library registers the migrations (`src/lib.rs`), apart from the tests:
+unoptimized, and a case runs several times faster than in a debug build. Each case that runs at a
+time has a Tokio runtime with one worker, which it leaves to the next case. The crate's library registers the migrations (`src/lib.rs`), apart from the tests:
 laravel-rust rebuilds its test databases whenever the crate that calls `migrations!` recompiles,
 so they last until the schema changes, not until the next translation. The application reaches
 PostgreSQL through a relay on `127.0.0.1` that the crate starts (`DATABASE_URL` points to it):
 when a case's application closes its connection, the relay rolls the session back, runs `DISCARD
 ALL` and keeps it for the next connection to the same database, so a case does not start a server
-process. `LARAVEL_TEST_NO_RELAY=1` connects directly.
+process. The savepoint that laravel-rust makes around each query of a test goes to the server with
+the query, and not in trips of its own. `LARAVEL_TEST_NO_RELAY=1` connects directly.
 Only PostgreSQL is supported.
 
 A case's rows are in a transaction, so they go when the server closes its connection. laravel-rust
@@ -1466,6 +1479,14 @@ cargo laravel-test suite browser compare --report comparison.json
 LARAVEL_TEST_BROWSER_ENGINE=direct cargo laravel-test suite browser compare
 ```
 
+To reproduce one case, copy its exact `case` name from the report, including
+`it` or the dataset label when present. Give its source file if more than one
+file uses that name.
+
+```bash
+cargo laravel-test suite browser compare tests/Browser/MistakesTest.php --case 'it expects another text'
+```
+
 `compare` runs each case on both, one application after the other, and says one of these with both times:
 
 | Verdict | Meaning |
@@ -1478,6 +1499,44 @@ LARAVEL_TEST_BROWSER_ENGINE=direct cargo laravel-test suite browser compare
 
 The command ends with an error unless some case passed and every other one passed or can't be compared, so
 read the count of those too. `--report` also has the SHA-256 of each file in Rust, checked before and after.
+For each side that ran, `runs.php` or `runs.rust` gives the paths to its complete Cargo
+`log` and case `results` JSONL. The command prints the log path if tests fail or
+results are missing. The next run of that side replaces these files.
+
+### Write a first browser case
+
+In a Laravel project with Pest configured, install Pest Browser and its driver:
+
+```bash
+composer require --dev pestphp/pest-plugin-browser:^5 nikic/php-parser:^5
+npm install --save-dev playwright
+npx playwright install chromium
+```
+
+Include the browser folder in the Laravel test case in `tests/Pest.php` with
+`pest()->extend(Tests\TestCase::class)->in('Browser');`. Write this in
+`tests/Browser/HomeTest.php`. Use a path and heading your application serves.
+
+```php
+<?php
+
+it('renders the home page', function () {
+    visit('/')->assertPath('/')->assertSee('Welcome');
+});
+```
+
+Run it with Pest, then [install the Rust runner and its browser](../README.md#install-from-a-trusted-checkout).
+Run `cargo laravel-test suite init` if you need a suite configuration. Add `[browser]` to `laravel-testing.toml` and check its testing
+database settings before running the browser suite.
+
+```bash
+vendor/bin/pest tests/Browser/HomeTest.php
+cargo laravel-test suite browser php tests/Browser/HomeTest.php
+```
+
+Once the Rust application serves the same path, set `[browser] crate` and run
+the same file in `compare`. Use a visible result as the wait after an action
+before checking a change to the database.
 
 ### What ties a browser test to PHP
 

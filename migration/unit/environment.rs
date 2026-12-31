@@ -96,10 +96,10 @@ pub fn file(path: &str) -> Option<Value> {
 /// A value of such a file. The helper `config.mail.from` says what an application of now has for `config('mail.from')`.
 pub fn setting(file: &Value, key: &str) -> Result<Option<Value>> {
     let Some((_, properties)) = plain_object(file).filter(|(class, _)| class == FILE) else { return Ok(None) };
-    let part = |name: &str| properties.iter().find(|(own, _)| own == name).map_or(Null, |(_, value)| value.clone());
+    let part = |name: &str| super::answers::property(&properties, name).clone();
     let key = format!("{}.{key}", string(&part("name"))?);
     let ask = helper(&format!("config.{key}")).ok_or_else(|| format!("needs PHP (config('{key}') of an application made with another environment, without a helper `config.{key}`)"))?;
-    let environment = array_items(part("environment")).into_iter().map(|(name, value)| Ok((string(&name)?, value))).collect::<Result<Vec<_>>>()?;
+    let environment = by_name(array_items(part("environment")))?;
     let before = STATE.with_borrow(|state| state.config.clone());
     settings::change(with(environment))?;
     let value = settings::within_the_new(|| ask(Vec::new()));

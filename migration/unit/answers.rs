@@ -3,7 +3,17 @@
 // compares it with PHP.
 
 pub fn list_of(items: impl IntoIterator<Item = Value>) -> Value {
-    Array(items.into_iter().enumerate().map(|(index, item)| (Int(index as i64), item)).collect())
+    make_list(items.into_iter().collect())
+}
+
+/// A property of an object, or null.
+pub fn property<'a>(properties: &'a [(String, Value)], name: &str) -> &'a Value {
+    properties.iter().find(|(key, _)| key == name).map_or(&Null, |(_, value)| value)
+}
+
+/// The same of the object itself.
+pub fn property_of(object: &Value, name: &str) -> Value {
+    plain_object(object).map_or(Null, |(_, properties)| property(&properties, name).clone())
 }
 
 /// `Arr::wrap()`.
@@ -128,15 +138,7 @@ pub fn unserialize(data: &[u8]) -> Option<Value> {
 
 /// A float as serialize() and var_export() write it, with the digits that tell it from any other: `echo` rounds it.
 fn all_digits(number: f64) -> String {
-    let scientific = format!("{number:e}");
-    let Some((digits, exponent)) = scientific.split_once('e') else { return scientific };
-    match exponent.parse::<i32>() {
-        Ok(exponent) if !(-4..17).contains(&exponent) => {
-            let sign = if exponent < 0 { "-" } else { "+" };
-            format!("{digits}{}E{sign}{}", if digits.contains('.') { "" } else { ".0" }, exponent.abs())
-        }
-        _ => format!("{number}"),
-    }
+    json_float(number, false).replace('e', "E")
 }
 
 /// PHP's var_export() of what has no objects, with this many spaces before it.
@@ -436,38 +438,6 @@ pub fn missing_row(output: &str, headers: &Value, rows: &Value) -> Result<Option
     // The first that no table has or, when all are there, the first of a table in another order.
     let absent = wanted.iter().find(|row| !tables.iter().flatten().any(|printed| printed == *row));
     Ok(absent.or(wanted.first()).cloned())
-}
-
-/// The items of a list as PostgreSQL writes it: `{7,8}`, `{"a b",c}`. None: one with lists or null in it.
-pub fn list_items(list: &str) -> Option<Vec<String>> {
-    let mut left = list.strip_prefix('{')?.strip_suffix('}')?;
-    let mut found = Vec::new();
-    while !left.is_empty() {
-        let mut item = String::new();
-        if let Some(quoted) = left.strip_prefix('"') {
-            let mut letters = quoted.char_indices();
-            loop {
-                match letters.next()? {
-                    (at, '"') => {
-                        left = &quoted[at + 1..];
-                        break;
-                    }
-                    (_, '\\') => item.push(letters.next()?.1),
-                    (_, letter) => item.push(letter),
-                }
-            }
-        } else {
-            let end = left.find(',').unwrap_or(left.len());
-            item.push_str(&left[..end]);
-            if item.contains(['{', '}']) || item.eq_ignore_ascii_case("null") {
-                return None;
-            }
-            left = &left[end..];
-        }
-        found.push(item);
-        left = if left.is_empty() { left } else { left.strip_prefix(',')? };
-    }
-    Some(found)
 }
 
 /// `= any (?)` as `in (?, ?)` for each list of this size; a value that isn't one has none.

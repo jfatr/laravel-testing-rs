@@ -6,12 +6,15 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasManyThrough;
+use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Support\Facades\DB;
+use Staudenmeir\EloquentJsonRelations\HasJsonRelationships;
+use Staudenmeir\EloquentJsonRelations\Relations\BelongsToJson;
 
 class Team extends Model
 {
-    use HasFactory;
+    use HasFactory, HasJsonRelationships;
 
     /** How many rows the model has begun, in this process. */
     public static int $begun = 0;
@@ -31,7 +34,7 @@ class Team extends Model
 
     protected function casts(): array
     {
-        return ['meta' => 'array'];
+        return ['meta' => 'array', 'created_at' => 'datetime'];
     }
 
     public function users(): HasMany
@@ -43,6 +46,52 @@ class Team extends Model
     public function ofAda(): HasManyThrough
     {
         return $this->hasManyThrough(self::class, User::class, 'team_id', 'id', 'id', 'team_id')->where('users.name', 'Ada');
+    }
+
+    public function owner(): MorphTo
+    {
+        return $this->morphTo();
+    }
+
+    /** A number for a column of text, which the database takes as one. */
+    public function ofSeven(): HasManyThrough
+    {
+        return $this->hasManyThrough(self::class, User::class, 'team_id', 'id', 'id', 'team_id')->where('users.code', 7);
+    }
+
+    /** The teams of the users of this one, whose class the caller says. */
+    public function teamsThrough(string $class, string $email): HasManyThrough
+    {
+        return $this->hasManyThrough(self::class, $class, 'team_id', 'owner_id', 'id', 'id')->where('email', $email);
+    }
+
+    /** The teams of its users. */
+    public function ofUsers(): HasManyThrough
+    {
+        return $this->hasManyThrough(self::class, User::class, 'team_id', 'owner_id')->where('price', '>', 1);
+    }
+
+    /** @return array<string, bool> The columns whose cast is a class, and whether that is a date. */
+    public function castClasses(): array
+    {
+        $found = [];
+        foreach ($this->getCasts() as $column => $cast) {
+            if (class_exists($cast)) {
+                $found[$column] = is_subclass_of($cast, \DateTimeInterface::class);
+            }
+        }
+
+        return $found;
+    }
+
+    public function guests(): BelongsToJson
+    {
+        return $this->belongsToJson(User::class, 'meta->guests[]');
+    }
+
+    public function host(): BelongsToJson
+    {
+        return $this->belongsToJson(User::class, 'meta->host');
     }
 
     /** What an application does that forgets what it knows of a table when the table changes. */

@@ -1,14 +1,12 @@
 // `new Reader` of OpenSpout for XLSX, which a test opens to see what the application wrote. Its rows are those that
 // OpenSpout 4 and 5 give without options. Compiled inside backend.rs, with the application's data or without it.
 
+use super::answers::property;
+
 const READER: &str = "OpenSpout\\Reader\\XLSX\\Reader";
 const SHEET: &str = "OpenSpout\\Reader\\XLSX\\Sheet";
 const ZIP: &str = "ZipArchive";
 const ROW: &str = "OpenSpout\\Common\\Entity\\Row";
-
-fn property<'a>(properties: &'a [(String, Value)], name: &str) -> &'a Value {
-    properties.iter().find(|(key, _)| key == name).map_or(&Null, |(_, value)| value)
-}
 
 fn list(items: Vec<Value>, first: i64) -> Value {
     Array(items.into_iter().enumerate().map(|(at, item)| (Int(at as i64 + first), item)).collect())
@@ -570,6 +568,9 @@ impl Zip {
 
 /// `new ZipArchive`: one that is there is read from its file each time, and what is added waits for `close()`.
 fn archive(target: &Value, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let (path, entries) = (property(properties, "path"), property(properties, "entries"));
+    let is_open = *path != Null;
+    let reads = is_open && *entries == Null;
     let value = match (name, args) {
         ("open", [path, flags @ ..]) if flags.len() <= 1 => {
             let flags = flags.first().map_or(Ok(0), int_of)?;
@@ -581,16 +582,19 @@ fn archive(target: &Value, properties: &[(String, Value)], name: &str, args: &[V
             } else if !matches!(flags, 1 | 8 | 9) || there && flags & 8 == 0 {
                 return Err("needs PHP (ZipArchive::open() with these flags, or of a file that isn't there)".into());
             }
+            if !reads {
+                super::set_property(target, "numFiles", Int(0));
+            }
             super::set_property(target, "path", path.clone());
             super::set_property(target, "entries", if reads { Null } else { list![] });
             super::set_property(target, "readonly", Bool(flags == 16));
             Bool(true)
         }
-        ("getFromName", [name]) if *property(properties, "path") != Null && *property(properties, "entries") == Null => {
-            Zip::open(&string(property(properties, "path"))?)?.read(&string(name)?)?.map_or(Bool(false), Text)
+        ("getFromName", [name]) if reads => {
+            Zip::open(&string(path)?)?.read(&string(name)?)?.map_or(Bool(false), Text)
         }
-        ("getNameIndex" | "getFromIndex", [at]) if *property(properties, "path") != Null && *property(properties, "entries") == Null => {
-            let archive = Zip::open(&string(property(properties, "path"))?)?;
+        ("getNameIndex" | "getFromIndex", [at]) if reads => {
+            let archive = Zip::open(&string(path)?)?;
             let entry = usize::try_from(int_of(at)?).ok().and_then(|at| archive.names().nth(at));
             match entry {
                 None => Bool(false),
@@ -598,10 +602,10 @@ fn archive(target: &Value, properties: &[(String, Value)], name: &str, args: &[V
                 Some(entry) => archive.read(entry)?.map_or(Bool(false), Text),
             }
         }
-        ("count", []) if *property(properties, "path") != Null && *property(properties, "entries") == Null => property(properties, "numFiles").clone(),
+        ("count", []) if reads => property(properties, "numFiles").clone(),
         // Every entry, each in the folder that its name says.
-        ("extractTo", [folder]) if *property(properties, "path") != Null && *property(properties, "entries") == Null => {
-            let archive = Zip::open(&string(property(properties, "path"))?)?;
+        ("extractTo", [folder]) if reads => {
+            let archive = Zip::open(&string(path)?)?;
             let folder = string(folder)?;
             if !exists(&folder) {
                 super::php("mkdir($folder, 0777, true)", vec![text(&folder)])?;
@@ -615,15 +619,11 @@ fn archive(target: &Value, properties: &[(String, Value)], name: &str, args: &[V
             }
             Bool(true)
         }
-        ("close", []) if *property(properties, "path") != Null && *property(properties, "entries") == Null => {
-            super::set_property(target, "path", Null);
-            Bool(true)
-        }
-        ("addFromString", [name @ Text(_), content @ Text(_)]) if *property(properties, "path") != Null && *property(properties, "readonly") != Bool(true) => {
+        ("addFromString", [name @ Text(_), content @ Text(_)]) if is_open && *property(properties, "readonly") != Bool(true) => {
             // Of a file that was there, those that it has stay, and one of the same name gives its place to the new one.
-            let mut entries = array_items(match property(properties, "entries") {
+            let mut entries = array_items(match entries {
                 Null => {
-                    let zip = Zip::open(&string(property(properties, "path"))?)?;
+                    let zip = Zip::open(&string(path)?)?;
                     let own = zip.names().map(|name| Ok(list![text(name), Text(zip.read(name)?.ok_or("an entry of a ZIP file")?)]));
                     make_list(own.collect::<Result<_>>()?)
                 }
@@ -640,19 +640,21 @@ fn archive(target: &Value, properties: &[(String, Value)], name: &str, args: &[V
                 Some(at) => entries[at].1 = entry,
                 None => entries.push((Int(entries.len() as i64), entry)),
             }
-            let entries = Array(entries);
-            super::set_property(target, "entries", entries);
+            super::set_property(target, "numFiles", Int(entries.len() as i64));
+            super::set_property(target, "entries", Array(entries));
             Bool(true)
         }
-        ("close", []) if *property(properties, "path") != Null => {
-            let mut entries = Vec::new();
-            for (_, entry) in array_items(property(properties, "entries").clone()) {
-                let (Text(name), Text(content)) = (entry.get(&Int(0))?, entry.get(&Int(1))?) else { return Err("an entry of a ZIP file".into()) };
-                entries.push((name.to_vec(), content.to_vec()));
+        ("close", []) if is_open => {
+            if !reads {
+                let mut added = Vec::new();
+                for (_, entry) in array_items(entries.clone()) {
+                    let (Text(name), Text(content)) = (entry.get(&Int(0))?, entry.get(&Int(1))?) else { return Err("an entry of a ZIP file".into()) };
+                    added.push((name.to_vec(), content.to_vec()));
+                }
+                super::php("file_put_contents($path, $content)", vec![path.clone(), Text(zipped(&added)?)])?;
             }
-            let written = zipped(&entries)?;
-            super::php("file_put_contents($path, $content)", vec![property(properties, "path").clone(), Text(written)])?;
             super::set_property(target, "path", Null);
+            super::set_property(target, "numFiles", Int(0));
             Bool(true)
         }
         _ => return Err(format!("needs PHP (ZipArchive->{name}())").into()),

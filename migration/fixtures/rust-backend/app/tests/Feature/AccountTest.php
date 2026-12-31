@@ -296,3 +296,21 @@ it('changes the items of an array with a function that takes them by reference',
 
     expect($payload)->toBe(['id' => 7, 'in' => ['ids' => [7, '@grace']]]);
 });
+
+it('tells the listeners of the copy of a model', function () {
+    User::replicating(function (User $copy): void {
+        $copy->name = "Copy of $copy->name";
+    });
+    $user = User::factory()->create(['name' => 'Ada', 'email' => 'ada@example.org'])->setRelation('partner', 'Grace');
+    $copy = $user->replicate(['email']);
+
+    expect($copy->name)->toBe('Copy of Ada')
+        ->and($copy->email)->toBeNull()
+        ->and($copy->exists)->toBeFalse()
+        ->and($copy->relationLoaded('partner'))->toBeTrue()
+        ->and($user->name)->toBe('Ada');
+});
+
+it('sends a header with a list of values', function () {
+    $this->get('/api/accounts', ['X-Trace' => ['one', false]])->assertOk();
+});

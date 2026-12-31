@@ -1,7 +1,8 @@
 // The connections of an application over one session of PostgreSQL. In PHP, the tables of a tenant are read on the
 // connection of the test; laravel-tenancy-rs opens one for each tenant, whose own transaction would not see the rows
 // that the test wrote and never commits. Each connection keeps its search_path and its prepared statements, and the
-// transaction of the first one, which is the test's, is that of all. Compiled inside the relay of backend.rs.
+// transaction of the first one, which is the test's, is that of all. Compiled inside relay.rs.
+use super::checkout::{Answer, Checkout, Guests};
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,9 +17,18 @@ struct Line {
     clients: usize,
     /// The connection whose search_path the session has.
     active: Option<u64>,
-    /// The connection that began the transaction.
+    /// The connection that began the transaction, or [`NOBODY`] once it closed.
     owner: Option<u64>,
+    guests: Guests,
+    /// Whether something failed in the transaction, which only takes a rollback.
+    failed: bool,
+    /// The savepoint around a query, which is of the session: the statements of all the connections keep their order.
+    checkout: Checkout,
 }
+
+/// The owner of the transaction that keeps what the others write once its connection closed: the next case must not find
+/// it. No connection has this number.
+const NOBODY: u64 = 0;
 
 /// The sessions of an application, by their database and user.
 type Lines = Arc<Turns<HashMap<Vec<u8>, Arc<Turns<Line>>>>>;
@@ -36,11 +46,10 @@ thread_local! {
     static LISTENING: RefCell<Option<Listening>> = const { RefCell::new(None) };
 }
 
-pub fn start(target: &str) -> std::io::Result<u16> {
+pub fn start(runtime: &Runtime, target: &str) -> std::io::Result<u16> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
-    let runtime = &*super::super::RUNTIME;
     let _guard = runtime.enter();
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let (target, lines) = (target.to_owned(), Lines::default());
@@ -94,13 +103,6 @@ fn first_path(startup: &[u8]) -> Vec<u8> {
     });
     let path = given.or_else(|| field(startup, "search_path"));
     query(&path.map_or_else(|| "SET search_path TO DEFAULT".to_owned(), |path| format!("SET search_path TO {path}")))
-}
-
-fn message(kind: u8, body: &[u8]) -> Vec<u8> {
-    let mut message = vec![kind];
-    message.extend((body.len() as u32 + 4).to_be_bytes());
-    message.extend(body);
-    message
 }
 
 /// A message with the name of its prepared statement for this connection alone. The unnamed one stays.
@@ -157,11 +159,24 @@ fn gone() -> std::io::Error {
 }
 
 /// Leaves the session to the next application once its last connection closes.
-async fn leave(lines: &Lines, key: &[u8], line: &Arc<Turns<Line>>) -> std::io::Result<()> {
+async fn leave(lines: &Lines, key: &[u8], line: &Arc<Turns<Line>>, id: u64) -> std::io::Result<()> {
     let mut lines = lines.lock().await;
     let mut line = line.lock().await;
     line.clients -= 1;
     if line.clients > 0 {
+        // The server rolls back the transaction of a connection that closes.
+        let undone = if line.owner == Some(id) {
+            line.owner = Some(NOBODY);
+            line.guests = Guests::default();
+            Some("ROLLBACK; BEGIN".to_owned())
+        } else {
+            let there = line.checkout.is_there();
+            line.guests.roll_back(id, there)
+        };
+        if let Some(undone) = undone.filter(|_| line.server.is_some()) {
+            run(&mut line, &undone).await?;
+            line.active = None;
+        }
         return Ok(());
     }
     lines.remove(key);
@@ -169,7 +184,7 @@ async fn leave(lines: &Lines, key: &[u8], line: &Arc<Turns<Line>>) -> std::io::R
     if let Some(mut server) = line.server.take() {
         if reset(&mut server).await? {
             let (startup, greeting) = (line.startup.clone(), line.greeting.clone());
-            IDLE.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).entry(startup).or_default().push((server, greeting));
+            keep(startup, server, greeting)?;
         }
     }
     Ok(())
@@ -189,7 +204,7 @@ async fn serve(mut stream: TcpStream, target: String, lines: Lines) -> std::io::
         }
     }
     let key = format!("{user}\0{database}").into_bytes();
-    let mut client = Framed { stream, buffer: Vec::new() };
+    let mut client = Framed::new(stream);
     let line = {
         let mut lines = lines.lock().await;
         let known = lines.get(&key).cloned();
@@ -207,8 +222,7 @@ async fn serve(mut stream: TcpStream, target: String, lines: Lines) -> std::io::
                 line
             }
             None => {
-                let kept = IDLE.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).get_mut(&startup).and_then(Vec::pop);
-                let (server, greeting) = match kept {
+                let (server, greeting) = match kept(&startup) {
                     Some((server, greeting)) => {
                         client.stream.write_all(&greeting).await?;
                         (server, greeting)
@@ -218,7 +232,7 @@ async fn serve(mut stream: TcpStream, target: String, lines: Lines) -> std::io::
                         None => return Ok(()),
                     },
                 };
-                let line = Arc::new(Turns::new(Line { server: Some(server), greeting, startup: startup.clone(), clients: 1, active: None, owner: None }));
+                let line = Arc::new(Turns::new(Line { server: Some(server), greeting, startup: startup.clone(), clients: 1, active: None, owner: None, guests: Guests::default(), failed: false, checkout: Checkout::default() }));
                 lines.insert(key.clone(), line.clone());
                 line
             }
@@ -226,7 +240,7 @@ async fn serve(mut stream: TcpStream, target: String, lines: Lines) -> std::io::
     };
     let done = relay(&mut client, id, &line, first_path(&startup)).await;
     drop(client);
-    leave(&lines, &key, &line).await?;
+    leave(&lines, &key, &line, id).await?;
     done
 }
 
@@ -255,11 +269,10 @@ async fn relay(client: &mut Framed, id: u64, line: &Arc<Turns<Line>>, mut path: 
         let turn: Vec<Vec<u8>> = turn.into_iter().map(|message| wire::allowed(process, message)).collect();
         let sql = turn.iter().find_map(|message| sql_of(message)).unwrap_or_default();
         let bound = bounds(&sql);
-        // The transaction is of the connection that began it: the others are inside it, and theirs end with it.
+        // The transaction is of the connection that began it: the others are inside it, each with a savepoint.
         if let (Some(bound), Some(owner), [only]) = (bound, using.owner, turn.as_slice()) {
             if owner != id && only[0] == b'Q' {
-                let state = if bound == "BEGIN" { b"T" } else { b"I" };
-                let answer = [message(b'C', format!("{bound}\0").as_bytes()), message(b'Z', state)].concat();
+                let answer = inside(&mut using, id, bound).await?;
                 client.stream.write_all(&answer).await?;
                 continue;
             }
@@ -276,7 +289,10 @@ async fn relay(client: &mut Framed, id: u64, line: &Arc<Turns<Line>>, mut path: 
         };
         match bound {
             Some("BEGIN") => using.owner = Some(id),
-            Some(_) if using.owner == Some(id) => using.owner = None,
+            Some(_) if using.owner == Some(id) => {
+                using.owner = None;
+                using.guests = Guests::default();
+            }
             _ => {}
         }
         // What a rollback undoes may be the search_path too.
@@ -289,27 +305,117 @@ async fn relay(client: &mut Framed, id: u64, line: &Arc<Turns<Line>>, mut path: 
     }
 }
 
+/// The answer to a connection that begins or ends its transaction inside that of another one.
+async fn inside(line: &mut Line, id: u64, bound: &str) -> std::io::Result<Vec<u8>> {
+    let there = line.checkout.is_there();
+    // The server rolls back a transaction that failed, whatever its end asks.
+    let (sql, tag) = match bound {
+        "BEGIN" if line.failed => (None, bound),
+        "BEGIN" => (line.guests.begin(id, there), bound),
+        "COMMIT" if !line.failed => {
+            line.guests.commit(id);
+            (None, bound)
+        }
+        _ => (line.guests.roll_back(id, there), "ROLLBACK"),
+    };
+    if let Some(sql) = sql {
+        run(line, &sql).await?;
+    }
+    if tag == "ROLLBACK" {
+        line.active = None;
+    }
+    let state = if bound == "BEGIN" { b"T" } else { b"I" };
+    Ok([message(b'C', format!("{tag}\0").as_bytes()), message(b'Z', state)].concat())
+}
+
+/// Runs statements of the relay itself. A session that refuses them is lost.
+async fn run(line: &mut Line, sql: &str) -> std::io::Result<()> {
+    let done = ran(line, sql).await;
+    if done.is_err() && line.server.take().is_some() {
+        note_lost(&line.startup);
+    }
+    done
+}
+
+async fn ran(line: &mut Line, sql: &str) -> std::io::Result<()> {
+    let checkout = &mut line.checkout;
+    let server = line.server.as_mut().ok_or_else(gone)?;
+    let mut sent = Vec::new();
+    checkout.asked(&query(sql), &mut sent);
+    server.stream.write_all(&sent).await?;
+    loop {
+        let answer = server.next().await?.ok_or_else(gone)?;
+        match checkout.answered(&answer) {
+            Answer::Failed => return Err(gone()),
+            Answer::Application if answer[0] == b'E' => return Err(gone()),
+            Answer::Application if answer[0] == b'Z' => {
+                line.failed = answer.get(5) == Some(&b'E');
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Sends a turn and gives back its answers: whether the unnamed statement that it prepared waits for its values.
 async fn asked(client: &mut Framed, id: u64, line: &mut Line, turn: Vec<Vec<u8>>, path: &mut Vec<u8>, sql: &str) -> std::io::Result<bool> {
     let active = line.active;
+    let checkout = &mut line.checkout;
     let server = line.server.as_mut().ok_or_else(gone)?;
     if active != Some(id) {
-        server.stream.write_all(path).await?;
+        let mut sent = Vec::new();
+        checkout.asked(path, &mut sent);
+        server.stream.write_all(&sent).await?;
         // In a transaction that failed, the server refuses it, as what comes next.
-        while server.next().await?.ok_or_else(gone)?[0] != b'Z' {}
+        loop {
+            let answer = server.next().await?.ok_or_else(gone)?;
+            match checkout.answered(&answer) {
+                Answer::Failed => return Err(gone()),
+                Answer::Application if answer[0] == b'Z' => break,
+                _ => {}
+            }
+        }
     }
     if is_path(sql) {
         *path = query(sql);
     }
     let unnamed = turn.iter().any(|message| message[0] == b'P' && message[5] == 0);
     let runs = turn.iter().any(|message| message[0] == b'E');
-    let turn: Vec<u8> = turn.into_iter().flat_map(|message| renamed(id, message)).collect();
-    server.stream.write_all(&turn).await?;
+    let mut sent = Vec::new();
+    for message in turn {
+        if let Some(answer) = checkout.asked(&renamed(id, message), &mut sent) {
+            client.stream.write_all(&answer).await?;
+            line.active = Some(id);
+            return Ok(false);
+        }
+    }
+    server.stream.write_all(&sent).await?;
     loop {
-        let answer = server.next().await?.ok_or_else(gone)?;
-        client.stream.write_all(&answer).await?;
-        match answer[0] {
-            b'Z' => break,
+        // The messages that came together leave together, up to the one after which something else is due.
+        let (mut answers, mut last) = (Vec::new(), None);
+        let mut next = Some(server.next().await?.ok_or_else(gone)?);
+        while let Some(answer) = next {
+            match checkout.answered(&answer) {
+                Answer::Failed => return Err(gone()),
+                Answer::Relay => {}
+                Answer::Application => {
+                    answers.extend_from_slice(&answer);
+                    let is_due = matches!(answer[0], b'Z' | b'G') || is_fatal(&answer);
+                    last = Some(answer).filter(|_| is_due);
+                    if is_due {
+                        break;
+                    }
+                }
+            }
+            next = server.ready();
+        }
+        client.stream.write_all(&answers).await?;
+        let Some(last) = last else { continue };
+        match last[0] {
+            b'Z' => {
+                line.failed = last.get(5) == Some(&b'E');
+                break;
+            }
             // COPY ... FROM STDIN: its rows come now.
             b'G' => loop {
                 let next = client.next().await?.ok_or_else(gone)?;
@@ -318,8 +424,7 @@ async fn asked(client: &mut Framed, id: u64, line: &mut Line, turn: Vec<Vec<u8>>
                     break;
                 }
             },
-            _ if is_fatal(&answer) => return Err(gone()),
-            _ => {}
+            _ => return Err(gone()),
         }
     }
     line.active = Some(id);

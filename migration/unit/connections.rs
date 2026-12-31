@@ -125,8 +125,8 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             laravel::db::manager().disconnect(&string(name)?);
             Null
         }
-        ("DB", "select", [sql]) => super::steps::list_of(selected(&string(sql)?, &Null)?),
-        ("DB", "select", [sql, bindings @ Array(_)]) => super::steps::list_of(selected(&string(sql)?, bindings)?),
+        ("DB", "select", [sql]) => super::steps::list_of(rows(&string(sql)?, &Null)?),
+        ("DB", "select", [sql, bindings @ Array(_)]) => super::steps::list_of(rows(&string(sql)?, bindings)?),
         ("DB", "update" | "delete" | "affectingStatement", [sql, rest @ ..]) if matches!(rest, [] | [Array(_)]) => {
             let (written, values) = marked_query(&string(sql)?, rest.first().unwrap_or(&Null))?;
             Int(super::data::execute(&written, values)?)
@@ -141,7 +141,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             wait(current()?.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(super::data::refused_statement)?;
             Bool(true)
         }
-        ("DB", "selectOne", [sql, rest @ ..]) if matches!(rest, [] | [Array(_)]) => selected(&string(sql)?, rest.first().unwrap_or(&Null))?.into_iter().next().unwrap_or(Null),
+        ("DB", "selectOne", [sql, rest @ ..]) if matches!(rest, [] | [Array(_)]) => rows(&string(sql)?, rest.first().unwrap_or(&Null))?.into_iter().next().unwrap_or(Null),
         ("DB", "scalar", [sql]) => scalar(&string(sql)?, &Null)?,
         ("DB", "scalar", [sql, bindings @ Array(_)]) => scalar(&string(sql)?, bindings)?,
         ("DB", "beginTransaction", []) => {
@@ -189,29 +189,18 @@ fn save(commands: &[&str], level: usize) -> Result<()> {
 
 /// The one column of the one row, with the type that PDO gives it.
 fn scalar(sql: &str, bindings: &Value) -> Result<Value> {
-    let row = rows(sql, bindings)?.into_iter().next().and_then(|row| plain_object(&row));
-    Ok(row.and_then(|(_, columns)| columns.into_iter().next()).map_or(Null, |(_, value)| value))
-}
-
-/// The rows of `DB::select()`. JSON writes a date and a decimal in another way than PDO.
-fn selected(sql: &str, bindings: &Value) -> Result<Vec<Value>> {
-    let rows = rows(sql, bindings)?;
-    let is_other = |value: &Value| match value {
-        Float(_) => true,
-        Text(bytes) => bytes.len() >= 19 && bytes[4] == b'-' && bytes[10] == b'T' && bytes[13] == b':',
-        _ => false,
-    };
-    if rows.iter().filter_map(plain_object).any(|(_, columns)| columns.iter().any(|(_, value)| is_other(value))) {
-        return Err("needs PHP (DB::select() of a date or a decimal)".into());
+    let Some((_, mut columns)) = rows(sql, bindings)?.first().and_then(plain_object) else { return Ok(Null) };
+    if columns.len() > 1 {
+        return Err("needs PHP (DB::scalar() of several columns)".into());
     }
-    Ok(rows)
+    Ok(columns.pop().map_or(Null, |(_, value)| value))
 }
 
 fn marked_query(sql: &str, bindings: &Value) -> Result<(String, Vec<Value>)> {
     super::language::with_marks(sql, bindings)?.ok_or_else(|| "needs PHP (a query whose marks aren't its values)".into())
 }
 
-/// The rows of a query, as objects.
+/// The rows of a query, as objects, with the values that PDO gives.
 fn rows(sql: &str, bindings: &Value) -> Result<Vec<Value>> {
     let (written, values) = marked_query(sql.trim().trim_end_matches(';'), bindings)?;
     // One that writes and gives rows can't be part of another query.
@@ -219,10 +208,30 @@ fn rows(sql: &str, bindings: &Value) -> Result<Vec<Value>> {
     if !matches!(first.as_str(), "select" | "with" | "values" | "table") {
         return Err(format!("needs PHP (the rows of a query that begins with {first})").into());
     }
-    let rows = super::data::json_rows(&format!("SELECT to_json(row_to_json(rows_of_the_test))::text FROM ({written}\n) AS rows_of_the_test"), values)?;
+    let texts = "(SELECT json_agg(value) FROM json_each_text(row_to_json(rows_of_the_test)))";
+    let rows = super::data::typed_rows(&format!("SELECT json_build_array(row_to_json(rows_of_the_test), {texts})::text, rows_of_the_test.* FROM ({written}\n) AS rows_of_the_test"), values)?;
     rows.into_iter()
-        .map(|row| Ok(object("stdClass", array_items(row).into_iter().map(|(name, value)| Ok((string(&name)?, value))).collect::<Result<_>>()?)))
+        .map(|(row, types)| {
+            let mut parts = array_items(row).into_iter().map(|(_, part)| part);
+            let columns = by_name(array_items(parts.next().unwrap_or(Null)))?;
+            let texts = array_items(parts.next().unwrap_or(Null));
+            let columns = columns.into_iter().zip(texts).zip(types).map(|(((name, value), (_, text)), of)| Ok((name, of.map_or(Ok(Null), |of| as_pdo(&of, value, text))?)));
+            Ok(object("stdClass", columns.collect::<Result<_>>()?))
+        })
         .collect()
+}
+
+/// The value of a column as PDO gives it: a number that is whole, a boolean, and else the text of PostgreSQL, which JSON
+/// writes in the same way but for a date with its time.
+fn as_pdo(of: &str, value: Value, written: Value) -> Result<Value> {
+    match of {
+        "int2" | "int4" | "int8" | "bool" => Ok(value),
+        "numeric" | "json" | "jsonb" => Ok(written),
+        "timestamp" => Ok(text(&string(&written)?.replacen('T', " ", 1))),
+        "float4" | "float8" | "bytea" | "timestamptz" => Err(format!("needs PHP (a value of the type {of} as PDO gives it)").into()),
+        _ if matches!(value, Text(_)) => Ok(value),
+        _ => Err(format!("needs PHP (a value of the type {of} as PDO gives it)").into()),
+    }
 }
 
 /// Does the work in the transaction that the test has open: a query of the application on that connection joins it, as

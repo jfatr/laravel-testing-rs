@@ -24,7 +24,7 @@ skeleton() (
     rm -rf tests/Unit/* tests/Feature/*
     composer remove --dev phpunit/phpunit --no-interaction --quiet
     composer config allow-plugins.pestphp/pest-plugin true
-    composer require laravel/octane:^2 --no-interaction --quiet
+    composer require laravel/octane:^2 staudenmeir/eloquent-json-relations --no-interaction --quiet
     composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 -W --no-interaction --quiet
 )
 skeleton &
@@ -51,7 +51,7 @@ cp app/.env app/.env.testing
 
 suite() { "$bin" laravel-test suite "$@"; }
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=49 rows=56
+cases=66 rows=70
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
@@ -73,12 +73,12 @@ grep -q '^- 1 of tests/Feature/FactoryTest.php ("it goes through the create() of
 rm app/tests/Feature/FactoryTest.php
 
 # The application in PHP and the rows of its tests in Rust, but for the ones that the factory goes on with after it
-# creates them, and those whose events a case hears.
+# creates them, those whose events a case hears, and those with a state that reads what only PHP has as the test gave it.
 cp data/RowsTest.php app/tests/Feature/
 cp app/database/factories/UserFactory.php factory.php
 cp data/UserFactory.php app/database/factories/
-cp data/TeamFactory.php app/database/factories/
-cp data/Team.php app/app/Models/
+cp data/{Team,Badge}Factory.php app/database/factories/
+cp data/{Team,Badge}.php app/app/Models/
 cp data/2026*.php app/database/migrations/
 cp app/config/app.php app.php
 cp app/config/database.php database.php
@@ -90,11 +90,11 @@ suite translate
 suite contexts
 env -u CARGO_BUILD_BUILD_DIR LARAVEL_TESTING_RS_DATA_CHECK=1 "$bin" laravel-test suite test --config data.toml --output data-out | tee data.log
 grep -q "$rows passed, 0 skipped, 0 failed of $rows cases" data.log
-grep -qE '^Factories: [1-9][0-9]* in Rust, 3 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 0 in PHP' data.log
+grep -qE '^Factories: [1-9][0-9]* in Rust, 6 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 0 in PHP' data.log
 if grep -q 'Differs' data.log; then exit 1; fi
 rm app/tests/Feature/RowsTest.php
 mv factory.php app/database/factories/UserFactory.php
-rm app/database/migrations/2026* app/database/factories/TeamFactory.php app/app/Models/Team.php
+rm app/database/migrations/2026* app/database/factories/{Team,Badge}Factory.php app/app/Models/{Team,Badge}.php
 mv app.php database.php app/config/
 
 # Cases that expect of a fake what the application didn't do fail on both. Those that ask what
@@ -103,7 +103,7 @@ cp fakes/*.php app/tests/Feature/
 suite translate
 suite contexts
 if suite pipeline --output fakes-out tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php > php-fakes.log 2>&1; then cat php-fakes.log; exit 1; fi
-grep -q '20 passed, 0 skipped, 23 failed of 43 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
+grep -q '23 passed, 0 skipped, 23 failed of 46 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
 
 # A case whose connection the server closes has lost its rows: it fails, though it finds none.
 cp lost/ClosedConnectionTest.php app/tests/Feature/
@@ -112,7 +112,7 @@ export PGHOST=127.0.0.1 PGPORT=$port PGUSER=suite
 # In one run, which compiles the four files once.
 if rust tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
 found() { [[ $(grep -cE "$2" fails.log) == "$1" ]] || { cat fails.log; echo "Expected $1 of: $2"; exit 1; }; }
-found 1 'test result: FAILED\. 0 passed; 44 failed; 0 ignored'
+found 1 'test result: FAILED\. 0 passed; 47 failed; 0 ignored'
 found 1 "^it .*: the PostgreSQL server closed the case's connection"
 found 23 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
 found 4 '^it .*: needs PHP \(.* with a callback'
@@ -120,4 +120,6 @@ found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
 found 2 "^it .*: needs PHP \(.* doesn't tell the PHP class of"
 found 2 '^it .*: needs PHP \(.*Bus::fake\(\).* after the application dispatched'
 found 4 "^it .*: needs PHP \(.*(which have one short name|their names don't tell)"
+found 1 '^it runs a command .*: the application in Rust has no command `inspire`, which'
+found 2 '^it .*: needs PHP \(.* reads a binding of a query'
 echo "Verified $cases cases on PHP and on laravel-rust with PostgreSQL, one that does not apply to Rust, $rows on PHP with their rows in Rust, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP"

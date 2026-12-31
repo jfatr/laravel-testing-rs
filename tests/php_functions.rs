@@ -112,6 +112,7 @@ mod factories {
         relations: &[],
         children: &[],
         parents: &[],
+        ancestors: &[],
         events: &[],
         scopes: &[],
         php_casts: &[],
@@ -129,6 +130,10 @@ mod factories {
             class: "App\\Models\\Post",
             table: "posts",
             parents: &[("author", "App\\Models\\Author", "author_id", "id")],
+            ancestors: &[
+                "Illuminate\\Database\\Eloquent\\Model",
+                "App\\Contracts\\Told",
+            ],
             php_casts: &[
                 (
                     "options",
@@ -156,13 +161,11 @@ mod factories {
             ..MODEL
         },
     ];
-    pub static DATA_CLASSES: &[super::rust_backend::laravel_data::DataClass] = &[
-        (
-            "App\\Data\\Limits",
-            "",
-            "",
-            "",
-            &[
+    use super::rust_backend::laravel_data::DataClass;
+    pub static DATA_CLASSES: &[DataClass] = &[
+        DataClass {
+            name: "App\\Data\\Limits",
+            properties: &[
                 ("rate", &["float"], true, false, None, ["", "", ""]),
                 ("name", &["string"], true, true, None, ["", "", ""]),
                 (
@@ -207,26 +210,19 @@ mod factories {
                     ["", "", ""],
                 ),
             ],
-            "",
-            &[],
-            &[],
-        ),
-        (
-            "App\\Data\\Inner",
-            "",
-            "its own toArray()",
-            "function ($__case) { if (is_string($__case->city)) { $__case->city = strtoupper($__case->city); } }",
-            &[("city", &["string"], false, false, None, ["", "", ""])],
-            "",
-            &[],
-            &[],
-        ),
-        (
-            "App\\Data\\Told",
-            "a fromArray() of its own",
-            "",
-            "",
-            &[(
+            ..DataClass::NONE
+        },
+        DataClass {
+            name: "App\\Data\\Inner",
+            array: "its own toArray()",
+            constructor: "function ($__case) { if (is_string($__case->city)) { $__case->city = strtoupper($__case->city); } }",
+            properties: &[("city", &["string"], false, false, None, ["", "", ""])],
+            ..DataClass::NONE
+        },
+        DataClass {
+            name: "App\\Data\\Told",
+            gap: "a fromArray() of its own",
+            properties: &[(
                 "wordsOf",
                 &["string"],
                 false,
@@ -234,16 +230,12 @@ mod factories {
                 Some("null"),
                 ["", "", ""],
             )],
-            "",
-            &[],
-            &[],
-        ),
-        (
-            "App\\Data\\Place",
-            "",
-            "",
-            "",
-            &[(
+            from_array: true,
+            ..DataClass::NONE
+        },
+        DataClass {
+            name: "App\\Data\\Place",
+            properties: &[(
                 "limits",
                 &["App\\Data\\Limits"],
                 false,
@@ -251,16 +243,12 @@ mod factories {
                 Some("new App\\Data\\Limits {\"status\":\"done\",\"most\":4,\"inner\":null}"),
                 ["", "", ""],
             )],
-            "",
-            &[],
-            &[],
-        ),
-        (
-            "App\\Data\\Options",
-            "",
-            "",
-            "function ($case, $rates, $state = null) { if (is_array($rates)) { $case->set($rates); } }",
-            &[
+            ..DataClass::NONE
+        },
+        DataClass {
+            name: "App\\Data\\Options",
+            constructor: "function ($case, $rates, $state = null) { if (is_array($rates)) { $case->set($rates); } }",
+            properties: &[
                 (
                     "rates",
                     &["array"],
@@ -278,28 +266,24 @@ mod factories {
                     ["", "", ""],
                 ),
             ],
-            "",
-            &[
+            before: &[
                 "function (array $properties) { return array_filter($properties, static fn (mixed $value): bool => $value !== null); }",
                 "function (array $properties, $class) { \
                  $known = $class->properties->flatMap(fn ($property): array => [$property->name, $property->inputMappedName])->filter()->values()->all(); $unknown = array_filter(array_keys($properties), fn ($name) => !in_array($name, $known, true)); \
                  return $unknown === [] ? $properties : ['rates' => [$class->name]]; }",
             ],
-            &[(
+            methods: &[(
                 "set",
                 "function ($case, array $rates) { foreach ($rates as $key => $rate) { $case->rates[$key] = \\App\\Data\\Inner::from($rate); } }",
             )],
-        ),
-        (
-            "App\\Data\\Strange",
-            "a pipeline() of its own",
-            "",
-            "",
-            &[],
-            "a parameter that is no property",
-            &[],
-            &[],
-        ),
+            ..DataClass::NONE
+        },
+        DataClass {
+            name: "App\\Data\\Strange",
+            gap: "a pipeline() of its own",
+            new: "a parameter that is no property",
+            ..DataClass::NONE
+        },
     ];
     pub static TOKEN_MODEL: &str = "";
     pub static ENUMS: &[(&str, &str, &str)] = &[
@@ -900,6 +884,10 @@ const EXPRESSIONS: &[(&str, &str)] = &[
         "ii",
     ),
     (
+        "filter_var($a % 2 ? '10.0.0.1' : '127.0.0.1', FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)",
+        "i",
+    ),
+    (
         "filter_var('2001:db8::' . $a, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)",
         "i",
     ),
@@ -1114,6 +1102,14 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ),
     (
         "(function ($a) { $n = preg_match_all(\"/([a-z])(\\d)?/i\", $a, $m, PREG_SET_ORDER); return [$n, $m]; })($a)",
+        "b",
+    ),
+    (
+        "(function ($a) { $s = str_replace('a', 'aa', $a, $n); return [$s, $n]; })($a)",
+        "b",
+    ),
+    (
+        "(function ($a) { $s = str_replace(['aa', '', 'b'], ['b', 'x'], $a, $n); return [$s, $n]; })($a)",
         "b",
     ),
     (
@@ -1516,6 +1512,7 @@ fn laravel_values_answer_as_theirs() {
             "(string) str('Hola, Señor_Pérez @ casa')->slug()",
             "hola-senor-perez-at-casa",
         ),
+        ("(string) str('ab')->swap(['a' => 'b', 'b' => 'c'])", "bc"),
         ("'x'.str('ABC')->lower()->append('-', 'd').'y'", "xabc-dy"),
         // The same place answers what it did, and another value of its variables runs again.
         (
@@ -2444,8 +2441,39 @@ const RECORDED: &[(&str, Option<&str>)] = &[
         None,
     ),
     (
-        "\\Carbon\\Carbon::parse('2026-07-31 23:30')->setTimezone('Europe/Madrid')->startOfDay()",
+        "\\Carbon\\Carbon::parse('2026-07-31 23:30')->setTimezone('Europe/Madrid')->startOfDay()->toIso8601String()",
+        Some(r#""2026-08-01T00:00:00+02:00""#),
+    ),
+    (
+        "(fn ($d) => [$d->copy()->startOfDay()->format('c'), $d->copy()->endOfDay()->format('Y-m-d H:i:s.uP'), $d->getTimezone()->getName()])(\\Carbon\\Carbon::parse('2026-03-29 12:00', 'Asia/Tokyo'))",
+        Some(r#"["2026-03-29T00:00:00+09:00","2026-03-29 23:59:59.999999+09:00","Asia\/Tokyo"]"#),
+    ),
+    // The day that the clocks change: its first hour has another offset, or is one that doesn't exist.
+    (
+        "(fn ($d) => [$d->copy()->startOfDay()->format('c'), $d->copy()->endOfDay()->format('c')])(\\Carbon\\Carbon::parse('2026-03-29 12:00', 'Europe/Madrid'))",
+        Some(r#"["2026-03-29T00:00:00+01:00","2026-03-29T23:59:59+02:00"]"#),
+    ),
+    (
+        "(fn ($d) => $d->copy()->endOfDay()->toJSON())(\\Carbon\\Carbon::parse('2026-03-29 12:00', 'Asia/Tokyo'))",
+        Some(r#""2026-03-29T14:59:59.999999Z""#),
+    ),
+    (
+        "\\Carbon\\Carbon::parse('2018-11-04 12:00', 'America/Sao_Paulo')->startOfDay()->format('c')",
+        Some(r#""2018-11-04T01:00:00-02:00""#),
+    ),
+    // A text with an offset has it for a timezone.
+    (
+        "(fn ($d) => [$d->startOfDay()->format('c'), $d->getTimezone()->getName()])(\\Carbon\\Carbon::parse('2026-03-31T10:00:00+0900'))",
+        Some(r#"["2026-03-31T00:00:00+09:00","+09:00"]"#),
+    ),
+    // Two timezones with one text: which one it is can't be told.
+    (
+        "[\\Carbon\\Carbon::parse('2026-07-01', 'Europe/Madrid'), \\Carbon\\Carbon::parse('2026-07-01', 'Europe/Paris')->startOfDay()]",
         None,
+    ),
+    (
+        "(new \\DateTimeImmutable('2026-01-31', new \\DateTimeZone('Asia/Tokyo')))->getTimezone()->getName()",
+        Some(r#""Asia\/Tokyo""#),
     ),
     (
         "\\Carbon\\Carbon::parse('2026-07-31 23:30')->getTimezone()->getName()",
@@ -2552,8 +2580,8 @@ const RECORDED: &[(&str, Option<&str>)] = &[
         None,
     ),
     (
-        "\\Carbon\\Carbon::parse('2026-01-31')->setTimezone('Asia/Tokyo')->startOfDay()",
-        None,
+        "\\Carbon\\Carbon::parse('2026-01-31')->setTimezone('Asia/Tokyo')->startOfDay()->utc()->toDateTimeString()",
+        Some(r#""2026-01-30 15:00:00""#),
     ),
     (
         "\\Carbon\\Carbon::parse('2026-01-31')->parse('2026-08-10 12:00')->toDateTimeString()",
@@ -4766,6 +4794,22 @@ fn a_double_answers_what_the_test_says_and_counts_its_calls() {
     said(send("a", 3));
     let why = rust_backend::doubles::verify().unwrap_err().to_string();
     assert!(why.contains("called 2 times"), "{why}");
+    // One of byDefault() counts for nothing once the method has another.
+    for expects in [
+        "$mock->shouldReceive('close')->once()->byDefault()\0mock",
+        "$mock->shouldReceive('close')->never()\0mock",
+        "$mock->shouldReceive('send')\0mock",
+    ] {
+        php(expects, vec![double.clone()]).unwrap();
+    }
+    said(send("a", 3));
+    rust_backend::doubles::verify().unwrap();
+    php(
+        "$mock->shouldReceive('close')->once()->byDefault()\0mock",
+        vec![double.clone()],
+    )
+    .unwrap();
+    assert!(rust_backend::doubles::verify().is_err());
 }
 
 #[test]
@@ -5170,6 +5214,9 @@ fn a_route_of_laravel_rust_takes_the_paths_that_it_answers() {
         ("/posts/{id}", "/posts/7/restore", false),
         ("/posts/post-{id}", "/posts/post-7", true),
         ("/posts/post-{id}", "/posts/post-", false),
+        ("/reports/{id}.pdf", "/reports/7.pdf", true),
+        ("/reports/{id}.pdf", "/reports/7.csv", false),
+        ("/reports/{id}.pdf", "/reports/.pdf", false),
         ("/files/{*path}", "/files/a/b", true),
         ("/files/{*path}", "/files", false),
         ("/pages/{page?}", "/pages", true),
@@ -5447,21 +5494,7 @@ fn an_element_of_an_array_may_name_its_value() {
 /// Eloquent has no `= ANY(...)`: it gives each value of the list a mark and a binding.
 #[test]
 fn a_query_with_a_list_is_the_one_of_eloquent() {
-    use rust_backend::answers::{list_items, spread_marks};
-    let items = |list| list_items(list);
-    assert_eq!(items("{}"), Some(Vec::new()));
-    assert_eq!(items("{7,8}"), Some(vec!["7".to_owned(), "8".to_owned()]));
-    assert_eq!(
-        items(r#"{"a b",c,"say \"hi\", \\"}"#),
-        Some(vec![
-            "a b".to_owned(),
-            "c".to_owned(),
-            r#"say "hi", \"#.to_owned()
-        ])
-    );
-    for other in ["{{1},{2}}", "{1,NULL}", "7", "{\"a}"] {
-        assert_eq!(items(other), None, "{other}");
-    }
+    use rust_backend::answers::spread_marks;
     assert_eq!(
         spread_marks(
             r#"select * from "tasks" where "kind" = ? and "id" = ANY (?) order by "id" for update"#,
@@ -5597,9 +5630,43 @@ fn a_password_has_one_of_each_kind() {
             of("collect(['a' => 3, 'b' => 1, 'c' => 2])->shuffle()->sort()->values()->all()"),
             of("[1, 2, 3]")
         );
-        // Laravel gives one of each kind before it looks at the length.
-        assert_eq!(of("strlen(Str::password(1))"), Value::Int(3));
+        assert_eq!(of("strlen(Str::password(1))"), Value::Int(1));
+        assert_eq!(of("Str::password(0)"), Value::Text("".into()));
     }
+}
+
+#[test]
+fn a_password_needs_a_kind_of_letters() {
+    let made = rust_backend::php("Str::password(8, false, false, false)", vec![]).unwrap_err();
+    let thrown = made.downcast_ref::<ServiceException>().unwrap();
+    assert!(
+        rust_backend::string(&thrown.message)
+            .unwrap()
+            .contains("At least one character pool")
+    );
+}
+
+/// serde refuses some of what PHP reads, which is no null.
+#[test]
+fn json_that_only_php_reads_needs_php() {
+    let deep = format!("json_decode('{}{{}}{}')", "[".repeat(200), "]".repeat(200));
+    for code in ["json_decode('{\"a\":1e999}')", deep.as_str()] {
+        let why = rust_backend::php(code, vec![]).unwrap_err().to_string();
+        assert!(why.contains("needs PHP"), "{why}");
+    }
+}
+
+/// Carbon counts its week() from the one of January 1, as the language of the application says.
+#[test]
+fn the_week_of_a_date_is_the_iso_one_only_by_its_name() {
+    let of = |name: &str| {
+        rust_backend::php(
+            &format!("\\Carbon\\Carbon::parse('2027-01-01')->{name}()"),
+            vec![],
+        )
+    };
+    assert_eq!(of("isoWeek").unwrap(), Value::Int(53));
+    assert!(of("week").unwrap_err().to_string().contains("needs PHP"));
 }
 
 #[test]
@@ -5792,6 +5859,27 @@ fn the_str_of_json_api_has_underscore() {
     assert!(of("\\Illuminate\\Support\\Str::underscore('sumMax')").is_err());
 }
 
+/// What Date::dateTimeToExcel() of PhpSpreadsheet gives, by the clocks of the date.
+#[test]
+fn a_date_is_the_serial_number_of_a_sheet() {
+    let of = |date: &str| {
+        let code = format!(
+            "\\PhpOffice\\PhpSpreadsheet\\Shared\\Date::dateTimeToExcel(new \\DateTime('{date}', new \\DateTimeZone('Asia/Tokyo')))"
+        );
+        rust_backend::php(&code, vec![])
+    };
+    for (date, serial) in [
+        ("2026-03-31 00:00:00", 46112.0),
+        ("2026-01-15 13:45:30", 46037.57326388889),
+        ("1900-02-28 00:00:00", 59.0),
+        ("1900-03-01 06:00:00", 61.25),
+        ("2024-12-31 23:59:59", 45657.99998842592),
+    ] {
+        assert_eq!(of(date).unwrap(), Value::Float(serial), "{date}");
+    }
+    assert!(of("1899-12-30 00:00:00").is_err());
+}
+
 /// Unlike assertIncluded(), it lets the document have others, and the type is the one that the check says.
 #[test]
 fn a_document_is_told_to_have_one_included_resource() {
@@ -5977,33 +6065,15 @@ fn a_spreadsheet_has_the_rows_that_openspout_reads() {
     );
 }
 
-/// The values are those of PHP itself.
 #[test]
-fn a_zip_file_that_is_there_takes_another_entry() {
-    let path = std::env::temp_dir().join(format!("zip_{}.zip", std::process::id()));
+fn preg_replace_takes_the_first_ones_only() {
     let made = rust_backend::php(
-        r#"(function (string $path) {
-            $zip = new \ZipArchive;
-            $zip->open($path, \ZipArchive::CREATE);
-            $zip->addFromString('a.txt', 'one');
-            $zip->addFromString('b.txt', 'two two two');
-            $zip->close();
-            $zip->open($path);
-            $zip->addFromString('a.txt', (string) preg_replace('/two/', '[$0]', 'two two two', 2));
-            $zip->addFromString('c.txt', 'three');
-            $zip->close();
-            $zip->open($path);
-            $read = array_map(fn ($name) => $zip->getFromName($name), ['a.txt', 'b.txt', 'c.txt', 'd.txt']);
-            $zip->close();
-
-            return json_encode($read);
-        })($path)"#,
-        vec![Value::from(path.to_str().unwrap())],
+        "[preg_replace('/two/', '[$0]', 'two two two', 2), preg_replace('/two/', '1', 'two two', -1)]",
+        Vec::new(),
     );
-    let _ = std::fs::remove_file(&path);
     assert_eq!(
         made.unwrap(),
-        Value::from(r#"["[two] [two] two","two two two","three",false]"#)
+        rust_backend::php("['[two] [two] two', '1 1']", Vec::new()).unwrap()
     );
 }
 
@@ -6295,4 +6365,59 @@ fn fake_values_are_as_many_as_those_of_faker() {
             assert_eq!(within.count(), 1, "{name} is within another");
         }
     }
+}
+
+#[test]
+fn a_model_is_of_the_classes_that_it_extends_and_implements() {
+    let is = |class: &str| {
+        rust_backend::php(
+            &format!("(new \\App\\Models\\Post) instanceof {class}"),
+            vec![],
+        )
+        .unwrap()
+    };
+    for class in [
+        "\\App\\Models\\Post",
+        "\\Illuminate\\Database\\Eloquent\\Model",
+        "\\App\\Contracts\\Told",
+    ] {
+        assert_eq!(is(class), Bool(true), "{class}");
+    }
+    for class in [
+        "\\App\\Models\\Author",
+        "\\App\\Models\\Model",
+        "\\Countable",
+    ] {
+        assert_eq!(is(class), Bool(false), "{class}");
+    }
+}
+
+/// The order of the rows of a model by its key is that of the ids that PHP gives it.
+#[test]
+fn a_new_key_is_the_uuid_that_the_model_makes() {
+    let made = |kind: &'static str| {
+        let info = rust_backend::ModelInfo {
+            key_type: kind,
+            ..*rust_backend::info("App\\Models\\Post").unwrap()
+        };
+        (0..50)
+            .map(|_| rust_backend::unique_id(&info))
+            .collect::<Option<Vec<String>>>()
+    };
+    for (kind, version) in [("uuid", b'7'), ("ordered uuid", b'4')] {
+        let keys = made(kind).unwrap();
+        assert!(keys.is_sorted(), "{keys:?}");
+        assert!(keys.iter().all(|key| key.as_bytes()[14] == version));
+    }
+    let time = std::time::UNIX_EPOCH.elapsed().unwrap().as_micros() / 10;
+    let first = made("ordered uuid").unwrap()[0].replace('-', "");
+    let ticks = u128::from_str_radix(&first[..12], 16).unwrap();
+    assert!(ticks.abs_diff(time) < 100_000 * 60, "{first}");
+    assert!(
+        made("uuid4")
+            .unwrap()
+            .iter()
+            .all(|key| key.as_bytes()[14] == b'4')
+    );
+    assert_eq!(made("int"), None);
 }

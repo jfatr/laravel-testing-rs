@@ -32,13 +32,27 @@ foreach (json_decode(file_get_contents($list),true,flags:JSON_THROW_ON_ERROR) as
             $class = null;
             try { $class = (new PHPUnit\Runner\TestSuiteLoader)->load("$root/$file"); } catch (PHPUnit\Runner\Exception) {}
             ob_end_clean();
-            $describe = static function (callable $read): ?array {
+            $describe = static function (callable $read, bool $phpunit = false): ?array {
                 try {
                     $labels = [];
                     // The rows can be many or without end.
                     foreach ($read() as $label=>$row) {
                         if (count($labels)===5000 || !is_array($row)) return null;
                         $labels[] = [(string)$label,count($row)];
+                    }
+                    $taken = array_fill_keys(array_column($labels,0),true);
+                    foreach ($labels as &$item) {
+                        if (mb_check_encoding($item[0],'UTF-8')) continue;
+                        // The report needs text, but replay still looks up the original PHP bytes.
+                        $hex = bin2hex($item[0]);
+                        $name = "[binary data set 0x$hex]";
+                        $display = $phpunit ? '"'.$name.'"' : $name;
+                        while (isset($taken[$display])) {
+                            $name .= '#';
+                            $display = $phpunit ? '"'.$name.'"' : $name;
+                        }
+                        $taken[$display] = true;
+                        $item = [$display,$item[1],$hex];
                     }
                     return $labels;
                 } catch (Throwable) {
@@ -64,7 +78,7 @@ foreach (json_decode(file_get_contents($list),true,flags:JSON_THROW_ON_ERROR) as
                         || $method->getAttributes(PHPUnit\Framework\Attributes\TestWithJson::class)
                         || preg_match('/@(?:testWith|depends)\b/',$document) || $method->getAttributes(PHPUnit\Framework\Attributes\Depends::class);
                     $provided = $method->getAttributes(PHPUnit\Framework\Attributes\TestWith::class) || $method->getAttributes(PHPUnit\Framework\Attributes\DataProvider::class) || str_contains($document,'@dataProvider');
-                    $rows[] = [phpunitTestName($method->getName()),$unread ? false : (!$provided ? null : $describe(static fn()=>PestRows::ofMethod($class->getName(),$method->getName())) ?? false),false];
+                    $rows[] = [phpunitTestName($method->getName()),$unread ? false : (!$provided ? null : $describe(static fn()=>PestRows::ofMethod($class->getName(),$method->getName()),true) ?? false),false];
                 }
             }
             file_put_contents("$target.$n",json_encode($rows,JSON_THROW_ON_ERROR));

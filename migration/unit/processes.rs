@@ -59,7 +59,7 @@ fn result_of(given: &Value) -> Result<FakeResult> {
         if class != RESULT {
             return Err(format!("needs PHP ({class} as the result of a process)").into());
         }
-        let of = |name: &str| properties.iter().find(|(known, _)| known == name).map_or(&Null, |(_, value)| value);
+        let of = |name: &str| property(&properties, name);
         return Ok(process::result().output(bytes_of(of("output"))?).error_output(bytes_of(of("errorOutput"))?).exit_code(int_of(of("exitCode"))? as i32));
     }
     Ok(match given {
@@ -87,7 +87,7 @@ fn handler(given: &Value) -> Result<FakeHandler> {
     }
     // A function of the test runs in the thread of the case, where its PHP is.
     let Callback(id) = given else { return Ok(result_of(given)?.into()) };
-    let (id, case, asked) = (*id, std::thread::current().id(), asks::sender());
+    let (id, home) = (*id, asks::Home::here());
     Ok(FakeHandler::from(move |invocation: &Invocation| {
         let invocation = invocation.clone();
         let work = move || {
@@ -97,9 +97,8 @@ fn handler(given: &Value) -> Result<FakeHandler> {
                 None => result_of(&given).map_err(|error| error.to_string()),
             }
         };
-        let answer = if std::thread::current().id() == case { work() } else { asks::on_case(&asked, "Process::fake() with a function", work) };
-        answer.unwrap_or_else(|why| {
-            failed_answer(case, &why);
+        home.run("Process::fake() with a function", work).unwrap_or_else(|why| {
+            home.fail(&why);
             process::result().failed_to_start(std::io::ErrorKind::Other)
         })
     }))
@@ -127,7 +126,7 @@ fn ran() -> Result<Vec<Value>> {
 
 /// Whether a process is the one that an assertion asks for: by its command, as a text or as its words, or by a function.
 fn is_asked(asked: &Value, process: &Value) -> Result<bool> {
-    let of = |name: &str| plain_object(process).and_then(|(_, properties)| properties.into_iter().find(|(known, _)| known == name)).map_or(Null, |(_, value)| value);
+    let of = |name: &str| property_of(process, name);
     match asked {
         Callback(_) => {
             let result = object("the result of a process, which only PHP keeps", Vec::new());

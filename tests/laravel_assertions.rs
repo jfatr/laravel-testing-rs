@@ -179,6 +179,8 @@ fn php_agrees() {
 fn the_runner_writes_a_value_of_php_as_the_same_one() {
     let code = r#"
         $file = file_get_contents('migration/runner/factories.php');
+        preg_match('/^const PLAIN_JSON = .*?;\n/ms', $file, $constant);
+        eval($constant[0]);
         foreach (['rustString', 'rustValue', 'plainValue'] as $name) {
             preg_match("/^function $name\(.*?^}\n/ms", $file, $function);
             eval($function[0]);

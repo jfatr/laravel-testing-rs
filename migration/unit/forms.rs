@@ -234,7 +234,7 @@ pub fn mail(name: &str, args: &[Value]) -> Result<Value> {
 /// `$this->seed(RolesSeeder::class)`: the seeder of the application in Rust, a function that has the name of the class.
 fn seed(class: &Value) -> Result<()> {
     let class = string(class)?;
-    let whole = snake(short(&class));
+    let whole = super::data::snake(short(&class));
     let named = whole.strip_suffix("_seeder").unwrap_or(&whole).to_owned();
     // The default one needs no name.
     let mut names = vec![named.clone(), whole];
@@ -254,17 +254,6 @@ fn seed(class: &Value) -> Result<()> {
         unknown = said;
     }
     Err(format!("needs PHP (the application in Rust has no seeder for {}: {})", short(&class), unknown.lines().next().unwrap_or_default()).into())
-}
-
-fn snake(name: &str) -> String {
-    let mut found = String::new();
-    for (index, letter) in name.char_indices() {
-        if letter.is_ascii_uppercase() && index > 0 {
-            found.push('_');
-        }
-        found.push(letter.to_ascii_lowercase());
-    }
-    found
 }
 
 // --- A validator that no request makes ------------------------------------------------------
@@ -728,8 +717,8 @@ fn recorded_notices() -> Result<Vec<Notice>> {
             before.chain(&fakes.queue).map(|fake| (job.recorded)(fake)).collect::<laravel::Result<Vec<_>>>()
         });
         let records = records.map_err(|error| error.to_string())?.into_iter().flatten();
-        let records = records.map(|(fields, ..)| parse_json(fields.to_string().as_bytes()).ok_or("a job")).collect::<std::result::Result<Vec<_>, _>>()?;
-        given.push((text(job.name.rsplit("::").next().unwrap_or(job.name)), list_of(records)));
+        let records = records.map(|(fields, ..)| jobs::in_value(&fields)).collect::<Result<Vec<_>>>()?;
+        given.push((text(jobs::short_name(job.name)), list_of(records)));
     }
     let notice = |(_, one): (Value, Value)| -> Result<Notice> {
         let parts: Vec<Value> = array_items(one).into_iter().map(|(_, part)| part).collect();

@@ -1537,6 +1537,22 @@ pub struct IdleChannel {
 }
 // Storage::fake clears a disk shared by all PHP workers of this test binary.
 pub static FAKE_DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The lock of a case that only fakes disks. None where no other case has its folder: Laravel ends the name of each one
+/// with the token of the worker, and each application in Rust has disks of its own.
+pub fn fake_disk_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+    let by_token = || {
+        std::env::var("UNIT_OCTANE_DISKS").as_deref() == Ok("token")
+            && std::env::var_os("UNIT_OCTANE_DIR").is_some()
+    };
+    let is_shared = !cfg!(rust_backend) && !by_token();
+    is_shared.then(|| {
+        FAKE_DISK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    })
+}
+
 pub static IDLE: std::sync::Mutex<Vec<IdleChannel>> = std::sync::Mutex::new(Vec::new());
 // Class constants without handles, by step: the same in every PHP process of the suite.
 pub static CONSTANTS: std::sync::Mutex<std::collections::BTreeMap<usize, Value>> =
