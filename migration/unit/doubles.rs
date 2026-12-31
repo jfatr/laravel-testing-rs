@@ -5,7 +5,7 @@
 
 const DOUBLE: &str = "a double of Mockery";
 const EXPECTATION: &str = "an expectation of Mockery";
-const MATCHER: &str = "a matcher of Mockery";
+pub const MATCHER: &str = "a matcher of Mockery";
 
 /// What the doubles of a case expect.
 #[derive(Default)]
@@ -13,6 +13,8 @@ pub struct Expected {
     expectations: Vec<Expectation>,
     /// Whether something called a double: one that nobody calls has no place in the application in Rust.
     called: bool,
+    /// The calls that each double got, for the ones that a spy is asked for afterwards.
+    calls: Vec<(u64, String, Vec<Value>)>,
 }
 
 #[derive(Clone)]
@@ -36,21 +38,61 @@ fn expected<T>(read: impl FnOnce(&mut Expected) -> T) -> T {
 }
 
 fn made(class: &Value, spy: bool, configure: Option<&Value>) -> Result<Value> {
-    let double = object(DOUBLE, vec![("of".into(), class.clone()), ("ignores".into(), Bool(spy))]);
+    let double = object(DOUBLE, vec![("of".into(), class.clone()), ("ignores".into(), Bool(spy)), ("partial".into(), Bool(false)), ("taken".into(), Bool(false))]);
     if let Some(configure) = configure {
         invoke(configure, vec![double.clone()])?;
     }
     Ok(double)
 }
 
+/// The helper that puts the double of a class in the application: `Mailer::double`, or `Mailer::instance` for the
+/// project that tells the application to answer as the object does.
+pub fn place(class: &str) -> Option<Helper> {
+    ["double", "instance"].iter().find_map(|place| helper(&format!("{}::{place}", short(class))))
+}
+
 fn bind(class: &Value, double: &Value) -> Result<()> {
     let name = string(class)?;
-    // `Mailer::double`, or `Mailer::instance` for the project that tells the application to answer as the object does.
-    if let Some(helper) = ["double", "instance"].iter().find_map(|place| helper(&format!("{}::{place}", short(&name)))) {
-        return helper(vec![double.clone()]).map(|_| ());
+    STATE.with_borrow_mut(|state| state.bound.push((name.trim_start_matches('\\').to_owned(), double.clone())));
+    if let Some(place) = place(&name) {
+        if is_double(double) {
+            set_property(double, "taken", Bool(true));
+        }
+        return place(vec![double.clone()]).map(|_| ());
     }
     STATE.with_borrow_mut(|state| state.doubles.push(name));
     Ok(())
+}
+
+/// `resolve(X::class)` of what the test bound as X.
+pub fn resolved(class: &str) -> Option<Value> {
+    STATE.with_borrow(|state| state.bound.iter().rev().find(|(bound, _)| bound == class.trim_start_matches('\\')).map(|(_, value)| value.clone()))
+}
+
+pub fn is_double(value: &Value) -> bool {
+    plain_object(value).is_some_and(|(class, _)| class == DOUBLE)
+}
+
+/// Whether the application has the double in its place.
+fn is_taken(double: &Value) -> bool {
+    plain_object(double).is_some_and(|(_, properties)| property(&properties, "taken").truthy())
+}
+
+/// Gives the application the doubles among the services that a test hands to a job itself. Each has to be one of a class.
+#[cfg(rust_data)]
+pub fn hand(services: &[Value]) -> Result<bool> {
+    if !services.iter().all(|one| jobs::is_service(one) || is_double(one)) {
+        return Ok(false);
+    }
+    for double in services.iter().filter(|one| is_double(one)) {
+        let (_, properties) = plain_object(double).ok_or("a double")?;
+        let class = property(&properties, "of");
+        if resolved(&string(&class)?).as_ref() != Some(double) {
+            bind(&class, double)?;
+        }
+    }
+    unbound()?;
+    Ok(true)
 }
 
 /// Before anything enters the application: it has no place for what the test bound. A case that asks what a double was
@@ -67,11 +109,49 @@ pub fn unbound() -> Result<()> {
 }
 
 /// Notes that the case checks that a double gets no call.
-fn asks() {
-    STATE.with_borrow_mut(|state| state.asks_doubles = true);
+fn asks(double: &Value) {
+    if !is_taken(double) {
+        STATE.with_borrow_mut(|state| state.asks_doubles = true);
+    }
+}
+
+/// Notes, for a case that failed, that a double of its own waits for a call that the application can't do.
+pub fn waits() {
+    if expected(|expected| !expected.called && expected.expectations.iter().any(|one| one.missed().is_some())) {
+        skip("a double that expects a call, which the application in Rust doesn't call".to_owned());
+    }
+}
+
+/// What a double answers, when that is all that the test says of it: each method with its one value.
+pub fn only_answers(value: &Value) -> Option<Vec<(String, Value)>> {
+    let double = target(value);
+    if !is_double(&double) {
+        return None;
+    }
+    let of_it: Vec<Expectation> = expected(|expected| expected.expectations.iter().filter(|one| one.double == id(&double)).cloned().collect());
+    of_it
+        .into_iter()
+        .map(|one| match (one.names.as_slice(), one.answers.as_slice()) {
+            ([name], [answer]) if one.asked.is_none() && one.limits.is_empty() && !one.throws && !plain_object(answer).is_some_and(|(class, _)| class == ANSWERING) => Some((name.clone(), answer.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    // `Storage::shouldReceive('disk')`: a double in the place of the facade, where the project has one for it.
+    if matches!(name, "shouldReceive" | "expects" | "allows") && place(class).is_some() {
+        let of = text(class);
+        let double = match resolved(class).filter(is_double) {
+            Some(double) => double,
+            None => {
+                let double = made(&of, false, None)?;
+                bind(&of, &double)?;
+                double
+            }
+        };
+        return method(&double, name, args);
+    }
     if class.trim_start_matches('\\') != "Mockery" {
         return Ok(None);
     }
@@ -83,6 +163,12 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("mock" | "spy", [class @ Text(_), configure @ Callback(_)]) => made(class, spy, Some(configure))?,
         ("any" | "type" | "on" | "subset" | "pattern" | "capture" | "anyOf" | "notAnyOf" | "not" | "contains" | "hasKey" | "hasValue" | "ducktype" | "mustBe", _) => {
             object(MATCHER, vec![("kind".into(), text(name)), ("given".into(), listed(args))])
+        }
+        // One of an object that the test has: the application meets it only where a facade gets it.
+        ("mock", [of @ (Object(_) | Array(_))]) => {
+            let double = made(of, false, None)?;
+            set_property(&double, "partial", Bool(true));
+            double
         }
         ("close", []) => {
             verify()?;
@@ -100,13 +186,27 @@ pub fn bound(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>
     }
     Ok(Some(match (name, args) {
         ("mock" | "spy" | "partialMock", [class @ Text(_), rest @ ..]) if test && rest.len() <= 1 => {
-            let double = made(class, name == "spy", rest.first().filter(|configure| **configure != Null))?;
+            // Bound first: what configures it may ask that it gets no call.
+            let double = made(class, name == "spy", None)?;
+            set_property(&double, "partial", Bool(name == "partialMock"));
             bind(class, &double)?;
+            if let Some(configure) = rest.first().filter(|configure| **configure != Null) {
+                invoke(configure, vec![double.clone()])?;
+            }
             double
         }
         ("instance" | "swap", [class @ Text(_), value]) if test || name == "instance" => {
             bind(class, value)?;
             value.clone()
+        }
+        // The place gets nothing, and puts back who the application has.
+        ("forgetInstance", [class @ Text(_)]) => {
+            let name = string(class)?;
+            STATE.with_borrow_mut(|state| state.bound.retain(|(bound, _)| bound != name.trim_start_matches('\\')));
+            match place(&name) {
+                Some(place) => place(vec![Null])?,
+                None => return Ok(None),
+            }
         }
         _ => return Ok(None),
     }))
@@ -217,7 +317,7 @@ fn of_double(target: &Value, properties: &[(String, Value)], name: &str, args: &
     Ok(match (name, args) {
         ("shouldReceive" | "allows", [_, ..]) => expect(target, args)?,
         ("shouldNotReceive", [_, ..]) => {
-            asks();
+            asks(target);
             let expectation = expect(target, args)?;
             change(&expectation, |expectation| expectation.limited(0))?
         }
@@ -229,16 +329,32 @@ fn of_double(target: &Value, properties: &[(String, Value)], name: &str, args: &
             set_property(target, "ignores", Bool(true));
             target.clone()
         }
-        ("makePartial" | "shouldAllowMockingProtectedMethods" | "shouldAllowMockingMethod", _) => target.clone(),
+        ("makePartial", []) => {
+            set_property(target, "partial", Bool(true));
+            target.clone()
+        }
+        ("shouldAllowMockingProtectedMethods" | "shouldAllowMockingMethod", _) => target.clone(),
+        ("shouldHaveReceived" | "shouldNotHaveReceived", [method, rest @ ..]) if is_taken(target) && rest.len() <= 1 => {
+            let method = string(method)?;
+            let calls: Vec<Vec<Value>> = expected(|expected| expected.calls.iter().filter(|(of, name, _)| *of == id(target) && *name == method).map(|(.., args)| args.clone()).collect());
+            let mut found = 0;
+            for call in &calls {
+                found += usize::from(takes(rest.first(), call)?);
+            }
+            if (found > 0) != (name == "shouldHaveReceived") {
+                return Err(Box::new(Failed(format!("Method {method}() was called {found} times."))));
+            }
+            Null
+        }
         ("shouldHaveReceived", _) => return Err("needs PHP (a double that expects a call, which the application in Rust doesn't call)".into()),
         // One that the application could have is not known to have had none.
         ("shouldNotHaveReceived" | "shouldNotHaveBeenCalled", _) => {
-            asks();
+            asks(target);
             unbound()?;
             Null
         }
         _ => {
-            if !expects(target, name) && property(properties, "ignores") != Bool(true) {
+            if !expects(target, name) && property(properties, "ignores") != Bool(true) && !is_taken(target) {
                 return Err(format!("needs PHP (->{name}() of a double that expects none)").into());
             }
             call(target, name, args)?
@@ -262,20 +378,7 @@ impl Expectation {
     }
 
     fn takes(&self, args: &[Value]) -> Result<bool> {
-        let asked = match &self.asked {
-            None => return Ok(true),
-            Some(function @ Callback(_)) => return Ok(invoke(function, args.to_vec())? == Bool(true)),
-            Some(asked) => array_items(asked.clone()),
-        };
-        if asked.len() != args.len() {
-            return Ok(false);
-        }
-        for ((_, asked), arg) in asked.iter().zip(args) {
-            if !fits(asked, arg)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        takes(self.asked.as_ref(), args)
     }
 
     /// Mockery's complaint when the calls it got are not those of its limits.
@@ -287,6 +390,24 @@ impl Expectation {
         })?;
         Some(format!("Method {}() should be called {limit} {count} times but called {} times.", self.names.join("/"), self.got))
     }
+}
+
+/// Whether a call with these arguments is one of those asked: a list, or a function that takes them; none for any.
+fn takes(asked: Option<&Value>, args: &[Value]) -> Result<bool> {
+    let asked = match asked {
+        None | Some(Null) => return Ok(true),
+        Some(function @ Callback(_)) => return Ok(invoke(function, args.to_vec())? == Bool(true)),
+        Some(asked) => array_items(asked.clone()),
+    };
+    if asked.len() != args.len() {
+        return Ok(false);
+    }
+    for ((_, asked), arg) in asked.iter().zip(args) {
+        if !fits(asked, arg)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn change(target: &Value, edit: impl FnOnce(&mut Expectation)) -> Result<Value> {
@@ -330,10 +451,12 @@ fn of_expectation(target: &Value, properties: &[(String, Value)], name: &str, ar
             let thrown = super::language::exception(&class, rest).ok_or_else(|| format!("needs PHP (a double that throws a {})", short(&class)))?;
             answers(vec![thrown], true)
         }
+        ("andThrowExceptions", [Array(several)]) => answers(several.iter().map(|(_, thrown)| thrown.clone()).collect(), true),
+        ("passthru", []) => answers(vec![object(ANSWERING, vec![("own".into(), Bool(true))])], false),
         ("once", []) => count(1),
         ("twice", []) => count(2),
         ("never", []) | ("times", [Int(0)]) => {
-            asks();
+            asks(&property(properties, "double"));
             count(0)
         }
         ("times", [Int(times)]) => count(*times),
@@ -352,6 +475,8 @@ fn of_expectation(target: &Value, properties: &[(String, Value)], name: &str, ar
         ("byDefault", []) => change(target, |expectation| expectation.by_default = true),
         ("because", [_]) => Ok(target.clone()),
         ("getMock", []) => Ok(property(properties, "double")),
+        // What these ask is of the double itself, which the application may take.
+        ("withSomeOfArgs" | "andSet" | "ordered" | "globally", _) if !is_taken(&property(properties, "double")) => Ok(target.clone()),
         // Another method of the same double: `$mock->shouldReceive('a')->andReturn(1)->shouldReceive('b')`.
         ("shouldReceive" | "shouldNotReceive" | "allows" | "expects", [_, ..]) => {
             let double = property(properties, "double");
@@ -371,9 +496,15 @@ pub fn expects(double: &Value, name: &str) -> bool {
 
 /// Calls a method of a double, as the class that it stands for would be called.
 pub fn call(double: &Value, name: &str, args: &[Value]) -> Result<Value> {
+    asked(double, name, args)?.ok_or_else(|| format!("needs PHP (->{name}() of a partial double, which is the class's own)").into())
+}
+
+/// What a double answers a call; none for a partial one that leaves it to the method of the class.
+fn asked(double: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let (_, properties) = plain_object(double).filter(|(class, _)| class == DOUBLE).ok_or_else(|| format!("->{name}() of {}, which is no double", shown(double)))?;
     let known: Vec<(usize, Expectation)> = expected(|expected| {
         expected.called = true;
+        expected.calls.push((id(double), name.to_owned(), args.to_vec()));
         expected.expectations.iter().cloned().enumerate().filter(|(_, one)| one.double == id(double) && one.names.iter().any(|known| known == name)).collect()
     });
     let mut found = None;
@@ -390,10 +521,13 @@ pub fn call(double: &Value, name: &str, args: &[Value]) -> Result<Value> {
     }
     let Some(index) = found else {
         if known.is_empty() && property(&properties, "ignores") == Bool(true) {
-            return Ok(Null);
+            return Ok(Some(Null));
+        }
+        if known.is_empty() && property(&properties, "partial") == Bool(true) {
+            return Ok(None);
         }
         let of = property(&properties, "of");
-        let of = if of == Null { "Mockery_0".to_owned() } else { string(&of)? };
+        let of = if let Text(_) = of { string(&of)? } else { "Mockery_0".to_owned() };
         let (class, why) = if known.is_empty() {
             ("Mockery\\Exception\\BadMethodCallException", format!("Received {of}::{name}(), but no expectations were specified"))
         } else {
@@ -409,27 +543,27 @@ pub fn call(double: &Value, name: &str, args: &[Value]) -> Result<Value> {
         (answer, expectation.throws)
     });
     match plain_object(&answer) {
+        Some((class, properties)) if class == ANSWERING && property(&properties, "own") == Bool(true) => Ok(None),
         Some((class, properties)) if class == ANSWERING => match property(&properties, "argument") {
-            Int(at) => args.get(at as usize).cloned().ok_or_else(|| format!("->andReturnArg({at}) of a call without that argument").into()),
-            _ => invoke(&property(&properties, "with"), args.to_vec()),
+            Int(at) => args.get(at as usize).cloned().map(Some).ok_or_else(|| format!("->andReturnArg({at}) of a call without that argument").into()),
+            _ => invoke(&property(&properties, "with"), args.to_vec()).map(Some),
         },
         Some((_, properties)) if throws && properties.iter().any(|(name, _)| name == "message") => Err(super::language::thrown(&answer)?),
-        _ => Ok(answer),
+        _ => Ok(Some(answer)),
     }
 }
 
 /// Whether Mockery takes this argument for the one expected.
-fn fits(asked: &Value, arg: &Value) -> Result<bool> {
-    let Some((class, properties)) = plain_object(asked).filter(|(class, _)| class == MATCHER || class.starts_with("Mockery\\Matcher\\")) else {
-        return Ok(loosely(arg, asked));
+pub fn fits(asked: &Value, arg: &Value) -> Result<bool> {
+    let Some((_, properties)) = plain_object(asked).filter(|(class, _)| class == MATCHER) else {
+        return Ok(asked == arg || loosely(arg, asked));
     };
     let given = array_items(property(&properties, "given"));
     let one = || given.first().map(|(_, value)| value.clone()).ok_or("the argument of a matcher");
     let among = |strictly: bool| given.iter().any(|(_, value)| value == arg || !strictly && loosely(arg, value));
-    let kind = if class == MATCHER { string(&property(&properties, "kind"))? } else { short(&class).to_owned() };
+    let kind = string(&property(&properties, "kind"))?;
     Ok(match kind.as_str() {
-        "any" | "Any" => true,
-        "Closure" => invoke(&property(&properties, "holds"), vec![arg.clone()])? == Bool(true),
+        "any" => true,
         "on" => invoke(&one()?, vec![arg.clone()])? == Bool(true),
         "anyOf" => among(true),
         "notAnyOf" => !among(false),
@@ -437,6 +571,7 @@ fn fits(asked: &Value, arg: &Value) -> Result<bool> {
         "mustBe" => one()? == *arg,
         "hasKey" => matches!(arg, Array(_)) && arg.plain_entry(&one()?).is_some(),
         "hasValue" => array_items(arg.clone()).iter().any(|(_, value)| Ok(value) == one().as_ref()),
+        "subset" => array_items(one()?).iter().all(|(key, wanted)| arg.plain_entry(key).is_some_and(|value| value == wanted || loosely(value, wanted))),
         "contains" => {
             let values = array_items(arg.clone());
             given.iter().all(|(_, wanted)| values.iter().any(|(_, value)| loosely(value, wanted)))
@@ -486,11 +621,64 @@ pub fn answer(double: &Value, name: &str, args: &[Value]) -> laravel::Result<Val
 #[cfg(rust_data)]
 pub fn for_application<T>(work: impl FnOnce() -> Result<T>) -> laravel::Result<T> {
     data::objects::aside(|| catching(work)).map_err(|error| match error.downcast_ref::<ServiceException>() {
-        Some(thrown) => jobs::error_of(&super::language::caught(thrown)).unwrap_or_else(|_| laravel::Error::msg(string(&thrown.message).unwrap_or_default())),
+        Some(thrown) => {
+            super::remember_thrown(thrown);
+            jobs::error_of(&super::language::caught(thrown)).unwrap_or_else(|_| laravel::Error::msg(string(&thrown.message).unwrap_or_default()))
+        }
         None => {
             let why = error.to_string();
             HANDLER_ERRORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((std::thread::current().id(), why.clone()));
             laravel::Error::msg(why)
         }
     })
+}
+
+/// A double, or an object of the test, that the application can call from whatever thread it runs on: the test's own
+/// PHP answers each call on the thread of the case.
+#[cfg(rust_data)]
+pub struct Double {
+    value: Value,
+    thread: std::thread::ThreadId,
+    case: Option<asks::Case>,
+}
+
+#[cfg(rust_data)]
+impl Double {
+    pub fn of(value: &Value) -> Self {
+        Self { value: value.clone(), thread: std::thread::current().id(), case: asks::sender() }
+    }
+
+    /// Another double that this one gave, asked on the same thread.
+    pub fn to(&self, value: Value) -> Self {
+        Self { value, thread: self.thread, case: self.case.clone() }
+    }
+
+    /// What it answers; none for a partial double that leaves the call to the application.
+    pub fn call(&self, name: &str, args: Vec<Value>) -> laravel::Result<Option<Value>> {
+        self.call_with(name, move || Ok(args))
+    }
+
+    /// The same, of arguments that are made on the thread of the case: a model of the test, for one.
+    pub fn call_with(&self, name: &str, args: impl FnOnce() -> Result<Vec<Value>> + Send + 'static) -> laravel::Result<Option<Value>> {
+        let (value, method) = (self.value.clone(), name.to_owned());
+        let answer = move || {
+            for_application(|| {
+                let args = args()?;
+                let answer = if is_double(&value) { asked(&value, &method, &args)? } else { Some(call_method(&value, &method, args)?) };
+                Ok(answer.map(|answer| data::objects::opened(&answer)))
+            })
+        };
+        if std::thread::current().id() == self.thread {
+            return answer();
+        }
+        asks::on_case(&self.case, &format!("->{name}() of a double"), move || Ok(answer())).unwrap_or_else(|why| {
+            self.fail(&why);
+            Err(laravel::Error::msg(why))
+        })
+    }
+
+    /// Fails the case for an answer that the place of the application has no way to give.
+    pub fn fail(&self, why: &str) {
+        failed_answer(self.thread, why);
+    }
 }

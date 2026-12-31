@@ -212,7 +212,7 @@ pub fn injected(target: &Value, name: &str, args: &[Expr]) -> bool {
 }
 
 /// An object that `resolve(Service::class)` gave, as nothing was told to it.
-fn is_service(value: &Value) -> bool {
+pub fn is_service(value: &Value) -> bool {
     plain_object(value).is_some_and(|(class, properties)| class.starts_with("App\\") && matches!(properties.as_slice(), [(name, Array(given))] if name == "arguments" && given.is_empty()))
 }
 
@@ -268,7 +268,7 @@ fn errors() -> Option<&'static Errors> {
 }
 
 /// What a job threw, as the exception that PHP throws.
-fn exception(error: &laravel::Error) -> Box<dyn std::error::Error> {
+pub fn exception(error: &laravel::Error) -> Box<dyn std::error::Error> {
     let message = text(&error.to_string());
     let class = errors().and_then(|errors| (errors.class_of)(error));
     let (classes, exception) = match class {
@@ -378,6 +378,11 @@ fn send(target: &Value, now: bool) -> Result<Value> {
     let (class, properties) = plain_object(target).ok_or("a job")?;
     if cfg!(php_application) {
         return Err(format!("needs PHP (the job {} of the application in PHP)", short(&class)).into());
+    }
+    // Where the application says for each push what PHP says once for the class, as `Queue::route()` does.
+    if let Some(queued) = helper(&format!("{}->dispatch", short(&class))).filter(|_| !now) {
+        queued(vec![target.clone()])?;
+        return Ok(object("Illuminate\\Foundation\\Bus\\PendingDispatch", Vec::new()));
     }
     let job = in_rust(&class)?;
     let fields = fields(&class, job, &properties)?;
@@ -512,7 +517,7 @@ pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name:
     let check = |holds: bool, why: &str| if holds { Ok(Some(target.clone())) } else { failed(format!("the job {} {why}", short(class))) };
     match (name, args) {
         // `$job->handle($this->slack)`: a service of the application, which the job in Rust has already.
-        ("handle", services) if services.iter().all(is_service) => run(target, class, properties, None).map(|()| Some(Null)),
+        ("handle", services) if super::doubles::hand(services)? => run(target, class, properties, None).map(|()| Some(Null)),
         ("failed", [error]) => run(target, class, properties, Some(error_of(error)?)).map(|()| Some(Null)),
         ("assertFailedWith", [error]) => {
             let said = left("failure")?;
@@ -545,6 +550,8 @@ pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name:
             set_property(target, "job", given.clone());
             Ok(Some(target.clone()))
         }
+        // One that only says that a queue runs the job, as it always does in Rust. What it expects is told at the end.
+        ("setJob", [given]) if super::doubles::is_double(given) => Ok(Some(target.clone())),
         ("assertReleased", []) => check(*left("released")? != Null, "was not released"),
         ("assertReleased", [delay]) => {
             let delay = match delay {
@@ -577,7 +584,8 @@ pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name:
 
 /// The jobs of a class that the fake recorded, as the callback of an assertion reads them, and the queue of each one. The
 /// project's helper `SendInvoiceJob::params` gives the parameters that the names of the fields don't, or null for a job
-/// that is of another class.
+/// that is of another class. With `delay => true` it says that the application always gives the job a delay: the fake
+/// counts one of no seconds as none, and Laravel keeps its date. With `delay => 'seconds'`, that PHP gives it as a number.
 pub fn recorded(fake: &QueueFake, class: &str) -> Result<Vec<(Value, Value)>> {
     let (class, params) = php_job(class).ok_or_else(|| format!("needs PHP ({class} is no job of the application)"))?;
     let job = in_rust(class)?;
@@ -608,12 +616,14 @@ pub fn recorded(fake: &QueueFake, class: &str) -> Result<Vec<(Value, Value)>> {
         // What the class declares besides them.
         for (name, value) in &told {
             let name = string(name)?;
-            if !params.iter().any(|(param, ..)| *param == name) {
+            if name != "delay" && !params.iter().any(|(param, ..)| *param == name) {
                 properties.push((name, value.clone()));
             }
         }
         let later = || format_time(laravel::now().timestamp() + std::time::Duration::from_secs(delay));
-        properties.push(("delay".into(), if delay == 0 { Null } else { text(&later()) }));
+        let is_delayed = delay > 0 || told.iter().any(|(name, value)| *name == text("delay") && value.truthy());
+        let in_seconds = told.iter().any(|(name, value)| *name == text("delay") && *value == text("seconds"));
+        properties.push(("delay".into(), if !is_delayed { Null } else if in_seconds { Int(i64::try_from(delay)?) } else { text(&later()) }));
         let queue = if queue == "default" { Null } else { text(&queue) };
         properties.push(("queue".into(), queue.clone()));
         found.push((held(class, properties), queue));

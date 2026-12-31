@@ -5,8 +5,6 @@ use super::answers::{list_of, wrapped};
 
 const LOG_SPY: &str = "Mockery\\LegacyMockInterface";
 const VERIFICATION: &str = "Mockery\\VerificationDirector";
-const ANY: &str = "Mockery\\Matcher\\Any";
-const ON: &str = "Mockery\\Matcher\\Closure";
 
 /// What a case reads of the log.
 #[derive(Default)]
@@ -74,8 +72,6 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("Illuminate\\Support\\Facades\\Log" | "Log", "shouldHaveReceived" | "shouldNotHaveReceived", _) if log(|log| log.spied) => received(name, args)?,
         ("Illuminate\\Support\\Facades\\Log" | "Log", "listen", [listener @ Callback(_)]) => listen(listener)?,
         ("Illuminate\\Support\\Facades\\Event" | "Event", "listen", [event, listener @ Callback(_)]) if string(event)?.trim_start_matches('\\') == "Illuminate\\Log\\Events\\MessageLogged" => listen(listener)?,
-        ("Mockery", "any", []) => object(ANY, Vec::new()),
-        ("Mockery", "on", [holds @ Callback(_)]) => object(ON, vec![("holds".into(), holds.clone())]),
         _ => return Ok(None),
     }))
 }
@@ -178,8 +174,7 @@ fn matching(level: &Value, asked: &Value) -> Result<i64> {
 /// Whether Mockery takes this argument for the one asked, which it compares as `==` does.
 fn accepts(asked: &Value, arg: &Value) -> Result<bool> {
     match plain_object(asked) {
-        Some((class, _)) if class == ANY => Ok(true),
-        Some((class, properties)) if class == ON => Ok(invoke(&properties[0].1, vec![arg.clone()])? == Bool(true)),
+        Some((class, _)) if class == super::doubles::MATCHER => super::doubles::fits(asked, arg),
         Some((class, _)) => Err(format!("needs PHP (the matcher {class})").into()),
         None => Ok(loosely(arg, asked)),
     }

@@ -1,5 +1,5 @@
 // What the tests ask of packages of PHP that keep their data in the database: the roles and permissions of
-// spatie/laravel-permission, and the features of laravel/pennant. Compiled inside backend.rs, as models.rs.
+// spatie/laravel-permission, the texts of spatie/laravel-translatable and the features of laravel/pennant. Compiled inside backend.rs, as models.rs.
 use super::data::{delete_rows, has_own, model_property, put_row, query_method};
 
 /// What `Feature::for(...)` gives.
@@ -29,6 +29,104 @@ fn refused(class: &str, line: &str, values: &[(&str, &str)]) -> Result<Box<dyn s
     Ok(Box::new(ServiceException { binding: None, code: None, classes, message, exception: Null }))
 }
 
+// --- Texts in each language ---------------------------------------------------------
+
+type Translatable = (&'static str, &'static [&'static str], bool, Option<&'static str>, bool);
+
+/// The settings of a model whose column has a text for each language.
+pub fn translatable(info: &ModelInfo, column: &str) -> Option<&'static Translatable> {
+    crate::app_facts::TRANSLATABLE.iter().find(|(class, columns, ..)| *class == info.class && columns.contains(&column))
+}
+
+fn fallback(settings: &Translatable) -> Result<translations::Fallback> {
+    let locale = match settings.3 {
+        Some(locale) => Some(locale.to_owned()),
+        None => match function("config", vec![text("app.fallback_locale")])? {
+            Null => None,
+            locale => Some(string(&locale)?),
+        },
+    };
+    Ok(translations::Fallback { locale, any: settings.4 })
+}
+
+fn language() -> Result<String> {
+    string(&static_call("App", "getLocale", Vec::new())?)
+}
+
+/// What a column of those reads: the text of the language of the application.
+pub fn translation(info: &ModelInfo, column: &str, stored: &Value) -> Result<Option<Value>> {
+    let Some(settings) = translatable(info, column) else { return Ok(None) };
+    let fallback = if settings.2 { Some(fallback(settings)?) } else { None };
+    translations::one(stored, &language()?, fallback.as_ref()).map(Some)
+}
+
+/// What a column of those stores for a value, over what it had.
+pub fn translated(info: &ModelInfo, column: &str, before: Option<&Value>, value: &Value) -> Result<Option<Value>> {
+    if translatable(info, column).is_none() {
+        return Ok(None);
+    }
+    translations::set(before.unwrap_or(&Null), &language()?, value).map(Some)
+}
+
+fn texts(target: &Value, info: &ModelInfo, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let Some((_, columns, ..)) = crate::app_facts::TRANSLATABLE.iter().find(|(class, ..)| *class == info.class) else { return Ok(None) };
+    if has_own(info, name) {
+        return Ok(None);
+    }
+    let of = |column: &Value| -> Result<(String, Value, &'static Translatable)> {
+        let column = string(column)?;
+        let settings = translatable(info, &column).ok_or_else(|| format!("needs PHP (->{name}() of {column}, which {} doesn't translate)", short(info.class)))?;
+        let stored = attribute(target, &column)?;
+        Ok((column, stored, settings))
+    };
+    let read = |column: &Value, locale: &Value, falls: bool| -> Result<Value> {
+        let (_, stored, settings) = of(column)?;
+        let fallback = if falls { Some(fallback(settings)?) } else { None };
+        translations::one(&stored, &string(locale)?, fallback.as_ref())
+    };
+    Ok(Some(match (name, args) {
+        ("getTranslation" | "translate" | "getTranslationWithFallback", [column, locale]) => read(column, locale, true)?,
+        ("translate", [column]) => read(column, &text(""), true)?,
+        ("getTranslation" | "translate", [column, locale, falls]) => read(column, locale, falls.truthy())?,
+        ("getTranslationWithoutFallback", [column, locale]) => read(column, locale, false)?,
+        ("getTranslations", [column @ Text(_)]) => Array(translations::all(&of(column)?.1)?),
+        ("getTranslations", [] | [Null]) => Array(columns.iter().map(|column| Ok((text(column), Array(translations::all(&of(&text(column))?.1)?)))).collect::<Result<_>>()?),
+        ("getTranslatedLocales", [column]) => listed(translations::all(&of(column)?.1)?.into_iter().map(|(locale, _)| locale).collect()),
+        ("hasTranslation", [column, rest @ ..]) if rest.len() <= 1 => {
+            let locale = match rest.first().filter(|locale| locale.truthy()) {
+                Some(locale) => string(locale)?,
+                None => language()?,
+            };
+            Bool(translations::all(&of(column)?.1)?.iter().any(|(known, _)| *known == text(&locale)))
+        }
+        ("isTranslatableAttribute", [column]) => Bool(translatable(info, &string(column)?).is_some()),
+        ("getTranslatableAttributes", []) => listed(columns.iter().map(|column| text(column)).collect()),
+        ("setTranslation", [column, locale, value]) => {
+            let (_, stored, _) = of(column)?;
+            // An array is the text of one language here, whatever its keys are.
+            let mut texts = Array(translations::all(&stored)?);
+            texts.put(locale.clone(), value.clone())?;
+            put_texts(target, column, texts)?
+        }
+        ("setTranslations", [column, Array(given)]) => {
+            of(column)?;
+            fill(target, &[(column.clone(), Array(given.clone()))])?;
+            target.clone()
+        }
+        ("replaceTranslations", [column, Array(given)]) => {
+            of(column)?;
+            put_texts(target, column, Array(given.clone()))?
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// Gives a column these texts and no other.
+fn put_texts(target: &Value, column: &Value, texts: Value) -> Result<Value> {
+    fill(target, &[(column.clone(), Array(Vec::new())), (column.clone(), texts)])?;
+    Ok(target.clone())
+}
+
 pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     if let Some((class, properties)) = plain_object(target) {
         return if class == SCOPED { features(&properties, name, args).map(Some) } else { Ok(None) };
@@ -37,6 +135,9 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     // The evaluator reads the database each time: it has no query kept to forget.
     if matches!(name, "flushQueryCache" | "flushQueryCacheWithTag") && crate::app_facts::CACHED.contains(&found.class.as_str()) && !has_own(info(&found.class)?, name) {
         return Ok(Some(Bool(true)));
+    }
+    if let Some(value) = texts(target, info(&found.class)?, name, args)? {
+        return Ok(Some(value));
     }
     let Some(guards) = crate::app_facts::GUARDED.iter().find(|(class, ..)| *class == found.class) else { return Ok(None) };
     // What the application writes over the package's is of its PHP.

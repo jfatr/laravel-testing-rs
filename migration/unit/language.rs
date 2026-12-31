@@ -107,6 +107,11 @@ pub(super) fn constant(name: &str) -> Option<Value> {
     let name = name.strip_prefix("PestRustUnit\\").unwrap_or(name);
     let number = match name {
         "E_ERROR" => 1,
+        "ZipArchive::CREATE" => 1,
+        "ZipArchive::OVERWRITE" => 8,
+        "FILTER_VALIDATE_IP" => 275,
+        "FILTER_FLAG_IPV4" => 1_048_576,
+        "FILTER_FLAG_IPV6" => 2_097_152,
         "E_WARNING" => 2,
         "E_PARSE" => 4,
         "E_NOTICE" => 8,
@@ -227,7 +232,9 @@ pub(super) fn exception(class: &str, args: &[Value]) -> Option<Value> {
 pub(super) fn thrown(value: &Value) -> Result<Box<dyn std::error::Error>> {
     let Some((class, properties)) = plain_object(value) else { return Err("throw of a dynamic exception".into()) };
     let message = properties.iter().find(|(name, _)| name == "message").map(|(_, value)| value.clone()).ok_or("throw of a dynamic exception")?;
-    Ok(Box::new(ServiceException { binding: None, code: None, classes: parents_of(&class), message, exception: value.clone() }))
+    // One that was caught, or made in Rust, says its class apart.
+    let classes = parents_of(&thrown_class(value).map_or(Ok(class), |class| string(&class))?);
+    Ok(Box::new(ServiceException { binding: None, code: None, classes, message, exception: value.clone() }))
 }
 
 /// Whether `catch (A | B $error)` takes what was thrown.
@@ -312,7 +319,7 @@ fn class_of(name: &str) -> Result<Option<Rc<Class>>> {
         source => source,
     };
     let Some(source) = source else { return Ok(None) };
-    let mut parser = Parser { tokens: tokens(&source)?, at: 0 };
+    let mut parser = Parser { tokens: tokens(&source)?, at: 0, depth: 0 };
     let class = Rc::new(parser.class_body(name).map_err(|error| format!("needs PHP (the class {}: {error})", short(name)))?);
     CLASSES.with_borrow_mut(|classes| classes.push(class.clone()));
     Ok(Some(class))
@@ -369,8 +376,8 @@ pub(super) fn instance(class: &Rc<Class>, args: Vec<Value>, _outside: &[(String,
             let given = |at: usize| args.get(at).cloned().unwrap_or_else(|| list![]);
             return Ok(object(&class.name, ["attributes", "without", "hooks"].into_iter().enumerate().map(|(at, name)| (name.to_owned(), given(at))).chain(property_values(class)?).collect()));
         }
-        // The double of a class whose helper `Converter::instance` tells the application in Rust to answer as it does.
-        let doubled = helper(&format!("{}::instance", short(parent))).is_some();
+        // The double of a class that the application in Rust has a place for: `Converter::double`, `Converter::instance`.
+        let doubled = super::doubles::place(parent).is_some();
         if !doubled && !super::seeders::is_framework(parent) {
             // The project may make it: a double that stands for something the application in Rust has too.
             #[cfg(rust_data)]
@@ -2220,6 +2227,13 @@ fn of_values(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("floatval" | "doubleval", [value]) => super::function("(float)", vec![value.clone()])?,
         ("boolval", [value]) => Bool(value.truthy()),
         ("is_integer" | "is_long", [value]) => Bool(matches!(value, Int(_))),
+        ("filter_var", [Text(value), Int(275), flags @ ..]) if matches!(flags, [] | [Int(0 | 1_048_576 | 2_097_152 | 3_145_728)]) => {
+            let flags = if let [Int(flags)] = flags { *flags } else { 0 };
+            let trimmed = crate::trim_bytes("trim", value, b" \n\r\t\x0b");
+            let wanted = |flag: i64| flags == 0 || flags & flag != 0;
+            let ip = std::str::from_utf8(trimmed).ok().and_then(|value| value.parse::<std::net::IpAddr>().ok());
+            if ip.is_some_and(|ip| wanted(if ip.is_ipv4() { 1_048_576 } else { 2_097_152 })) { Text(trimmed.to_vec()) } else { Bool(false) }
+        }
         ("is_double", [value]) => Bool(matches!(value, Float(_))),
         ("is_scalar", [value @ (Null | Bool(_) | Int(_) | Float(_) | Text(_) | Array(_))]) => Bool(!matches!(value, Null | Array(_))),
         ("is_iterable" | "is_countable", [value @ (Null | Bool(_) | Int(_) | Float(_) | Text(_) | Array(_))]) => Bool(matches!(value, Array(_))),

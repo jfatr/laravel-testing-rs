@@ -3,6 +3,8 @@
 
 const BLUEPRINT: &str = "Illuminate\\Database\\Schema\\Blueprint";
 const COLUMN: &str = "Illuminate\\Database\\Schema\\ColumnDefinition";
+const ZIP: &str = "ZipArchive";
+const ENCRYPTER: &str = "Illuminate\\Encryption\\Encrypter";
 const STRINGS: &str = "Illuminate\\Support\\Str";
 const FINDER: &str = "Symfony\\Component\\Process\\ExecutableFinder";
 
@@ -79,7 +81,48 @@ fn fits(pattern: &[u8], name: &[u8]) -> bool {
 }
 
 pub fn construct(class: &str, args: &[Value]) -> Option<Value> {
-    (class.trim_start_matches('\\') == FINDER && args.is_empty()).then(|| object(FINDER, Vec::new()))
+    match class.trim_start_matches('\\') {
+        FINDER if args.is_empty() => Some(object(FINDER, Vec::new())),
+        ENCRYPTER if matches!(args, [Text(_)] | [Text(_), Text(_)]) => {
+            let cipher = args.get(1).cloned().unwrap_or_else(|| text("aes-128-cbc"));
+            Some(object(ENCRYPTER, vec![("key".into(), args[0].clone()), ("cipher".into(), cipher)]))
+        }
+        ZIP if args.is_empty() => Some(object(ZIP, vec![("path".into(), Null), ("entries".into(), list![])])),
+        _ => None,
+    }
+}
+
+/// A new ZIP file with these entries, stored without compression, which any reader takes.
+fn zipped(entries: &[(Value, Value)]) -> Result<Vec<u8>> {
+    let size = |bytes: &[u8]| u32::try_from(bytes.len()).map_err(|_| "a ZIP file that large");
+    let (mut file, mut index) = (Vec::new(), Vec::new());
+    for (_, entry) in entries {
+        let (Text(name), Text(content)) = (entry.get(&Int(0))?, entry.get(&Int(1))?) else { return Err("an entry of a ZIP file".into()) };
+        let at = size(&file)?;
+        // Version 2.0, names in UTF-8, stored, and 1 January 1980, the first day that the format has.
+        let mut said = vec![20, 0, 0, 8, 0, 0, 0, 0, 33, 0];
+        said.extend(crc32(&content).to_le_bytes());
+        said.extend([size(&content)?.to_le_bytes(), size(&content)?.to_le_bytes()].concat());
+        said.extend(u16::try_from(name.len())?.to_le_bytes());
+        said.extend([0, 0]);
+        file.extend(b"PK\x03\x04");
+        file.extend(&said);
+        file.extend(&name);
+        file.extend(&content);
+        index.extend(b"PK\x01\x02\x14\0");
+        index.extend(&said);
+        index.extend([0; 10]);
+        index.extend(at.to_le_bytes());
+        index.extend(&name);
+    }
+    let (at, count) = (size(&file)?, u16::try_from(entries.len())?.to_le_bytes());
+    file.extend(&index);
+    file.extend(b"PK\x05\x06\0\0\0\0");
+    file.extend([count, count].concat());
+    file.extend(size(&index)?.to_le_bytes());
+    file.extend(at.to_le_bytes());
+    file.extend([0, 0]);
+    Ok(file)
 }
 
 pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
@@ -107,7 +150,7 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
 }
 
 fn run(sql: &str, who: &str) -> Result<()> {
-    let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
+    let connection = super::data::connection()?;
     wait(connection.query(laravel::db::AssertSqlSafe(sql.to_owned())).unprepared()).map_err(|error| format!("{who}: {error:#}"))?;
     Ok(())
 }
@@ -130,6 +173,45 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             }
             _ => Ok(None),
         },
+        ENCRYPTER => {
+            let Text(key) = property(properties, "key") else { return Err("the key of an encrypter".into()) };
+            let encrypter = || super::encrypter_of(key.as_slice(), &string(property(properties, "cipher"))?);
+            let value = match (name, args) {
+                ("encryptString", [value]) => text(&encrypter()?.encrypt_string(&string(value)?).map_err(|error| error.to_string())?),
+                ("decryptString", [value]) => text(&encrypter()?.decrypt_string(&string(value)?).map_err(|error| format!("DecryptException: {error}"))?),
+                ("getKey", []) => property(properties, "key").clone(),
+                _ => return Err(format!("needs PHP (->{name}() of an encrypter)").into()),
+            };
+            Ok(Some(value))
+        }
+        ZIP => {
+            let value = match (name, args) {
+                ("open", [path, flags @ ..]) if flags.len() <= 1 => {
+                    let flags = flags.first().map_or(Ok(0), int_of)?;
+                    let there = std::fs::metadata(string(path)?).is_ok_and(|file| file.len() > 0);
+                    if !matches!(flags, 1 | 8 | 9) || there && flags & 8 == 0 {
+                        return Err("needs PHP (ZipArchive::open() of a file to read or to add to)".into());
+                    }
+                    set_property(target, "path", path.clone());
+                    set_property(target, "entries", list![]);
+                    Bool(true)
+                }
+                ("addFromString", [name @ Text(_), content @ Text(_)]) if *property(properties, "path") != Null => {
+                    let mut entries = property(properties, "entries").clone();
+                    entries.push_item(list![name.clone(), content.clone()])?;
+                    set_property(target, "entries", entries);
+                    Bool(true)
+                }
+                ("close", []) if *property(properties, "path") != Null => {
+                    let written = zipped(&array_items(property(properties, "entries").clone()))?;
+                    super::php("file_put_contents($path, $content)", vec![property(properties, "path").clone(), Text(written)])?;
+                    set_property(target, "path", Null);
+                    Bool(true)
+                }
+                _ => return Err(format!("needs PHP (ZipArchive->{name}())").into()),
+            };
+            Ok(Some(value))
+        }
         STRINGS => static_call("Str", name, args.to_vec()).map(Some),
         BLUEPRINT => blueprint(target, properties, name, args).map(Some),
         COLUMN => {
@@ -137,6 +219,7 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
                 ("nullable" | "unique" | "index" | "primary", []) => Bool(true),
                 ("nullable", [value @ Bool(_)]) => value.clone(),
                 ("default", [value @ (Text(_) | Int(_) | Bool(_))]) => value.clone(),
+                ("useCurrent", []) => Bool(true),
                 ("unsigned", []) => return Ok(Some(target.clone())),
                 _ => return Err(format!("needs PHP (->{name}() of a column of a table that the test makes)").into()),
             };
@@ -157,7 +240,7 @@ fn blueprint(target: &Value, properties: &[(String, Value)], name: &str, args: &
     let columns = property(properties, "columns").clone();
     let add = |mut columns: Value, column: &str, kind: &str, more: &[(&str, Value)]| -> Result<(Value, Value)> {
         let mut parts = vec![("name".to_owned(), text(column)), ("type".to_owned(), text(kind))];
-        parts.extend(["nullable", "unique", "index", "primary", "default"].map(|part| (part.to_owned(), more.iter().find(|(name, _)| *name == part).map_or(Null, |(_, value)| value.clone()))));
+        parts.extend(["nullable", "unique", "index", "primary", "default", "useCurrent"].map(|part| (part.to_owned(), more.iter().find(|(name, _)| *name == part).map_or(Null, |(_, value)| value.clone()))));
         let made = object(COLUMN, parts);
         columns.push_item(made.clone())?;
         Ok((columns, made))
@@ -215,6 +298,7 @@ fn statements(table: &str, blueprint: &Value) -> Result<Vec<String>> {
         let mut sql = format!("{} {}", quoted(&name)?, string(property(&column, "type"))?);
         sql += if property(&column, "nullable").truthy() { " null" } else { " not null" };
         match property(&column, "default") {
+            Null if property(&column, "useCurrent").truthy() => sql += " default CURRENT_TIMESTAMP",
             Null => {}
             value => {
                 let written = if let Bool(value) = value { i64::from(*value).to_string() } else { string(value)? };

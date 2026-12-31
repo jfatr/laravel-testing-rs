@@ -166,6 +166,9 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("is_callable", [Callback(_)]) => Bool(true),
         // What every model of Eloquent has; about any other method PHP answers.
         ("method_exists", [object, method]) if model(object).is_some() && ["getKey", "getKeyName", "getAttribute", "getTable", "save"].contains(&string(method)?.as_str()) => Bool(true),
+        // `$migration->{$direction}()`, and the class of an object whose methods the [rust] helpers have.
+        ("enumCaseMethod", [target, method]) => super::rust_backend::call_method(target, &string(method)?, Vec::new())?,
+        ("method_exists", [target @ Object(_), method]) if plain_object(target).is_some_and(|(class, _)| string(method).is_ok_and(|method| helper(&format!("{}->{method}", short(&class))).is_some())) => Bool(true),
         ("dirname", [path]) => text(&path_parts(&string(path)?)[0].clone().unwrap_or_default()),
         ("sys_get_temp_dir", []) => static_call("TemporaryFiles", "directory", Vec::new())?,
         ("tempnam", [_, _]) => {
@@ -236,6 +239,8 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("stringOffset", [key @ Text(_)]) => key.clone(),
         ("is_callable", [Text(name)]) if name.iter().any(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'\\' | b':')) => Bool(false),
         ("is_callable", [Array(items)]) if items.len() != 2 || items.iter().any(|(key, _)| !matches!(key, Int(0 | 1))) => Bool(false),
+        // A method of a class that the [rust] helpers have, which is what a call of it asks for.
+        ("is_callable", [Array(items)]) if matches!(items.as_slice(), [(_, Text(class)), (_, Text(method))] if helper(&format!("{}::{}", short(&String::from_utf8_lossy(class)), String::from_utf8_lossy(method))).is_some()) => Bool(true),
         ("mb_strlen", [value]) => Int(string(value)?.chars().count() as i64),
         ("value", [value]) if !matches!(value, Callback(_)) => value.clone(),
         ("withEntry", [items, Array(keys), value]) => with_entry(items, &keys.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>(), Some(value))?,
@@ -249,13 +254,8 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             if let Some(is) = super::doubles::is_a(value, &class) {
                 return Ok(Some(Bool(is)));
             }
-            if let Some(kind) = data::relation_kind_of(value) {
-                return Ok(Some(Bool(match short(&class) {
-                    "Relation" => true,
-                    "HasOneOrMany" => matches!(kind, "HasOne" | "HasMany" | "MorphOne" | "MorphMany"),
-                    "MorphOneOrMany" => matches!(kind, "MorphOne" | "MorphMany"),
-                    asked => asked == kind,
-                })));
+            if let Some(is) = data::is_relation(value, &class)? {
+                return Ok(Some(Bool(is)));
             }
             match (model(value).map(|found| found.class).or_else(|| plain_object(value).map(|(class, _)| class)), value) {
                 (Some(actual), _) if is(&actual) || language::is_kind(&actual, &class) => Bool(true),
@@ -277,6 +277,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("ob_get_clean", []) => STATE.with_borrow_mut(|state| state.buffers.pop()).map_or(Bool(false), Text),
         ("imagecreatetruecolor" | "imagecreate", [width, height]) => object(IMAGE, vec![("width".into(), width.clone()), ("height".into(), height.clone())]),
+        ("getimagesizefromstring", [Text(bytes)]) => image_size(bytes)?,
         ("imagecolorallocate", [_, _, _, _]) => Int(0),
         ("imagefill" | "imagefilledrectangle" | "imagedestroy", _) => Bool(true),
         ("imagepng" | "imagejpeg", [image, rest @ ..]) => {
@@ -294,6 +295,33 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
 }
 
 // --- Images -------------------------------------------------------------------------
+
+/// The size of a PNG or of a JPEG and its kind, as `getimagesizefromstring()` begins; `false` of what is neither.
+fn image_size(bytes: &[u8]) -> Result<Value> {
+    const JPEG: i64 = 2;
+    const PNG: i64 = 3;
+    let size = |width: i64, height: i64, kind: i64, mime: &str| {
+        array![0 => width, 1 => height, 2 => kind, 3 => format!("width=\"{width}\" height=\"{height}\""), "mime" => mime]
+    };
+    if let Some(header) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n").and_then(|chunks| chunks.get(8..16)) {
+        let side = |at: usize| i64::from(u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]));
+        return Ok(size(side(0), side(4), PNG, "image/png"));
+    }
+    let Some(mut rest) = bytes.strip_prefix(b"\xFF\xD8") else {
+        return if bytes.starts_with(b"GIF8") || bytes.starts_with(b"RIFF") { Err("the size of an image that is no PNG or JPEG".into()) } else { Ok(Bool(false)) };
+    };
+    // The segments, up to the one that starts the frame.
+    while let [0xFF, marker, high, low, segment @ ..] = rest {
+        if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            let [_, height_high, height_low, width_high, width_low, ..] = segment else { break };
+            let side = |high: &u8, low: &u8| i64::from(u16::from_be_bytes([*high, *low]));
+            return Ok(size(side(width_high, width_low), side(height_high, height_low), JPEG, "image/jpeg"));
+        }
+        let length = usize::from(u16::from_be_bytes([*high, *low]));
+        rest = rest.get(length + 2..).unwrap_or(&[]);
+    }
+    Ok(Bool(false))
+}
 
 /// The black image that GD writes of a new canvas.
 fn png(width: i64, height: i64) -> Result<Vec<u8>> {
@@ -511,6 +539,9 @@ pub fn form(prefix: Option<&str>, body: &Value, fields: &mut Vec<(String, String
 /// The rows that the models of a factory take by turns: `new Sequence([...], [...])`.
 pub const ROWS: &str = "Illuminate\\Database\\Eloquent\\Factories\\Sequence";
 
+/// A response that a test makes for a middleware that it calls.
+const RESPONSE: &str = "Symfony\\Component\\HttpFoundation\\Response";
+
 pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (facade(class), args) {
         ("UploadedFile", [path, name, rest @ ..]) => file(name, std::fs::read(string(path)?).map_err(|error| format!("the file {}: {error}", shown(path)))?, rest.first().cloned().unwrap_or(Null)),
@@ -531,6 +562,10 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
         ("ReflectionMethod", [class @ Text(_), name @ Text(_)]) => reflected_method(class.clone(), name),
         ("ReflectionMethod", [on, name @ Text(_)]) if plain_object(on).is_some() => reflected_method(plain_object(on).map_or(Null, |(class, _)| text(&class)), name),
         ("Sequence", rows) if class.ends_with("Factories\\Sequence") && !rows.is_empty() => object(ROWS, vec![("rows".into(), list_of(rows.iter().cloned()))]),
+        ("Response", [_, _, ..] | [_] | []) if class.trim_start_matches('\\') == RESPONSE && args.len() <= 3 => {
+            let part = |at: usize, other: Value| args.get(at).cloned().unwrap_or(other);
+            object(RESPONSE, vec![("status".into(), part(1, Int(200))), ("headers".into(), part(2, list![])), ("body".into(), part(0, Null))])
+        }
         // A tool of a server of laravel/mcp, which a test may give by an object of it.
         (_, []) if crate::factories::MCP.iter().any(|(known, ..)| *known == class.trim_start_matches('\\')) => object(class, Vec::new()),
         // What an agent of laravel/ai asks a tool for: the tool is the application's.
@@ -671,6 +706,7 @@ pub fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value
             _ => run.expects_question(string(question)?, string(answer)?),
         };
     }
+    let reported = super::facades::reported_messages().len();
     let done = wait(std::future::IntoFuture::into_future(run));
     events::heard()?;
     let said = format!("{}{}", done.output(), done.error_output());
@@ -678,6 +714,16 @@ pub fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value
         return Err(format!("needs PHP (the application in Rust has no command `{}`: {})", line.join(" "), said.lines().next().unwrap_or_default()).into());
     }
     STATE.with_borrow_mut(|state| (state.output, state.requested) = (said.clone(), true));
+    // The error that ends a command reaches the test in PHP: of these, a constraint that a row breaks has its exception.
+    if done.exit_code() != 0 {
+        for message in super::facades::reported_messages().into_iter().skip(reported) {
+            let is_the_end = message.lines().next().is_some_and(|line| done.error_output().contains(line));
+            let thrown = super::data::database_error(laravel::Error::msg(message));
+            if is_the_end && thrown.is::<ServiceException>() {
+                return Err(thrown);
+            }
+        }
+    }
     Ok((i64::from(done.exit_code()), said))
 }
 
@@ -763,6 +809,8 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
     }
     Ok(Some(match (facade(class), name, args) {
         ("UploadedFile", "fake", []) => object(FILES, Vec::new()),
+        // The class that it is bound to only lets it call what is private, which nobody asks here.
+        ("Closure", "bind", [function @ Callback(_), Null, rest @ ..]) if rest.len() <= 1 => function.clone(),
         ("Request", "create", [uri, rest @ ..]) if class.trim_start_matches('\\') == REQUEST && rest.len() <= 6 => super::forms::request(&std::iter::once(uri).chain(rest).cloned().collect::<Vec<_>>())?,
         ("UploadedFile" | "File", "image", args) => factory("image", args)?,
         ("File", "create", args) => factory("create", args)?,
@@ -799,6 +847,8 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             let known = super::data::table_columns(&string(table)?)?;
             Bool(columns.iter().all(|(_, column)| string(column).is_ok_and(|column| known.contains(&column))))
         }
+        // What PHP keeps as a value the application in Rust may keep as a lock, which a flush leaves: the project says so.
+        ("Cache", "flush", []) if helper("Cache::flush").is_some() => return helper("Cache::flush").ok_or("a helper")?(Vec::new()).map(Some),
         ("Cache", "flush", []) if cfg!(not(php_application)) => {
             app()?;
             wait(laravel::cache::flush()).map_err(|error| format!("Cache::flush(): {error:#}"))?;
@@ -1024,6 +1074,14 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
         return Ok(Some(value));
     }
     Ok(Some(match class {
+        RESPONSE => match (name, args) {
+            ("getStatusCode", []) => property(properties, "status").clone(),
+            ("getContent", []) => match property(properties, "body") {
+                Null => text(""),
+                body => body.clone(),
+            },
+            _ => return Ok(None),
+        },
         FILES => factory(name, args)?,
         SEQUENCE => sequence_method(target, name, args)?,
         EQUAL => match (name, args) {
@@ -1141,7 +1199,7 @@ pub type Heard = std::sync::Arc<std::sync::Mutex<Vec<(String, f64)>>>;
 
 /// Whether the evaluator made this query, or a helper of the project.
 pub fn own_query(location: &std::panic::Location) -> bool {
-    ["backend.rs", "language.rs", "models.rs", "steps.rs", "events.rs", "jobs.rs", "facades.rs", "forms.rs", "mailer.rs", "fixtures.rs", "cases.rs", "helpers.rs"].iter().any(|own| location.file().ends_with(own))
+    ["backend.rs", "language.rs", "models.rs", "steps.rs", "events.rs", "jobs.rs", "facades.rs", "forms.rs", "mailer.rs", "disks.rs", "doubles.rs", "connections.rs", "fixtures.rs", "cases.rs", "helpers.rs"].iter().any(|own| location.file().ends_with(own))
 }
 
 fn listen() -> Result<()> {

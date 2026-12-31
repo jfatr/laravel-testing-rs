@@ -1,0 +1,147 @@
+// The connections of the database besides the default one: `DB::connection('legacy')`, `Schema::connection('legacy')`,
+// and one that the test describes with `config(['database.connections.legacy' => ...])`. The application in Rust has
+// them by the same name, so what the test writes in one the application reads there.
+
+use super::facades::CONNECTION;
+
+const BUILDER: &str = "Illuminate\\Database\\Schema\\Builder";
+const SETTING: &str = "database.connections.";
+
+thread_local! {
+    /// The connection that a step works on, when it isn't the default one.
+    static CURRENT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The connection that the evaluator queries now.
+pub fn current() -> Result<laravel::db::Connection> {
+    match CURRENT.with_borrow(Clone::clone) {
+        Some(name) => laravel::db::connection(&name),
+        None => laravel::db::default_connection(),
+    }
+    .map_err(|error| error.to_string().into())
+}
+
+/// The name of a table for what is remembered of it: another connection has a table of its own by the same name.
+pub fn known(table: &str) -> String {
+    CURRENT.with_borrow(|name| name.as_ref().map_or_else(|| table.to_owned(), |name| marked(name, table)))
+}
+
+fn marked(name: &str, table: &str) -> String {
+    format!("@{name}:{table}")
+}
+
+/// The connection and the table of a query that isn't of the default one.
+pub fn of(table: &str) -> Option<(&str, &str)> {
+    table.strip_prefix('@')?.split_once(':')
+}
+
+/// Does the work on a connection. A query that it gives goes on there.
+pub fn on(name: &str, work: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    struct Back(Option<String>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            CURRENT.set(self.0.take());
+        }
+    }
+    let _back = Back(CURRENT.replace(Some(name.to_owned())));
+    let value = work()?;
+    if value.plain_entry(&text("__query")).is_none() {
+        return Ok(value);
+    }
+    let (class, table, conditions, orders, limit) = query_parts(&value)?;
+    Ok(if of(&table).is_some() { value } else { query_with(class, &marked(name, &table), conditions, orders, limit) })
+}
+
+/// `config(['database.connections.legacy' => [...]])`: the default connection with another path of schemas, which is
+/// what a test can say of a database of its own. Whether it was one of these.
+pub fn configure(key: &str, value: &Value) -> Result<bool> {
+    let Some(name) = key.strip_prefix(SETTING).filter(|name| !name.contains('.')) else { return Ok(false) };
+    let Array(settings) = value else { return Ok(false) };
+    let base = read_config(&format!("{SETTING}pgsql"), None)?;
+    let mut path = Vec::new();
+    for (setting, value) in settings {
+        if *setting == text("search_path") {
+            path = match value {
+                Array(names) => names.iter().map(|(_, name)| string(name)).collect::<Result<_>>()?,
+                names => string(names)?.split(',').map(|name| name.trim().trim_matches('"').to_owned()).collect(),
+            };
+        } else if base.plain_entry(setting) != Some(value) {
+            return Err(format!("needs PHP (config('{key}') of another server or with another {})", string(setting)?).into());
+        }
+    }
+    let path: Vec<String> = path.iter().map(|schema| format!("\"{}\"", schema.replace('"', "\"\""))).collect();
+    let mut connection = own()?;
+    if !path.is_empty() {
+        connection = connection.initialize(laravel::db::AssertSqlSafe(format!("set search_path to {}", path.join(", "))));
+    }
+    laravel::db::manager().add_connection(name, connection);
+    Ok(true)
+}
+
+/// The connection of the case, whose database is one of its own and not the one that the configuration names.
+fn own() -> Result<laravel::config::database::ConnectionConfig> {
+    let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
+    let mut config = connection.configuration().clone();
+    if let laravel::config::database::Source::Url(url) = &mut config.source {
+        let name = string(&scalar("SELECT current_database()", &[])?)?;
+        let (address, options) = url.split_once('?').map_or((url.as_str(), None), |(address, options)| (address, Some(options)));
+        let server = address.rsplit_once('/').map_or(address, |(server, _)| server);
+        *url = format!("{server}/{name}{}", options.map_or(String::new(), |options| format!("?{options}")));
+    }
+    Ok(config)
+}
+
+fn is_default(name: &str) -> bool {
+    laravel::db::manager().default_connection_name() == name || read_config("database.default", None).is_ok_and(|default| default == text(name))
+}
+
+pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    Ok(Some(match (facade(class), name, args) {
+        ("DB", "connection", [Null]) => object(CONNECTION, Vec::new()),
+        ("DB" | "Schema", "connection", [name @ Text(_)]) => {
+            let kind = if facade(class) == "DB" { CONNECTION } else { BUILDER };
+            object(kind, if is_default(&string(name)?) { Vec::new() } else { vec![("name".into(), name.clone())] })
+        }
+        ("DB", "purge", [name @ Text(_)]) if !is_default(&string(name)?) => {
+            laravel::db::manager().purge(&string(name)?);
+            Null
+        }
+        ("DB", "scalar", [sql]) => scalar(&string(sql)?, &[])?,
+        ("DB", "scalar", [sql, Array(bindings)]) => scalar(&string(sql)?, bindings)?,
+        _ => return Ok(None),
+    }))
+}
+
+/// The one column of the one row, with the type that PDO gives it.
+fn scalar(sql: &str, bindings: &[(Value, Value)]) -> Result<Value> {
+    if sql.matches('?').count() != bindings.len() {
+        return Err("needs PHP (DB::scalar() of a query whose marks aren't its values)".into());
+    }
+    let mut parts = sql.split('?');
+    let mut written = parts.next().unwrap_or_default().to_owned();
+    for (index, part) in parts.enumerate() {
+        written += &format!("${}{part}", index + 1);
+    }
+    let bindings = bindings.iter().map(|(_, value)| string(value)).collect::<Result<_>>()?;
+    let rows = query_json(&format!("SELECT to_json(row_to_json(t))::text FROM ({written}) AS t"), bindings)?;
+    Ok(rows.into_iter().next().and_then(|row| array_items(row).into_iter().next()).map_or(Null, |(_, value)| value))
+}
+
+pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let Some((class, properties)) = plain_object(target) else { return Ok(None) };
+    let owner = match class.as_str() {
+        CONNECTION => "DB",
+        BUILDER => "Schema",
+        _ => return Ok(None),
+    };
+    // The name of a connection that a listener got is not one to work on.
+    if properties.iter().any(|(name, _)| name != "name") {
+        return Ok(None);
+    }
+    let work = || super::static_call(&format!("Illuminate\\Support\\Facades\\{owner}"), name, args.to_vec());
+    match properties.first() {
+        Some((_, connection)) => on(&string(connection)?, work).map(Some),
+        None if matches!(name, "getDriverName" | "beforeExecuting") => Ok(None),
+        None => work().map(Some),
+    }
+}

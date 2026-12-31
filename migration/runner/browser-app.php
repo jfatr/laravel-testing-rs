@@ -258,7 +258,7 @@ foreach (array_unique($classes) as $class) {
             }
             $relations[$method->name] = $relation->getRelated()::class;
             $related[] = '    ('.rust($class).', '.rust($method->name).', '.rust($relation->getRelated()::class).'),';
-            if ($relation instanceof R\BelongsTo || $relation instanceof R\HasOne) $one[] = '    ('.rust($class).', '.rust($method->name).'),';
+            if ($relation instanceof R\BelongsTo || $relation instanceof R\HasOne || $relation instanceof R\MorphOne || $relation instanceof R\HasOneThrough) $one[] = '    ('.rust($class).', '.rust($method->name).'),';
             // `hasMany(...)->where(...)->latest()`: the evaluator knows its keys, and not the rest.
             $query = $relation->getQuery()->getQuery();
             if ($relation instanceof R\MorphOneOrMany) $polymorph[] = '    ('.implode(', ', array_map(rust(...), [$class, $method->name, $relation->getRelated()::class, $relation->getMorphType(), $relation->getMorphClass(), $relation->getForeignKeyName(), $relation->getLocalKeyName()])).'),';
@@ -426,6 +426,9 @@ if (class_exists('Laravel\Sanctum\Sanctum')) $named['sanctum.token_prefix'] = tr
 foreach (["$root/app/Observers", "$root/database", ...array_map(static fn (string $folder): string => "$root/$folder", json_decode((string) getenv('LARAVEL_TEST_DATA_FOLDERS'), true) ?: [])] as $folder)
     foreach (is_dir($folder) ? new RecursiveIteratorIterator(new RecursiveDirectoryIterator($folder, FilesystemIterator::SKIP_DOTS)) : array_filter([$folder], is_file(...)) as $file)
         if (str_ends_with((string) $file, '.php') && preg_match_all('/\bconfig\(\s*\'([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)\'/', (string) file_get_contents((string) $file), $found)) $named += array_flip($found[1]);
+// And the language that a text falls back to.
+$translates = array_values(array_filter(array_keys($facts), static fn ($class) => in_array('Spatie\\Translatable\\HasTranslations', class_uses_recursive($class), true)));
+if ($translates) $named['app.fallback_locale'] = true;
 ksort($named);
 // The lines of the project in each language, all of them: a test may translate a key that it has in a variable, and one
 // without a line gives itself.
@@ -491,6 +494,15 @@ if (class_exists('Spatie\\Permission\\Guard') && !config('permission.teams') && 
     foreach (array_keys($facts) as $class)
         if (method_exists($class, 'givePermissionTo') || method_exists($class, 'assignRole')) $guarded[] = '    ('.rust($class).', '.rust(Spatie\Permission\Guard::getDefaultName($class)).', &['.implode(', ', array_map(rust(...), Spatie\Permission\Guard::getNames($class)->all())).']),';
 }
+// The package of translations. What the application writes over it, or a mutator of the column, is of its PHP.
+$translatable = [];
+if ($translates && !($texts = app('Spatie\\Translatable\\Translatable'))->missingKeyCallback && !$texts->allowNullForTranslation && !$texts->allowEmptyStringForTranslation) foreach ($translates as $class) {
+    $model = new $class;
+    $own = static fn (string $method): bool => !str_contains((string) (new ReflectionMethod($class, $method))->getFileName(), 'laravel-translatable');
+    if (method_exists($class, 'getFallbackLocale') || array_filter(['getAttributeValue', 'setAttribute', 'getTranslation', 'getTranslations', 'setTranslation', 'setTranslations', 'getLocale', 'normalizeLocale', 'filterTranslations'], $own)) continue;
+    $columns = array_values(array_filter($model->getTranslatableAttributes(), static fn ($column) => is_string($column) && !$model->hasGetMutator($column) && !$model->hasAttributeMutator($column) && !$model->hasSetMutator($column) && !$model->hasAttributeSetMutator($column)));
+    if ($columns) $translatable[] = '    ('.rust($class).', &['.implode(', ', array_map(rust(...), $columns)).'], '.($model->useFallbackLocale() ? 'true' : 'false').', '.(($texts->fallbackLocale ?? null) === null ? 'None' : 'Some('.rust($texts->fallbackLocale).')').', '.($texts->fallbackAny ? 'true' : 'false').'),';
+}
 // The package of features: its table, and the features that are classes.
 $pennant = $features = [];
 if (class_exists('Laravel\\Pennant\\Feature') && ($store = config('pennant.stores.'.config('pennant.default'))) && $store['driver'] === 'database') {
@@ -526,6 +538,7 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// The models that keep the columns that their table lacks in one of JSON: class, that column, the columns of the table.\npub static VIRTUAL: &[(&str, &str, &[&str])] = &[\n".implode("\n", $virtual)."\n];\n\n".
     "/// The models whose queries a package keeps in the cache.\npub static CACHED: &[&str] = &[\n".implode("\n", array_map(static fn ($class) => '    '.rust($class).',', $cached))."\n];\n\n".
     "/// The models of the permissions and of the roles.\npub static ROLES: &[(&str, &str)] = &[\n".implode("\n", $roles)."\n];\n\n".
+    "/// The models whose columns have a text for each language: class, columns, whether one without a text takes another's, and the language and whether any will do.\npub static TRANSLATABLE: &[(&str, &[&str], bool, Option<&str>, bool)] = &[\n".implode("\n", $translatable)."\n];\n\n".
     "/// The models that have them: class, the guard of its names, all its guards.\npub static GUARDED: &[(&str, &str, &[&str])] = &[\n".implode("\n", $guarded)."\n];\n\n".
     "/// The table of the features, and whether it names a model by the morph map.\npub static PENNANT: &[(&str, bool)] = &[\n".implode("\n", $pennant)."\n];\n\n".
     "/// The features that are classes: class, name, whether it has a before().\npub static FEATURES: &[(&str, &str, bool)] = &[\n".implode("\n", $features)."\n];\n\n".

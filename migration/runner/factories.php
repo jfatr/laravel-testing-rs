@@ -552,7 +552,13 @@ function rustColumns(FactoryTranslator $translator, E\Array_ $array, string $ind
         }
         if (!is_string($column)) return null;
         $lines[] = "$indent// ".phpComment($item->key).' => '.phpComment($item->value);
-        $lines[] = "$indent(".rustString($column).', '.$translator->column($item->value).'),';
+        // `'net' => $net = 12, 'gross' => $net`: a variable that the columns after it read.
+        $value = $item->value;
+        if ($value instanceof E\Assign && $value->var instanceof E\Variable && is_string($value->var->name)) {
+            $lines[] = "$indent(".rustString('$'.$value->var->name).', '.$translator->column($value->expr).'),';
+            $value = $value->var;
+        }
+        $lines[] = "$indent(".rustString($column).', '.$translator->column($value).'),';
     }
     return implode("\n", $lines);
 }
@@ -1405,6 +1411,29 @@ function dataMakers(string $root, PhpParser\Parser $parser): array
 }
 
 /**
+ * `app(Service::class)->table`, a public property that has its value from its declaration: `Service->table` and the
+ * value. None when a class of the object writes it, or the container may give another object.
+ *
+ * @return array{string, mixed}|null
+ */
+function declaredProperty(E\PropertyFetch $node): ?array
+{
+    $made = $node->var;
+    if (!$node->name instanceof Node\Identifier || !$made instanceof E\FuncCall || !$made->name instanceof Node\Name || !in_array($made->name->getLast(), ['app', 'resolve'], true) || count($made->args) !== 1) return null;
+    $class = $made->args[0] instanceof Node\Arg ? $made->args[0]->value : null;
+    if (!$class instanceof E\ClassConstFetch || !$class->class instanceof Node\Name || !$class->name instanceof Node\Identifier || $class->name->toString() !== 'class') return null;
+    [$class, $name] = [$class->class->toString(), $node->name->toString()];
+    if (!class_exists($class) || app()->bound($class) || !($reflection = new ReflectionClass($class))->isInstantiable() || !$reflection->hasProperty($name)) return null;
+    $property = $reflection->getProperty($name);
+    if (!$property->isPublic() || $property->isStatic() || !$property->hasDefaultValue()) return null;
+    $writes = '/->\s*'.preg_quote($name, '/').'\s*(\[[^\]]*\]\s*)*([-+.*\/?|&%^]{0,2}=(?![=>])|\+\+|--)/';
+    for ($above = $reflection; $above; $above = $above->getParentClass() ?: null) {
+        foreach ([$above, ...$above->getTraits()] as $part) if ($part->isInternal() || preg_match($writes, (string) file_get_contents((string) $part->getFileName()))) return null;
+    }
+    return [$class.'->'.$name, $property->getDefaultValue()];
+}
+
+/**
  * What the PHP of the tests reads of PHP itself, of the framework and of its own classes.
  *
  * @param array<string, string> $testClasses
@@ -1452,7 +1481,7 @@ function testUses(string $root, array $testClasses, array $makers, PhpParser\Par
             if (!defined($name)) define($name, $value);
             if (($value = $json($value)) !== false) $found['constants'][$constant->name->toString()] ??= $value;
         }
-        foreach ($finder->find($tree, static fn (Node $node) => $node instanceof E\ConstFetch || $node instanceof E\ClassConstFetch || $node instanceof E\New_ || $node instanceof E\CallLike || $node instanceof T\Catch_) as $node) {
+        foreach ($finder->find($tree, static fn (Node $node) => $node instanceof E\ConstFetch || $node instanceof E\ClassConstFetch || $node instanceof E\PropertyFetch || $node instanceof E\New_ || $node instanceof E\CallLike || $node instanceof T\Catch_) as $node) {
             if ($node instanceof T\Catch_) {
                 foreach ($node->types as $type) $exception($type->toString());
                 continue;
@@ -1461,6 +1490,11 @@ function testUses(string $root, array $testClasses, array $makers, PhpParser\Par
                 $name = $node->name->toString();
                 if (in_array(strtolower($name), ['true', 'false', 'null'], true) || !defined($name) || ($value = $json(constant($name))) === false) continue;
                 $found['constants'][$name] ??= $value;
+                continue;
+            }
+            if ($node instanceof E\PropertyFetch) {
+                [$name, $value] = declaredProperty($node) ?? [null, null];
+                if ($name !== null && ($value = $json($value)) !== false) $found['constants'][$name] ??= $value;
                 continue;
             }
             if ($node instanceof E\ClassConstFetch) {

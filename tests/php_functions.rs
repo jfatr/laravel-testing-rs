@@ -22,6 +22,13 @@ mod helpers {
                 Ok(list![kept[0].1.clone(), args[1].clone()])
             }),
             ("Scales->weigh", |args| Ok(args[1].clone())),
+            // `split(&$rate, &$rest)`
+            ("Rates->split", |args| {
+                let rate = rust_backend::int_of(&args[1])?;
+                rust_backend::write_argument(0, Int(rate / 2));
+                rust_backend::write_argument(1, Int(rate % 2));
+                Ok(Null)
+            }),
             ("Rates->twice", |args| {
                 rust_backend::int_of(&args[1]).map(|rate| Value::Int(rate * 2))
             }),
@@ -81,6 +88,16 @@ mod factories {
             class: "App\\Models\\Post",
             table: "posts",
             parents: &[("author", "App\\Models\\Author", "author_id", "id")],
+            php_casts: &[
+                (
+                    "options",
+                    "Illuminate\\Database\\Eloquent\\Casts\\AsArrayObject",
+                ),
+                (
+                    "labels",
+                    "Illuminate\\Database\\Eloquent\\Casts\\AsCollection",
+                ),
+            ],
             ..MODEL
         },
         ModelInfo {
@@ -178,8 +195,11 @@ mod factories {
     pub static FACTORY_STATICS: &[(&str, &str)] = &[("AuthorFactory::$ids", "[]")];
     pub static CONSTANTS: &[&str] = &[];
     pub static SEEDERS: &[(&str, &str)] = &[];
-    pub static PHP_CONSTANTS: &[(&str, &str)] =
-        &[("TEST_SIZE", "[1,2]"), ("the version of Carbon", "3")];
+    pub static PHP_CONSTANTS: &[(&str, &str)] = &[
+        ("App\\Services\\Rates->table", "\"rates\""),
+        ("TEST_SIZE", "[1,2]"),
+        ("the version of Carbon", "3"),
+    ];
     pub static PHP_SIGNATURES: &[(&str, &[(&str, &str)])] = &[(
         "json_encode",
         &[("value", ""), ("flags", "0"), ("depth", "512")],
@@ -295,7 +315,9 @@ mod php_env {
     pub static APP_KEY: Option<&str> = None;
     pub static APP_CIPHER: Option<&str> = None;
 }
-pub static PHP_FUNCTIONS: &[&str] = &[];
+pub static PHP_FUNCTIONS: &[&str] = &[
+    "function countedByItself(string $name): string { static $calls = 0; $calls++; return $name.$calls; }",
+];
 
 /// Values of one kind, small so that a difference reads at a glance and the odd ones come up.
 struct Random(u64);
@@ -708,6 +730,15 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ("json_decode($a, true)", "j"),
     ("json_decode($a, true, 512, JSON_THROW_ON_ERROR)", "j"),
     ("parse_url($a)", "u"),
+    ("filter_var($a, FILTER_VALIDATE_IP)", "s"),
+    (
+        "filter_var($a . '.' . $b . '.0.1', FILTER_VALIDATE_IP)",
+        "ii",
+    ),
+    (
+        "filter_var('2001:db8::' . $a, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)",
+        "i",
+    ),
     ("parse_url($a, PHP_URL_HOST)", "u"),
     ("parse_url($a, PHP_URL_PATH)", "u"),
     ("preg_match($a, $b)", "pb"),
@@ -1256,6 +1287,19 @@ fn laravel_values_answer_as_theirs() {
         (
             "(function () { $n = 0; $f = function () use (&$n) { $n++; return $n; }; $g = function () use ($n) { $n++; return $n; }; return json_encode([$f(), $f(), $g(), $g()]); })()",
             "[1,2,1,1]",
+        ),
+        // It is the variable of who made the function, which both change.
+        (
+            "(function () { $all = []; $f = function (string $x) use (&$all) { $all[] = $x; }; $f('a'); $all[] = 'b'; array_map($f, ['c', 'd']); $before = $all; $f('e'); return json_encode([$all, $before]); })()",
+            r#"[["a","b","c","d","e"],["a","b","c","d"]]"#,
+        ),
+        (
+            "json_encode([countedByItself('a'), countedByItself('b')])",
+            r#"["a1","b2"]"#,
+        ),
+        (
+            "(function () { $f = function () use (&$new) { $new = 3; }; $f(); $g = fn () => $new; $f2 = function () use (&$new) { $new++; }; $f2(); return json_encode([$new, $g()]); })()",
+            "[4,3]",
         ),
         (
             "json_encode(collect([3, 4, 5])->search(fn ($n) => $n > 3))",
@@ -3161,6 +3205,43 @@ fn a_double_is_an_object_until_somebody_has_to_call_it() {
 }
 
 #[test]
+fn a_double_answers_what_the_test_says_and_counts_its_calls() {
+    let php = |code: &str, with: Vec<Value>| rust_backend::php(code, with);
+    let double = php("\\Mockery::mock('App\\Services\\Mailer')", vec![]).unwrap();
+    for expects in [
+        "$mock->shouldReceive('send')->with('a', \\Mockery::on(fn ($size) => $size > 2))->twice()->andReturn('first', 'second')\0mock",
+        "$mock->shouldReceive('send')->with('fails', \\Mockery::any())->andThrow(new \\RuntimeException('no mail'))\0mock",
+    ] {
+        php(expects, vec![double.clone()]).unwrap();
+    }
+    let send = |to: &str, size: i64| {
+        rust_backend::doubles::call(&double, "send", &[Value::Text(to.into()), Value::Int(size)])
+    };
+    let said = |answer: Result<Value>| match answer {
+        Ok(value) => rust_backend::string(&value).unwrap(),
+        // An exception says its class when printed, and its message apart.
+        Err(why) => match why.downcast_ref::<ServiceException>() {
+            Some(thrown) => rust_backend::string(&thrown.message).unwrap(),
+            None => why.to_string(),
+        },
+    };
+    assert_eq!(said(send("a", 3)), "first");
+    assert_eq!(said(send("a", 4)), "second");
+    assert_eq!(said(send("fails", 1)), "no mail");
+    assert!(said(send("a", 1)).contains("No matching handler found"));
+    rust_backend::doubles::verify().unwrap();
+    php(
+        "$mock->shouldReceive('send')->once()\0mock",
+        vec![double.clone()],
+    )
+    .unwrap();
+    said(send("a", 3));
+    said(send("a", 3));
+    let why = rust_backend::doubles::verify().unwrap_err().to_string();
+    assert!(why.contains("called 2 times"), "{why}");
+}
+
+#[test]
 fn the_container_gives_the_services_that_have_a_helper() {
     let run =
         |code: &str| rust_backend::evaluated(code, Vec::new()).map_err(|error| error.to_string());
@@ -3463,5 +3544,89 @@ fn faker_has_its_formatters_by_name() {
     assert_eq!(
         evaluated_json("strlen(fake()->format('numerify', ['###']))").unwrap(),
         "3"
+    );
+}
+
+/// `$model['column']` is the property, cast; a path may be the list of its keys.
+#[test]
+fn a_column_read_as_a_key_has_its_cast() {
+    let read = |code: &str| {
+        rust_backend::php(&format!(r"(function () {{ $post = new \App\Models\Post(['options' => ['size' => ['wide' => 3]], 'labels' => ['a', 'b']]); return json_encode({code}); }})()"), vec![])
+            .unwrap()
+    };
+    assert_eq!(read("$post['options']['size']"), json(r#"{"wide":3}"#));
+    assert_eq!(read("$post->options['size']['wide']"), json("3"));
+    assert_eq!(read("$post['labels'][1]"), json(r#""b""#));
+    assert_eq!(read("$post['nothing'] ?? 'none'"), json(r#""none""#));
+    assert_eq!(
+        read("data_get(['a.b' => ['c' => 1]], ['a.b', 'c'])"),
+        json("1")
+    );
+    assert_eq!(
+        read("data_get(['a' => []], ['a', 'c'], 'none')"),
+        json(r#""none""#)
+    );
+}
+
+/// What a method leaves in its parameters by reference, and a public property as its class declares it.
+#[test]
+fn a_method_changes_the_variables_of_its_arguments() {
+    let run = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    assert_eq!(
+        run(
+            r"(function () { $rate = 7; $kept = ['rest' => 0]; app(\App\Services\Rates::class)->split($rate, $kept['rest']); return json_encode([$rate, $kept]); })()"
+        ),
+        json(r#"[3,{"rest":1}]"#)
+    );
+    assert_eq!(
+        run(r"app(\App\Services\Rates::class)->table"),
+        json("rates")
+    );
+}
+
+fn json(text: &str) -> Value {
+    Text(text.as_bytes().to_vec())
+}
+
+/// `getTranslation()` and `$model->name = ...` of a column with a text for each language.
+#[test]
+fn a_text_is_the_one_of_its_language_or_of_another() {
+    use rust_backend::translations::{Fallback, all, one, set};
+    let stored = json(r#"{"es":"Hogar","fr":null,"it":"Casa","pt":""}"#);
+    let spanish = Fallback {
+        locale: Some("es".into()),
+        any: false,
+    };
+    let any = Fallback {
+        locale: Some("de".into()),
+        any: true,
+    };
+    let read = |locale: &str, fallback| one(&stored, locale, fallback).unwrap();
+    assert_eq!(read("it", None), json("Casa"));
+    assert_eq!(read("fr", None), json(""));
+    assert_eq!(read("fr", Some(&spanish)), json("Hogar"));
+    assert_eq!(read("en", Some(&any)), json("Hogar"));
+    assert_eq!(one(&Null, "es", Some(&any)).unwrap(), Null);
+    assert_eq!(all(&stored).unwrap().len(), 2);
+
+    assert_eq!(
+        set(&stored, "en", &json("Home")).unwrap(),
+        json(r#"{"es":"Hogar","it":"Casa","en":"Home"}"#)
+    );
+    assert_eq!(
+        set(&Null, "en", &json("Home")).unwrap(),
+        json(r#"{"en":"Home"}"#)
+    );
+    let texts = Value::Array(vec![
+        (json("it"), json("Dimora")),
+        (json("en"), json("Home")),
+    ]);
+    assert_eq!(
+        set(&stored, "es", &texts).unwrap(),
+        json(r#"{"es":"Hogar","it":"Dimora","en":"Home"}"#)
+    );
+    assert_eq!(
+        set(&stored, "es", &Value::Array(vec![])).unwrap(),
+        json("[]")
     );
 }

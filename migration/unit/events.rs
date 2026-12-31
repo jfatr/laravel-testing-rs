@@ -321,9 +321,22 @@ pub fn changed(value: &Value, before: &Model) {
     memory(|memory| memory.changes.insert(id, (changes, previous)));
 }
 
+thread_local! {
+    /// The models that `Model::withoutTimestamps()` runs a function for now.
+    static UNDATED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn undated<T>(class: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    UNDATED.with_borrow_mut(|classes| classes.push(class.to_owned()));
+    let done = work();
+    UNDATED.with_borrow_mut(Vec::pop);
+    done
+}
+
 /// Whether a write of the model touches its dates: not with `$model->timestamps = false`.
 pub fn stamps(value: Option<&Value>) -> bool {
-    value.is_none_or(|value| memory(|memory| memory.properties.get(&(id_of(value), "timestamps".to_owned())) != Some(&Bool(false))))
+    let undated = |value: &Value| model(value).is_some_and(|found| UNDATED.with_borrow(|classes| classes.contains(&found.class)));
+    value.is_none_or(|value| !undated(value) && memory(|memory| memory.properties.get(&(id_of(value), "timestamps".to_owned())) != Some(&Bool(false))))
 }
 
 /// A write without these events: increment() fires no saving.
@@ -385,7 +398,7 @@ pub fn unheard() -> Result<()> {
             continue;
         }
         #[cfg(all(rust_data, not(php_application)))]
-        if matches!(event.as_str(), "creating" | "created" | "updating") {
+        if WRITES.contains(&event.as_str()) {
             writes(&class)?;
             continue;
         }
@@ -406,7 +419,7 @@ pub fn heard_by_service() {
     for (class, event) in heard {
         let hooked = match event.as_str() {
             "retrieved" => reads(&class),
-            "creating" | "created" | "updating" => writes(&class),
+            event if WRITES.contains(&event) => writes(&class),
             _ => Err(untold(&class, &event).into()),
         };
         if let Err(why) = hooked {
@@ -463,6 +476,9 @@ fn reads(class: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(rust_data, not(php_application)))]
+const WRITES: &[&str] = &["creating", "created", "updating", "updated", "saving", "saved"];
+
 /// The rows that the table had before an insert of the application, and what a listener after it threw.
 #[cfg(all(rust_data, not(php_application)))]
 #[derive(Default)]
@@ -481,7 +497,8 @@ fn noted(write: &Write) -> std::sync::MutexGuard<'_, Written> {
 
 /// The listeners that the test gives to the writes of a model hear those of the application in Rust: `creating` and
 /// `updating` right before the query, which what they throw stops, and `created` right after it. laravel-rust tells
-/// the SQL of a query and not its values, so a listener that asks for one of them needs PHP.
+/// the SQL of a query and not its values: a listener that looks at the model of an insert runs right after it, with the
+/// row that it left, and one that looks at a value of an update needs PHP.
 #[cfg(all(rust_data, not(php_application)))]
 fn writes(class: &str) -> Result<()> {
     let info = info(class)?;
@@ -559,41 +576,71 @@ fn rows(info: &ModelInfo) -> Result<Vec<Value>> {
     Ok(array_items(found).into_iter().map(|(_, row)| row).collect())
 }
 
+/// The events of a write before it and after it, in the order of Eloquent.
+#[cfg(all(rust_data, not(php_application)))]
+fn events_of(wrote: &Wrote) -> ([&'static str; 2], [&'static str; 2]) {
+    if *wrote == Wrote::Insert { (["saving", "creating"], ["created", "saved"]) } else { (["saving", "updating"], ["updated", "saved"]) }
+}
+
+#[cfg(all(rust_data, not(php_application)))]
+fn listeners(info: &ModelInfo, events: [&str; 2]) -> Vec<Value> {
+    if quiet() { Vec::new() } else { events.iter().flat_map(|event| of_test(info.class, event)).collect() }
+}
+
 #[cfg(all(rust_data, not(php_application)))]
 fn about_to_write(info: &ModelInfo, wrote: &Wrote, note: &Write) -> Result<()> {
-    let event = if *wrote == Wrote::Insert { "creating" } else { "updating" };
-    let listeners = of_test(info.class, event);
-    let value = if !listeners.iter().any(asks_for_argument) {
-        Null
-    } else if let Wrote::Update(columns) = wrote {
-        let rows = rows(info)?;
-        let [row] = rows.as_slice() else { return Err(format!("{}: laravel-rust doesn't tell which row of {} it writes", untold(info.class, event), info.table).into()) };
-        let mut found = model(row).ok_or("expected a model")?;
-        for column in columns.iter().filter(|column| *column != "updated_at") {
-            put(&mut found.attributes, column, object("a value that laravel-rust doesn't tell", Vec::new()));
+    let (before, after) = events_of(wrote);
+    // One of after the write that only throws undoes the write, which it can do here: the query fails with its error.
+    let (throws, later): (Vec<Value>, Vec<Value>) = listeners(info, after).into_iter().partition(only_throws);
+    let (looks, plain): (Vec<Value>, Vec<Value>) = listeners(info, before).into_iter().partition(looks_at_its_model);
+    let mut value = Null;
+    if let Wrote::Update(columns) = wrote {
+        if !later.is_empty() {
+            return Err(untold(info.class, after[0]).into());
         }
-        replace(row, found);
-        row.clone()
-    } else {
-        return Err(format!("{}: laravel-rust doesn't tell the values that it inserts", untold(info.class, event)).into());
-    };
-    if !listeners.is_empty() && !fire(info, event, &value, false)? {
-        return Err(format!("{}: it stops the write without an error", untold(info.class, event)).into());
-    }
-    if *wrote == Wrote::Insert && !of_test(info.class, "created").is_empty() {
+        if !looks.is_empty() {
+            let rows = rows(info)?;
+            let [row] = rows.as_slice() else { return Err(format!("{}: laravel-rust doesn't tell which row of {} it writes", untold(info.class, before[1]), info.table).into()) };
+            let mut found = model(row).ok_or("expected a model")?;
+            for column in columns.iter().filter(|column| *column != "updated_at") {
+                put(&mut found.attributes, column, object("a value that laravel-rust doesn't tell", Vec::new()));
+            }
+            replace(row, found);
+            value = row.clone();
+        }
+    } else if !looks.is_empty() || !later.is_empty() {
         let keys = rows(info)?.iter().map(key).collect::<Result<_>>()?;
         noted(note).keys = Some(keys);
+    }
+    let now = if *wrote == Wrote::Insert { plain } else { listeners(info, before) };
+    for function in now.into_iter().chain(throws) {
+        if invoke(&function, vec![value.clone()])? == Bool(false) {
+            return Err(format!("{}: it stops the write without an error", untold(info.class, before[1])).into());
+        }
     }
     Ok(())
 }
 
-/// The row that the application inserted: the one that was not there before.
+/// The row that the application inserted, the one that was not there before, for the listeners that look at it. One of
+/// before the write that throws leaves no row, as PHP would have written none.
 #[cfg(all(rust_data, not(php_application)))]
-fn inserted(info: &ModelInfo, before: &[Value]) -> Result<()> {
+fn inserted(info: &ModelInfo, had: &[Value]) -> Result<()> {
+    let (before, after) = events_of(&Wrote::Insert);
     for row in rows(info)? {
-        if !before.contains(&key(&row)?) {
-            memory(|memory| memory.created.insert(id_of(&row)));
-            fire(info, "created", &row, false)?;
+        if had.contains(&key(&row)?) {
+            continue;
+        }
+        memory(|memory| memory.created.insert(id_of(&row)));
+        for function in listeners(info, before).into_iter().filter(looks_at_its_model) {
+            let left = invoke(&function, vec![row.clone()]);
+            if !matches!(left, Ok(ref answer) if *answer != Bool(false)) {
+                without(&["deleting", "deleted"], || php(&format!("\\{}::query()->withoutGlobalScopes()->whereKey($key)->toBase()->delete()", info.class), vec![key(&row)?]))?;
+                left?;
+                return Err(untold(info.class, before[1]).into());
+            }
+        }
+        for function in listeners(info, after).into_iter().filter(|function| !only_throws(function)) {
+            invoke(&function, vec![row.clone()])?;
         }
     }
     Ok(())
@@ -635,6 +682,36 @@ pub fn heard() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether the body of a listener has the model that it gets.
+#[cfg(all(rust_data, not(php_application)))]
+fn looks_at_its_model(function: &Value) -> bool {
+    let Some(closure) = closure_of(function) else { return true };
+    let Some(param) = closure.params.first() else { return false };
+    let mut names = Vec::new();
+    collect_variables(&closure.body, &mut names);
+    names.contains(&param.name)
+}
+
+#[cfg(all(rust_data, not(php_application)))]
+fn only_throws(function: &Value) -> bool {
+    fn throws(body: &Expr) -> bool {
+        match body {
+            Expr::Call(name, _) => name == "__throw",
+            Expr::Block(statements) => matches!(statements.first(), Some(Stmt::Expr(first) | Stmt::Return(Some(first))) if throws(first)),
+            Expr::Keeping(_, body) => throws(body),
+            _ => false,
+        }
+    }
+    !looks_at_its_model(function) && closure_of(function).is_some_and(|closure| throws(&closure.body))
+}
+
+#[cfg(all(rust_data, not(php_application)))]
+fn closure_of(function: &Value) -> Option<Closure> {
+    let Callback(id) = function else { return None };
+    let index = id.checked_sub(CLOSURES)?;
+    STATE.with_borrow(|state| state.closures.get(index).cloned())
 }
 
 /// Whether the query reads rows of the table, and doesn't count them or only ask for one.
@@ -706,6 +783,11 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
                 return Err(format!("needs PHP ({}::{name}(): the page is served by another process)", short(info.class)).into());
             }
             memory(|memory| memory.heard.push((info.class.to_owned(), name.to_owned(), function.clone())));
+            // A helper of the project writes with the application too, and no request comes before it.
+            #[cfg(all(rust_data, not(php_application)))]
+            if WRITES.contains(&name) {
+                writes(info.class)?;
+            }
         }
         [] if name == "flushEventListeners" => memory(|memory| {
             memory.heard.retain(|(owner, ..)| owner != info.class);

@@ -538,6 +538,12 @@ pub fn reporter() -> impl Fn(&laravel::Error) + Send + Sync + 'static {
     }
 }
 
+/// The messages of what the application of this case reported.
+pub fn reported_messages() -> Vec<String> {
+    let case = std::thread::current().id();
+    REPORTED.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|(owner, ..)| *owner == case).map(|(.., message)| message.clone()).collect()
+}
+
 fn reported(name: &str, args: &[Value]) -> Result<Value> {
     if name == "fake" {
         held(|held| held.exceptions = true);
@@ -900,7 +906,10 @@ fn before_executing(function: &Value) -> Result<()> {
             // Its bindings are of Rust: a function that reads them needs PHP.
             let sql = text(&as_built(&sql));
             data::objects::aside(|| catching(|| invoke(&Callback(id), vec![sql, object("the bindings of a query", Vec::new()), connection]))).map(|_| ()).map_err(|error| match error.downcast_ref::<ServiceException>() {
-                Some(thrown) => format!("\0{}", string(&thrown.message).unwrap_or_default()),
+                Some(thrown) => {
+                    super::remember_thrown(thrown);
+                    format!("\0{}", string(&thrown.message).unwrap_or_default())
+                }
                 None => error.to_string(),
             })
         };
@@ -1103,9 +1112,14 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("Http", "failedConnection", [] | [Null | Text(_)]) => object(FAILED_CONNECTION, vec![("message".into(), args.first().cloned().unwrap_or(Null))]),
         // Its bindings have the types that PHP gives them: a statement with some needs PHP.
         ("DB", "statement", [sql]) if cfg!(not(php_application)) => {
-            let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
+            let connection = super::data::connection()?;
             wait(connection.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(|error| format!("needs PHP (DB::statement(): {error:#})"))?;
             Bool(true)
+        }
+        // The only column of the first row, on the connection of the case.
+        ("DB", "scalar", [sql]) if cfg!(not(php_application)) => {
+            let found = query_json(&format!("SELECT to_json(q.v)::text FROM ({}) AS q(v) LIMIT 1", string(sql)?), Vec::new())?;
+            found.into_iter().next().unwrap_or(Null)
         }
         ("Schema", "drop" | "dropIfExists", [table]) if cfg!(not(php_application)) => {
             let known = if name == "drop" { "" } else { "if exists " };
