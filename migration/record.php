@@ -85,6 +85,8 @@ for ($tries = 0; count($seen) < $count && $tries < $count * 3; $tries++) {
         continue;
     }
     $seen[$code] = true;
+    // Str keeps what it gave: of false, the same as of '0'.
+    \Illuminate\Support\Str::flushCache();
     try {
         $answer = written(run($code));
     } catch (\ParseError $error) {
@@ -613,7 +615,7 @@ intdiv({n}, {u})
 {n} + {n}
 {n} - {n}
 {n} * {n}
--{n}
+-({n})
 {n} <=> {n}
 {s} <=> {s}
 {x} <=> {x}
