@@ -40,7 +40,7 @@ compile_suite() {
     rustc --edition 2021 --test -D warnings "$dest/$1/tests.rs" -o "$dest/$1/run"
 }
 compile_suite case
-"$dest/case/run" --nocapture > "$dest/log" 2>&1 || { head -c680 "$dest/log"; exit 1; }
+"$dest/case/run" --nocapture 2> "$dest/log" || { head -c680 "$dest/log"; exit 1; }
 grep -q 'case_0: 4 checks' "$dest/log"
 grep -q 'case_1: 8 checks' "$dest/log"
 sed -e 's/\[1,2,3\]/[]/' -e 's/\[5,6\]/[5,7]/' "$dest/case.php" > "$dest/bad.php"
@@ -96,7 +96,7 @@ test('range and cleanup',function () use ($read) {
 })->group('unit');
 PHP
 compile_suite loops
-"$dest/loops/run" --nocapture > "$dest/log" 2>&1
+"$dest/loops/run" --nocapture 2> "$dest/log"
 grep -q 'case_0: 12 checks' "$dest/log"
 sed 's/LessThan(3/LessThan(2/' "$dest/loops.php" > "$dest/wrong.php"
 compile_suite wrong
@@ -124,7 +124,7 @@ PHP
 echo '<?php return new class { public int $number; };' > "$dest/locals-context.php"
 export UNIT_BOOTSTRAP="$dest/locals-context.php"
 compile_suite locals
-"$dest/locals/run" --nocapture > "$dest/log" 2>&1
+"$dest/locals/run" --nocapture 2> "$dest/log"
 grep -q 'case_0: 4 checks' "$dest/log"
 grep -q 'case_1: 1 checks' "$dest/log"
 sed 's/for ($i=0; $i<$limit; $i++) {/for ($i=0; $i<$limit; $i++) { $limit = 2;/' "$dest/locals.php" > "$dest/mutating.php"
@@ -147,7 +147,7 @@ test('checks the class for each row',function (string $type) {
 })->throws(RuntimeException::class)->with([Batch::class]);
 PHP
 compile_suite throws
-"$dest/throws/run" --nocapture > "$dest/log" 2>&1
+"$dest/throws/run" --nocapture 2> "$dest/log"
 grep -q 'case_0_0: 2 checks' "$dest/log"
 grep -q 'case_0_1: 2 checks' "$dest/log"
 grep -q 'case_1_0: 3 checks' "$dest/log"
@@ -183,7 +183,7 @@ test('countable objects keep their identity',function () {
 });
 PHP
 compile_suite collections
-"$dest/collections/run" --nocapture > "$dest/log" 2>&1
+"$dest/collections/run" --nocapture 2> "$dest/log"
 grep -q 'case_0: 7 checks' "$dest/log"
 sed 's/ArrayObject(\[3\])/ArrayObject([])/' "$dest/collections.php" > "$dest/empty.php"
 compile_suite empty
@@ -209,7 +209,7 @@ test('catalogue methods preserve their return type', function () {
 });
 PHP
 compile_suite enum-cases
-UNIT_BOOTSTRAP="$dest/context.php" "$dest/enum-cases/run" --nocapture > "$dest/log" 2>&1
+UNIT_BOOTSTRAP="$dest/context.php" "$dest/enum-cases/run" --nocapture 2> "$dest/log"
 grep -q 'case_0: 3 checks' "$dest/log"
 cat > "$dest/nested.php" <<'PHP'
 <?php
@@ -230,7 +230,7 @@ test('nested string keys, nulls and numeric offsets keep PHP behaviour', functio
 });
 PHP
 compile_suite nested
-"$dest/nested/run" --nocapture > "$dest/log" 2>&1 || { head -c500 "$dest/log"; exit 1; }
+"$dest/nested/run" --nocapture 2> "$dest/log" || { head -c500 "$dest/log"; exit 1; }
 grep -q 'case_0: 9 checks' "$dest/log"
 cat > "$dest/guarded.php" <<'PHP'
 <?php
@@ -249,7 +249,7 @@ test('a guarded nested update keeps unrelated entries and skips missing rows', f
 PHP
 compile_suite guarded
 grep -q 'nested_isset' "$dest/guarded/tests.rs"
-"$dest/guarded/run" --nocapture > "$dest/log" 2>&1 || { head -c500 "$dest/log"; exit 1; }
+"$dest/guarded/run" --nocapture 2> "$dest/log" || { head -c500 "$dest/log"; exit 1; }
 grep -q 'case_0: 2 checks' "$dest/log"
 cat > "$dest/constructor-context.php" <<'PHP'
 <?php
@@ -270,7 +270,7 @@ test('an imported helper can be selected at runtime', function () {
 });
 PHP
 compile_suite constructor
-"$dest/constructor/run" --nocapture > "$dest/log" 2>&1 || { head -c500 "$dest/log"; exit 1; }
+"$dest/constructor/run" --nocapture 2> "$dest/log" || { head -c500 "$dest/log"; exit 1; }
 grep -q 'case_0: 1 checks' "$dest/log"
 sed 's/= ExampleCompiler::class/= \\Tests\\Support\\OtherCompiler::class/' "$dest/constructor.php" > "$dest/unlisted.php"
 compile_suite unlisted
@@ -296,7 +296,7 @@ test('invalid backing value is reported to Rust', function () {
 });
 PHP
 compile_suite invalid
-"$dest/invalid/run" --nocapture > "$dest/log" 2>&1 || { head -c500 "$dest/log"; exit 1; }
+"$dest/invalid/run" --nocapture 2> "$dest/log" || { head -c500 "$dest/log"; exit 1; }
 grep -q 'case_0: 2 checks' "$dest/log"
 grep -q 'case_1: 1 checks' "$dest/log"
 sed 's/ValueError::class/DomainException::class/' "$dest/invalid.php" > "$dest/invalid_class.php"
@@ -345,7 +345,7 @@ PHP
 export UNIT_BOOTSTRAP="$dest/service-context.php"
 php migration/unit.php "$dest/decision.php" "$dest/decision" --sources="$dest/services"
 rustc --edition 2021 --test -D warnings "$dest/decision/tests.rs" -o "$dest/decision/run"
-"$dest/decision/run" --nocapture > "$dest/log" 2>&1 || { head -c500 "$dest/log"; exit 1; }
+"$dest/decision/run" --nocapture 2> "$dest/log" || { head -c500 "$dest/log"; exit 1; }
 grep -q 'case_0: 3 checks' "$dest/log"
 grep -q 'case_1: 3 checks' "$dest/log"
 cat > "$dest/predicate-context.php" <<'PHP'
@@ -384,5 +384,5 @@ test('coalescing server flags preserves integers', function () {
 PHP
 compile_suite predicate
 grep -q '\.retain(' "$dest/predicate/tests.rs"
-"$dest/predicate/run" --nocapture > "$dest/log" 2>&1 || { head -c640 "$dest/log"; exit 1; }
+"$dest/predicate/run" --nocapture > "$dest/log" || { head -c640 "$dest/log"; exit 1; }
 grep -q '3 passed' "$dest/log"
