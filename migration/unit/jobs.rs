@@ -177,6 +177,10 @@ fn fields(class: &str, job: &AppJob, properties: &[(String, Value)]) -> Result<J
                 used.push(param);
                 out.insert(own.to_owned(), field(property(properties, param), kind)?);
             }
+            // `->onQueue('mails')`
+            None if own == "queue" && kind.starts_with("Option<") => {
+                out.insert(own.to_owned(), field(property(properties, own), kind)?);
+            }
             None if kind.starts_with("Option<") => {
                 out.insert(own.to_owned(), Json::Null);
             }
@@ -311,6 +315,13 @@ fn errors() -> Option<&'static Errors> {
 pub fn exception(error: &laravel::Error) -> Box<dyn std::error::Error> {
     let message = text(&error.to_string());
     let class = errors().and_then(|errors| (errors.class_of)(error));
+    // One of the test itself, that a listener or a double threw into the application, has in PHP the class that it had.
+    #[cfg(rust_data)]
+    if let Some(thrown) = class.is_none().then(|| super::thrown_by_the_test(&error.to_string())).flatten() {
+        if thrown.downcast_ref::<ServiceException>().is_some_and(|thrown| thrown.message == message) {
+            return thrown;
+        }
+    }
     let (classes, exception) = match class {
         Some(class) => (super::language::parents_of(class), object(class, vec![("message".into(), message.clone()), ("code".into(), Int(0)), ("previous".into(), Null)])),
         None => (list!["Exception", "Throwable"], Null),
@@ -395,9 +406,23 @@ pub fn with_error<T>(read: impl FnOnce(&laravel::Error) -> T) -> Option<T> {
     ERROR.with_borrow(|error| error.as_ref().map(read))
 }
 
+/// Runs what a helper does as an observer of PHP without some jobs of the application, those that `of` selects of a fake:
+/// for a setting that the test turns on in a later step, and that the application has from its start. See `sets_later`.
+#[cfg(rust_data)]
+pub fn without_jobs<T>(of: impl FnOnce(QueueFake) -> QueueFake, work: impl FnOnce() -> T) -> T {
+    // laravel-rust asks only the last fake: one of the test keeps its place.
+    let is_faked = FAKES.with_borrow(|fakes| fakes.queue.is_some());
+    let _dropped = (!is_faked).then(|| of(laravel::queue::fake()));
+    work()
+}
+
 /// What the test catches of the error of a job in Rust. Its class in PHP is told by the project's helper
 /// `SendInvoiceJob::exception`, which gives null for an error that is no class of its own, or by `[rust]` errors.
 fn exception_of(class: &str, error: laravel::Error) -> Result<Box<dyn std::error::Error>> {
+    #[cfg(not(php_application))]
+    if let Some(thrown) = super::doubled_disks::thrown_by(&error) {
+        return super::language::thrown(&thrown);
+    }
     let Some(helper) = helper(&format!("{}::exception", short(class))) else { return Ok(exception(&error)) };
     let message = text(&error.to_string());
     ERROR.set(Some(error));
@@ -482,7 +507,8 @@ pub fn called(callable: &Value) -> Result<Option<Value>> {
 // PHP queues each channel of a notification as `SendQueuedNotifications`; the application in Rust has jobs of its own for
 // them, those that the project's helper `Notification::jobs` names. What the class of PHP has of one, the project's helper
 // `SendQueuedNotifications::of` says: it gets the name of the job and its fields, and gives the properties. Those that are
-// emails, and no job of the application, are of its helper `SendQueuedNotifications::mails`. handle() runs the job itself.
+// emails, and no job of the application, are of its helper `SendQueuedNotifications::mails`, and its helper
+// `SendQueuedNotifications->handle` sends one. handle() of the others runs the job itself.
 
 pub const SENDS: &str = "Illuminate\\Notifications\\SendQueuedNotifications";
 pub const CHANNELS: &str = "Illuminate\\Notifications\\ChannelManager";
@@ -521,7 +547,10 @@ pub fn recorded_sends(by_queue: bool) -> Result<Vec<(Value, Value)>> {
 fn method_of_sends(target: &Value, properties: &[(String, Value)], name: &str) -> Result<Value> {
     match name {
         "handle" => {
-            let Text(sent_by) = property(properties, SENT_BY) else { return Err("needs PHP (->handle() of a notification that the application in Rust sends as an email)".into()) };
+            let Text(sent_by) = property(properties, SENT_BY) else {
+                let send = helper("SendQueuedNotifications->handle").ok_or("needs PHP (->handle() of a notification that the application in Rust sends as an email)")?;
+                return send(vec![target.clone()]);
+            };
             let job = all().find(|job| job.name.as_bytes() == sent_by.as_slice()).ok_or("a job of the application in Rust")?;
             let fields = serde_json::from_str(&string(property(properties, FIELDS))?)?;
             run_with(target, SENDS, properties, job, fields, None)?;
@@ -611,6 +640,11 @@ pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name:
             let fields = fields(class, job, properties)?;
             let id = wait(app()?.scope(async move || (job.unique_id)(fields).await)).map_err(|error| error.to_string())?;
             Ok(Some(text(&id)))
+        }
+        // A job in Rust that has to know its queue keeps it in a field.
+        ("onQueue", [queue]) if in_rust(class)?.fields.iter().any(|(name, _)| *name == "queue") => {
+            set_property(target, "queue", queue.clone());
+            Ok(Some(target.clone()))
         }
         ("backoff", []) => Ok(Some(property(properties, "backoff").clone())),
         // laravel-rust says for how long a job is tried again, from when it is queued: now.

@@ -127,9 +127,17 @@ fn put_texts(target: &Value, column: &Value, texts: Value) -> Result<Value> {
     Ok(target.clone())
 }
 
+/// What `app(PermissionRegistrar::class)` gives.
+pub const REGISTRAR: &str = "Spatie\\Permission\\PermissionRegistrar";
+
 pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     if let Some((class, properties)) = plain_object(target) {
-        return if class == SCOPED { features(&properties, name, args).map(Some) } else { Ok(None) };
+        return match (class.as_str(), name) {
+            (SCOPED, _) => features(&properties, name, args).map(Some),
+            // It keeps the roles and the permissions of PHP; each question here reads the rows again.
+            (REGISTRAR, "forgetCachedPermissions") if args.is_empty() => Ok(Some(Bool(true))),
+            _ => Ok(None),
+        };
     }
     let Some(found) = model(target) else { return Ok(None) };
     // The evaluator reads the database each time: it has no query kept to forget.
@@ -189,6 +197,7 @@ fn steps_user() -> Value {
 const NAMES: &[&str] = &[
     "givePermissionTo", "syncPermissions", "revokePermissionTo", "assignRole", "syncRoles", "removeRole", "hasPermissionTo", "checkPermissionTo", "hasAnyPermission",
     "hasAllPermissions", "hasDirectPermission", "getPermissionNames", "getPermissionsViaRoles", "getDirectPermissions", "getAllPermissions",
+    "forgetCachedPermissions",
 ];
 
 fn permissions(target: &Value, guards: &(&'static str, &'static str, &'static [&'static str]), name: &str, args: &[Value]) -> Result<Option<Value>> {
@@ -305,6 +314,8 @@ fn permissions(target: &Value, guards: &(&'static str, &'static str, &'static [&
             }
             Bool(!any)
         }
+        // Each question here reads the rows again.
+        ("forgetCachedPermissions", []) => Null,
         ("getPermissionNames", []) => listed(direct()?.iter().map(|one| attribute(one, "name")).collect::<Result<_>>()?),
         ("getDirectPermissions", []) => listed(direct()?),
         // PHP orders these by all that the models are; no test that says an order gets one that is not its own.
@@ -436,6 +447,40 @@ fn for_everyone(names: &Value, value: Value) -> Result<Value> {
     Ok(Null)
 }
 
+/// Whether a class is a feature whose values the application in Rust reads from the table.
+pub fn is_feature(class: &str) -> bool {
+    !crate::app_facts::PENNANT.is_empty() && crate::app_facts::FEATURES.iter().any(|(known, ..)| *known == class.trim_start_matches('\\'))
+}
+
+/// `app()->instance(Beta::class, new BetaForEveryone)`: Pennant asks that object, the first time that the application
+/// wants the feature of who is signed in, and keeps the answer in the table.
+pub fn ask_bound() -> Result<()> {
+    let user = steps_user();
+    if user == Null {
+        return Ok(());
+    }
+    for class in STATE.with_borrow(|state| state.bound.iter().map(|(class, _)| class.clone()).collect::<Vec<_>>()) {
+        if is_feature(&class) {
+            answered(&class, &user)?;
+        }
+    }
+    Ok(())
+}
+
+/// What the object that the test bound as a feature answers for a scope, kept as Pennant keeps it.
+fn answered(feature: &str, scope: &Value) -> Result<Option<Value>> {
+    let Some(object) = super::doubles::resolved(feature) else { return Ok(None) };
+    let (table, _) = crate::app_facts::PENNANT[0];
+    let row = [(text("name"), text(&name_of(feature))), (text("scope"), text(&scope_name(scope)?))];
+    if super::data::one_row(table, &row)?.is_some() {
+        return Ok(None);
+    }
+    let answer = php("$object->resolve($scope)\0object\0scope", vec![object, scope.clone()])?;
+    let now = text(&now());
+    put_row(table, &row, &[(text("value"), json(&answer)?), (text("updated_at"), now.clone())], &[(text("created_at"), now)])?;
+    Ok(Some(answer))
+}
+
 /// `Feature::for($user)->activate(...)`: the rows that the application in Rust reads too.
 fn features(properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
     let mut scopes = Vec::new();
@@ -465,6 +510,11 @@ fn features(properties: &[(String, Value)], name: &str, args: &[Value]) -> Resul
             if let Some(found) = super::data::one_row(table, &row)? {
                 let stored = found.iter().find(|(column, _)| column == "value").map(|(_, value)| string(value)).transpose()?.ok_or("a feature without its value")?;
                 return Ok(parse_json(stored.as_bytes()).ok_or("a feature whose value is no JSON")?);
+            }
+        }
+        if let Some((class, _, false)) = known {
+            if let Some(answer) = answered(class, scope)? {
+                return Ok(answer);
             }
         }
         match helper("Feature::value") {

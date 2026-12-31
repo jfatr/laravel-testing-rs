@@ -359,7 +359,7 @@ pub(super) fn run(
     }
     writeln!(
         rust,
-        "pub fn application(overrides: &[(String, Value)]) -> laravel::Application {{\n    let overrides = overrides.to_vec();\n    {}()\n        .with_migrations(schema()){}\n        .refresh_database()\n        .with_envs(rust_backend::relayed(&[{envs}]))\n        .with_config(move |config, _| rust_backend::configure(config, &overrides, {configure}))\n        .with_middleware(|middleware, _| {{\n            middleware.prepend(browser_data::front());\n        }})\n        .with_errors(|errors, _| {{\n            errors.report_all(rust_backend::facades::reporter());\n        }})\n        .create()\n}}\n",
+        "pub fn application(overrides: &[(String, Value)]) -> laravel::Application {{\n    let overrides = overrides.to_vec();\n    let application = {}()\n        .with_migrations(schema()){};\n    // Another application that goes on with a case has the database as the case left it.\n    let application = if rust_backend::settings::goes_on() {{ application }} else {{ application.refresh_database() }};\n    application\n        .with_envs(rust_backend::relayed(&[{envs}]))\n        .with_config(move |config, _| rust_backend::configure(config, &overrides, {configure}))\n        .with_middleware(|middleware, _| {{\n            middleware.prepend(browser_data::front());\n        }})\n        .with_services(rust_backend::doubles::queue::register)\n        .with_errors(|errors, _| {{\n            errors.report_all(rust_backend::facades::reporter());\n        }})\n        .create()\n}}\n",
         backend.application,
         with_dumps(&krate, "laravel_test_rust_backend")
     )?;
@@ -833,6 +833,8 @@ fn modules(
                 uses.push(given);
             }
         }
+        // Its path, for the hooks that Pest.php gives to its folder.
+        uses.push(format!("$file {path}"));
         // The class that it tests by its name, whose PHP says nothing of the application in Rust.
         let stem = Path::new(path).file_stem().and_then(|stem| stem.to_str());
         uses.extend(stem.and_then(|stem| Some(format!("$tests {}", stem.strip_suffix("Test")?))));
@@ -1304,9 +1306,9 @@ mod tests {
             selected.contains("mod f1 {") && selected.contains("fn BTest__it_b()"),
             "{selected}"
         );
-        // The evaluator reads the classes a step names by the file's imports.
+        // The evaluator reads the classes a step names by the file's imports, and the hooks of its folder by its path.
         assert!(
-            selected.contains(r#"pub const PHP_USES: &[&str] = &["App\\Jobs\\B", "$tests B"];"#)
+            selected.contains(r#"pub const PHP_USES: &[&str] = &["App\\Jobs\\B", "$file tests/BTest.php", "$tests B"];"#)
                 && selected.contains(r#"run("it b", application, f1::PHP_USES, f1::it_b);"#),
             "{selected}"
         );

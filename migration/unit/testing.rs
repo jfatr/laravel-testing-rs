@@ -1880,6 +1880,9 @@ impl Expectation {
 fn brief(value: &Value) -> String {
     let text = match value {
         Text(text) => format!("{:?}", String::from_utf8_lossy(text)),
+        // The date, the case or the collection that it is, and not its number.
+        #[cfg(rust_data)]
+        Object(_) if rust_backend::data::objects::told(value).is_some() => shown(value),
         other => format!("{other:?}"),
     };
     if text.chars().count() > 400 { text.chars().take(400).chain("...".chars()).collect() } else { text }

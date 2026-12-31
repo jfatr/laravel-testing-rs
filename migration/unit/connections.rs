@@ -107,6 +107,8 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             laravel::db::manager().purge(&string(name)?);
             Null
         }
+        ("DB", "select", [sql]) => super::steps::list_of(selected(&string(sql)?, &[])?),
+        ("DB", "select", [sql, Array(bindings)]) => super::steps::list_of(selected(&string(sql)?, bindings)?),
         ("DB", "scalar", [sql]) => scalar(&string(sql)?, &[])?,
         ("DB", "scalar", [sql, Array(bindings)]) => scalar(&string(sql)?, bindings)?,
         _ => return Ok(None),
@@ -115,8 +117,28 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
 
 /// The one column of the one row, with the type that PDO gives it.
 fn scalar(sql: &str, bindings: &[(Value, Value)]) -> Result<Value> {
+    let row = rows(sql, bindings)?.into_iter().next().and_then(|row| plain_object(&row));
+    Ok(row.and_then(|(_, columns)| columns.into_iter().next()).map_or(Null, |(_, value)| value))
+}
+
+/// The rows of `DB::select()`. JSON writes a date and a decimal in another way than PDO.
+fn selected(sql: &str, bindings: &[(Value, Value)]) -> Result<Vec<Value>> {
+    let rows = rows(sql, bindings)?;
+    let is_other = |value: &Value| match value {
+        Float(_) => true,
+        Text(bytes) => bytes.len() >= 19 && bytes[4] == b'-' && bytes[10] == b'T' && bytes[13] == b':',
+        _ => false,
+    };
+    if rows.iter().filter_map(plain_object).any(|(_, columns)| columns.iter().any(|(_, value)| is_other(value))) {
+        return Err("needs PHP (DB::select() of a date or a decimal)".into());
+    }
+    Ok(rows)
+}
+
+/// The rows of a query, as objects.
+fn rows(sql: &str, bindings: &[(Value, Value)]) -> Result<Vec<Value>> {
     if sql.matches('?').count() != bindings.len() {
-        return Err("needs PHP (DB::scalar() of a query whose marks aren't its values)".into());
+        return Err("needs PHP (a query whose marks aren't its values)".into());
     }
     let mut parts = sql.split('?');
     let mut written = parts.next().unwrap_or_default().to_owned();
@@ -125,7 +147,9 @@ fn scalar(sql: &str, bindings: &[(Value, Value)]) -> Result<Value> {
     }
     let bindings = bindings.iter().map(|(_, value)| string(value)).collect::<Result<_>>()?;
     let rows = query_json(&format!("SELECT to_json(row_to_json(t))::text FROM ({written}) AS t"), bindings)?;
-    Ok(rows.into_iter().next().and_then(|row| array_items(row).into_iter().next()).map_or(Null, |(_, value)| value))
+    rows.into_iter()
+        .map(|row| Ok(object("stdClass", array_items(row).into_iter().map(|(name, value)| Ok((string(&name)?, value))).collect::<Result<_>>()?)))
+        .collect()
 }
 
 /// The PDO of a connection, for a statement that a test runs under Laravel: it goes where the queries of the

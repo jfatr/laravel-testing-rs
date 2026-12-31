@@ -186,6 +186,9 @@ final class FactoryTranslator
     /** @var array<string, array{string, string, string}> the constants that written() was asked for: class, name and what it said */
     private array $read = [];
 
+    /** The factory whose columns and states are read now, which its `self::` names. */
+    public ?string $factory = null;
+
     public function __construct()
     {
         $this->constants = new ConstExprEvaluator(function (E $expr) {
@@ -244,6 +247,11 @@ final class FactoryTranslator
 
             public function enterNode(Node $node)
             {
+                // `parent::attributesToArray()` of a model, or of its trait, is Eloquent's when the model has none of its own.
+                if ($this->self === 'model' && $this->class !== null && $node instanceof E\StaticCall && $node->class instanceof Node\Name && strtolower($node->class->toString()) === 'parent' && $node->name instanceof Node\Identifier &&
+                    method_exists($this->class, $node->name->toString()) && str_starts_with((new ReflectionMethod($this->class, $node->name->toString()))->getDeclaringClass()->getName(), 'Illuminate\\')) {
+                    return new E\MethodCall(new E\Variable($this->self), $node->name, $node->args);
+                }
                 // parent::create() of a factory is Laravel's, which the evaluator has by a name of its own.
                 return $this->self === 'factory' && $node instanceof E\StaticCall && $node->class instanceof Node\Name && strtolower($node->class->toString()) === 'parent' && $node->name instanceof Node\Identifier && $node->name->toString() === 'create'
                     ? new E\MethodCall(new E\Variable($this->self), new Node\Identifier('parent_create'), $node->args) : null;
@@ -336,7 +344,7 @@ final class FactoryTranslator
     {
         // The class of `$status::Paid` is only known when it runs.
         if (!$node->class instanceof Node\Name || !$node->name instanceof Node\Identifier || $node->name->toString() === 'class') return null;
-        [$class, $name] = [$node->class->toString(), $node->name->toString()];
+        [$class, $name] = [$this->factory !== null && isSelf($node->class) ? $this->factory : $node->class->toString(), $node->name->toString()];
         $value = self::constantOf($class, $name);
         $this->read["$class::$name"] = [$class, $name, serialize($value)];
         return $value;
@@ -783,9 +791,10 @@ sort($classes);
 
 $models = [];
 $enums = [];
-// An enum's `values()` calls what another method of it answers.
+$factorySources = implode('', array_map(static fn (array $factory) => file_get_contents("$root/$factory[1]"), $factories));
+// An enum's `values()` calls what another method of it answers, and a factory's state what an enum does.
 $enumSources = implode('', array_map(static fn (string $class) => enum_exists($class) ? (string) file_get_contents((string) (new ReflectionClass($class))->getFileName()) : '', $classes));
-preg_match_all('/(?:->|::)([\w\x80-\xff]+)\s*\(/', $testSources.$enumSources, $called);
+preg_match_all('/(?:->|::)([\w\x80-\xff]+)\s*\(/', $testSources.$enumSources.$factorySources, $called);
 $called = array_fill_keys($called[1], true);
 $enumMethods = [];
 $ancestors = [];
@@ -919,11 +928,12 @@ foreach ($models as $class => $info) {
     $states = [];
     if (isset($factories[$class])) {
         [$factoryClass, $path, $node] = $factories[$class];
+        $translator->factory = $factoryClass;
         $node = withTraits($node, $root, $parser);
         $ident = rustIdent($class);
         $definition = definitionArray($node->getMethod('definition'));
         $locals = locals($node->getMethod('definition'));
-        $columns = $definition && $locals !== null && !callsItself($node->getMethod('definition')) ? rustColumns($translator, $definition, '        ', $locals) : null;
+        $columns = $definition && $locals !== null && !callsItself($node->getMethod('definition')) && !assignsWithin($definition) ? rustColumns($translator, $definition, '        ', $locals) : null;
         if ($columns !== null) {
             $functions .= "// $factoryClass::definition() ($path)\nfn {$ident}_definition(faker: &mut Faker) -> Result<Vec<(&'static str, Attr)>> {\n    Ok(vec![\n$columns\n    ])\n}\n\n";
             $factory = "Some({$ident}_definition)";
@@ -977,8 +987,8 @@ foreach ($models as $class => $info) {
         ",\n        route_key: ".$optional($info['route_key']).",\n        key_type: ".rustString($info['key_type']).",\n        created_at: ".$optional($info['created_at']).",\n        updated_at: ".$optional($info['updated_at']).
         ",\n        defaults: &[".implode(', ', $info['defaults'])."],\n        relations: &[".implode(', ', $info['relations'] ?? [])."],\n        children: &[".implode(', ', $info['children'] ?? [])."],\n        parents: &[".implode(', ', $info['parents'] ?? [])."],\n        events: &[".implode(', ', array_map(fn ($listener) => rustTuple($listener[0], $listener[1]), $info['events'] ?? []))."],\n        scopes: &[".implode(', ', array_map(rustString(...), $info['scopes'] ?? []))."],\n        php_casts: &[".implode(', ', array_map(fn ($column, $cast) => rustTuple($column, $cast), array_keys($info['php_casts'] ?? []), $info['php_casts'] ?? []))."],\n        factory: $factory,\n        states: &[".implode(', ', $states)."],\n    },\n";
 }
+$translator->factory = null;
 $rust .= "pub static MODELS: &[ModelInfo] = &[\n$entries];\n\n";
-$factorySources = implode('', array_map(static fn (array $factory) => file_get_contents("$root/$factory[1]"), $factories));
 preg_match_all('/^use ([\\\\\w]+);/m', $testSources.$factorySources, $imported);
 $dataCasts = array_merge(...array_values(array_map(static fn (array $info) => array_map(static fn (string $cast) => explode(':', $cast)[0], array_values($info['php_casts'])), $models)));
 $rust .= "/// The data classes of spatie/laravel-data: see laravel_data.rs.\npub static DATA_CLASSES: &[laravel_data::DataClass] = &[\n";
@@ -1014,6 +1024,8 @@ ksort($testClasses);
 foreach ($testClasses as $class => $file) foreach (testMethods($class, $file, $parser, $translator) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
 $rust .= "];\n\n/// The test cases of the project and their traits: each class, itself with its traits and its parents of the tests in the order that PHP looks for a method, and the values of its properties.\npub static TEST_CASES: &[(&str, &[&str], &[(&str, &str)])] = &[\n";
 foreach (array_keys($testClasses) as $class) if ($found = testCase($class, $testClasses)) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(rustString(...), $found[0])).'], &['.implode(', ', array_map(static fn ($name, $value) => rustTuple((string) $name, $value), array_keys($found[1]), $found[1]))."]),\n";
+$rust .= "];\n\n/// The beforeEach() that tests/Pest.php gives to folders and files, in its order: those paths, the statements in PHP with the test case as their argument (none for one that is not read), and its line.\npub static FOLDER_HOOKS: &[(&[&str], &[&str], &str)] = &[\n";
+foreach (folderHooks($root, $parser, $translator) as [$targets, $statements, $line]) $rust .= '    (&['.implode(', ', array_map(rustString(...), $targets)).'], &['.implode(', ', array_map(static fn (?string $source) => rustString($source ?? ''), $statements)).'], '.rustString($line)."),\n";
 [$servers, $primitives] = mcpServers($root);
 $rust .= "];\n\n/// The MCP servers of the application and the address of each one.\npub static MCP_SERVERS: &[(&str, &str)] = &[\n";
 foreach ($servers as $class => $uri) $rust .= '    '.rustTuple($class, $uri).",\n";
@@ -1231,6 +1243,9 @@ function dataClasses(array $names, PhpParser\Parser $parser, FactoryTranslator $
                 elseif (plainValue($value)) $default = 'Some('.rustString(json_encode($value, PLAIN_JSON | JSON_THROW_ON_ERROR)).')';
                 else $gaps[] = "the default of $property->name";
             }
+            // The package says no default for one that is Optional, and `new` takes it from the constructor.
+            if ($default === 'None') foreach ($type->getConstructor()?->getParameters() ?? [] as $param)
+                if ($param->getName() === $property->name && $param->isDefaultValueAvailable() && $param->getDefaultValue() instanceof Spatie\LaravelData\Optional) $default = 'Some("optional")';
             $properties[] = '('.rustString($property->name).', &['.implode(', ', array_map(rustString(...), $types)).'], '.($property->type->isOptional ? 'true' : 'false').', '.($property->type->isNullable ? 'true' : 'false').", $default, [".implode(', ', array_map(rustString(...), [$property->inputMappedName ?? '', $property->outputMappedName ?? '', $items])).'])';
         }
         // What the constructor does besides taking its properties.
@@ -1470,6 +1485,65 @@ function testCase(string $class, array $testClasses): ?array
     }
 }
 
+/**
+ * `uses(...)->beforeEach(...)->in('Feature/Orders')` of tests/Pest.php and of the files that it loads out of any function.
+ *
+ * @return list<array{list<string>, list<string|null>, string}>
+ */
+function folderHooks(string $root, PhpParser\Parser $parser, FactoryTranslator $translator): array
+{
+    $literal = static function (?Node $path, string $folder) use (&$literal): ?string {
+        return match (true) {
+            $path instanceof Node\Scalar\String_ => $path->value,
+            $path instanceof Node\Scalar\MagicConst\Dir => $folder,
+            $path instanceof E\BinaryOp\Concat => ($left = $literal($path->left, $folder)) === null || ($right = $literal($path->right, $folder)) === null ? null : $left.$right,
+            default => null,
+        };
+    };
+    $found = $read = [];
+    $files = ["$root/tests/Pest.php"];
+    while ($file = array_shift($files)) {
+        $file = (string) realpath($file);
+        if (!is_file($file) || isset($read[$file])) continue;
+        $read[$file] = true;
+        try {
+            $tree = parsed($file, $parser);
+        } catch (PhpParser\Error) {
+            continue;
+        }
+        while ($statement = array_shift($tree)) {
+            if ($statement instanceof T\Namespace_) array_unshift($tree, ...$statement->stmts);
+            if (!$statement instanceof T\Expression) continue;
+            if ($statement->expr instanceof E\Include_ && ($loaded = $literal($statement->expr->expr, dirname($file))) !== null) $files[] = $loaded;
+            $hooks = $targets = [];
+            for ($call = $statement->expr; $call instanceof E\MethodCall && $call->name instanceof Node\Identifier; $call = $call->var) {
+                if ($call->name->toString() === 'beforeEach' && $call->args) array_unshift($hooks, $call->args[0]->value);
+                if ($call->name->toString() !== 'in') continue;
+                foreach ($call->args as $arg) {
+                    $target = $literal($arg->value, dirname($file));
+                    // One that is not a text could be of any file: its cases know that they miss it.
+                    $targets = [...$targets, ...($target === null ? ["$root/tests"] : array_map(realpath(...), glob(str_starts_with($target, '/') ? $target : dirname($file)."/$target") ?: []))];
+                    if ($target === null) $hooks = [null];
+                }
+            }
+            if (!$hooks || !$targets || !$call instanceof E\FuncCall || !$call->name instanceof Node\Name || !in_array($call->name->toString(), ['uses', 'pest'], true)) continue;
+            $targets = array_map(static fn (string $target) => ltrim(substr($target, strlen((string) realpath($root))), '/'), $targets);
+            foreach ($hooks as $hook) {
+                $line = ltrim(substr($file, strlen((string) realpath($root))), '/').':'.($hook ?? $statement)->getStartLine();
+                if (!$hook instanceof E\Closure && !$hook instanceof E\ArrowFunction || $hook instanceof E\Closure && $hook->uses) {
+                    $found[] = [$targets, [null], $line];
+                    continue;
+                }
+                if (!$body = array_values(array_filter($hook->getStmts(), static fn (Node $node) => !ofProcess($node)))) continue;
+                // Each statement alone, so that one that is not read leaves the others: those that share a variable go together.
+                $shares = (new PhpParser\NodeFinder)->findFirst($body, static fn (Node $node) => $node instanceof T\Return_ && $hook instanceof E\Closure || $node instanceof E\Assign && $node->var instanceof E\Variable && $node->var->name !== 'this');
+                $found[] = [$targets, array_map(static fn (array $part) => $translator->portable('case', [], $part), $shares ? [$body] : array_map(static fn (Node $one) => [$one], $body)), $line];
+            }
+        }
+    }
+    return $found;
+}
+
 /** @return array<string, string> the methods that a class or a trait of the tests writes. */
 function testMethods(string $class, string $file, PhpParser\Parser $parser, FactoryTranslator $translator): array
 {
@@ -1572,6 +1646,7 @@ function testUses(string $root, array $testClasses, array $makers, PhpParser\Par
     // Date::use(CarbonImmutable::class): a method like addDay() of now() makes another date, and doesn't change it.
     if (class_exists(Illuminate\Support\DateFactory::class) && (new Illuminate\Support\DateFactory)->now() instanceof DateTimeImmutable) $found['constants']['now() is immutable'] = 'true';
     if (!is_dir($root.'/tests')) return $found;
+    $declared = $twice = [];
     $finder = new PhpParser\NodeFinder;
     $json = static fn (mixed $value): string|false => plainValue($value) ? json_encode($value, PLAIN_JSON) : false;
     $exception = static function (string $class) use (&$found): void {
@@ -1588,6 +1663,19 @@ function testUses(string $root, array $testClasses, array $makers, PhpParser\Par
         if (!str_ends_with($file->getFilename(), 'Test.php')) foreach ($finder->findInstanceOf(parsed($file->getPathname(), $parser), T\Function_::class) as $function) {
             $source = $translator->portable('', $function->params, $function->stmts, null, true);
             if ($source !== null) $found['functions'][$function->namespacedName->toString()] ??= $source;
+        }
+        // A class that a test's file declares for its cases, by what its code says: only running the file loads it.
+        else foreach ($finder->findInstanceOf($tree, T\Class_::class) as $class) {
+            $name = $class->namespacedName?->toString();
+            if ($name === null || str_ends_with((string) $class->extends?->toString(), 'TestCase')) continue;
+            try {
+                $source = $translator->classBody(withTraits($class, $root, $parser), $name);
+            } catch (Throwable) {
+                continue;
+            }
+            // Two files that call theirs the same: the evaluator doesn't know which is of its case.
+            if (isset($declared[$name]) && $declared[$name] !== $source) $twice[$name] = true;
+            $declared[$name] = $source;
         }
         // const LIMIT = 5; of a test's file, which PHP would define when it runs it.
         foreach ($said['constants'] as $constants) foreach ($constants->consts as $constant) {
@@ -1641,6 +1729,7 @@ function testUses(string $root, array $testClasses, array $makers, PhpParser\Par
             }, array_values(array_filter($function->getParameters(), static fn (ReflectionParameter $param) => !$param->isVariadic())));
         }
     }
+    $found['classes'] = array_diff_key($declared, $twice);
     foreach ([...$testClasses, ...$makers] as $class => $path) {
         try {
             $node = $finder->findFirst(parsed($path, $parser), static fn (Node $node) => $node instanceof T\Class_ && $node->name && $node->namespacedName->toString() === $class);
@@ -1733,6 +1822,19 @@ function calledOnNamed(E\CallLike $node, array $named, array $names): array
         if ($function->isUserDefined() && !array_diff($named, array_column($function->getParameters(), 'name'))) $found[substr((string) strrchr('\\'.$class, '\\'), 1).'::'.$method] = $function;
     }
     return $found;
+}
+
+/** Whether a statement only changes the process of PHP: its limits, or what a class of Laravel keeps in it. */
+function ofProcess(Node $statement): bool
+{
+    if (!$statement instanceof T\Expression) return $statement instanceof T\Nop;
+    $call = $statement->expr instanceof E\ErrorSuppress ? $statement->expr->expr : $statement->expr;
+    if ($call instanceof E\FuncCall && $call->name instanceof Node\Name && in_array($call->name->getLast(), ['set_time_limit', 'ini_set', 'gc_collect_cycles', 'gc_disable', 'gc_enable', 'pcntl_alarm'], true)) return true;
+    $finder = new PhpParser\NodeFinder;
+    $kept = $finder->findInstanceOf([$statement], E\StaticPropertyFetch::class);
+    $calls = $finder->find([$statement], static fn (Node $node) => $node instanceof E\StaticCall || $node instanceof E\New_ || $node instanceof E\FuncCall && $node->name instanceof Node\Name || $node instanceof E\MethodCall && !($node->name instanceof Node\Identifier && $node->name->toString() === 'bindTo'));
+
+    return $kept && !$calls && !array_filter($kept, static fn (E\StaticPropertyFetch $one) => !$one->class instanceof Node\Name || !str_starts_with(ltrim($one->class->toString(), '\\'), 'Illuminate\\'));
 }
 
 /** @return array{array<string, string>, array<string, array{string, string}>} the MCP servers with their addresses, and what they serve. */
@@ -1856,6 +1958,12 @@ function scopeStatements(E\Closure|E\ArrowFunction|T\ClassMethod $node, string $
     $stmts = (new NodeTraverser($visitor))->traverse((new NodeTraverser($columns))->traverse($stmts));
     $stmts[] = new T\Return_(new E\Variable($query));
     return $stmts;
+}
+
+/** Whether a column of a definition is a variable too, which another one reads: `'total' => $total = fake()->randomNumber()`. */
+function assignsWithin(E\Array_ $definition): bool
+{
+    return (new PhpParser\NodeFinder)->findFirstInstanceOf($definition, E\Assign::class) !== null;
 }
 
 /**

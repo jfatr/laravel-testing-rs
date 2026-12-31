@@ -754,6 +754,10 @@ struct Events {
     classes: Vec<String>,
 }
 
+pub fn fakes_events() -> bool {
+    EVENTS.with_borrow(Option::is_some)
+}
+
 /// The fake goes before the application's scope ends.
 pub fn forget_events() {
     EVENTS.with_borrow_mut(Option::take);
@@ -939,6 +943,8 @@ struct Transactions {
     has_listeners: std::sync::atomic::AtomicBool,
     /// Those that began and have no statement yet.
     begun: std::sync::atomic::AtomicI64,
+    /// Whether a listener of the test hears the emails, which are told once the step is over.
+    has_emails_told: std::sync::atomic::AtomicBool,
 }
 
 thread_local! {
@@ -970,7 +976,10 @@ pub fn watch_transactions() {
     connection.listen(move |query| {
         use std::sync::atomic::Ordering::SeqCst;
         let Some((opened, event)) = transaction_event(&query.sql) else { return };
-        transactions.open.fetch_add(opened, SeqCst);
+        let open = transactions.open.fetch_add(opened, SeqCst);
+        if transactions.has_emails_told.load(SeqCst) {
+            on_case(case, &asked, move || mailer::sent_until_now(open).map_err(|error| error.to_string()));
+        }
         if !transactions.has_listeners.load(SeqCst) {
             return;
         }
@@ -994,6 +1003,11 @@ fn tell_transaction(case: std::thread::ThreadId, asked: &Option<asks::Case>, eve
             Ok(())
         })
     };
+    on_case(case, asked, work);
+}
+
+/// Runs what a transaction tells on the thread of the case, whose error it is.
+fn on_case(case: std::thread::ThreadId, asked: &Option<asks::Case>, work: impl FnOnce() -> std::result::Result<(), String> + Send + 'static) {
     let told = if std::thread::current().id() == case { work() } else { asks::on_case(asked, "a listener of the transactions", work) };
     if let Err(why) = told {
         HANDLER_ERRORS.lock().unwrap_or_else(PoisonError::into_inner).push((case, why));
@@ -1029,10 +1043,16 @@ fn transaction_level() -> Result<Value> {
     if cfg!(php_application) {
         return Err("needs PHP (the transactions of the application in PHP)".into());
     }
-    if mailer::is_telling() {
-        return Err("needs PHP (DB::transactionLevel() when the email is sent: laravel-rust tells it once the step is over)".into());
-    }
-    Ok(Int(1 + TRANSACTIONS.with_borrow(|(transactions, _)| transactions.open.load(std::sync::atomic::Ordering::SeqCst))))
+    Ok(Int(1 + mailer::open_when_sent().unwrap_or_else(open_transactions)))
+}
+
+pub fn open_transactions() -> i64 {
+    TRANSACTIONS.with_borrow(|(transactions, _)| transactions.open.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// From now on, `mailer::sent_until_now` knows of each transaction that begins or ends.
+pub fn tell_mailer() {
+    TRANSACTIONS.with_borrow(|(transactions, _)| transactions.has_emails_told.store(true, std::sync::atomic::Ordering::SeqCst));
 }
 
 pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
@@ -1113,7 +1133,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         // Its bindings have the types that PHP gives them: a statement with some needs PHP.
         ("DB", "statement", [sql]) if cfg!(not(php_application)) => {
             let connection = super::data::connection()?;
-            wait(connection.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(|error| format!("needs PHP (DB::statement(): {error:#})"))?;
+            wait(connection.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(super::data::refused_statement)?;
             Bool(true)
         }
         // The only column of the first row, on the connection of the case.

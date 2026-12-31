@@ -180,6 +180,8 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("ArgumentCountError", "TypeError"),
     ("UnhandledMatchError", "Error"),
     ("JsonException", "Exception"),
+    ("League\\Flysystem\\UnableToCheckExistence", "RuntimeException"),
+    ("League\\Flysystem\\UnableToListContents", "RuntimeException"),
     ("LogicException", "Exception"),
     ("PDOException", "RuntimeException"),
     ("Illuminate\\Database\\QueryException", "PDOException"),
@@ -249,6 +251,22 @@ fn failed_query(class: &str, args: &[Value]) -> Option<Value> {
     }
     let message = format!("{} (Connection: {}, SQL: {query})", string(&property("message")?).ok()?, string(connection).ok()?);
     Some(object(class, vec![("message".into(), text(&message)), ("code".into(), property("code").unwrap_or(Int(0))), ("previous".into(), previous.clone())]))
+}
+
+/// The exceptions of Flysystem that a double of a disk throws, `UnableToCheckExistence::forLocation($path)`.
+pub(super) fn of_flysystem(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let class = class.trim_start_matches('\\');
+    let (message, previous) = match (class, name, args) {
+        ("League\\Flysystem\\UnableToCheckExistence", "forLocation", [path, previous @ ..]) if previous.len() <= 1 => (format!("Unable to check existence for: {}", string(path)?), previous.first().cloned().unwrap_or(Null)),
+        ("League\\Flysystem\\UnableToListContents", "atLocation", [location, Bool(deep), previous]) => {
+            let Some((_, properties)) = plain_object(previous) else { return Ok(None) };
+            let Some((_, reason)) = properties.iter().find(|(name, _)| name == "message") else { return Ok(None) };
+            let how = if *deep { "deep" } else { "shallow" };
+            (format!("Unable to list contents for '{}', {how} listing\n\nReason: {}", string(location)?, string(reason)?), previous.clone())
+        }
+        _ => return Ok(None),
+    };
+    Ok(exception(class, &[text(&message), Int(0), previous]))
 }
 
 pub(super) fn thrown(value: &Value) -> Result<Box<dyn std::error::Error>> {
@@ -1433,6 +1451,27 @@ fn padded(data: &[u8], big: bool) -> Vec<u8> {
     message
 }
 
+thread_local! {
+    /// The texts that the case hashed, by their md5.
+    static HASHED: RefCell<HashMap<String, Vec<u8>>> = RefCell::default();
+}
+
+fn hashed(data: &[u8]) -> Value {
+    let hash = md5_hex(data);
+    HASHED.with_borrow_mut(|hashed| hashed.insert(hash.clone(), data.to_vec()));
+    text(&hash)
+}
+
+/// The text that the case hashed with md5(). Laravel hides behind one the names that a test shares with it, such as
+/// `md5($limiter.$key)` of a rate limiter, which the application in Rust writes in its own way.
+pub fn text_of_md5(hash: &str) -> Option<String> {
+    HASHED.with_borrow(|hashed| String::from_utf8(hashed.get(hash)?.clone()).ok())
+}
+
+pub fn forget_hashes() {
+    HASHED.with_borrow_mut(HashMap::clear);
+}
+
 fn md5_hex(data: &[u8]) -> String {
     const SHIFTS: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
     let mut state = [0x6745_2301_u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
@@ -2093,10 +2132,10 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
             let glue = |at: usize, other: &str| rest.get(at).filter(|glue| **glue != Null).map_or(Ok(other.to_owned()), string);
             text(&number_format(number.number()?, rest.first().map_or(Ok(0), int_of)?, &glue(1, ".")?, &glue(2, ",")?)?)
         }
-        ("md5", [_]) => text(&md5_hex(&bytes(0)?)),
+        ("md5", [_]) => hashed(&bytes(0)?),
         ("sha1", [_]) => text(&sha1_hex(&bytes(0)?)),
         ("hash", [algorithm, value]) => match string(algorithm)?.as_str() {
-            "md5" => text(&md5_hex(&bytes_of(value)?)),
+            "md5" => hashed(&bytes_of(value)?),
             "sha1" => text(&sha1_hex(&bytes_of(value)?)),
             "xxh128" => match xxh128(&bytes_of(value)?) {
                 Some(hash) => text(&format!("{hash:032x}")),
@@ -2144,6 +2183,27 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 _ => byte.is_ascii_punctuation(),
             };
             Bool(!value.is_empty() && value.iter().all(is))
+        }
+        // FILTER_VALIDATE_IP, with FILTER_FLAG_IPV4, _IPV6, _NO_PRIV_RANGE and _NO_RES_RANGE.
+        ("filter_var", [Text(_), Int(275), rest @ ..]) if matches!(rest, [] | [Int(_)]) => {
+            let flags = if let [Int(flags)] = rest { *flags } else { 0 };
+            let has = |flag: i64| flags & flag != 0;
+            let (v4, v6, no_private, no_reserved) = (has(1 << 20), has(1 << 21), has(1 << 23), has(1 << 22));
+            if flags & !(0b1111 << 20) != 0 {
+                return Err("needs PHP (filter_var() with other flags)".into());
+            }
+            let value = string(&args[0])?;
+            let is_one = match value.parse::<std::net::IpAddr>() {
+                Err(_) => false,
+                Ok(std::net::IpAddr::V4(address)) => {
+                    let first = address.octets()[0];
+                    let is_reserved = first == 0 || first >= 240 || address.is_loopback() || address.is_link_local();
+                    (v4 || !v6) && !(no_private && address.is_private()) && !(no_reserved && is_reserved)
+                }
+                Ok(std::net::IpAddr::V6(_)) if no_reserved && (v6 || !v4) => return Err("needs PHP (filter_var() of the ranges of IPv6)".into()),
+                Ok(std::net::IpAddr::V6(address)) => (v6 || !v4) && !(no_private && address.octets()[0] & 0xfe == 0xfc),
+            };
+            if is_one { text(&value) } else { Bool(false) }
         }
         ("mb_strlen", [value]) => Int(utf8(value)?.chars().count() as i64),
         ("mb_check_encoding", [value, rest @ ..]) if rest.first().is_none_or(|kind| string(kind).is_ok_and(|kind| kind.eq_ignore_ascii_case("utf-8"))) => Bool(std::str::from_utf8(&bytes_of(value)?).is_ok()),
@@ -2253,13 +2313,6 @@ fn of_values(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("floatval" | "doubleval", [value]) => super::function("(float)", vec![value.clone()])?,
         ("boolval", [value]) => Bool(value.truthy()),
         ("is_integer" | "is_long", [value]) => Bool(matches!(value, Int(_))),
-        ("filter_var", [Text(value), Int(275), flags @ ..]) if matches!(flags, [] | [Int(0 | 1_048_576 | 2_097_152 | 3_145_728)]) => {
-            let flags = if let [Int(flags)] = flags { *flags } else { 0 };
-            let trimmed = crate::trim_bytes("trim", value, b" \n\r\t\x0b");
-            let wanted = |flag: i64| flags == 0 || flags & flag != 0;
-            let ip = std::str::from_utf8(trimmed).ok().and_then(|value| value.parse::<std::net::IpAddr>().ok());
-            if ip.is_some_and(|ip| wanted(if ip.is_ipv4() { 1_048_576 } else { 2_097_152 })) { Text(trimmed.to_vec()) } else { Bool(false) }
-        }
         ("is_double", [value]) => Bool(matches!(value, Float(_))),
         ("is_scalar", [value @ (Null | Bool(_) | Int(_) | Float(_) | Text(_) | Array(_))]) => Bool(!matches!(value, Null | Array(_))),
         ("is_iterable" | "is_countable", [value @ (Null | Bool(_) | Int(_) | Float(_) | Text(_) | Array(_))]) => Bool(matches!(value, Array(_))),
@@ -2948,6 +3001,10 @@ pub(super) fn of_time(time: Time, name: &str, args: &[Value]) -> Result<Option<V
             let day = moved(parse_time(&now())?, "day", if name == "isYesterday" { -1 } else { 1 })?.ok_or("a day")?;
             Bool(format_time(time)[..10] == format_time(day)[..10])
         }
+        ("isMonday" | "isTuesday" | "isWednesday" | "isThursday" | "isFriday" | "isSaturday" | "isSunday", []) => {
+            let days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+            Bool(name.strip_prefix("is") == days.get(clock(time).weekday().to_monday_zero_offset() as usize).copied())
+        }
         ("isWeekend" | "isWeekday", []) => Bool((clock(time).weekday().to_monday_zero_offset() > 4) == (name == "isWeekend")),
         ("between" | "isBetween", [a, b]) => {
             let (a, b) = (other(a)?, other(b)?);
@@ -3171,6 +3228,27 @@ pub fn reflected(target: &Value, name: &str, args: &[Value]) -> Result<Option<Va
         (REFLECTED_OBJECT | REFLECTED_PROPERTY, ..) => return Err(format!("needs PHP ({class}->{name}())").into()),
         _ => None,
     })
+}
+
+/// The columns that the name of Laravel's dynamic where has: `whereCodeAndKind` has `code` and `kind`.
+pub fn columns_in_name(name: &str) -> Option<Vec<String>> {
+    let capital = |rest: &str| rest.starts_with(|first: char| first.is_ascii_uppercase());
+    let mut rest = name.strip_prefix("where").filter(|named| capital(named))?;
+    let mut columns = vec![String::new()];
+    while let Some(letter) = rest.chars().next() {
+        if let Some(next) = rest.strip_prefix("And").filter(|next| capital(next)) {
+            columns.push(String::new());
+            rest = next;
+            continue;
+        }
+        let column = columns.last_mut()?;
+        if letter.is_ascii_uppercase() && !column.is_empty() {
+            column.push('_');
+        }
+        column.push(letter.to_ascii_lowercase());
+        rest = &rest[letter.len_utf8()..];
+    }
+    Some(columns)
 }
 
 // --- hash('xxh128') ---------------------------------------------------------------------------------

@@ -262,9 +262,11 @@ fn put(columns: &mut Vec<(String, Value)>, column: &str, value: Value) {
 
 /// The cast of each column that is not stored already with that value, which is stored from then on.
 pub fn cast(info: &ModelInfo, row: &mut [(String, Value)], stored: &mut Vec<(String, Value)>) -> Result<()> {
-    for (column, value) in row.iter_mut() {
+    for index in 0..row.len() {
+        let (before, rest) = row.split_at_mut(index);
+        let (column, value) = &mut rest[0];
         if !stored.iter().any(|(name, before)| name == column && before == value) {
-            *value = cast_set(info, column, std::mem::replace(value, Null))?;
+            *value = cast_set(info, column, std::mem::replace(value, Null), before)?;
         }
     }
     *stored = row.to_vec();
@@ -822,7 +824,7 @@ fn has(changes: &[(String, Value)], args: &[Value]) -> Result<bool> {
 }
 
 fn original(info: &ModelInfo, found: &Model, column: &str) -> Result<Option<Value>> {
-    found.original.iter().find(|(name, _)| name == column).map(|(_, value)| cast_get(info, column, value.clone())).transpose()
+    found.original.iter().find(|(name, _)| name == column).map(|(_, value)| cast_get(info, column, value.clone(), &found.original)).transpose()
 }
 
 pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
@@ -838,7 +840,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         ("getChanges", []) => columns(&changes().0),
         ("getPrevious", []) => columns(&changes().1),
         ("getOriginal", [] | [Null]) => {
-            Array(found.original.iter().map(|(column, value)| Ok((text(column), cast_get(info, column, value.clone())?))).collect::<Result<_>>()?)
+            Array(found.original.iter().map(|(column, value)| Ok((text(column), cast_get(info, column, value.clone(), &found.original)?))).collect::<Result<_>>()?)
         }
         ("getOriginal", [column, rest @ ..]) if rest.len() <= 1 => {
             let column = string(column)?;

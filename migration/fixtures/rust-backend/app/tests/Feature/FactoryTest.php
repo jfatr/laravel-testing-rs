@@ -21,3 +21,7 @@ it('gives a state the attributes before it', function () {
     expect($user->name)->toBe('Dr. Ada')
         ->and(User::factory()->titled()->create()->name)->toStartWith('Dr. ');
 });
+
+it('begins with what Pest.php does before each case', function () {
+    expect($this->opened)->toBe(['Feature']);
+});

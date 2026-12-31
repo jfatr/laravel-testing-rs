@@ -72,6 +72,16 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("Illuminate\\Support\\Facades\\Log" | "Log", "shouldHaveReceived" | "shouldNotHaveReceived", _) if log(|log| log.spied) => received(name, args)?,
         ("Illuminate\\Support\\Facades\\Log" | "Log", "listen", [listener @ Callback(_)]) => listen(listener)?,
         ("Illuminate\\Support\\Facades\\Event" | "Event", "listen", [event, listener @ Callback(_)]) if string(event)?.trim_start_matches('\\') == "Illuminate\\Log\\Events\\MessageLogged" => listen(listener)?,
+        // What the test, or what makes its rows, writes to the log itself.
+        ("Illuminate\\Support\\Facades\\Log" | "Log", "debug" | "info" | "notice" | "warning" | "error" | "critical" | "alert" | "emergency", [message, rest @ ..]) if rest.len() <= 1 => {
+            if log(|log| log.spied || !log.listeners.is_empty()) {
+                // The application's come first: they were written before.
+                read_lines()?;
+                let context = rest.first().cloned().unwrap_or_else(|| list![]);
+                log(|log| log.lines.push((name.to_owned(), message.clone(), context)));
+            }
+            Null
+        }
         _ => return Ok(None),
     }))
 }

@@ -49,15 +49,17 @@ fn tests() -> Vec<String> {
 }
 
 /// The files of migration/unit that the evaluator (backend.rs) has as modules, in every crate.
-const EVALUATOR: [&str; 20] = [
+const EVALUATOR: &[&str] = &[
     "laravel_data.rs",
     "doubles.rs",
+    "doubled_disks.rs",
     "models.rs",
     "steps.rs",
     "jobs.rs",
     "facades.rs",
     "forms.rs",
     "logs.rs",
+    "media.rs",
     "mailer.rs",
     "disks.rs",
     "connections.rs",

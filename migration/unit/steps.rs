@@ -145,6 +145,13 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("app", []) => application(),
         ("auth", rest) if rest.len() <= 1 => object(AUTH, Vec::new()),
+        ("cache", []) => object(STORE, Vec::new()),
+        // cache('key'), and cache(['key' => $value], $seconds).
+        ("cache", [Array(items), rest @ ..]) if items.len() == 1 => {
+            let (key, value) = &items[0];
+            return static_call_of("Illuminate\\Support\\Facades\\Cache", "put", &[&[key.clone(), value.clone()], rest].concat());
+        }
+        ("cache", given @ [Text(_), ..]) => return static_call_of("Illuminate\\Support\\Facades\\Cache", "get", given),
         ("resolve" | "app", [Text(class)]) if *class == b"auth" => object(AUTH, Vec::new()),
         ("pathinfo", [path]) => {
             let parts = path_parts(&string(path)?);
@@ -166,6 +173,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("is_callable", [Callback(_)]) => Bool(true),
         // What every model of Eloquent has; about any other method PHP answers.
         ("method_exists", [object, method]) if model(object).is_some() && ["getKey", "getKeyName", "getAttribute", "getTable", "save"].contains(&string(method)?.as_str()) => Bool(true),
+        ("method_exists", [object, method]) if model(object).is_some_and(|found| data::class_has_method(&found.class, &string(method).unwrap_or_default())) => Bool(true),
         // `$migration->{$direction}()`, and the class of an object whose methods the [rust] helpers have.
         ("enumCaseMethod", [target, method]) => super::rust_backend::call_method(target, &string(method)?, Vec::new())?,
         ("method_exists", [target @ Object(_), method]) if plain_object(target).is_some_and(|(class, _)| string(method).is_ok_and(|method| helper(&format!("{}->{method}", short(&class))).is_some())) => Bool(true),
@@ -1186,6 +1194,8 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             None => return Err(format!("needs PHP (Cache::store()->{name}())").into()),
         },
         COMMAND => command(target, properties, name, args)?,
+        schedule::SCHEDULE => schedule::events(name, args)?,
+        schedule::EVENT => schedule::event(properties, name, args)?,
         mcp::PENDING => mcp::pending(target, name, args)?,
         mcp::ANSWER => mcp::answered(target, properties, name, args)?,
         mcp::LISTED => mcp::listed(target, properties, name, args)?,
@@ -1255,6 +1265,21 @@ fn listen() -> Result<()> {
     Ok(())
 }
 
+/// Does something for a helper of the project that isn't the work under test, such as reading the user that it passes
+/// as an argument: its queries aren't told to the test, which has that user already.
+#[cfg(rust_data)]
+pub fn unheard<T>(work: impl FnOnce() -> T) -> T {
+    let (listened, heard) = STATE.with_borrow(|state| (state.listened.0.clone(), state.queries.clone()));
+    let count = || heard.as_ref().map_or(0, |heard| heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len());
+    let (told, before) = (listened.swap(false, std::sync::atomic::Ordering::Relaxed), count());
+    let done = work();
+    listened.store(told, std::sync::atomic::Ordering::Relaxed);
+    if let Some(heard) = &heard {
+        heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).truncate(before);
+    }
+    done
+}
+
 /// Whether the test listens to the queries, and what a listener of its own threw.
 pub type Listened = (std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::Mutex<Option<String>>>);
 
@@ -1281,12 +1306,23 @@ fn as_eloquent(sql: &str) -> String {
     if whole { format!("select * from {rest}") } else { sql }
 }
 
+/// The query as the listeners of the test look for it. The application in Rust may do the work of one of PHP's queries
+/// with another text: the helper `QueryExecuted::sql` gets the text that it has and gives the one of PHP, or null.
+fn as_php(sql: &str) -> std::result::Result<String, String> {
+    let sql = as_eloquent(sql);
+    let Some(helper) = helper("QueryExecuted::sql") else { return Ok(sql) };
+    match helper(vec![text(&sql)]).map_err(|error| error.to_string())? {
+        Null => Ok(sql),
+        php => string(&php).map_err(|error| error.to_string()),
+    }
+}
+
 /// Runs the listeners of the test for a query. What one throws starts with a zero byte, the reasons don't.
 fn tell_listeners(sql: &str, bindings: &[laravel::db::Binding], time: f64, connection: &str) -> std::result::Result<(), String> {
     if of_sign_in(sql) {
         return Ok(());
     }
-    let sql = as_eloquent(sql);
+    let sql = as_php(sql)?;
     for listener in STATE.with_borrow(|state| state.query_listeners.clone()) {
         let event = vec![("sql".into(), text(&sql)), ("bindings".into(), super::bindings::list(bindings)), ("time".into(), Float(time)), ("connectionName".into(), text(connection))];
         let event = object("Illuminate\\Database\\Events\\QueryExecuted", event);
@@ -1305,7 +1341,7 @@ pub fn queries() -> Result<()> {
     STATE.with_borrow_mut(|state| {
         let (listening, signed) = (state.listening, state.actor.is_some());
         if let Some(log) = state.query_log.as_mut().filter(|_| listening) {
-            log.extend(made.into_iter().filter(|(sql, _)| !signed || !is_token_use(sql)).map(|(sql, time)| array!["query" => as_eloquent(&sql), "bindings" => list![], "time" => Float(time)]));
+            log.extend(made.into_iter().filter(|(sql, _)| !signed || !is_token_use(sql)).map(|(sql, time)| array!["query" => as_php(&sql).unwrap_or(sql), "bindings" => list![], "time" => Float(time)]));
         }
     });
     match STATE.with_borrow(|state| state.listened.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()) {
@@ -1314,6 +1350,71 @@ pub fn queries() -> Result<()> {
             Some(message) => format!("needs PHP (DB::listen(): its function throws {message:?} after the last query, and laravel-rust can't fail it)").into(),
             None => why.into(),
         }),
+    }
+}
+
+// --- The schedule --------------------------------------------------------------------------
+
+/// `resolve(Schedule::class)->events()`: the tasks of the application in Rust, as its `schedule:list` tells them.
+pub mod schedule {
+    use super::*;
+
+    pub const SCHEDULE: &str = "Illuminate\\Console\\Scheduling\\Schedule";
+    pub const EVENT: &str = "Illuminate\\Console\\Scheduling\\Event";
+    /// How laravel-rust writes a command of the application, and how Laravel does.
+    const COMMAND: (&str, &str) = ("app ", "'php' 'artisan' ");
+
+    pub fn events(name: &str, args: &[Value]) -> Result<Value> {
+        if (name, args.len()) != ("events", 0) {
+            return Err(format!("needs PHP (Schedule->{name}())").into());
+        }
+        let (status, listed) = super::run_command(&text("schedule:list"), &array!["--json" => true], &[])?;
+        // The warnings of the command come before the list.
+        let listed = listed.lines().find(|line| line.starts_with('[')).filter(|_| status == 0).ok_or("needs PHP (the application in Rust doesn't list its schedule)")?;
+        let tasks = parse_json(listed.as_bytes()).ok_or("the list of the schedule")?;
+        Ok(list_of(array_items(tasks).into_iter().map(|(_, task)| told(&task)).collect::<Result<Vec<_>>>()?))
+    }
+
+    fn told(task: &Value) -> Result<Value> {
+        let of = |name: &str| task.plain_entry(&text(name)).cloned().unwrap_or(Null);
+        let shown = string(&of("command"))?;
+        let command = shown.strip_prefix(COMMAND.0).map(|line| format!("{}{line}", COMMAND.1));
+        let description = if command.is_none() && of("description") == Null { text(&shown) } else { of("description") };
+        let mut properties = vec![
+            ("expression".to_owned(), of("expression")),
+            ("command".to_owned(), command.as_deref().map_or(Null, text)),
+            ("description".to_owned(), description),
+            ("timezone".to_owned(), of("timezone")),
+            ("onOneServer".to_owned(), of("on_one_server")),
+        ];
+        // laravel-rust lists who holds the lock of a task, and not whether the task takes one.
+        if let Some(minutes) = helper("Schedule::overlap").map(|helper| helper(vec![text(&shown)])).transpose()? {
+            match minutes {
+                Null => {}
+                Bool(false) => properties.push(("withoutOverlapping".to_owned(), Bool(false))),
+                minutes => {
+                    properties.push(("withoutOverlapping".to_owned(), Bool(true)));
+                    properties.push(("expiresAt".to_owned(), minutes));
+                }
+            }
+        }
+        Ok(object(EVENT, properties))
+    }
+
+    pub fn event(properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
+        let task = property(properties, "description");
+        match (name, args) {
+            ("run", [_]) => match (property(properties, "command"), helper("Schedule::run")) {
+                (Text(command), _) => {
+                    let command = String::from_utf8_lossy(command).into_owned();
+                    super::run_command(&text(command.strip_prefix(COMMAND.1).unwrap_or(&command)), &Null, &[])?;
+                    Ok(Null)
+                }
+                (_, Some(helper)) if helper(vec![task.clone()])? == Bool(true) => Ok(Null),
+                _ => Err(format!("needs PHP (the scheduled {}, which the helper Schedule::run doesn't know)", super::shown(task)).into()),
+            },
+            _ => Err(format!("needs PHP (->{name}() of a scheduled task)").into()),
+        }
     }
 }
 

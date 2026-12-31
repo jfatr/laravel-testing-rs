@@ -1082,6 +1082,8 @@ test application (`laravel::Application::scope`): a request step goes through
   parents and traits: the values of its properties (`protected $tenant = 'acme'`), its methods, and
   with `rust_data` its `setUp()` and the `setUpName()` of its traits, whose PHP the evaluator runs.
   When it can't run one of those, the case goes on, and a failure names what `setUp()` left undone.
+  The same holds for the `beforeEach()` that `tests/Pest.php` gives to a folder or a file
+  (`uses(...)->beforeEach(...)->in('Feature/Chat')`): it runs after `setUp()`, before that of the file.
   A helper `<TestCase>::setUp` takes its place, by the class or one of its parents. The helper
   `<TestCase>::beginDatabaseTransaction` runs before anything else, as a multi-tenant project
   chooses its tenant there: `schemas(&["tenant_acme", "public"])`.
@@ -1089,8 +1091,8 @@ test application (`laravel::Application::scope`): a request step goes through
   read as Laravel does, with laravel-rust's encrypter and the `APP_KEY`/`APP_CIPHER` of the PHP
   tests: `suite rust` reads them from `[env]`, then phpunit.xml's `<env>`/`<server>`, then
   `.env.testing` (never `.env`), into `signatures.rs`, so what Rust writes PHP decrypts and the other way round. A cast
-  class of the application is the helpers `Class::set` and `Class::get` (given the value and the
-  column); without them, writing or reading that column needs PHP.
+  class of the application is the helpers `Class::set` and `Class::get` (given the value, the
+  column, what the row has so far and the parameters of the cast); without them, writing or reading that column needs PHP.
 - **Model events.** `factories.php` lists, for each model, the listeners of its events that are
   the application's code (observers, closures of its models; vendor listeners are left out) with
   their PHP, and its global scopes (the application's and SoftDeletes). A row that a step writes
@@ -1139,11 +1141,13 @@ test application (`laravel::Application::scope`): a request step goes through
   which one that throws undoes. `DB::transactionLevel()` counts it, those that the application has
   open, and the one of the case. Listeners of `TransactionBeginning`, `TransactionCommitted` and
   `TransactionRolledBack` hear those of the application, and run right after their statement.
+  In a listener of an email, which runs once the step is over, `DB::transactionLevel()` is the one
+  when the email was sent.
 - **Queries.** `Model::query()`, `Model::where(...)`/`find`/`count`… and `DB::table('t')` read the
   database: `where` (`=`, `!=`, arrays of columns), `whereKey`, `whereNull`, `whereIn`, `orderBy`,
   `latest`, `limit`, then `count`, `exists`, `max`/`min`/`sum`/`avg`, `value`, `pluck`, `first`,
   `get`, `update`, `delete`, `create`, `firstOrCreate`, `insert` and `insertGetId`; `toBase()`
-  updates without `updated_at`. A duplicate key throws `UniqueConstraintViolationException`, a
+  updates without `updated_at`. `DB::select($sql, $values)` gives rows without dates or decimals. A duplicate key throws `UniqueConstraintViolationException`, a
   `QueryException`. `$model->delete()` sets `deleted_at` under `SoftDeletes` and removes the row
   otherwise (`forceDelete()` always removes it); its `deleting` and `deleted` listeners run as the
   helpers `Model::deleting` and `Model::deleted`, or need PHP. `Schema::hasIndex()` reads the
@@ -1154,7 +1158,8 @@ test application (`laravel::Application::scope`): a request step goes through
   and `Carbon::setTestNow()` move the application's clock (laravel-rust's `travel_to`,
   `freeze_time`...). `Sleep::fake()` changes nothing, since nothing a test waits on sleeps in the
   application in Rust; asserting what slept needs PHP. `Storage::fake('disk')` fakes that disk of
-  the application in Rust, which must define it.
+  the application in Rust, which must define it. One that comes after the application has used a disk
+  runs the case again with the disk faked from the start, and only empties it.
 - **Doubles.** `Mockery::mock()` and `spy()` make a double that answers and counts its calls as Mockery
   does: `shouldReceive()`, `expects()`, `with()`, `andReturn()`, `andThrow()`, `once()`, `never()`,
   `byDefault()`, and the checks of `Mockery::close()`. It takes part when the project says where the
@@ -1166,11 +1171,22 @@ test application (`laravel::Application::scope`): a request step goes through
   that it gets no call needs PHP, and so does one that fails with it. The classes that a file declares exist
   only in PHP, and so does an MCP server (`Server::actingAs()`), which the application in Rust may
   not have; `resolve(Service::class)` needs a helper for the service.
+  `Mailer::takes` lists the methods of a facade that the application has a place for, where it doesn't have one for
+  all of them. A double of `Bus`, or of its dispatcher, answers `dispatch()` and `chain()` as the queue connection of
+  the application, without a helper. `app()->bind()`, `singleton()` and `scoped()` with a closure put there the double
+  that the closure makes. A queue connection that the test names and the application doesn't have fails with the
+  message that Laravel has for it. `rust_backend::steps::unheard` does the queries by which a helper gets its
+  arguments ready, which `DB::listen()` and the query log don't tell.
 - **Configuration.** The application in Rust reads its configuration once, when it is created.
   When a case's `config([...])` sets values that its application was not created with, the case
   runs again, from the start, in an application created with them (`with_config`); its rows roll
-  back in between. The values that count are the ones set before the case's first request; a
-  value that changes after a request needs PHP. The helpers file maps each PHP key to the Rust
+  back in between. It runs alone then, with the sequences of the database from their start, so that
+  an id in a value is the same one again. The values that count are the ones set before the case's first request. A
+  value that changes after a request or after a helper that called `reconfigured`, or that is another
+  one on each run of the case, takes the case
+  to another application, created with it, that has the database, the cache, the disks and the clock
+  of the first. That needs PHP while the case has a fake or a double in the application, and for the
+  settings of `database`, `cache`, `filesystems` and `session`. The helpers file maps each PHP key to the Rust
   configuration with `pub fn configure(config: &mut laravel::config::Config, key: &str, value:
   &Value) -> Result<()>`. `config('key')` and `config()->string('key')` read what the case set;
   `app.timezone` is UTC, as the steps keep their dates; another key is read by the helper
@@ -1237,11 +1253,21 @@ test application (`laravel::Application::scope`): a request step goes through
 - **Session, users and facades.** `assertAuthenticatedAs()`, `Auth::user()`, `session()`, `assertRedirect()`,
   `assertSessionHas()`, cookies, signed URLs, `Crypt`, `Password::createToken()`, `Lang::get()`, `trans()`,
   `Exceptions::fake()`, `Embeddings::fake()` and `DB::listen()` are answered from what the application in Rust did.
+  A listener gets the SQL as Laravel's builder writes it. Where the application in Rust does the work of one of PHP's
+  queries with another text, the helper `QueryExecuted::sql` gets the text it has and gives the one that PHP has, or
+  null: it has to read there what the test asks about, such as the lock, so that a query without it isn't taken for PHP's.
   `Notification::assert...` needs an application that sends through `laravel::notification`: with another one the
   fake records nothing, so the step needs PHP instead of passing.
 - **What the project says.** Three optional helpers tell what the names don't: `Session::headers`, given the user and
   the address, is what the application reads of the user before the guard; `App::getLocale`, given the headers, is
   the language of a request; `Server::abilities` is what a token of an MCP server may do.
+- **Schedule.** `resolve(Schedule::class)->events()` has the tasks that the application in Rust lists with
+  `schedule:list --json`: their `expression`, `command`, `description`, `timezone` and `onOneServer`. The list doesn't
+  tell whether a task may overlap, so the helper `Schedule::overlap` gets its name and gives the minutes of its lock,
+  false when it takes none, or null when it doesn't know it. `$event->run(app())` runs the command, or a task without
+  one by the helper `Schedule::run`, which says whether it knew the task.
+- **Hashed names.** Laravel hides behind `md5()` the names that a test shares with it, such as the key of a rate
+  limiter. `rust_backend::language::text_of_md5` gives a helper the text that the case hashed.
 - **What stays in PHP.** A test that runs a class of the application itself (`resolve(PriceService::class)->total(...)`,
   `Money::parse(...)`) tests that class: its form in Rust is another program, so the project names it with a helper
   (`PriceService->total`, `Money::parse`). A test that reads PHP source, routes or migrations has nothing to test in

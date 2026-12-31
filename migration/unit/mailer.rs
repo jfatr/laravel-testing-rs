@@ -56,12 +56,26 @@ pub fn email(email: &laravel::mail::Email) -> Value {
 pub struct Listening {
     listeners: Vec<(&'static str, Value)>,
     heard: usize,
-    /// Whether a listener runs now, after the step whose email it hears.
-    is_telling: bool,
+    /// Of each transaction that began or ended in the step: the emails sent until then, and the transactions open.
+    marks: Vec<(usize, i64)>,
+    /// The transactions that were open when the email that a listener hears now was sent.
+    open_when_sent: Option<i64>,
 }
 
-pub fn is_telling() -> bool {
-    STATE.with_borrow(|state| state.mails.is_telling)
+/// A listener hears an email once its step is over: the transactions that were open when it was sent.
+pub fn open_when_sent() -> Option<i64> {
+    STATE.with_borrow(|state| state.mails.open_when_sent)
+}
+
+fn sent() -> Result<Vec<(Value, Value)>> {
+    Ok(array_items(helper("Mail::messages").ok_or("Mail::messages")?(Vec::new())?))
+}
+
+/// A transaction begins or ends, with these open until now: so they were for the emails sent since the one before.
+pub fn sent_until_now(open: i64) -> Result<()> {
+    let sent = sent()?.len();
+    STATE.with_borrow_mut(|state| state.mails.marks.push((sent, open)));
+    Ok(())
 }
 
 /// `Event::listen(MessageSending::class, ...)`, and `NotificationSending` when the project says which notification of
@@ -76,7 +90,8 @@ fn listen(event: &str, listener: &Value) -> Result<bool> {
         return Ok(false);
     }
     outbox(|_| ())?;
-    let sent = array_items(helper("Mail::messages").ok_or("Mail::messages")?(Vec::new())?).len();
+    let sent = sent()?.len();
+    super::facades::tell_mailer();
     STATE.with_borrow_mut(|state| {
         if state.mails.listeners.is_empty() {
             state.mails.heard = sent;
@@ -92,9 +107,13 @@ pub fn told() -> Result<()> {
     if listeners.is_empty() {
         return Ok(());
     }
-    let sent = array_items(helper("Mail::messages").ok_or("Mail::messages")?(Vec::new())?);
-    STATE.with_borrow_mut(|state| state.mails.heard = sent.len());
+    let sent = sent()?;
+    let marks = STATE.with_borrow_mut(|state| {
+        state.mails.heard = sent.len();
+        std::mem::take(&mut state.mails.marks)
+    });
     for (index, (_, email)) in sent.into_iter().enumerate().skip(heard) {
+        let open = marks.iter().find(|(sent, _)| *sent > index).map_or_else(super::facades::open_transactions, |(_, open)| *open);
         for (event, listener) in &listeners {
             let heard = match *event {
                 "MessageSending" => object("Illuminate\\Mail\\Events\\MessageSending", vec![("message".into(), email.clone())]),
@@ -103,9 +122,9 @@ pub fn told() -> Result<()> {
                     notification => object("Illuminate\\Notifications\\Events\\NotificationSending", vec![("notification".into(), notification), ("channel".into(), text("mail"))]),
                 },
             };
-            STATE.with_borrow_mut(|state| state.mails.is_telling = true);
+            STATE.with_borrow_mut(|state| state.mails.open_when_sent = Some(open));
             let told = invoke(listener, vec![heard]);
-            STATE.with_borrow_mut(|state| state.mails.is_telling = false);
+            STATE.with_borrow_mut(|state| state.mails.open_when_sent = None);
             told?;
         }
     }

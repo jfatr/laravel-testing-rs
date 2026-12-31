@@ -1418,12 +1418,15 @@ pub fn checked_exception(
         .downcast::<ServiceException>()?;
     assert!(
         error.classes.check("toContain", &class)?,
-        "wrong exception type"
+        "wrong exception type: {:?}, {:?}",
+        error.classes,
+        error.message
     );
     if let Some(expected) = message {
         assert!(
             error.message.check("toContain", &expected)?,
-            "wrong exception message"
+            "wrong exception message: {:?}",
+            error.message
         );
     }
     Ok(error.exception)
@@ -2586,6 +2589,8 @@ impl Application {
         outcome: &std::thread::Result<Result<()>>,
         keep: &[&Shared],
     ) -> Result<()> {
+        #[cfg(rust_backend)]
+        rust_backend::body_ended();
         if self.shared.borrow().fixture {
             // Prefix the first cleanup request (or teardown). PHP reports
             // verification errors at close, so cleanup still runs.

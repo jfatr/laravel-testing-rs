@@ -32,6 +32,19 @@ mod helpers {
             ("Rates->twice", |args| {
                 rust_backend::int_of(&args[1]).map(|rate| Value::Int(rate * 2))
             }),
+            // A cast: the value, the column, what the row has so far and its own parameters.
+            ("Coins::set", |args| {
+                let args = args
+                    .into_iter()
+                    .zip(0..)
+                    .map(|(arg, at)| (Value::Int(at), arg));
+                Ok(Value::Array(args.collect()))
+            }),
+            ("Coins::get", |args| Ok(args[0].clone())),
+            // A method of an enum: the case first, as its value.
+            ("Status->after", |args| {
+                Ok(list![args[0].clone(), args[1].clone()])
+            }),
             // A class that the application has in Rust: made by its constructor, or with methods only.
             ("Parcel::__construct", |args| {
                 Ok(rust_backend::object(
@@ -111,6 +124,7 @@ mod factories {
                 ("updated", "App\\Observers\\LateObserver@updated"),
                 ("deleted", "App\\Observers\\TicketObserver@deleted"),
             ],
+            php_casts: &[("price", "App\\Casts\\Coins:cents,eur")],
             ..MODEL
         },
     ];
@@ -188,9 +202,17 @@ mod factories {
     pub static ENUMS: &[(&str, &str, &str)] = &[
         ("App\\Enums\\Status", "Open", "\"open\""),
         ("App\\Enums\\Status", "Done", "\"done\""),
+        ("App\\Enums\\Door", "Open", "\"open\""),
     ];
     pub static ANCESTORS: &[(&str, &[&str])] = &[];
-    pub static ENUM_METHODS: &[(&str, &str, &[(&str, &str)])] = &[];
+    pub static ENUM_METHODS: &[(&str, &str, &[(&str, &str)])] = &[
+        (
+            "App\\Enums\\Status",
+            "says",
+            &[("\"open\"", "\"to do\""), ("\"done\"", "\"finished\"")],
+        ),
+        ("App\\Enums\\Door", "says", &[("\"open\"", "\"come in\"")]),
+    ];
     pub static STATE_FUNCTIONS: &[(&str, &str, &str)] = &[];
     pub static FACTORY_STATICS: &[(&str, &str)] = &[("AuthorFactory::$ids", "[]")];
     pub static CONSTANTS: &[&str] = &[];
@@ -316,6 +338,12 @@ mod php_env {
     pub static APP_CIPHER: Option<&str> = None;
 }
 pub static PHP_FUNCTIONS: &[&str] = &[
+    "function room_10a0ea20(int $size) { return walls_10a0ea20() * $size; }",
+    "function room_3ad5c0d1(int $size) { return walls_3ad5c0d1() * $size; }",
+    "function walls_10a0ea20() { return 4; }",
+    "function walls_3ad5c0d1() { return 4; }",
+    "function hall_10a0ea20() { return 1; }",
+    "function hall_3ad5c0d1() { return 2; }",
     "function countedByItself(string $name): string { static $calls = 0; $calls++; return $name.$calls; }",
 ];
 
@@ -890,6 +918,42 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ("strspn($a, 'aB1')", "b"),
     ("strcspn($a, '1 ')", "b"),
     ("ctype_digit((string) $a)", "x"),
+    (
+        "array_map(fn ($one) => filter_var($one, 275), ['0.1.2.3', '9.9.9.9', '127.0.0.1', '169.254.1.1', '192.0.2.1', '224.0.0.1', '240.0.0.1', '100.64.0.1', '10.1.1.1', '172.16.0.1', '172.32.0.1', '192.168.3.3', '01.2.3.4', '1.2.3', ' 1.2.3.4', 'one'])",
+        "s",
+    ),
+    (
+        "array_map(fn ($one) => filter_var($one, 275, 1 << 23), ['0.1.2.3', '9.9.9.9', '127.0.0.1', '169.254.1.1', '192.0.2.1', '224.0.0.1', '240.0.0.1', '100.64.0.1', '10.1.1.1', '172.16.0.1', '172.32.0.1', '192.168.3.3', '01.2.3.4', '1.2.3', ' 1.2.3.4', 'one'])",
+        "s",
+    ),
+    (
+        "array_map(fn ($one) => filter_var($one, 275, 1 << 22), ['0.1.2.3', '9.9.9.9', '127.0.0.1', '169.254.1.1', '192.0.2.1', '224.0.0.1', '240.0.0.1', '100.64.0.1', '10.1.1.1', '172.16.0.1', '172.32.0.1', '192.168.3.3', '01.2.3.4', '1.2.3', ' 1.2.3.4', 'one'])",
+        "s",
+    ),
+    (
+        "array_map(fn ($one) => filter_var($one, 275, 1 << 23 | 1 << 22), ['0.1.2.3', '9.9.9.9', '127.0.0.1', '169.254.1.1', '192.0.2.1', '224.0.0.1', '240.0.0.1', '100.64.0.1', '10.1.1.1', '172.16.0.1', '172.32.0.1', '192.168.3.3', '01.2.3.4', '1.2.3', ' 1.2.3.4', 'one'])",
+        "s",
+    ),
+    (
+        "array_map(fn ($one) => filter_var($one, 275, 1 << 21), ['0.1.2.3', '9.9.9.9', '127.0.0.1', '169.254.1.1', '192.0.2.1', '224.0.0.1', '240.0.0.1', '100.64.0.1', '10.1.1.1', '172.16.0.1', '172.32.0.1', '192.168.3.3', '01.2.3.4', '1.2.3', ' 1.2.3.4', 'one'])",
+        "s",
+    ),
+    (
+        "array_map(fn ($one) => filter_var($one, 275), ['::1', 'fc00::1', 'fe80::1', '2001:db8::1', '::ffff:1.2.3.4', '1.2.3.4', '1::2::3'])",
+        "s",
+    ),
+    (
+        "array_map(fn ($one) => filter_var($one, 275, 1 << 23), ['::1', 'fc00::1', 'fe80::1', '2001:db8::1', '::ffff:1.2.3.4', '1.2.3.4', '1::2::3'])",
+        "s",
+    ),
+    (
+        "array_map(fn ($one) => filter_var($one, 275, 1 << 20), ['::1', 'fc00::1', 'fe80::1', '2001:db8::1', '::ffff:1.2.3.4', '1.2.3.4', '1::2::3'])",
+        "s",
+    ),
+    (
+        "array_map(fn ($one) => filter_var($one, 275, 1 << 21), ['::1', 'fc00::1', 'fe80::1', '2001:db8::1', '::ffff:1.2.3.4', '1.2.3.4', '1::2::3'])",
+        "s",
+    ),
     ("ctype_alnum($a)", "b"),
     ("ctype_space($a)", "b"),
     ("ctype_upper($a)", "b"),
@@ -1673,6 +1737,15 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     (
         "(function () { $a = \\Illuminate\\Support\\Facades\\Date::parse('2026-01-31'); $a->subDays(2); return $a->toDateString(); })()",
         Some(r#""2026-01-29""#),
+    ),
+    // The step of a loop, and several changes in one statement.
+    (
+        "(function () { $days = []; for ($day = \\Carbon\\Carbon::parse('2026-01-30'); $day->format('Y-m') === '2026-01'; $day->addDay()) { if ($day->isSaturday()) { $days[] = $day->toDateString(); } } return $days; })()",
+        Some(r#"["2026-01-31"]"#),
+    ),
+    (
+        "(function () { $day = \\Carbon\\Carbon::parse('2026-01-31 10:00:00'); $day->addDay()->startOfDay(); $day->subHour(); return $day->toDateTimeString(); })()",
+        Some(r#""2026-01-31 23:00:00""#),
     ),
     (
         "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a; $b->addDay(); return $a->toDateString(); })()",
@@ -2480,6 +2553,15 @@ fn a_relation_kept_in_a_variable_writes_as_the_whole_chain_does() {
     let key = |post: Value| rust_backend::php("$value0->author_id", vec![post]).unwrap();
 
     let posts = rust_backend::php("$value0->posts()", vec![author()]).unwrap();
+    let is = |class: &str| {
+        rust_backend::php(
+            &format!("$value0->posts() instanceof \\Illuminate\\Database\\Eloquent\\{class}"),
+            vec![author()],
+        )
+    };
+    assert_eq!(is("Relations\\Relation").unwrap(), Value::Bool(true));
+    assert_eq!(is("Builder").unwrap(), Value::Bool(false));
+    assert!(is("Relations\\HasOne").is_err_and(|error| error.to_string().contains("needs PHP")));
     let split =
         rust_backend::php("$value0->make(['title' => 'One'])", vec![posts.clone()]).unwrap();
     let chained =
@@ -3407,6 +3489,24 @@ fn a_double_is_an_object_until_somebody_has_to_call_it() {
         .unwrap();
         run("\\Mockery::close()").unwrap();
     }
+    // What a double of a disk throws, with the message of Flysystem.
+    for (thrown, message) in [
+        (
+            "\\League\\Flysystem\\UnableToCheckExistence::forLocation('a/b.png')",
+            "Unable to check existence for: a/b.png",
+        ),
+        (
+            "\\League\\Flysystem\\UnableToListContents::atLocation('a', false, new \\RuntimeException('disk down'))",
+            "Unable to list contents for 'a', shallow listing\n\nReason: disk down",
+        ),
+    ] {
+        let caught = run(&format!(
+            "(function () {{ $disk = \\Mockery::mock(); $disk->shouldReceive('files')->andThrow({thrown}); try {{ $disk->files(); }} catch (\\LogicException $e) {{ return 1; }} catch (\\RuntimeException $e) {{ return $e->getMessage(); }} }})()"
+        ))
+        .unwrap();
+        assert_eq!(caught, Value::Text(message.into()));
+        run("\\Mockery::close()").unwrap();
+    }
     // The second call of one that expects a single one fails the case, without PHP.
     run("(function () { $mailer = \\Mockery::mock('App\\Services\\Mailer'); $mailer->shouldReceive('send')->once(); $mailer->send(); $mailer->send(); })()")
         .unwrap();
@@ -3801,6 +3901,47 @@ fn faker_has_its_formatters_by_name() {
     );
 }
 
+/// The value of a case doesn't say of which enum it is: the parameter that has it does.
+#[test]
+fn a_parameter_says_of_which_enum_a_case_is() {
+    let status =
+        "(fn (\\App\\Enums\\Status $status) => $status->says())(\\App\\Enums\\Status::Open)";
+    assert_eq!(evaluated_json(status).as_deref(), Ok("\"to do\""));
+    let door = "(fn (?\\App\\Enums\\Door $door) => $door->says())(\\App\\Enums\\Door::Open)";
+    assert_eq!(evaluated_json(door).as_deref(), Ok("\"come in\""));
+    let unknown = "(fn ($status) => $status->says())(\\App\\Enums\\Status::Open)";
+    assert!(evaluated_json(unknown).is_err_and(|error| error.contains("needs PHP")));
+}
+
+/// The classes of the tests call the functions of the shared files by the names that they have in PHP.
+#[test]
+fn a_shared_function_is_known_by_its_own_name() {
+    assert_eq!(evaluated_json("room(3)").as_deref(), Ok("12"));
+    assert!(evaluated_json("hall()").is_err_and(|error| error.contains("several")));
+}
+
+/// What a case answers to something needs the code of the enum: a helper says it, and never the methods that a text has.
+#[test]
+fn a_method_of_an_enum_with_arguments_is_a_helper() {
+    let after = "\\App\\Enums\\Status::Open->after(3)";
+    assert_eq!(evaluated_json(after).as_deref(), Ok("[\"open\",3]"));
+    let unknown = evaluated_json("\\App\\Enums\\Status::Open->addDays(3)").unwrap_err();
+    assert!(
+        unknown.contains("needs PHP (Status->addDays()"),
+        "{unknown}"
+    );
+}
+
+/// A cast class of the application is a helper, which reads what the row has so far and the parameters of the cast.
+#[test]
+fn a_cast_gets_the_row_and_its_parameters() {
+    let stored = "(new \\App\\Models\\Ticket)->forceFill(['title' => 'New', 'price' => 5])->price";
+    assert_eq!(
+        evaluated_json(stored).as_deref(),
+        Ok(r#"[5,"price",{"title":"New"},"cents","eur"]"#)
+    );
+}
+
 /// `$model['column']` is the property, cast; a path may be the list of its keys.
 #[test]
 fn a_column_read_as_a_key_has_its_cast() {
@@ -3883,4 +4024,56 @@ fn a_text_is_the_one_of_its_language_or_of_another() {
         set(&stored, "es", &Value::Array(vec![])).unwrap(),
         json("[]")
     );
+}
+
+/// A helper finds the name that the test gave to Laravel hashed, and none of another case.
+#[test]
+fn a_hash_leads_to_the_text_that_the_case_hashed() {
+    use rust_backend::language::{forget_hashes, text_of_md5};
+    let hash = rust_backend::php("md5('uploads'.7)", vec![]).unwrap();
+    let hash = rust_backend::string(&hash).unwrap();
+    assert_eq!(text_of_md5(&hash).as_deref(), Some("uploads7"));
+    assert_eq!(text_of_md5("d41d8cd98f00b204e9800998ecf8427e"), None);
+    forget_hashes();
+    assert_eq!(text_of_md5(&hash), None);
+}
+
+/// The value of an element may be an assignment, which the elements after it read.
+#[test]
+fn an_element_of_an_array_may_name_its_value() {
+    let sums = "(function () { return ['net' => $net = 5, $tax = 2, 'total' => $net + $tax]; })()";
+    assert_eq!(
+        evaluated_json(sums).as_deref(),
+        Ok(r#"{"net":5,"0":2,"total":7}"#)
+    );
+}
+
+#[test]
+fn the_name_of_a_where_has_its_columns() {
+    let columns = |name| rust_backend::language::columns_in_name(name);
+    assert_eq!(columns("whereCode"), Some(vec!["code".to_owned()]));
+    assert_eq!(
+        columns("whereOwnerIdAndKind"),
+        Some(vec!["owner_id".to_owned(), "kind".to_owned()])
+    );
+    assert_eq!(columns("whereAndroid"), Some(vec!["android".to_owned()]));
+    assert_eq!(columns("where"), None);
+    assert_eq!(columns("wherever"), None);
+}
+
+/// What afterEach() sets back is for the next case: only something that asks the application again needs it.
+#[test]
+fn a_value_that_after_each_sets_back_is_for_the_next_case() {
+    within_an_application("a value set back", || {
+        let step = |code: &str| rust_backend::php(code, vec![]);
+        step("config(['app.name' => 'One'])")?;
+        // The application has its configuration from the first thing that asks it.
+        step("$this->get('/')")?;
+        let during = step("config(['app.name' => 'Two'])").unwrap_err();
+        assert!(during.to_string().contains("changes after a request"));
+        rust_backend::body_ended();
+        step("config(['app.name' => 'Two'])")?;
+        assert!(rust_backend::reconfigured().is_err());
+        Ok(())
+    });
 }

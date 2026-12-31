@@ -48,7 +48,12 @@ fn made(class: &Value, spy: bool, configure: Option<&Value>) -> Result<Value> {
 /// The helper that puts the double of a class in the application: `Mailer::double`, or `Mailer::instance` for the
 /// project that tells the application to answer as the object does.
 pub fn place(class: &str) -> Option<Helper> {
-    ["double", "instance"].iter().find_map(|place| helper(&format!("{}::{place}", short(class))))
+    let of_the_project = ["double", "instance"].iter().find_map(|place| helper(&format!("{}::{place}", short(class))));
+    #[cfg(rust_data)]
+    let of_the_project = of_the_project.or_else(|| queue::CLASSES.contains(&class.trim_start_matches('\\')).then_some(queue::place as Helper));
+    #[cfg(rust_data)]
+    let of_the_project = of_the_project.or_else(|| packages::is_feature(class).then_some((|_| Ok(Null)) as Helper));
+    of_the_project
 }
 
 fn bind(class: &Value, double: &Value) -> Result<()> {
@@ -58,7 +63,15 @@ fn bind(class: &Value, double: &Value) -> Result<()> {
         if is_double(double) {
             set_property(double, "taken", Bool(true));
         }
-        return place(vec![double.clone()]).map(|_| ());
+        let placed = place(vec![double.clone()]).map(|_| ());
+        #[cfg(rust_data)]
+        if placed.is_err() && queue::CLASSES.contains(&name.trim_start_matches('\\')) && is_double(double) {
+            // With a fake in the application the case stays in it, which has no place for this double.
+            set_property(double, "taken", Bool(false));
+            STATE.with_borrow_mut(|state| state.doubles.push(name));
+            return Ok(());
+        }
+        return placed;
     }
     STATE.with_borrow_mut(|state| state.doubles.push(name));
     Ok(())
@@ -150,6 +163,12 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
                 double
             }
         };
+        // The place of a facade may be of some of its methods: the test would take the others for what happened.
+        if let (Some(takes), [Text(asked)]) = (helper(&format!("{}::takes", short(class))), args) {
+            if !array_items(takes(Vec::new())?).iter().any(|(_, known)| *known == Text(asked.clone())) {
+                return Err(format!("needs PHP ({}::{name}('{}'): the application in Rust has no place for it)", short(class), String::from_utf8_lossy(asked)).into());
+            }
+        }
         return method(&double, name, args);
     }
     if class.trim_start_matches('\\') != "Mockery" {
@@ -198,6 +217,12 @@ pub fn bound(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>
         ("instance" | "swap", [class @ Text(_), value]) if test || name == "instance" => {
             bind(class, value)?;
             value.clone()
+        }
+        // What the function makes, once: the place asks the same object each time.
+        ("bind" | "singleton" | "scoped", [class @ Text(_), make @ Callback(_)]) if !test && place(&string(class)?).is_some() => {
+            let value = invoke(make, vec![target.clone()])?;
+            bind(class, &value)?;
+            Null
         }
         // The place gets nothing, and puts back who the application has.
         ("forgetInstance", [class @ Text(_)]) => {
@@ -677,8 +702,143 @@ impl Double {
         })
     }
 
+    /// What the test says of the double, read on the thread of the case.
+    fn of_case<T: Send + 'static>(&self, read: impl FnOnce(&Value) -> T + Send + 'static) -> laravel::Result<T> {
+        let value = self.value.clone();
+        if std::thread::current().id() == self.thread {
+            return Ok(read(&value));
+        }
+        asks::on_case(&self.case, "a double", move || Ok(read(&value))).map_err(laravel::Error::msg)
+    }
+
     /// Fails the case for an answer that the place of the application has no way to give.
     pub fn fail(&self, why: &str) {
         failed_answer(self.thread, why);
+    }
+}
+
+/// A double of the bus: the application goes on with a queue connection that asks it for each job that is dispatched.
+#[cfg(rust_data)]
+pub mod queue {
+    use super::*;
+    use laravel::config::queue::ConnectionConfig;
+    use laravel::queue::{Driver, Reservation, ReservedJob};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    pub const CLASSES: [&str; 5] = ["Bus", "Illuminate\\Support\\Facades\\Bus", "Illuminate\\Contracts\\Bus\\Dispatcher", "Illuminate\\Contracts\\Bus\\QueueingDispatcher", "Illuminate\\Bus\\Dispatcher"];
+    /// The setting of the application that a case goes on in, and the name of its connection.
+    pub const SETTING: &str = "a double of the bus";
+
+    /// Who the jobs of the application are given to.
+    trait Bus: Send + Sync {
+        fn double(&self) -> &Double;
+    }
+
+    struct Given(Double);
+
+    impl Bus for Given {
+        fn double(&self) -> &Double {
+            &self.0
+        }
+    }
+
+    pub fn place(args: Vec<Value>) -> Result<Value> {
+        let [double] = args.as_slice() else { return Err("a double of the bus".into()) };
+        let mut settings = STATE.with_borrow(State::wanted);
+        settings.retain(|(key, _)| key != SETTING);
+        if *double != Null {
+            settings.push((SETTING.to_owned(), Bool(true)));
+        }
+        settings::change(settings)?;
+        if *double != Null {
+            app()?.swap_as(Arc::new(Given(Double::of(double))) as Arc<dyn Bus>);
+        }
+        Ok(Null)
+    }
+
+    /// `config(['queue.default' => 'other'])` of a connection that nobody configured: laravel-rust doesn't start with one,
+    /// and in Laravel it is each job that fails.
+    pub fn undefined(config: &mut laravel::config::Config, name: &str) {
+        config.queue.add_connection(name, ConnectionConfig::custom(UNDEFINED));
+        name.clone_into(&mut config.queue.default);
+    }
+
+    const UNDEFINED: &str = "a queue connection that is not configured";
+
+    pub fn configure(config: &mut laravel::config::Config, key: &str) -> bool {
+        if key == SETTING {
+            config.queue.add_connection(SETTING, ConnectionConfig::custom(SETTING));
+            SETTING.clone_into(&mut config.queue.default);
+        }
+        key == SETTING
+    }
+
+    pub fn register(app: &mut laravel::container::Registrar) {
+        app.queue().extend(SETTING, |_, _| std::future::ready(Ok(Asked)));
+        app.queue().extend(UNDEFINED, |_, connection| {
+            std::future::ready(Err::<Asked, _>(laravel::Error::msg(format!("The [{}] queue connection has not been configured.", connection.name()))))
+        });
+    }
+
+    struct Asked;
+
+    impl Driver for Asked {
+        type Job = Never;
+
+        async fn push(&self, _: &str, payload: String, _: Duration) -> laravel::Result<()> {
+            let bus = laravel::resolve::<dyn Bus>().await?;
+            let double = bus.double();
+            let payload = parse_json(payload.as_bytes()).unwrap_or(Null);
+            // What is left of a chain after its first job, which a chain of one doesn't have.
+            let is_chain = payload.plain_entry(&text("chain")).is_some();
+            let told = double.of_case(|double| (expects(double, "dispatch"), expects(double, "chain")))?;
+            let (method, is_guessed) = match (is_chain, told) {
+                (true, _) => ("chain", false),
+                (false, (false, true)) => ("chain", true),
+                _ => ("dispatch", false),
+            };
+            if double.call(method, vec![Null])?.is_none() || is_guessed {
+                double.fail("needs PHP (a double of the bus that doesn't tell what becomes of a job)");
+            }
+            Ok(())
+        }
+
+        async fn reserve(&self, _: &[String]) -> laravel::Result<Option<Never>> {
+            Ok(None)
+        }
+
+        async fn clear(&self, _: &str) -> laravel::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    /// The job that nobody takes out of a double.
+    enum Never {}
+
+    impl ReservedJob for Never {
+        fn queue(&self) -> &str {
+            match *self {}
+        }
+
+        fn payload(&self) -> &str {
+            match *self {}
+        }
+
+        fn attempts(&self) -> u32 {
+            match *self {}
+        }
+
+        async fn renew(&self) -> laravel::Result<Reservation> {
+            match *self {}
+        }
+
+        async fn delete(&self) -> laravel::Result<Reservation> {
+            match *self {}
+        }
+
+        async fn release(&self, _: Duration) -> laravel::Result<Reservation> {
+            match *self {}
+        }
     }
 }
