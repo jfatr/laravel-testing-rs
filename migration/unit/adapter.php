@@ -1635,8 +1635,9 @@ final class TemporaryFiles
     // Laravel's helpers are there with its package; the folder, only with an application that a test boots.
     private static function storage(): ?string
     {
-        return function_exists('storage_path') &&
-            method_exists(\Illuminate\Container\Container::getInstance(),'storagePath') ? \storage_path() : null;
+        if (!function_exists('storage_path')) return null;
+        $container = \Illuminate\Container\Container::class;
+        return !class_exists($container) || method_exists($container::getInstance(),'storagePath') ? \storage_path() : null;
     }
 
     public static function nativeWrite(string $function, mixed ...$args): mixed
