@@ -11923,11 +11923,12 @@ pub mod rust_backend {
                     items[at].1 = Array(Vec::new());
                 }
                 if let Array(below) = &mut items[at].1 {
-                    let key = if next.is_empty() { Int(below.len() as i64) } else { key_of(next) };
+                    let last = below.iter().filter_map(|(key, _)| if let Int(key) = key { Some(*key) } else { None }).max();
+                    let key = if next.is_empty() { Int(last.map_or(0, |last| last.saturating_add(1))) } else { key_of(next) };
                     place(below, key, inner, value);
                 }
             }
-            place(&mut out, text(name), &inner, value);
+            place(&mut out, key_of(name), &inner, value);
         }
         Array(out)
     }
