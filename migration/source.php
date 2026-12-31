@@ -527,8 +527,8 @@ final class RustSource
 
 // The compiler, with the helpers and sources that every test shares already read. Reading them
 // takes most of the time of a translation of one file, and they seldom change: $index keeps the
-// result, if reading took $slow milliseconds. Also returns what saves it, or null. Its key has the
-// contents of every file read.
+// result, if reading took $slow milliseconds and the index takes less than half of that. Also returns
+// what saves it, or null. Its key has the contents of every file read.
 function sharedCompiler(array $helpers, ?string $index, int $slow): array
 {
     if ($index===null) return [new UnitCompiler($helpers,suiteSource:true),null];
@@ -551,19 +551,26 @@ function sharedCompiler(array $helpers, ?string $index, int $slow): array
     foreach ($translator as $file) $add(str_replace(__DIR__,'',$file),is_link($file) ? 'link' : '',hash_file('xxh128',$file));
     $key = hash_final($hash);
     $saved = is_file($index) ? (string)file_get_contents($index) : '';
-    if (substr($saved,0,64)===$key) {
+    // A key alone says that these sources are read sooner than their index.
+    $worth = $saved!==$key;
+    if ($worth && substr($saved,0,64)===$key) {
         $compiler = @unserialize(substr($saved,64));
         if ($compiler instanceof UnitCompiler) return [$compiler,null];
     }
     unset($saved);
     $start = hrtime(true);
     $compiler = new UnitCompiler($helpers,suiteSource:true);
+    $took = (hrtime(true)-$start)/1_000_000;
     // A small application reads its sources as fast as the index.
-    if (hrtime(true)-$start<$slow*1_000_000) return [$compiler,null];
-    return [$compiler,static function () use ($index,$key,$compiler): void {
+    if (!$worth || $took<$slow) return [$compiler,null];
+    return [$compiler,static function () use ($index,$key,$compiler,$slow,$took): void {
+        $data = serialize($compiler);
+        // PHP reads about 85 KB of it in a millisecond. With the trees of many classes that is more than their sources
+        // take, and twice the memory in each process that translates.
+        if ($slow && strlen($data)>$took*85_000/2) $data = '';
         // Two runs can save at once. The index only saves time: without it, the next run reads the sources.
         $new = $index.'.'.getmypid();
-        if (@file_put_contents($new,$key.serialize($compiler))===false || !@rename($new,$index)) @unlink($new);
+        if (@file_put_contents($new,$key.$data)===false || !@rename($new,$index)) @unlink($new);
     }];
 }
 
