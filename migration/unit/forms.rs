@@ -13,17 +13,21 @@ fn has_helpers(class: &str) -> bool {
 }
 
 /// Notes what a property of an object is: a case of an enum or a date, as the object of a helper says in its `enums`:
-/// [name => class, name => `datetime`].
+/// [name => class, name => `datetime`]. The property of a data class says it by its type.
 pub fn reads(class: &str, properties: &[(String, Value)], name: &str) {
     // When a job is to run is a date, as whoever sent it gave it.
     if name == "delay" && class.contains("\\Jobs\\") && matches!(property(properties, name), Text(_)) {
         data::objects::read(Some("datetime"), property(properties, name));
+    }
+    if let Some(of) = super::laravel_data::enum_of(class, name) {
+        data::objects::read(Some(&format!("enum:{of}")), property(properties, name));
     }
     let class = properties.iter().find(|(key, _)| key == "enums").and_then(|(_, enums)| enums.plain_entry(&text(name)).cloned());
     if let (Some(Text(class)), value) = (class, property(properties, name)) {
         let class = String::from_utf8_lossy(&class);
         let cast = if class == "datetime" { class.into_owned() } else { format!("enum:{class}") };
         data::objects::read(Some(&cast), value);
+        return;
     }
 }
 

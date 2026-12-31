@@ -18,6 +18,15 @@ pub fn class_of(name: &str) -> Option<&'static DataClass> {
     crate::factories::DATA_CLASSES.iter().find(|(class, ..)| *class == name)
 }
 
+/// The enum whose case a property of a data object is. One that can also be a text or a number of its own says nothing.
+#[cfg(rust_data)]
+pub fn enum_of(class: &str, property: &str) -> Option<&'static str> {
+    let (_, types, ..) = class_of(class)?.4.iter().find(|(name, ..)| *name == property)?;
+    let own = types.iter().any(|kind| matches!(*kind, "mixed" | "string" | "int"));
+    let mut enums = types.iter().filter(|kind| crate::factories::ENUMS.iter().any(|(owner, ..)| owner == *kind));
+    enums.next().filter(|_| !own && enums.next().is_none()).copied()
+}
+
 fn is_optional(value: &Value) -> bool {
     plain_object(value).is_some_and(|(class, _)| class == OPTIONAL)
 }
@@ -231,8 +240,39 @@ fn cast_parts(cast: &str) -> Option<(&'static DataClass, Vec<&str>)> {
     Some((class_of(class)?, arguments.split(',').collect()))
 }
 
+/// The package's own cast for a list of data objects: `DataCollection::class.':'.SomeData::class`.
+pub const COLLECTION: &str = "Spatie\\LaravelData\\DataCollection";
+
+/// The class of the items and the other arguments of a cast that is a list of data objects. An abstract class keeps which
+/// one each item is, and has no entry here.
+fn list_parts(cast: &str) -> Option<(&'static DataClass, Vec<&str>)> {
+    let (class, rest) = cast.trim_start_matches('\\').strip_prefix(COLLECTION)?.strip_prefix(':')?.split_once(',').unwrap_or((cast.split_once(':')?.1, ""));
+    Some((class_of(class)?, rest.split(',').collect()))
+}
+
+/// The items of a list as their arrays, and any other value as it is.
+pub fn items_to_array(value: Value) -> Result<Value> {
+    let is_data = |item: &Value| plain_object(item).is_some_and(|(class, _)| class_of(&class).is_some());
+    match value {
+        Array(items) if items.iter().any(|(_, item)| is_data(item)) => {
+            Ok(Array(items.into_iter().map(|(key, item)| Ok((key, if is_data(&item) { method(&item, "toArray", &[])?.unwrap_or(Null) } else { item }))).collect::<Result<_>>()?))
+        }
+        value => Ok(value),
+    }
+}
+
 /// What the column stores for a value, when its cast is a data class.
 pub fn stored(cast: &str, value: &Value) -> Result<Option<Value>> {
+    if let Some(((class, ..), arguments)) = list_parts(cast) {
+        let items = match value {
+            Null => return Ok(Some(Null)),
+            Array(items) if plain_object(value).is_none() => items,
+            other => return Err(format!("needs PHP ({} in a column of data objects)", shown(other)).into()),
+        };
+        let items = items.iter().map(|(key, item)| Ok((key.clone(), to_array(&if matches!(item, Array(_)) { from(class, item)? } else { item.clone() })?))).collect::<Result<_>>()?;
+        let json = super::function("json_encode", vec![Array(items)])?;
+        return Ok(Some(if arguments.contains(&"encrypted") { text(&encrypt_string(&string(&json)?)?) } else { json }));
+    }
     let Some(((class, ..), arguments)) = cast_parts(cast) else { return Ok(None) };
     if *value == Null {
         return Ok(Some(Null));
@@ -243,6 +283,15 @@ pub fn stored(cast: &str, value: &Value) -> Result<Option<Value>> {
 
 /// What the model reads of the column, when its cast is a data class.
 pub fn read(cast: &str, value: &Value) -> Result<Option<Value>> {
+    if let Some(((class, ..), arguments)) = list_parts(cast) {
+        let json = match value {
+            Null => return Ok(Some(if arguments.contains(&"default") { list![] } else { Null })),
+            value if arguments.contains(&"encrypted") => decrypt_string(&string(value)?)?,
+            value => string(value)?,
+        };
+        let Some(Array(items)) = parse_json(json.as_bytes()) else { return Err(format!("needs PHP (a column of data objects that holds {json})").into()) };
+        return Ok(Some(Array(items.iter().map(|(key, item)| Ok((key.clone(), from(class, item)?))).collect::<Result<_>>()?)));
+    }
     let Some(((class, ..), arguments)) = cast_parts(cast) else { return Ok(None) };
     let value = match value {
         Null if arguments.contains(&"default") => list![],

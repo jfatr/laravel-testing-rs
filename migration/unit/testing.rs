@@ -1241,12 +1241,12 @@ macro_rules! rust_parameters {
     };
     ($args:ident $index:expr, $name:ident $($php:literal)? : ? $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
         #[allow(unused_variables)]
-        let $name = $args.value($index);
+        let $name = $args.declared($index, || php_type!($kind).to_string());
         rust_parameters!($args $index + 1, $($($rest)*)?);
     };
     ($args:ident $index:expr, $name:ident $($php:literal)? : $kind:tt $(= $default:expr)? $(, $($rest:tt)*)?) => {
         #[allow(unused_variables)]
-        let $name = $args.value($index);
+        let $name = $args.declared($index, || php_type!($kind).to_string());
         rust_parameters!($args $index + 1, $($($rest)*)?);
     };
     ($args:ident $index:expr, $name:ident $($php:literal)? $(= $default:expr)? $(, $($rest:tt)*)?) => {
@@ -1645,10 +1645,22 @@ pub fn text_contains(text: impl Into<Php>, part: impl Into<Php>) -> bool {
 /// What PHP gives to a closure of Rust.
 pub trait Arguments {
     fn value(&self, index: usize) -> Value;
+    /// The one of a parameter with a type.
+    fn declared(&self, index: usize, kind: impl FnOnce() -> String) -> Value;
 }
 impl Arguments for Vec<Value> {
     fn value(&self, index: usize) -> Value {
         self.get(index).cloned().unwrap_or_else(|| raise("missing callback argument".into()))
+    }
+    #[cfg(rust_data)]
+    fn declared(&self, index: usize, kind: impl FnOnce() -> String) -> Value {
+        // The evaluator gives a case as its value alone, and `===` compares it with the cases that the test writes.
+        let value = self.value(index);
+        rust_backend::data::objects::case_of_parameter(&value, &format!("?{}", kind())).unwrap_or(value)
+    }
+    #[cfg(not(rust_data))]
+    fn declared(&self, index: usize, _: impl FnOnce() -> String) -> Value {
+        self.value(index)
     }
 }
 

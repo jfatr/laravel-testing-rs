@@ -836,6 +836,70 @@ class InviteFactory extends \Illuminate\Database\Eloquent\Factories\Factory {
 }
 
 #[test]
+fn the_container_and_the_class_of_a_variable_take_a_method_by_its_name() {
+    let found = reasons(&[
+        (
+            "",
+            r#"<?php
+use App\{Job, Other, Seeder};
+const SECRETS = ['one' => 1, 'two' => 2];
+it('container', function () { $job = new Job; app()->call($job->handle(...)); expect($job->done)->toBeTrue(); });
+it('container with a value', function () { $job = new Job; app()->call($job->handle(...), ['by' => 2]); expect($job->done)->toBeTrue(); });
+it('kept', function () { $job = new Job; $run = $job->handle(...); $n = 1; $run($n); expect($n)->toBe(1); });
+it('another call', function () { $job = new Job; $job->call($job->handle(...)); expect(true)->toBeTrue(); });
+it('static', function (string $seeder) { expect($seeder::rows('a'))->toBe([]); })->with([Seeder::class]);
+it('static that writes', function (string $seeder) { $n = 1; $seeder::handle($n); expect($n)->toBe(1); })->with([Seeder::class]);
+it('static check', function (string $seeder) { $seeder::assertRows(); })->with([Seeder::class]);
+it('keys', function () { expect(['one' => 1])->not->toHaveKeys(array_keys(SECRETS)); });
+it('a list', function () { expect([['id' => 1, 'at' => 2]])->toMatchArray([['id' => 1, 'at' => 2]]); });
+it('expected', function () { expect((new Job)->expectedTotal())->toBe(1); });
+it('expects', function () { (new Job)->expectsTotal(); });
+it('no keys', function () { expect(['one' => 1])->toHaveKeys([]); });
+"#,
+        ),
+        (
+            "app/Other.php",
+            "<?php namespace App; class Other { public function handle(int &$n): void {} }",
+        ),
+        (
+            "app/Job.php",
+            "<?php namespace App; class Job { public bool $done = false; public function handle(int $by = 1): void { $this->done = true; } public function call($x): void {} public function expectedTotal(): int { return 1; } public function expectsTotal(): void {} }",
+        ),
+        (
+            "app/Seeder.php",
+            "<?php namespace App; class Seeder { public static function rows(string $of): array { return []; } public static function assertRows(): void {} public static function handle(int $n): void {} }",
+        ),
+    ]);
+    let of = |name: &str| {
+        found
+            .iter()
+            .find(|(case, _)| case.starts_with(name))
+            .map(|(_, reason)| reason.as_str())
+            .unwrap_or_else(|| panic!("{name}: {found:?}"))
+    };
+    for name in [
+        "it container",
+        "it container with a value",
+        "it static with",
+        "it keys",
+        "it a list",
+        "it expected",
+    ] {
+        assert_eq!(of(name), "translated", "{found:?}");
+    }
+    for (name, reason) in [
+        ("it kept", "method callable"),
+        ("it another call", "method callable"),
+        ("it static that writes", "dynamic service"),
+        ("it static check", "dynamic service"),
+        ("it expects", "test operation"),
+        ("it no keys", "literal key list"),
+    ] {
+        assert!(of(name).contains(reason), "{found:?}");
+    }
+}
+
+#[test]
 fn a_variable_that_an_object_can_fill_is_checked() {
     let dir = application(
         r#"<?php

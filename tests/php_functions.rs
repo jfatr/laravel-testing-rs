@@ -85,6 +85,13 @@ mod helpers {
                 rust_backend::php("$parcel->weight * 2\0parcel", vec![args[0].clone()])?;
                 Err("the parcel reached the application".into())
             }),
+            // What the application would need for this one, unless it weighs what every ferry does.
+            ("Ferry::lacks", |args| {
+                rust_backend::php(
+                    "$ferry->weight === 1 ? null : 'a place for a Ferry of ' . $ferry->weight\0ferry",
+                    vec![args[0].clone()],
+                )
+            }),
             ("Scale->reads", |args| {
                 rust_backend::php("$parcel->weight * 2\0parcel", vec![args[1].clone()])
             }),
@@ -396,6 +403,7 @@ mod factories {
         ),
     ];
     pub static QUEUED_LISTENERS: &[&str] = &[];
+    pub static BATCHED: &[(&str, bool)] = &[];
     pub static RETURNS: &[(&str, &str, &str)] = &[];
     pub static SERVICE_RETURNS: &[(&str, &str, &str)] = &[
         ("App\\Services\\Desk", "::stage", "App\\Enums\\Status"),
@@ -4707,6 +4715,23 @@ fn a_double_is_an_object_until_somebody_has_to_call_it() {
 }
 
 #[test]
+fn a_double_that_the_application_has_no_place_for_yet_needs_no_php() {
+    let run = |code: &str| rust_backend::php(code, vec![]).map(|_| ());
+    // It does what this one does.
+    run("$this->instance('App\\Services\\Ferry', new \\App\\Services\\Parcel(1))").unwrap();
+    rust_backend::doubles::unbound().unwrap();
+    assert_eq!(rust_backend::skipped_php("it failed"), "");
+    run("$this->instance('App\\Services\\Ferry', new \\App\\Services\\Parcel(3))").unwrap();
+    rust_backend::doubles::unbound().unwrap();
+    assert_eq!(
+        rust_backend::skipped_php("it failed"),
+        "the application in Rust lacks a place for a Ferry of 3; then it failed: "
+    );
+    // What needs PHP anyway says only that.
+    assert_eq!(rust_backend::skipped_php("needs PHP (it)"), "");
+}
+
+#[test]
 fn a_double_answers_what_the_test_says_and_counts_its_calls() {
     let php = |code: &str, with: Vec<Value>| rust_backend::php(code, with);
     let double = php("\\Mockery::mock('App\\Services\\Mailer')", vec![]).unwrap();
@@ -5005,6 +5030,38 @@ fn a_date_of_another_timezone_tells_its_moment() {
             text(moment)
         );
     }
+}
+
+/// As Carbon moves them. Only a timezone that changes its clocks needs more than the offset.
+#[test]
+fn a_date_of_a_fixed_offset_moves() {
+    let php = |code: &str| rust_backend::php(code, vec![]);
+    let date = "Carbon::parse('2026-07-01T09:00:00+02:00')";
+    for (code, moved) in [
+        (
+            format!("{date}->subHours(30)->toIso8601String()"),
+            "2026-06-30T03:00:00+02:00",
+        ),
+        (
+            format!("{date}->subWeek()->toIso8601String()"),
+            "2026-06-24T09:00:00+02:00",
+        ),
+        (
+            format!("{date}->addMinutes(90)->utc()->toDateTimeString()"),
+            "2026-07-01 08:30:00",
+        ),
+        (
+            format!(
+                "(function () {{ $day = {date}; $day->subDays(3); return $day->toIso8601String(); }})()"
+            ),
+            "2026-06-28T09:00:00+02:00",
+        ),
+    ] {
+        assert_eq!(php(&code).unwrap(), text(moved), "{code}");
+    }
+    assert!(php(&format!("{date}->addMonth()")).is_err());
+    php("Carbon::parse('2026-10-24 12:00', 'Europe/Madrid')").unwrap();
+    assert!(php(&format!("{date}->subHours(30)")).is_err());
 }
 
 #[test]
@@ -5523,6 +5580,160 @@ fn a_missing_model_has_the_message_of_laravel() {
 }
 
 #[test]
+fn a_password_has_one_of_each_kind() {
+    let of = |code: &str| rust_backend::php(code, vec![]).unwrap();
+    for _ in 0..20 {
+        assert_eq!(
+            of(
+                r"(function () { $made = Str::password(); return [strlen($made), preg_match('/[a-zA-Z]/', $made), preg_match('/[0-9]/', $made), preg_match('/[^a-zA-Z0-9]/', $made), preg_match('/\\s/', $made)]; })()"
+            ),
+            of("[32, 1, 1, 1, 0]")
+        );
+        assert_eq!(
+            of(r"preg_match('/^[0-9]{6}$/', Str::password(6, letters: false, symbols: false))"),
+            Value::Int(1)
+        );
+        assert_eq!(
+            of("collect(['a' => 3, 'b' => 1, 'c' => 2])->shuffle()->sort()->values()->all()"),
+            of("[1, 2, 3]")
+        );
+        // Laravel gives one of each kind before it looks at the length.
+        assert_eq!(of("strlen(Str::password(1))"), Value::Int(3));
+    }
+}
+
+#[test]
+fn the_exception_of_validation_says_the_first_message_and_how_many_more() {
+    let of = |code: &str| {
+        let code = format!("\\Illuminate\\Validation\\ValidationException::withMessages({code}");
+        rust_backend::php(&code, vec![]).unwrap()
+    };
+    assert_eq!(of("['a' => 'No.'])->getMessage()"), Value::from("No."));
+    assert_eq!(
+        of("['a' => ['No.', 'No.'], 'b' => ['Neither.', 'Nor.'], 'c' => []])->getMessage()"),
+        Value::from("No. (and 2 more errors)")
+    );
+    assert_eq!(
+        of("['a' => ['No.', 'No.'], 'b' => 'Neither.', 'c' => []])->errors()"),
+        rust_backend::php("['a' => ['No.'], 'b' => ['Neither.']]", vec![]).unwrap()
+    );
+    assert_eq!(
+        of("['a' => ['No.', 'Never.']])->getMessage()"),
+        Value::from("No. (and 1 more error)")
+    );
+    assert_eq!(
+        of("[])->getMessage()"),
+        Value::from("The given data was invalid.")
+    );
+    assert_eq!(of("['a' => 'No.'])->status"), Value::Int(422));
+}
+
+#[test]
+fn a_query_ends_at_a_zero_byte_as_in_php() {
+    let code = r#"(function () { parse_str("a=1\0x&b=2", $r); parse_str('a=1%00x&b=2', $s); return json_encode([$r, $s]); })()"#;
+    let gives = rust_backend::php(code, vec![]).unwrap();
+    let gives = String::from_utf8(gives.concat_bytes().unwrap()).unwrap();
+    assert_eq!(vec![gives], php_lines(&format!("echo {code};"), &[]));
+}
+
+#[test]
+fn a_file_that_a_test_opens_reads_and_writes_as_in_php() {
+    let folder = std::env::temp_dir().join(format!("php-functions-files-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("rows.csv");
+    let rows = "function ($h) { foreach ([['a', 'b c'], ['x\"y', null], [1.5, true]] as $row) { fputcsv($h, $row, ',', '\"', '\\\\'); } return [ftell($h), fclose($h), is_resource($h)]; }";
+    let lines = "function ($h) { $r = []; while (($l = fgets($h)) !== false) { $r[] = [$l, feof($h), ftell($h)]; } return [$r, feof($h), rewind($h), feof($h), stream_get_contents($h), fread($h, 1)]; }";
+    let cells = "function ($h) { $r = []; while (($l = fgetcsv($h, 0, ',', '\"', '\\\\')) !== false) { $r[] = $l; } fclose($h); return $r; }";
+    let sparse =
+        "function ($h) { return [fwrite($h, '%PDF'), fseek($h, 9), fwrite($h, 'Z'), ftell($h)]; }";
+    let both = "function ($h) { $r = [fgets($h), fwrite($h, 'XY'), ftell($h), ftruncate($h, 5), ftell($h), rewind($h)]; $r[] = stream_get_contents($h); return $r; }";
+    let more = "function ($h) { return [ftell($h), fwrite($h, 'more'), ftell($h), fclose($h)]; }";
+    let cases = [
+        ("w", "old", rows),
+        ("wb+", "old", both),
+        ("r", "one\ntwo", lines),
+        ("rb", "one\ntwo\n", lines),
+        ("r", "", lines),
+        ("r", "a,\"b\nc\"\r\n\n1,2", cells),
+        ("w", "", sparse),
+        ("r+", "one\ntwo\nthree", both),
+        ("c+", "one\ntwo\nthree", both),
+        ("a", "old ", more),
+        ("a", "", rows),
+    ];
+    let (mut rust, mut asked) = (Vec::new(), Vec::new());
+    for (mode, before, body) in cases {
+        std::fs::write(&path, before).unwrap();
+        let stream = rust_backend::language::open_file(&path, mode).unwrap();
+        let gives = rust_backend::php(&format!("json_encode(({body})($a))\0a"), vec![stream]);
+        let gives = String::from_utf8(gives.unwrap().concat_bytes().unwrap()).unwrap();
+        rust.push(format!("{gives} {}", hex(&std::fs::read(&path).unwrap())));
+        asked.push(format!(
+            "file_put_contents($p, hex2bin('{}')); $h = fopen($p, '{mode}'); echo json_encode(({body})($h)), ' ', bin2hex(file_get_contents($p)), \"\\n\"; is_resource($h) && fclose($h);",
+            hex(before.as_bytes())
+        ));
+    }
+    let code = format!("$p = '{}'; {}", path.display(), asked.join(" "));
+    assert_eq!(rust, php_lines(&code, &[]));
+
+    // PHP warns of these, or what it gives depends on what it had read before.
+    let refused = |mode: &str, body: &str| {
+        let stream = rust_backend::language::open_file(&path, mode).unwrap();
+        rust_backend::php(&format!("({body})($a)\0a"), vec![stream]).is_err()
+    };
+    assert!(refused("r", "function ($h) { return fwrite($h, 'x'); }"));
+    assert!(refused("w", "function ($h) { return fgets($h); }"));
+    assert!(refused("a+", "function ($h) { return fgets($h); }"));
+    let stream = rust_backend::language::open_file(&path, "r").unwrap();
+    std::fs::write(&path, "written by another").unwrap();
+    assert!(rust_backend::php("fgets($a)\0a", vec![stream]).is_err());
+    assert!(rust_backend::language::open_file(&path, "x").is_err());
+    assert!(rust_backend::language::open_file(&folder.join("none"), "r").is_err());
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn the_marks_of_a_statement_take_its_values_as_pdo_gives_them() {
+    let of = |sql: &str, values: &str| {
+        let values = rust_backend::php(values, vec![]).unwrap();
+        rust_backend::language::with_marks(sql, &values).unwrap()
+    };
+    let is = |sql: &str, values: &[Value]| Some((sql.to_owned(), values.to_vec()));
+    let (one, five) = (Value::from("1"), Value::from("5"));
+    assert_eq!(
+        of(
+            "update t set a = ?, b = ?, c = ? where id = ?",
+            "[true, null, 'x', 5]"
+        ),
+        is(
+            "update t set a = $1, b = $2, c = $3 where id = $4",
+            &[one.clone(), Value::Null, Value::from("x"), five.clone()]
+        )
+    );
+    assert_eq!(
+        of("select 'a?:b', \"c?\", ?::int -- why?\n, /* ? */ 1", "[5]"),
+        is(
+            "select 'a?:b', \"c?\", $1::int -- why?\n, /* ? */ 1",
+            std::slice::from_ref(&five)
+        )
+    );
+    assert_eq!(
+        of("select :b, :a, :b", "['a' => 1, ':b' => 5]"),
+        is("select $2, $1, $2", &[one, five])
+    );
+    assert_eq!(
+        of("select data ?? 'key'", "[]"),
+        is("select data ? 'key'", &[])
+    );
+    // PHP refuses these, or each version of it reads them in its own way.
+    assert_eq!(of("select ?", "[]"), None);
+    assert_eq!(of("select ?", "[1, 2]"), None);
+    assert_eq!(of("select ?", "[1 => 1]"), None);
+    assert_eq!(of("select :a", "['b' => 1]"), None);
+    assert_eq!(of("select $x$ ? $x$, ?", "[1]"), None);
+}
+
+#[test]
 fn sql_in_the_place_of_a_column_is_a_condition_of_sql() {
     let raw = |code: &str| rust_backend::php(code, vec![]).unwrap();
     let list = |values: &[Value]| {
@@ -5655,6 +5866,79 @@ fn a_function_of_the_tests_expects_as_a_test_does() {
     assert!(error.to_string().contains("needs PHP"), "{error}");
 }
 
+/// The answers are those of PHP 8.4 for the same document.
+#[test]
+fn a_document_of_xml_is_read_as_php_reads_it() {
+    let source = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!-- one -->
+<a:list xmlns:a="urn:one" xmlns="urn:two" xmlns:s="urn:s">
+  <row s:name="Año &amp; &#x25;" name="c1"/>
+  <row name="c2">text <b>bold</b> tail</row>
+  <a:part><id>7</id><sum cur="EUR">12.50</sum></a:part>
+  <a:part><id>8</id><sum cur="USD">3</sum><![CDATA[<raw>]]></a:part>
+</a:list>
+"#;
+    let read = |keeps_blanks: bool, code: &str| {
+        let code = format!(
+            "(function (string $xml, bool $keeps) {{ $d = new \\DOMDocument; $d->preserveWhiteSpace = $keeps; $d->loadXML($xml); \
+             $x = new \\DOMXPath($d); $x->registerNamespace('t', 'urn:two'); {code} }})($xml, $keeps)"
+        );
+        match rust_backend::php(&code, vec![Value::from(source), Value::from(keeps_blanks)]) {
+            Ok(Value::Text(text)) => String::from_utf8(text).unwrap(),
+            other => panic!("{code}: {other:?}"),
+        }
+    };
+    for (code, expected) in [
+        (
+            r#"$out = []; foreach ($x->query('//t:row') as $row) { $line = []; foreach ($row->attributes as $attribute) { $line[] = [$attribute->name, $attribute->nodeName, $attribute->value]; } $out[] = $line; } return json_encode($out, JSON_UNESCAPED_UNICODE);"#,
+            r#"[[["name","s:name","Año & %"],["name","name","c1"]],[["name","name","c2"]]]"#,
+        ),
+        (
+            r#"return json_encode([$x->query('//t:row')->length, $x->query('//row')->length, $x->query('/a:list/a:part')->count(), $x->query('//t:id')->item(1)->textContent, $x->query('//t:id')->item(9)]);"#,
+            r#"[2,0,2,"8",null]"#,
+        ),
+        (
+            r#"return json_encode([$x->evaluate("string(//a:part[t:id='8']/t:sum)"), $x->evaluate('string((//a:part)[1]/t:sum/@cur)'), $x->evaluate('count(//a:part/*)'), $x->evaluate('string(//a:part[2]/t:sum/@cur)'), $x->evaluate('count(//t:*)')]);"#,
+            r#"["3","EUR",4,"USD",7]"#,
+        ),
+        (
+            r#"return json_encode([$x->query('/a:list/*[local-name()="row"]')->length, $x->evaluate('//t:id = 8'), $x->evaluate('//t:id != 8'), $x->evaluate("count(//*[contains(@name, 'c')])"), $x->evaluate('string(//t:row[last()]/@name)')]);"#,
+            r#"[2,true,true,2,"c2"]"#,
+        ),
+        (
+            r#"$row = $x->query('//t:row')->item(0); return json_encode([$row->getAttribute('name'), $row->getAttributeNS('urn:s', 'name'), $row->getAttribute('s:name'), $row->getAttribute('none'), $row->getAttributeNS('urn:s', 'none'), $row->hasAttribute('name'), $row->localName, $row->nodeName, $row->namespaceURI, $row->prefix], JSON_UNESCAPED_UNICODE);"#,
+            r#"["c1","Año & %","Año & %","","",true,"row","row","urn:two",""]"#,
+        ),
+        (
+            r#"return json_encode([$d->getElementsByTagName('row')->length, $d->getElementsByTagName('part')->length, $d->getElementsByTagName('a:part')->length, $d->getElementsByTagNameNS('*', 'part')->length, $d->documentElement->nodeName, $d->documentElement->getElementsByTagNameNS('urn:two', '*')->length]);"#,
+            r#"[2,2,0,2,"a:list",7]"#,
+        ),
+        (
+            r#"$part = $x->query('//a:part')->item(1); return json_encode([$x->query('t:id', $part)->item(0)->textContent, $x->query('.//t:sum', $part)->length, $x->evaluate('string(@none)', $part)]);"#,
+            r#"["8",1,""]"#,
+        ),
+    ] {
+        assert_eq!(read(true, code), expected, "{code}");
+        assert_eq!(read(false, code), expected, "{code}");
+    }
+    let content = "return json_encode([$d->documentElement->textContent, $x->query('//t:row')->item(1)->nodeValue]);";
+    assert_eq!(
+        read(true, content),
+        r#"["\n  \n  text bold tail\n  712.50\n  83<raw>\n","text bold tail"]"#
+    );
+    assert_eq!(
+        read(false, content),
+        r#"["text bold tail712.5083<raw>","text bold tail"]"#
+    );
+    // What isn't read, or isn't XML, is left to PHP.
+    for source in ["<a><b></a>", "<!DOCTYPE a><a/>", "<a b=1/>", "<x:a/>"] {
+        let code =
+            "(function (string $xml) { $d = new \\DOMDocument; return $d->loadXML($xml); })($xml)";
+        let error = rust_backend::php(code, vec![Value::from(source)]).unwrap_err();
+        assert!(error.to_string().contains("needs PHP"), "{source}: {error}");
+    }
+}
+
 /// The answers are those of OpenSpout 5 for the same file, which has texts in both ways, formats of dates and of numbers,
 /// rows without cells and a sheet of 400 rows.
 #[test]
@@ -5691,6 +5975,93 @@ fn a_spreadsheet_has_the_rows_that_openspout_reads() {
         ),
         "4a5f5a69dfbcc16f76d5b4615a78cf2e"
     );
+}
+
+/// The values are those of PHP itself.
+#[test]
+fn a_zip_file_that_is_there_takes_another_entry() {
+    let path = std::env::temp_dir().join(format!("zip_{}.zip", std::process::id()));
+    let made = rust_backend::php(
+        r#"(function (string $path) {
+            $zip = new \ZipArchive;
+            $zip->open($path, \ZipArchive::CREATE);
+            $zip->addFromString('a.txt', 'one');
+            $zip->addFromString('b.txt', 'two two two');
+            $zip->close();
+            $zip->open($path);
+            $zip->addFromString('a.txt', (string) preg_replace('/two/', '[$0]', 'two two two', 2));
+            $zip->addFromString('c.txt', 'three');
+            $zip->close();
+            $zip->open($path);
+            $read = array_map(fn ($name) => $zip->getFromName($name), ['a.txt', 'b.txt', 'c.txt', 'd.txt']);
+            $zip->close();
+
+            return json_encode($read);
+        })($path)"#,
+        vec![Value::from(path.to_str().unwrap())],
+    );
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(
+        made.unwrap(),
+        Value::from(r#"["[two] [two] two","two two two","three",false]"#)
+    );
+}
+
+/// The checksums and the variables are those of the file that PHPWord 1.5 wrote for the same calls.
+#[test]
+fn a_document_of_word_is_the_one_that_phpword_writes() {
+    let path = std::env::temp_dir().join(format!("word_{}.docx", std::process::id()));
+    let made = rust_backend::php(
+        r#"(function (string $path) {
+            $word = new \PhpOffice\PhpWord\PhpWord;
+            $section = $word->addSection();
+            $section->addText('Hola ${name} & ${0} é');
+            $section->addHeader()->addText('H ${head}');
+            $section->addFooter()->addText('F ${name}');
+            $table = $section->addTable();
+            $table->addRow();
+            $table->addCell(2000, ['gridSpan' => 2])->addText('x ${row}');
+            $table->addCell()->addText('y');
+            $row = $table->addRow();
+            $cell = $row->addCell(5000);
+            $cell->addText('z');
+            $cell->addText('');
+            $row->addCell(10);
+            $section->addTextBreak(2);
+            $run = $section->addTextRun();
+            $run->addText('one $');
+            $run->addText('{broken}');
+            $word->addSection()->addText('last');
+            \PhpOffice\PhpWord\IOFactory::createWriter($word, 'Word2007')->save($path);
+
+            return json_encode((new \PhpOffice\PhpWord\TemplateProcessor($path))->getVariables());
+        })($path)"#,
+        vec![Value::from(path.to_str().unwrap())],
+    );
+    let file = std::fs::read(&path);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(
+        made.unwrap(),
+        Value::from(r#"["name",0,"row","broken","head"]"#)
+    );
+    // The entries are stored as they are.
+    let file = String::from_utf8_lossy(&file.unwrap()).into_owned();
+    for (tag, sum) in [
+        ("document", "221d9728588704c350d3959a4f555606"),
+        ("hdr", "0924cf5227cfa4c86de61ad0f46d4f8f"),
+        ("ftr", "19d161fc87c1a8951bb531cd5bf9646e"),
+    ] {
+        let start = file.find(&format!("<w:{tag} ")).unwrap();
+        let start = file[..start].rfind("<?xml").unwrap();
+        let close = format!("</w:{tag}>");
+        let end = file.find(&close).unwrap() + close.len();
+        assert_eq!(
+            rust_backend::php("md5($xml)", vec![Value::from(&file[start..end])]).unwrap(),
+            Value::from(sum),
+            "{}",
+            &file[start..end]
+        );
+    }
 }
 
 /// Each row is what `MessageSelector::choose()` of Laravel 13 answered for that line, number and language.
@@ -5765,6 +6136,56 @@ fn a_data_class_makes_itself_of_an_array_in_its_own_way() {
     }
 }
 
+/// A column whose cast is the package's list of data objects.
+#[test]
+fn a_column_keeps_a_list_of_data_objects() {
+    use rust_backend::laravel_data::{items_to_array, read, stored};
+    let cast = "Spatie\\LaravelData\\DataCollection:App\\Data\\Told";
+    let json = |value: Value| {
+        rust_backend::string(&rust_backend::function("json_encode", vec![value]).unwrap()).unwrap()
+    };
+    let list = rust_backend::php(
+        "[['words_of' => 'a', 'more' => 1], \\App\\Data\\Told::from(['wordsOf' => 'b'])]",
+        Vec::new(),
+    )
+    .unwrap();
+    let kept = stored(cast, &list).unwrap().unwrap();
+    let want = r#"[{"wordsOf":"a"},{"wordsOf":"b"}]"#;
+    assert_eq!(rust_backend::string(&kept).unwrap(), want);
+    let given = read(cast, &kept).unwrap().unwrap();
+    assert_eq!(json(items_to_array(given).unwrap()), want);
+    assert_eq!(read(cast, &Value::Null).unwrap(), Some(Value::Null));
+    let or_none = format!("{cast},default");
+    assert_eq!(json(read(&or_none, &Value::Null).unwrap().unwrap()), "[]");
+    assert!(stored(cast, &Value::Int(1)).is_err());
+}
+
+#[test]
+fn what_php_says_of_its_values_and_a_property_changed_by_one() {
+    for (code, want) in [
+        (
+            r#"var_export(['a' => 1.0, 3 => [true, null, 'x\\y\'z', []], 'f' => 0.1 + 0.2, 'n' => -1.5e30], true)"#,
+            r#""array (\n  'a' => 1.0,\n  3 => \n  array (\n    0 => true,\n    1 => NULL,\n    2 => 'x\\\\y\\'z',\n    3 => \n    array (\n    ),\n  ),\n  'f' => 0.30000000000000004,\n  'n' => -1.5E+30,\n)""#,
+        ),
+        ("enum_exists('App\\Enums\\Status')", "true"),
+        // What the adapter's functions say of a dynamic step.
+        ("offsetValue(['a' => ['b' => 1]], 'a')", r#"{"b":1}"#),
+        ("asClosure(fn ($n) => $n + 1)(2)", "3"),
+        ("escapeshellarg(\"it's\")", r#""'it'\\''s'""#),
+        (
+            "array_keys(get_object_vars(\\App\\Data\\Told::from([])))",
+            r#"["wordsOf"]"#,
+        ),
+        (
+            "(function () { $of = new class { public int $n = 0; public function next(): string { ++$this->n; return 't-' . (++$this->n) . '-' . $this->n; } };
+              return [$of->next(), $of->next(), $of->n]; })()",
+            r#"["t-2-2","t-4-4",4]"#,
+        ),
+    ] {
+        assert_eq!(evaluated_json(code).as_deref(), Ok(want), "{code}");
+    }
+}
+
 /// The command must not ask for the password at the terminal, and PHP gives false.
 #[test]
 fn a_key_with_a_password_is_read_only_with_it() {
@@ -5815,6 +6236,25 @@ fn a_test_makes_its_keys_and_certificates() {
             "$details = openssl_pkey_get_details(openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']));
              return [$details['bits'], $details['type'], openssl_x509_parse('none'), openssl_pkey_get_private('none'), openssl_pkey_get_details($key)['bits']];",
             "[256,3,false,false,2048]",
+        ),
+        // The way in which a translated step calls them.
+        (
+            "[$ok, $signature] = \\PestRustUnit\\FixtureCertificates::run('openssl_sign', ['x', $key, OPENSSL_ALGO_SHA256]);
+             $public = \\PestRustUnit\\FixtureCertificates::run('openssl_pkey_get_details', [$key])['key'];
+             return [$ok, \\PestRustUnit\\FixtureCertificates::run('openssl_verify', ['x', $signature, $public, OPENSSL_ALGO_SHA256])];",
+            "[true,1]",
+        ),
+        (
+            "$pair = sodium_crypto_sign_keypair(); $secret = sodium_crypto_sign_secretkey($pair);
+             return [strlen($pair), strlen($secret), substr($secret, 32) === sodium_crypto_sign_publickey($pair)];",
+            "[96,64,true]",
+        ),
+        // The first example of RFC 8032, and its second.
+        (
+            "$sign = fn (string $data, string $secret, string $public) => bin2hex(sodium_crypto_sign_detached(hex2bin($data), hex2bin($secret . $public)));
+             return [$sign('', '9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60', 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'),
+                 $sign('72', '4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb', '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c')];",
+            r#"["e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b","92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"]"#,
         ),
     ] {
         let php = format!("json_encode((function () {{ {made} {code} }})(), JSON_UNESCAPED_UNICODE)");

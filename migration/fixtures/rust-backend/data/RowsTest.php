@@ -2,6 +2,7 @@
 
 use App\Models\Team;
 use App\Models\User;
+use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -196,4 +197,34 @@ it('reads a row again with its relations, and writes what the database works out
         ->and($again->users->pluck('name')->all())->toBe(['Ada'])
         ->and($team->relationLoaded('users'))->toBeFalse()
         ->and($team->fresh('users')->users)->toHaveCount(0);
+});
+
+it('asks a model for the rows of its table, for those beyond another one, and what it is', function () {
+    $team = Team::factory()->create(['name' => 'Red']);
+    $other = Team::factory()->create(['name' => 'Blue']);
+    User::factory()->create(['team_id' => $other->id, 'name' => 'Ada']);
+    User::factory()->create(['team_id' => $team->id, 'name' => 'Grace']);
+    DB::statement('update teams set name = ? where id = ?', ['Green', $other->id]);
+
+    expect($team->where('name', 'Green')->first()->id)->toBe($other->id)
+        ->and($team->count())->toBe(2)
+        ->and($other->ofAda->pluck('name')->all())->toBe(['Green'])
+        ->and($team->ofAda)->toHaveCount(0)
+        ->and($team instanceof Model)->toBeTrue()
+        ->and($team instanceof Countable)->toBeFalse();
+});
+
+it('makes a model that is not saved, from its class and from a query', function () {
+    $team = Team::make(['name' => 'Red']);
+    $asked = Team::query()->make();
+
+    expect($team)->toBeInstanceOf(Team::class)
+        ->and($team->name)->toBe('Red')
+        ->and($team->exists)->toBeFalse()
+        ->and($asked->name)->toBeNull()
+        ->and(Team::query()->count())->toBe(0);
+
+    $team->setRelation('users', collect([User::make(['name' => 'Ada'])]));
+
+    expect($team->users->first()->name)->toBe('Ada');
 });

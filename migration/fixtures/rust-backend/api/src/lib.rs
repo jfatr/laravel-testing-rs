@@ -1,4 +1,5 @@
 //! The port of the PHP application beside it.
+pub mod jobs;
 pub mod testing;
 
 use laravel::event::{Event, listener};
@@ -70,6 +71,24 @@ pub struct CloseAccount {
 
 #[job]
 impl CloseAccount {
+    async fn handle(self) {}
+}
+
+#[derive(Queueable)]
+pub struct CountAccount {
+    pub id: i64,
+}
+
+#[job]
+impl CountAccount {
+    async fn handle(self) {}
+}
+
+#[derive(Queueable)]
+pub struct CloseCount {}
+
+#[job]
+impl CloseCount {
     async fn handle(self) {}
 }
 
@@ -177,6 +196,16 @@ async fn sync_all() -> laravel::Result<Json<Value>> {
     Ok(Json(json!({ "ok": true })))
 }
 
+/// Without a batch, which PHP has for them.
+async fn count_all() -> laravel::Result<Json<Value>> {
+    for user in User::query().get().await? {
+        CountAccount { id: user.id }.dispatch().await?;
+    }
+    CloseCount {}.dispatch().await?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
 async fn sync(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
     queue::chain(queue::batch([SyncAccount { id }]))
         .then(ExportAccount { id })
@@ -224,6 +253,7 @@ pub fn configure() -> ApplicationBuilder {
             route.post("/accounts/{user}/notify", notify);
             route.post("/accounts/{user}/welcome", welcome);
             route.post("/accounts/sync", sync_all);
+            route.post("/accounts/count", count_all);
             route.post("/accounts/{user}/sync", sync);
             route.post("/accounts/{user}/synced", synced);
             route.post("/accounts/{user}/audit", audit);

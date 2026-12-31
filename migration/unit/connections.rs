@@ -92,7 +92,7 @@ fn own() -> Result<laravel::config::database::ConnectionConfig> {
     let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
     let mut config = connection.configuration().clone();
     if let laravel::config::database::Source::Url(url) = &mut config.source {
-        let name = string(&scalar("SELECT current_database()", &[])?)?;
+        let name = string(&scalar("SELECT current_database()", &Null)?)?;
         let (address, options) = url.split_once('?').map_or((url.as_str(), None), |(address, options)| (address, Some(options)));
         let server = address.rsplit_once('/').map_or(address, |(server, _)| server);
         *url = format!("{server}/{name}{}", options.map_or(String::new(), |options| format!("?{options}")));
@@ -125,13 +125,25 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             laravel::db::manager().disconnect(&string(name)?);
             Null
         }
-        ("DB", "select", [sql]) => super::steps::list_of(selected(&string(sql)?, &[])?),
-        ("DB", "select", [sql, Array(bindings)]) => super::steps::list_of(selected(&string(sql)?, bindings)?),
+        ("DB", "select", [sql]) => super::steps::list_of(selected(&string(sql)?, &Null)?),
+        ("DB", "select", [sql, bindings @ Array(_)]) => super::steps::list_of(selected(&string(sql)?, bindings)?),
         ("DB", "update" | "delete" | "affectingStatement", [sql, rest @ ..]) if matches!(rest, [] | [Array(_)]) => {
-            let bindings = array_items(rest.first().cloned().unwrap_or(Null));
-            let written = numbered(&string(sql)?, &bindings)?;
-            Int(super::data::execute(&written, bindings.into_iter().map(|(_, value)| value).collect())?)
+            let (written, values) = marked_query(&string(sql)?, rest.first().unwrap_or(&Null))?;
+            Int(super::data::execute(&written, values)?)
         }
+        ("DB", "statement" | "insert", [sql, rest @ ..]) if matches!(rest, [] | [Array(_)]) => {
+            let (written, values) = marked_query(&string(sql)?, rest.first().unwrap_or(&Null))?;
+            super::data::run_statement(&written, values)?;
+            Bool(true)
+        }
+        // PDO sends it as it is, so it may be of several statements.
+        ("DB", "unprepared", [sql]) => {
+            wait(current()?.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(super::data::refused_statement)?;
+            Bool(true)
+        }
+        ("DB", "selectOne", [sql, rest @ ..]) if matches!(rest, [] | [Array(_)]) => selected(&string(sql)?, rest.first().unwrap_or(&Null))?.into_iter().next().unwrap_or(Null),
+        ("DB", "scalar", [sql]) => scalar(&string(sql)?, &Null)?,
+        ("DB", "scalar", [sql, bindings @ Array(_)]) => scalar(&string(sql)?, bindings)?,
         ("DB", "beginTransaction", []) => {
             save(&["SAVEPOINT"], super::events::begin(current_name()))?;
             Null
@@ -148,8 +160,6 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             super::events::end(false)?;
             Null
         }
-        ("DB", "scalar", [sql]) => scalar(&string(sql)?, &[])?,
-        ("DB", "scalar", [sql, Array(bindings)]) => scalar(&string(sql)?, bindings)?,
         _ => return Ok(None),
     }))
 }
@@ -178,13 +188,13 @@ fn save(commands: &[&str], level: usize) -> Result<()> {
 }
 
 /// The one column of the one row, with the type that PDO gives it.
-fn scalar(sql: &str, bindings: &[(Value, Value)]) -> Result<Value> {
+fn scalar(sql: &str, bindings: &Value) -> Result<Value> {
     let row = rows(sql, bindings)?.into_iter().next().and_then(|row| plain_object(&row));
     Ok(row.and_then(|(_, columns)| columns.into_iter().next()).map_or(Null, |(_, value)| value))
 }
 
 /// The rows of `DB::select()`. JSON writes a date and a decimal in another way than PDO.
-fn selected(sql: &str, bindings: &[(Value, Value)]) -> Result<Vec<Value>> {
+fn selected(sql: &str, bindings: &Value) -> Result<Vec<Value>> {
     let rows = rows(sql, bindings)?;
     let is_other = |value: &Value| match value {
         Float(_) => true,
@@ -197,24 +207,19 @@ fn selected(sql: &str, bindings: &[(Value, Value)]) -> Result<Vec<Value>> {
     Ok(rows)
 }
 
-/// The SQL with the numbered marks of PostgreSQL.
-fn numbered(sql: &str, bindings: &[(Value, Value)]) -> Result<String> {
-    if sql.matches('?').count() != bindings.len() {
-        return Err("needs PHP (a query whose marks aren't its values)".into());
-    }
-    let mut parts = sql.split('?');
-    let mut written = parts.next().unwrap_or_default().to_owned();
-    for (index, part) in parts.enumerate() {
-        written += &format!("${}{part}", index + 1);
-    }
-    Ok(written)
+fn marked_query(sql: &str, bindings: &Value) -> Result<(String, Vec<Value>)> {
+    super::language::with_marks(sql, bindings)?.ok_or_else(|| "needs PHP (a query whose marks aren't its values)".into())
 }
 
 /// The rows of a query, as objects.
-fn rows(sql: &str, bindings: &[(Value, Value)]) -> Result<Vec<Value>> {
-    let written = numbered(sql, bindings)?;
-    let bindings = bindings.iter().map(|(_, value)| string(value)).collect::<Result<_>>()?;
-    let rows = query_json(&format!("SELECT to_json(row_to_json(rows_of_the_test))::text FROM ({written}) AS rows_of_the_test"), bindings)?;
+fn rows(sql: &str, bindings: &Value) -> Result<Vec<Value>> {
+    let (written, values) = marked_query(sql.trim().trim_end_matches(';'), bindings)?;
+    // One that writes and gives rows can't be part of another query.
+    let first = written.trim_start_matches(['(', ' ', '\n']).split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+    if !matches!(first.as_str(), "select" | "with" | "values" | "table") {
+        return Err(format!("needs PHP (the rows of a query that begins with {first})").into());
+    }
+    let rows = super::data::json_rows(&format!("SELECT to_json(row_to_json(rows_of_the_test))::text FROM ({written}\n) AS rows_of_the_test"), values)?;
     rows.into_iter()
         .map(|row| Ok(object("stdClass", array_items(row).into_iter().map(|(name, value)| Ok((string(&name)?, value))).collect::<Result<_>>()?)))
         .collect()
@@ -259,7 +264,7 @@ fn transaction(connection: &str, name: &str) -> Result<Value> {
         "transactionLevel" => return Ok(Int(is_open.into())),
         "beginTransaction" => {
             // Over the session of the test, the server has one transaction for all: this would be none of its own.
-            let session = || scalar("SELECT pg_backend_pid()", &[]);
+            let session = || scalar("SELECT pg_backend_pid()", &Null);
             if is_open || session()? == on(connection, session)? {
                 return Err(format!("needs PHP (->{name}() of the connection {connection} inside a transaction)").into());
             }
@@ -267,7 +272,7 @@ fn transaction(connection: &str, name: &str) -> Result<Value> {
             open(|open| *open = Some((connection.to_owned(), Some(begun))));
             // The cases that run at once share that database, where the rows of an open transaction would hold up those of
             // the others, or be held up by them. They take turns until each one ends its own.
-            on(connection, || scalar("SELECT pg_advisory_xact_lock(6005193184)::text", &[]))?;
+            on(connection, || scalar("SELECT pg_advisory_xact_lock(6005193184)::text", &Null))?;
         }
         _ => match open(Option::take) {
             Some((_, Some(begun))) if name == "commit" => wait(begun.commit()).map_err(failed)?,
@@ -323,6 +328,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     let work = || super::static_call(&format!("Illuminate\\Support\\Facades\\{owner}"), name, args.to_vec());
     match properties.first() {
         Some((_, connection)) if owner == "DB" && name == "disconnect" && args.is_empty() => static_call("DB", name, std::slice::from_ref(connection)),
+        Some(_) if name == "setEventDispatcher" => work().map(|_| Some(target.clone())),
         Some((_, connection)) => on(&string(connection)?, work).map(Some),
         None if matches!(name, "getDriverName" | "beforeExecuting") => Ok(None),
         None => work().map(Some),

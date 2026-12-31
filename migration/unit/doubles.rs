@@ -80,8 +80,26 @@ fn bind(class: &Value, double: &Value) -> Result<()> {
         }
         return placed;
     }
-    STATE.with_borrow_mut(|state| state.doubles.push(name));
+    if lacks_helper(&name).is_none() {
+        STATE.with_borrow_mut(|state| state.doubles.push(name));
+    }
     Ok(())
+}
+
+fn lacks_helper(class: &str) -> Option<Helper> {
+    helper(&format!("{}::lacks", short(class)))
+}
+
+/// What the application would need to take what the test bound, as the project says: `Charger::lacks` gets the object,
+/// and gives the place that is missing, or null when the application already does what the object does. The case needs
+/// no PHP then: it waits for the application.
+pub fn lacking() -> Option<String> {
+    let bound = STATE.with_borrow(|state| state.bound.clone());
+    bound.iter().rev().find_map(|(class, value)| match lacks_helper(class)?(vec![value.clone()]) {
+        Ok(Null) => None,
+        Ok(said) => string(&said).ok().map(|said| format!("the application in Rust lacks {said}")),
+        Err(error) => Some(error.to_string()),
+    })
 }
 
 /// `resolve(X::class)` of what the test bound as X.
@@ -119,6 +137,9 @@ pub fn hand(services: &[Value]) -> Result<bool> {
 /// not called for can't be told; any other goes on without it, and one that then fails is one that needs PHP.
 pub fn unbound() -> Result<()> {
     let (bound, asks) = STATE.with_borrow(|state| (state.doubles.first().cloned(), state.asks_doubles));
+    if let Some(reason) = lacking().filter(|_| asks) {
+        return Err(reason.into());
+    }
     let Some(class) = bound else { return Ok(()) };
     let reason = format!("the application in Rust doesn't take the double of {}", short(&class));
     if asks {

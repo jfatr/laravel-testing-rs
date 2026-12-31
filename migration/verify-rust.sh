@@ -51,7 +51,7 @@ cp app/.env app/.env.testing
 
 suite() { "$bin" laravel-test suite "$@"; }
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=36 rows=46
+cases=49 rows=56
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log

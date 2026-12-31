@@ -1161,6 +1161,8 @@ pub fn is_of_transaction(sql: &str) -> bool {
 pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (name, args) {
         ("session", []) => object(SESSION, Vec::new()),
+        // With a fake it is the fake.
+        ("resolve" | "app", [Text(name)]) if name == b"events" && !fakes_events() => object(DISPATCHER, Vec::new()),
         ("session", [key @ Text(_), rest @ ..]) if rest.len() <= 1 => session("get", &[std::slice::from_ref(key), rest].concat())?,
         ("sha1", [value]) => text(&hex(&sha1(&bytes_of(value)?))),
         ("serialize", [value]) => Text(serialize(value)?),
@@ -1236,7 +1238,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("Lang", "get" | "trans", _) => super::rust_backend::function("__", args.to_vec())?,
         ("Lang", "choice" | "transChoice", _) => super::rust_backend::function("trans_choice", args.to_vec())?,
         ("Http", "failedConnection", [] | [Null | Text(_)]) => object(FAILED_CONNECTION, vec![("message".into(), args.first().cloned().unwrap_or(Null))]),
-        // Its bindings have the types that PHP gives them: a statement with some needs PHP.
+        // With values it is of the connections.
         ("DB", "statement", [sql]) if cfg!(not(php_application)) => {
             let connection = super::data::connection()?;
             wait(connection.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(super::data::refused_statement)?;
@@ -1257,6 +1259,8 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("Queue", "getFacadeRoot", []) if FAKES.with_borrow(|fakes| fakes.queue.is_some()) => object(QUEUE_FAKE, Vec::new()),
         ("DB", "transactionLevel", []) => transaction_level()?,
         ("DB", "getEventDispatcher", []) => object(DISPATCHER, Vec::new()),
+        // The one that it has: the application may have taken it from its own connection, never from this one.
+        ("DB", "setEventDispatcher", [events]) if !fakes_events() && plain_object(events).is_some_and(|(class, _)| class == DISPATCHER) => object(CONNECTION, Vec::new()),
         ("Event", "listen", [Text(event), listener @ Callback(_)]) if hear_transactions(&String::from_utf8_lossy(event), listener)? => Null,
         ("DB", "beforeExecuting", [function]) => {
             before_executing(function)?;
@@ -1362,6 +1366,7 @@ pub fn signature(callee: &str) -> Option<&'static [(&'static str, &'static str)]
         "URL::signedRoute" => &[("name", ""), ("parameters", "[]"), ("expiration", "null"), ("absolute", "true")],
         "RateLimiter::increment" => &[("key", ""), ("decaySeconds", "60"), ("amount", "1")],
         "RateLimiter::hit" => &[("key", ""), ("decaySeconds", "60")],
+        "Process::result" => &[("output", "''"), ("errorOutput", "''"), ("exitCode", "0")],
         "Http::response" => &[("body", "null"), ("status", "200"), ("headers", "[]")],
         _ => return None,
     })

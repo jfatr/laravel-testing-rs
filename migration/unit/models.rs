@@ -509,13 +509,18 @@ fn select(sql: &str, binds: Vec<Value>) -> Result<Vec<Row>> {
     wait(query(sql, binds)?.select()).map_err(database_error)
 }
 
+/// `DB::statement()` with its values. What the server refuses is the QueryException of PHP.
+pub fn run_statement(sql: &str, binds: Vec<Value>) -> Result<()> {
+    wait(query(sql, binds)?.statement()).map(drop).map_err(refused_statement)
+}
+
 /// A column of a row by its place.
 fn decoded_at<T: laravel::db::Decode>(row: &Row, index: usize) -> Result<T> {
     row.try_get(index).map_err(|error| error.to_string().into())
 }
 
 /// The rows of a query whose only column is JSON.
-fn json_rows(sql: &str, binds: Vec<Value>) -> Result<Vec<Value>> {
+pub fn json_rows(sql: &str, binds: Vec<Value>) -> Result<Vec<Value>> {
     let mut values = Vec::new();
     for row in select(sql, binds)? {
         let json: Option<String> = decoded_at(&row, 0)?;
@@ -1231,7 +1236,18 @@ pub fn cast_set(info: &ModelInfo, column: &str, value: Value, row: &[(String, Va
             date if super::language::date_of(date).is_some() => return cast_set(info, column, super::language::date_of(date).unwrap_or(Null), row),
             other => return Err(format!("{} in the date {column}", shown(other)).into()),
         },
-        "enum" | "int" | "integer" | "bool" | "boolean" | "float" | "double" | "real" | "decimal" | "string" => value,
+        // Eloquent makes the case of the value, and PHP throws when the enum has none.
+        "enum" => {
+            let cases = |wanted: fn(&Value) -> bool| crate::factories::ENUMS.iter().any(|(owner, _, case)| *owner == &cast[5..] && parse_json(case.as_bytes()).is_some_and(|case| wanted(&case)));
+            // The files of the framework let a number pass for its text, and a text for its number.
+            let value = match &value {
+                Text(digits) if cases(|case| matches!(case, Int(_))) => std::str::from_utf8(digits).ok().and_then(|digits| digits.parse().ok()).map_or(value, Int),
+                Int(number) if cases(|case| matches!(case, Text(_))) => text(&number.to_string()),
+                _ => value,
+            };
+            own_static(&cast[5..], "from", &[value.clone()])?.unwrap_or(value)
+        }
+        "int" | "integer" | "bool" | "boolean" | "float" | "double" | "real" | "decimal" | "string" => value,
         _ => return super::cast_set(info, column, value, row),
     })
 }
@@ -2135,6 +2151,12 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
     };
     let read_column = |row: &Value, column: &str| -> Result<Value> {
         match row {
+            // PHP asks the database for that column only, so its accessor finds no other.
+            row @ Object(_) if model_info.is_some_and(|info| accessor(info, column).is_some()) => {
+                let of = model(row).ok_or("a model")?;
+                let only = of.attributes.iter().filter(|(name, _)| name == column).cloned().collect();
+                model_property(&remember(kept(&of.class, only)), column)
+            }
             row @ Object(_) => model_property(row, column),
             row => Ok(row.plain_entry(&text(column)).cloned().unwrap_or(Null)),
         }
@@ -2294,6 +2316,14 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             events::retrieved(row.iter().cloned().collect())?;
             let Some(row) = row else { return Ok(Null) };
             let column = string(column)?;
+            // A column of the pivot, by its table: of the row that relates this one.
+            if let Some((_, own)) = column.split_once('.').filter(|(of, _)| *of != table && pivot_relation(&conditions).is_some()) {
+                let (pivot, own_key, related, rows) = pivot_of(&conditions)?;
+                if column == format!("{pivot}.{own}") {
+                    let related = query_method(&rows, "where", &[text(related), read_column(&row, own_key)?])?;
+                    return query_method(&related, "value", &[text(own)]);
+                }
+            }
             let read = read_column(&row, &column)?;
             // As the attribute of a model: a case of an enum is an object there.
             objects::read(model_info.and_then(|info| cast_of(info, &column)), &read);
@@ -2571,6 +2601,11 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
                 pivot(&parent, &relation, "attach", std::slice::from_ref(&made))?;
             }
             return Ok(made);
+        }
+        ("make" | "newModelInstance", given @ ([] | [Array(_)])) if model_info.is_some() => {
+            let given = assignable(info(&string(&class)?)?, given.first().map(|given| array_items(given.clone())).unwrap_or_default())?;
+            let row = [given, owned(&conditions)].concat().iter().map(|(column, value)| Ok((string(column)?, value.clone()))).collect::<Result<_>>()?;
+            return super::unsaved(model_info.ok_or("a query without its model")?, row);
         }
         // A row, or the one that is there already when a unique index refuses it.
         ("createOrFirst", [Array(attributes), rest @ ..]) if model_info.is_some() && rest.len() <= 1 && made_here()? => {
@@ -3052,7 +3087,7 @@ fn array_with(value: &Value, with_relations: bool) -> Result<Value> {
     let mut out = Vec::new();
     for (column, _) in found.attributes.iter().filter(|(column, _)| shown(column)) {
         // An accessor over a column is of the array too.
-        if crate::factories::MODEL_METHODS.iter().any(|(class, method, _)| *class == info.class && method.strip_prefix("get:") == Some(column)) || crate::app_facts::ACCESSORS.contains(&(info.class, column.as_str())) {
+        if accessor(info, column).is_some() || crate::app_facts::ACCESSORS.contains(&(info.class, column.as_str())) {
             return Err(format!("->toArray() of a model whose {column} has an accessor").into());
         }
         // The texts of every language.
@@ -3067,7 +3102,7 @@ fn array_with(value: &Value, with_relations: bool) -> Result<Value> {
             }
             // What is Arrayable gives its own array, as a data class of a cast is.
             read if plain_object(&read).is_some_and(|(class, _)| super::laravel_data::class_of(&class).is_some()) => super::laravel_data::to_array(&read)?,
-            read => read,
+            read => super::laravel_data::items_to_array(read)?,
         };
         out.push((text(column), read));
     }
@@ -3115,6 +3150,15 @@ pub fn relation_kind_of(value: &Value) -> Option<&'static str> {
 /// The items of a list, without their places.
 fn items_of(list: &Value) -> Vec<Value> {
     if let Array(items) = list { items.iter().map(|(_, item)| item.clone()).collect() } else { Vec::new() }
+}
+
+/// Whether a model of this class is of another one too: of a parent of its class, or of an interface.
+pub fn extends(class: &str, asked: &str) -> bool {
+    let class = class.trim_start_matches('\\');
+    let asked = asked.trim_start_matches('\\');
+    let same = |kind: &&str| kind.eq_ignore_ascii_case(asked) || !asked.contains('\\') && short(kind).eq_ignore_ascii_case(asked);
+    let own = crate::app_facts::KINDS.iter().find(|(known, _)| *known == class).map_or(&[][..], |(_, kinds)| *kinds);
+    crate::app_facts::MODEL_KINDS.iter().chain(own).any(same)
 }
 
 /// Whether a relation, or a query, is one of this class. None when the value is neither.
@@ -3186,6 +3230,40 @@ fn owned_query(related: &ModelInfo, columns: Vec<(Value, Value)>) -> Result<Valu
     let (class, table, mut conditions, orders, limit) = query_parts(&query)?;
     conditions.push(list![Array(columns), OWNED, Null]);
     Ok(query_with(class, &table, conditions, orders, limit))
+}
+
+/// `save()`, `update()` and `delete()` of a model that writes them in its own way, as one whose rows nobody may change.
+pub fn overridden(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    // The forceDelete() of Eloquent calls delete().
+    let own = if name == "forceDelete" { "delete" } else { name };
+    let of_parent = name.strip_prefix("parent_");
+    if !matches!(of_parent.unwrap_or(own), "save" | "update" | "delete") {
+        return Ok(None);
+    }
+    let Some(found) = model(target) else { return Ok(None) };
+    // `parent::save($options)`: no option of save() changes what is written but `touch`, which nobody gives.
+    match (of_parent, args) {
+        (Some("save"), [] | [Array(_)]) if args.iter().all(|options| *options == Array(vec![])) => return Ok(Some(Bool(save(target, true)?))),
+        (Some("delete"), []) => return delete(target, false).map(Some),
+        (Some("update"), [Array(changes)]) | (Some("update"), [Array(changes), Array(_)]) => {
+            fill(target, &assignable(info(&found.class)?, changes.clone())?)?;
+            return Ok(Some(match overridden(target, "save", &[])? {
+                Some(saved) => saved,
+                None => Bool(save(target, true)?),
+            }));
+        }
+        (Some(other), _) => return Err(format!("parent::{other}() with these arguments").into()),
+        _ => {}
+    }
+    let class = info(&found.class)?.class;
+    let Some(source) = MODEL_METHODS.get(&(class, own)) else {
+        // Eloquent's update() calls save().
+        return if name == "update" && MODEL_METHODS.contains_key(&(class, "save")) && found.exists { overridden(target, "parent_update", args) } else { Ok(None) };
+    };
+    if name == "forceDelete" && source.contains("->parent_delete(") {
+        return Err(format!("needs PHP (->forceDelete() of {}, which has a delete() of its own)", short(class)).into());
+    }
+    run_source(class, own, source, std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some)
 }
 
 /// A method that the application wrote for its model, whose PHP the evaluator runs on the model of the test.
@@ -3290,7 +3368,13 @@ pub fn own_static(class: &str, name: &str, args: &[Value]) -> Result<Option<Valu
                     Ok(Some(value.clone()))
                 }
                 None if name == "tryFrom" => Ok(Some(Null)),
-                None => Err(Box::new(Failed(format!("{} is not a valid backing value for enum {class}", shown(value))))),
+                None => Err(Box::new(ServiceException {
+                    binding: None,
+                    code: None,
+                    classes: super::language::parents_of("ValueError"),
+                    message: text(&format!("{} is not a valid backing value for enum {class}", shown(value))),
+                    exception: Null,
+                })),
             };
         }
     }
@@ -3629,10 +3713,33 @@ fn relation_is_one(class: &str, name: &str) -> bool {
     crate::app_facts::ONE.iter().any(|(owner, relation)| *owner == class && *relation == name)
 }
 
+/// What the model's class reads instead of a column, or of nothing, in PHP. It is empty when that has no Rust form.
+fn accessor(info: &ModelInfo, name: &str) -> Option<&'static str> {
+    MODEL_METHODS.get(&(info.class, format!("get:{name}").as_str())).copied()
+}
+
+pub fn has_accessor(info: &ModelInfo, name: &str) -> bool {
+    accessor(info, name).is_some()
+}
+
+fn read_by(info: &ModelInfo, name: &str, source: &'static str, value: &Value, found: &Model, stored: Value) -> Result<Value> {
+    if source.is_empty() {
+        return Err(format!("needs PHP (->{name} of {}: an accessor that has no Rust form)", short(info.class)).into());
+    }
+    let attributes = Array(found.attributes.iter().map(|(column, value)| (text(column), value.clone())).collect());
+    let read = run_source(info.class, name, source, vec![value.clone(), stored, attributes])?;
+    let of = crate::factories::RETURNS.iter().find(|(class, method, _)| *class == info.class && method.strip_prefix("get:") == Some(name));
+    objects::read(of.map(|(.., of)| format!("enum:{of}")).as_deref(), &read);
+    Ok(read)
+}
+
 pub fn model_property(value: &Value, name: &str) -> Result<Value> {
     let found = model(value).ok_or_else(|| format!("->{name} of {} needs PHP", shown(value)))?;
     let info = info(&found.class)?;
     if let Some((_, stored)) = found.attributes.iter().find(|(column, _)| column == name) {
+        if let Some(source) = accessor(info, name) {
+            return read_by(info, name, source, value, &found, stored.clone());
+        }
         if let Some(read) = super::packages::translation(info, name, stored)? {
             return Ok(read);
         }
@@ -3664,9 +3771,8 @@ pub fn model_property(value: &Value, name: &str) -> Result<Value> {
     if name == "exists" {
         return Ok(Bool(found.exists));
     }
-    if let Some((_, _, source)) = crate::factories::MODEL_METHODS.iter().find(|(class, method, _)| *class == info.class && method.strip_prefix("get:") == Some(name)) {
-        let attributes = Array(found.attributes.iter().map(|(column, value)| (text(column), value.clone())).collect());
-        return run_source(info.class, name, source, vec![value.clone(), Null, attributes]);
+    if let Some(source) = accessor(info, name).filter(|source| !source.is_empty()) {
+        return read_by(info, name, source, value, &found, Null);
     }
     // `morphTo()`: the columns say the class and the key, unless the class is one that no model has.
     let of = |end: &str| {
@@ -3747,7 +3853,7 @@ thread_local! {
 
 /// Runs what makes the rows of a factory. Each factory has the models of its own `->recycle()`, and what it had before
 /// is there again after it.
-fn recycling<T>(models: Vec<Value>, make: impl FnOnce() -> T) -> T {
+pub fn recycling<T>(models: Vec<Value>, make: impl FnOnce() -> T) -> T {
     let _before = Restored(RECYCLED.replace(models));
     make()
 }
@@ -3768,7 +3874,7 @@ fn recycled(class: &str) -> Option<Value> {
 }
 
 /// The model that a factory given as a parent stands for: one of `->recycle()`, or a new one whose own parents may be.
-fn recycled_or_made(factory: &Value) -> Result<Value> {
+pub fn recycled_or_made(factory: &Value) -> Result<Value> {
     let parts = items_of(factory.plain_entry(&text("__factory")).ok_or("expected a factory")?);
     if let Some(found) = recycled(&string(&parts[0])?) {
         return Ok(found);
@@ -3778,10 +3884,10 @@ fn recycled_or_made(factory: &Value) -> Result<Value> {
 
 /// The same for the parent of a row by its class.
 pub fn recycled_or_new(class: &str) -> Result<Value> {
-    if RECYCLED.with_borrow(Vec::is_empty) {
+    if RECYCLED.with_borrow(Vec::is_empty) && !is_configured(class)? {
         return create(class, &[], Vec::new());
     }
-    recycled_or_made(&array!["__factory" => list![class, list![], list![], Null]])
+    recycled_or_made(&super::new_factory(class)?)
 }
 
 /// A factory with the models that the one that asks for it has.
@@ -4004,7 +4110,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
             let relation: String = letters.next().map(|first| first.to_lowercase().chain(letters).collect()).unwrap_or_default();
             need(&relation)?;
             let related = related_class(own, &relation)?;
-            let mut children = array!["__factory" => list![related, list![], list![], Null]];
+            let mut children = super::new_factory(related)?;
             for value in given {
                 children = match value {
                     count @ Int(_) => factory_method(&children, "count", std::slice::from_ref(count))?,
@@ -4049,6 +4155,11 @@ fn relation_kind(info: &ModelInfo, name: &str) -> Option<Relation> {
 
 fn related_class(info: &ModelInfo, name: &str) -> Result<&'static str> {
     crate::app_facts::RELATED.iter().find(|(class, relation, _)| *class == info.class && *relation == name).map(|(_, _, related)| *related).ok_or_else(|| format!("{} has no relation {name}", short(info.class)).into())
+}
+
+/// Whether each new factory of the model runs a `configure()` here.
+pub fn is_configured(class: &str) -> Result<bool> {
+    Ok(made_here()? && has_method(info(class)?, "configure"))
 }
 
 /// Whether the factory of a model has this method, other than its states.
@@ -4244,7 +4355,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         };
         let mut factory = array!["__factory" => list![info.class, list![], list![], count]];
         // configure(), as Factory::new() calls it, unless the model writes the factory's rows with it.
-        if made_here()? && has_method(info, "configure") {
+        if is_configured(info.class)? {
             factory = factory_method(&factory, "configure", &[])?;
         }
         return Ok(Some(match state {
@@ -4373,6 +4484,9 @@ fn route_url(name: &str, args: &[Value]) -> Result<Value> {
 
 pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     if let Some(value) = of_factory(target, name, args)? {
+        return Ok(Some(value));
+    }
+    if let Some(value) = overridden(target, name, args)? {
         return Ok(Some(value));
     }
     if *target == Object(u64::MAX) {
@@ -4511,6 +4625,12 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         ("unreadNotifications", []) if morph(info.class, "notifications").is_some() => query_method(&relation_query(target, "notifications")?.ok_or("a relation")?, "whereNull", &[text("read_at")])?,
         ("getMorphClass", []) => text(morph_name(info.class)?),
         (relation, []) if relation_kind(info, relation).is_some() || morph(info.class, relation).is_some() => array!["__relation" => list![target.clone(), relation]],
+        // A method of a query on a model asks the whole table, and not its row: `$model->first()` is the first of all.
+        (
+            "first" | "firstOrFail" | "find" | "findOrFail" | "where" | "whereIn" | "whereNotIn" | "whereNull" | "whereNotNull" | "whereKey" | "whereHas" | "orderBy" | "orderByDesc" | "latest" | "oldest"
+            | "get" | "pluck" | "count" | "exists" | "doesntExist" | "firstWhere",
+            _,
+        ) if !has_own(info, name) => query_method(&query_of(info)?, name, args)?,
         _ => return Ok(None),
     }))
 }
@@ -4620,6 +4740,7 @@ pub mod objects {
             "timestamp" => Kind::Plain,
             name if DATES.contains(&name) => Kind::Date,
             "collection" => Kind::Collection,
+            _ if kind.trim_start_matches('\\') == super::super::laravel_data::COLLECTION => Kind::Collection,
             _ => Kind::Plain,
         };
         if matches!(kind, Kind::Date | Kind::Case(_)) {
@@ -4629,6 +4750,14 @@ pub mod objects {
             case(class, value);
         }
         LAST.set(kind);
+    }
+
+    /// Whether a value has a case of an enum in it, which is its value here and PHP writes as `\\Status::Open`.
+    pub fn has_case(expression: &super::super::Expr, value: &Value) -> bool {
+        fn within(value: &Value, cases: &[(String, Value)]) -> bool {
+            matches!(value, Array(items) if items.iter().any(|(_, item)| within(item, cases))) || cases.iter().any(|(_, case)| case == value)
+        }
+        matches!(kind_of(expression, value), Some(Kind::Case(_))) || CASES.with_borrow(|cases| within(value, cases))
     }
 
     /// The enum of the case that `$model->name` read last.
@@ -4968,6 +5097,14 @@ pub mod objects {
         says.all(|other| other == first).then_some(first)
     }
 
+    /// The enum whose case it gives, of the methods of this name that several classes have: the only one with that case.
+    fn case_given_by(method: &str, value: &Value) -> Option<String> {
+        let has = |owner: &str| crate::factories::ENUMS.iter().any(|(of, _, case)| *of == owner && parse_json(case.as_bytes()).as_ref() == Some(value));
+        let mut says = crate::factories::RETURNS.iter().filter(|(_, name, of)| *name == method && has(of)).map(|(.., of)| *of);
+        let first = says.next()?;
+        says.all(|other| other == first).then(|| first.to_owned())
+    }
+
     /// What the method of a service says that it gives. The name alone tells of a call without its class, when all agree.
     fn of_service(class: Option<&str>, method: &str) -> Option<Kind> {
         let mut says = crate::factories::SERVICE_RETURNS.iter().filter(|(owner, name, _)| match class {
@@ -4991,6 +5128,7 @@ pub mod objects {
         use super::super::Expr;
         match expression {
             Expr::Array(entries) => entries.iter().all(|(.., spread)| !spread).then_some(entries),
+            Expr::Assign(_, value) => written_list(value),
             Expr::Invoke(function, _) => match &**function {
                 Expr::Lambda(_, body) => written_list(body),
                 _ => None,
@@ -5084,6 +5222,7 @@ pub mod objects {
             Expr::Method(_, name, args, _) if matches!(name.as_str(), "getAttribute" | "getAttributeValue") && args.len() == 1 => last(),
             Expr::Method(_, name, ..) if is_array && given_by(name) == Some("array") => Kind::Plain,
             Expr::Method(_, name, ..) if !is_array && *value != Null && given_by(name).is_some_and(|given| given != "array") => Kind::Case(given_by(name)?.to_owned()),
+            Expr::Method(_, name, ..) if !is_array && *value != Null && case_given_by(name, value).is_some() => Kind::Case(case_given_by(name, value)?),
             Expr::Method(..) if is_array && LISTS.with_borrow(|answered| answered.contains(value)) => Kind::Plain,
             // `->pluck('tags', 'name')->get('one')`: the column as each item has it.
             Expr::Method(items, name, args, _) if is_array && name == "get" && args.len() == 1 && matches!(&**items, Expr::Method(_, pluck, ..) if pluck == "pluck") => Kind::Plain,
@@ -5114,9 +5253,14 @@ pub mod objects {
             // What a fake recorded.
             Expr::Static(class, name, _) if is_array && matches!(short(class), "Notification" | "Mail" | "Queue" | "Bus" | "Event") && matches!(name.as_str(), "sent" | "queued" | "pushed" | "dispatched" | "dispatchedSync" | "dispatchedAfterResponse") => Kind::Collection,
             Expr::Static(class, name, _) if is_array && matches!((short(class), name.as_str()), ("Bus", "batched") | ("Http", "recorded")) => Kind::Collection,
+            // What PHP's functions of keys answer to a step.
+            Expr::Static(class, ..) if is_array && short(class) == "FixtureCertificates" => Kind::Plain,
             Expr::Static(class, name, _) if is_array && returned(class, name).is_some() => returned(class, name)?,
             // `is_array($row) ? $row['status'] : $row->status`: a column, when what it read last is the value.
             Expr::Ternary(..) | Expr::Binary("??", ..) if !is_array && last() != Kind::Plain && SEEN.with_borrow(|seen| seen.last() == Some(value)) && reads_a_column(expression) => last(),
+            // The rows of a query of the test's own SQL.
+            Expr::Static(class, name, _) if is_array && short(class) == "DB" && name == "select" => Kind::Plain,
+            Expr::Method(connection, name, ..) if is_array && name == "select" && matches!(&**connection, Expr::Static(class, name, _) if short(class) == "DB" && name == "connection") => Kind::Plain,
             Expr::Static(_, name, _) if is_array && matches!(name.as_str(), "all" | "get" | "pluck" | "find" | "findMany" | "create" | "createMany") => Kind::Collection,
             Expr::Call(name, _) if matches!(name.trim_start_matches('\\'), "now" | "today") => Kind::Date,
             Expr::Call(name, _) if name.trim_start_matches('\\') == "collect" => Kind::Collection,
@@ -5228,7 +5372,13 @@ pub mod objects {
                     }
                     return Ok(hold(Held::Collection(Array(items))));
                 }
-                if !gives_texts(expression) && items.iter().any(|(_, item)| seen(item)) {
+                // `['kind' => $order->kind->value]`: the text of the case, unless a model has a column of that name.
+                let plain = |at: usize| {
+                    let read = |item: &super::super::Expr| matches!(item, super::super::Expr::Property(of, name, false) if name == "value" && matches!(**of, super::super::Expr::Property(..)));
+                    let column = || crate::app_facts::CASTS.iter().any(|(_, column, _)| *column == "value");
+                    written_list(expression).filter(|written| written.len() == items.len()).is_some_and(|written| read(&written[at].1)) && !column()
+                };
+                if !gives_texts(expression) && items.iter().enumerate().any(|(at, (_, item))| seen(item) && !plain(at)) {
                     return Err("needs PHP (an array of dates or of cases of an enum)".into());
                 }
                 match kind {

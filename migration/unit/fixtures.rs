@@ -3,7 +3,6 @@
 
 const BLUEPRINT: &str = "Illuminate\\Database\\Schema\\Blueprint";
 const COLUMN: &str = "Illuminate\\Database\\Schema\\ColumnDefinition";
-const ZIP: &str = "ZipArchive";
 const ENCRYPTER: &str = "Illuminate\\Encryption\\Encrypter";
 const STRINGS: &str = "Illuminate\\Support\\Str";
 const FINDER: &str = "Symfony\\Component\\Process\\ExecutableFinder";
@@ -87,42 +86,8 @@ pub fn construct(class: &str, args: &[Value]) -> Option<Value> {
             let cipher = args.get(1).cloned().unwrap_or_else(|| text("aes-128-cbc"));
             Some(object(ENCRYPTER, vec![("key".into(), args[0].clone()), ("cipher".into(), cipher)]))
         }
-        ZIP if args.is_empty() => Some(object(ZIP, vec![("path".into(), Null), ("entries".into(), Null)])),
         _ => None,
     }
-}
-
-/// A new ZIP file with these entries, stored without compression, which any reader takes.
-fn zipped(entries: &[(Value, Value)]) -> Result<Vec<u8>> {
-    let size = |bytes: &[u8]| u32::try_from(bytes.len()).map_err(|_| "a ZIP file that large");
-    let (mut file, mut index) = (Vec::new(), Vec::new());
-    for (_, entry) in entries {
-        let (Text(name), Text(content)) = (entry.get(&Int(0))?, entry.get(&Int(1))?) else { return Err("an entry of a ZIP file".into()) };
-        let at = size(&file)?;
-        // Version 2.0, names in UTF-8, stored, and 1 January 1980, the first day that the format has.
-        let mut said = vec![20, 0, 0, 8, 0, 0, 0, 0, 33, 0];
-        said.extend(crc32(&content).to_le_bytes());
-        said.extend([size(&content)?.to_le_bytes(), size(&content)?.to_le_bytes()].concat());
-        said.extend(u16::try_from(name.len())?.to_le_bytes());
-        said.extend([0, 0]);
-        file.extend(b"PK\x03\x04");
-        file.extend(&said);
-        file.extend(&name);
-        file.extend(&content);
-        index.extend(b"PK\x01\x02\x14\0");
-        index.extend(&said);
-        index.extend([0; 10]);
-        index.extend(at.to_le_bytes());
-        index.extend(&name);
-    }
-    let (at, count) = (size(&file)?, u16::try_from(entries.len())?.to_le_bytes());
-    file.extend(&index);
-    file.extend(b"PK\x05\x06\0\0\0\0");
-    file.extend([count, count].concat());
-    file.extend(size(&index)?.to_le_bytes());
-    file.extend(at.to_le_bytes());
-    file.extend([0, 0]);
-    Ok(file)
 }
 
 pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
@@ -181,44 +146,6 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
                 ("decryptString", [value]) => text(&encrypter()?.decrypt_string(&string(value)?).map_err(|error| format!("DecryptException: {error}"))?),
                 ("getKey", []) => property(properties, "key").clone(),
                 _ => return Err(format!("needs PHP (->{name}() of an encrypter)").into()),
-            };
-            Ok(Some(value))
-        }
-        ZIP => {
-            let value = match (name, args) {
-                ("open", [path, flags @ ..]) if flags.len() <= 1 => {
-                    let flags = flags.first().map_or(Ok(0), int_of)?;
-                    let there = std::fs::metadata(string(path)?).is_ok_and(|file| file.len() > 0);
-                    let reads = there && matches!(flags, 0 | 16);
-                    if reads {
-                        super::spreadsheets::Zip::open(&string(path)?)?;
-                    } else if !matches!(flags, 1 | 8 | 9) || there && flags & 8 == 0 {
-                        return Err("needs PHP (ZipArchive::open() of a file to add to)".into());
-                    }
-                    set_property(target, "path", path.clone());
-                    set_property(target, "entries", if reads { Null } else { list![] });
-                    Bool(true)
-                }
-                ("getFromName", [name]) if *property(properties, "path") != Null && *property(properties, "entries") == Null => {
-                    super::spreadsheets::Zip::open(&string(property(properties, "path"))?)?.read(&string(name)?)?.map_or(Bool(false), Text)
-                }
-                ("close", []) if *property(properties, "path") != Null && *property(properties, "entries") == Null => {
-                    set_property(target, "path", Null);
-                    Bool(true)
-                }
-                ("addFromString", [name @ Text(_), content @ Text(_)]) if *property(properties, "path") != Null && *property(properties, "entries") != Null => {
-                    let mut entries = property(properties, "entries").clone();
-                    entries.push_item(list![name.clone(), content.clone()])?;
-                    set_property(target, "entries", entries);
-                    Bool(true)
-                }
-                ("close", []) if *property(properties, "path") != Null => {
-                    let written = zipped(&array_items(property(properties, "entries").clone()))?;
-                    super::php("file_put_contents($path, $content)", vec![property(properties, "path").clone(), Text(written)])?;
-                    set_property(target, "path", Null);
-                    Bool(true)
-                }
-                _ => return Err(format!("needs PHP (ZipArchive->{name}())").into()),
             };
             Ok(Some(value))
         }

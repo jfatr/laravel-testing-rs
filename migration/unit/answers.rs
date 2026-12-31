@@ -139,6 +139,55 @@ fn all_digits(number: f64) -> String {
     }
 }
 
+/// PHP's var_export() of what has no objects, with this many spaces before it.
+pub fn exported(value: &Value, indent: usize) -> Result<Vec<u8>> {
+    let quoted = |text: &[u8]| {
+        let mut out = vec![b'\''];
+        for byte in text {
+            match byte {
+                b'\\' | b'\'' => out.extend([b'\\', *byte]),
+                0 => out.extend(b"' . \"\\0\" . '"),
+                byte => out.push(*byte),
+            }
+        }
+        out.push(b'\'');
+        out
+    };
+    Ok(match value {
+        Null => b"NULL".to_vec(),
+        Bool(value) => value.to_string().into_bytes(),
+        // The lowest number has no way to be written as one.
+        Int(i64::MIN) => b"-9223372036854775807-1".to_vec(),
+        Int(number) => number.to_string().into_bytes(),
+        Float(number) if number.is_nan() => b"NAN".to_vec(),
+        Float(number) if number.is_infinite() => if *number < 0.0 { b"-INF".to_vec() } else { b"INF".to_vec() },
+        Float(number) => {
+            let digits = all_digits(*number);
+            if digits.contains(['.', 'E']) { digits } else { format!("{digits}.0") }.into_bytes()
+        }
+        Text(text) => quoted(text),
+        Array(items) => {
+            let margin = " ".repeat(indent);
+            let mut out = b"array (\n".to_vec();
+            for (key, item) in items {
+                let key = match key {
+                    Text(key) => quoted(key),
+                    key => exported(key, 0)?,
+                };
+                out.extend([margin.as_bytes(), b"  ", &key, b" => "].concat());
+                if matches!(item, Array(_)) {
+                    out.extend(format!("\n{margin}  ").into_bytes());
+                }
+                out.extend(exported(item, indent + 2)?);
+                out.extend(b",\n");
+            }
+            out.extend([margin.as_bytes(), b")"].concat());
+            out
+        }
+        _ => return Err("needs PHP (var_export() of an object)".into()),
+    })
+}
+
 /// PHP's serialize() of what has no objects.
 pub fn serialize(value: &Value) -> Result<Vec<u8>> {
     Ok(match value {

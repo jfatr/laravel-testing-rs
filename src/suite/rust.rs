@@ -392,6 +392,8 @@ pub(super) fn run(
         "testing.rs",
         "language.rs",
         "spreadsheets.rs",
+        "word.rs",
+        "xml.rs",
         "openssl.rs",
     ] {
         write_if_changed(
@@ -576,6 +578,10 @@ pub(super) fn run(
     if !notifies(&krate) {
         command.env("UNIT_NO_NOTIFICATIONS", "1");
     }
+    // Each application in Rust has fake disks of its own, as each PHP worker with its token: their cases don't wait for one another.
+    command
+        .env("UNIT_OCTANE_DISKS", "token")
+        .env("UNIT_OCTANE_DIR", &home);
     // The PHP of a step is evaluated recursively, in a debug build: more than the 2 MiB of a test's thread.
     if std::env::var_os("RUST_MIN_STACK").is_none() {
         command.env("RUST_MIN_STACK", (16 << 20).to_string());

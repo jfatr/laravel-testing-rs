@@ -1303,6 +1303,10 @@ fn has(changes: &[(String, Value)], args: &[Value]) -> Result<bool> {
 }
 
 fn original(info: &ModelInfo, found: &Model, column: &str) -> Result<Option<Value>> {
+    #[cfg(rust_data)]
+    if data::has_accessor(info, column) {
+        return Err(format!("needs PHP (->getOriginal() of {column}, which has an accessor)").into());
+    }
     found.original.iter().find(|(name, _)| name == column).map(|(_, value)| cast_get(info, column, value.clone(), &found.original)).transpose()
 }
 

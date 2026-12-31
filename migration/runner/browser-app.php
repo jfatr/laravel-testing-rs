@@ -128,7 +128,7 @@ function nestedRelation(string $class, ReflectionMethod $method): ?array
         $relation = R\Relation::noConstraints(static fn () => (new $class)->{$method->name}());
         $key = match (true) {
             $relation instanceof R\BelongsToMany => $relation->getParentKeyName(),
-            $relation instanceof R\HasOneOrMany => $relation->getLocalKeyName(),
+            $relation instanceof R\HasOneOrMany, $relation instanceof R\HasManyThrough, $relation instanceof R\HasOneThrough => $relation->getLocalKeyName(),
             default => null,
         };
         if ($key === null) return null;
@@ -138,6 +138,9 @@ function nestedRelation(string $class, ReflectionMethod $method): ?array
         $relation = $model->{$method->name}();
         $related = $relation->getRelated();
         $query = clone $relation->getQuery()->getQuery();
+        // The rows in between that are deleted, which a scope of the relation leaves out.
+        if (($relation instanceof R\HasManyThrough || $relation instanceof R\HasOneThrough) && $relation->throughParentSoftDeletes() && !in_array('SoftDeletableHasManyThrough', $relation->getQuery()->removedScopes(), true))
+            $query->whereNull($relation->getParent()->getQualifiedDeletedAtColumn());
         $orders = [];
         foreach ($query->orders ?? [] as $order) {
             $name = is_string($order['column'] ?? null) && preg_match('/^(?:'.preg_quote($related->getTable(), '/').'\.)?(\w+)$/D', $order['column'], $found) ? $found[1] : null;
@@ -165,13 +168,15 @@ function nestedRelation(string $class, ReflectionMethod $method): ?array
 
 $parser = (new PhpParser\ParserFactory)->createForHostVersion();
 $remote = getenv('LARAVEL_TEST_MODELS_EVENTS') === 'php';
-$defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $constrained = $shaped = $nested = $pivots = $joined = $pivotKeys = $serialized = $polymorph = $morphClasses = $morphTos = $morphOwners = [];
+$defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $constrained = $shaped = $nested = $pivots = $joined = $pivotKeys = $serialized = $polymorph = $morphClasses = $morphTos = $morphOwners = $kinds = [];
+$common = [Model::class, ...class_parents(Model::class), ...class_implements(Model::class)];
 $typed = '';
 $hard = $unheard = [];
 foreach (array_unique($classes) as $class) {
     if (!is_subclass_of($class, Model::class) || ($type = new ReflectionClass($class))->isAbstract()) continue;
     $model = new $class;
     $short = class_basename($class);
+    $kinds[] = '    ('.rust($class).', &['.implode(', ', array_map(rust(...), array_values(array_diff([...class_parents($class), ...class_implements($class)], $common)))).']),';
     try {
         $morphClasses[] = '    ('.rust($class).', '.rust($model->getMorphClass()).'),';
     } catch (Illuminate\Database\ClassMorphViolationException) {
@@ -276,6 +281,12 @@ foreach (array_unique($classes) as $class) {
             if ($relation instanceof R\BelongsToMany) $joined[] = '    ('.rust($class).', ('.implode(', ', array_map(rust(...), [
                 $method->name, TenantTables::name($relation->getRelated()->getConnectionName(), $relation->getTable()), $relation->getForeignPivotKeyName(), $relation->getRelatedPivotKeyName(), $relation->getParentKeyName(), $relation->getRelatedKeyName(), $relation->createdAt() ?? '', $relation->updatedAt() ?? '',
             ])).', '.(in_array($relation->createdAt(), $relation->getPivotColumns(), true) ? 'true' : 'false').'), '.($relation instanceof R\MorphToMany ? rust($relation->getMorphType()).', '.rust($relation->getMorphClass()) : '"", ""').'),';
+            // By the keys of another table.
+            if ($relation instanceof R\HasManyThrough || $relation instanceof R\HasOneThrough) {
+                if ($sql = nestedRelation($class, $method)) $nested[] = '    ('.rust($class).', '.rust($method->name).', '.implode(', ', $sql).'),';
+                else $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
+                continue;
+            }
             if (!$query->wheres && !$query->orders && !$query->limit && !$relation instanceof R\MorphToMany) continue;
             // Columns compared with a value, and orders by them; anything else is of PHP.
             $table = $relation->getRelated()->getTable();
@@ -652,6 +663,7 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// What the arrays of a model leave out, keep and add: class, hidden, visible, appended.\npub static SERIALIZED: &[(&str, &[&str], &[&str], &[&str])] = &[\n".implode("\n", $serialized)."\n];\n\n".
     "/// The polymorphic ones: class, name, the class that they give, the column of the type and its value, the column of the key, the own key.\npub static MORPHS: &[(&str, &str, &str, &str, &str, &str, &str)] = &[\n".implode("\n", $polymorph)."\n];\n\n".
     "/// The column that a `morphTo()` finds a model by, where that isn't its key: class, relation, the class that it gives, column.\npub static MORPH_OWNERS: &[(&str, &str, &str, &str)] = &[\n".implode("\n", $morphOwners)."\n];\n\n".
+    "/// The parents and the interfaces of each model, without those that every model has.\npub static KINDS: &[(&str, &[&str])] = &[\n".implode("\n", $kinds)."\n];\n\npub static MODEL_KINDS: &[&str] = &[".implode(', ', array_map(rust(...), $common))."];\n\n".
     "/// What a polymorphic column has for each model.\npub static MORPH_CLASSES: &[(&str, &str)] = &[\n".implode("\n", $morphClasses)."\n];\n\n".
     "/// The states of the factories: class, method.\npub static STATES: &[(&str, &str)] = &[\n".implode('', array_map(static fn ($class, $fact) => implode('', array_map(static fn ($name) => '    ('.rust($class).', '.rust($name)."),\n", array_filter(array_keys($fact['states']), static fn ($name) => !method_exists(Illuminate\Database\Eloquent\Factories\Factory::class, (string) $name)))), array_keys($facts), $facts))."];\n\n".
     "/// What Laravel guesses a relation to each model is called: class, of many, of one.\npub static NAMES: &[(&str, &str, &str)] = &[\n".implode('', array_map(static fn ($class) => '    ('.rust($class).', '.rust(Str::camel(Str::plural(class_basename($class)))).', '.rust(Str::camel(class_basename($class)))."),\n", array_keys($facts)))."];\n\n".

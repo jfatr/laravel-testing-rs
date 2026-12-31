@@ -153,6 +153,7 @@ pub(super) fn constant(name: &str) -> Option<Value> {
         "E_ERROR" => 1,
         "ZipArchive::CREATE" => 1,
         "ZipArchive::OVERWRITE" => 8,
+        "LIBXML_NOBLANKS" => 256,
         "FILTER_VALIDATE_IP" => 275,
         "FILTER_VALIDATE_INT" => 257,
         "FILTER_VALIDATE_BOOL" | "FILTER_VALIDATE_BOOLEAN" => 258,
@@ -258,6 +259,9 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("UnexpectedValueException", "RuntimeException"),
 ];
 
+/// What a request that isn't valid throws.
+const VALIDATION: &str = "Illuminate\\Validation\\ValidationException";
+
 /// The exception of `findOrFail()`, which says the model and the keys that it had.
 const NOT_FOUND: &str = "Illuminate\\Database\\Eloquent\\ModelNotFoundException";
 
@@ -352,6 +356,76 @@ pub fn sql_of(value: &Value) -> Result<Option<String>> {
         return Ok(None);
     }
     string(&properties.first().ok_or("an expression without its SQL")?.1).map(Some)
+}
+
+/// A query of the test's own SQL with the marks of PostgreSQL in place of PDO's, `?` or `:name`, and its values as PDO
+/// sends them: each one is a text that the server reads as the type that it expects there. None where PHP doesn't say
+/// which value goes where.
+pub fn with_marks(sql: &str, bindings: &Value) -> Result<Option<(String, Vec<Value>)>> {
+    let given = match bindings {
+        Null => Vec::new(),
+        Array(items) => items.clone(),
+        _ => return Ok(None),
+    };
+    let named = given.iter().all(|(key, _)| matches!(key, Text(_))) && !given.is_empty();
+    if !named && given.iter().enumerate().any(|(at, (key, _))| *key != Int(at as i64)) {
+        return Ok(None);
+    }
+    let names: Vec<String> = given.iter().filter(|_| named).map(|(key, _)| Ok(string(key)?.trim_start_matches(':').to_owned())).collect::<Result<_>>()?;
+    // A `$body$` and an escaped quote end where each version of PDO says.
+    if sql.contains("\\'") || sql.contains('$') && !given.is_empty() {
+        return Ok(None);
+    }
+    let (mut written, mut rest) = (String::new(), sql);
+    let (mut marks, mut used) = (0, vec![false; names.len()]);
+    while let Some(letter) = rest.chars().next() {
+        let whole = |end: &str| rest[letter.len_utf8()..].find(end).map_or(rest.len(), |at| at + letter.len_utf8() + end.len());
+        let taken = match letter {
+            '\'' | '"' => whole(&letter.to_string()),
+            '-' if rest.starts_with("--") => whole("\n"),
+            '/' if rest.starts_with("/*") => whole("*/"),
+            ':' if rest.starts_with("::") => 2,
+            // An operator of PostgreSQL.
+            '?' if rest.starts_with("??") => {
+                written.push('?');
+                rest = &rest[2..];
+                continue;
+            }
+            '?' => {
+                marks += 1;
+                written += &format!("${marks}");
+                rest = &rest[1..];
+                continue;
+            }
+            ':' => {
+                let name: String = rest[1..].chars().take_while(|letter| letter.is_ascii_alphanumeric() || *letter == '_').collect();
+                if name.is_empty() {
+                    1
+                } else {
+                    let Some(at) = names.iter().position(|known| *known == name) else { return Ok(None) };
+                    used[at] = true;
+                    written += &format!("${}", at + 1);
+                    rest = &rest[1 + name.len()..];
+                    continue;
+                }
+            }
+            letter => letter.len_utf8(),
+        };
+        written += &rest[..taken];
+        rest = &rest[taken..];
+    }
+    if named && (marks > 0 || used.contains(&false)) || !named && marks != given.len() {
+        return Ok(None);
+    }
+    let values = given.into_iter().map(|(_, value)| {
+        Ok(match value {
+            Null => Null,
+            Bool(value) => text(if value { "1" } else { "0" }),
+            Int(_) | Float(_) | Text(_) => text(&string(&value)?),
+            other => return Err(format!("needs PHP ({} in a query)", shown(&other)).into()),
+        })
+    });
+    Ok(Some((written, values.collect::<Result<_>>()?)))
 }
 
 /// A method of a query with a `DB::raw()` in the place of a column, as the one that takes SQL: `whereIn(DB::raw('lower(name)'), $names)`
@@ -474,6 +548,51 @@ fn failed_query(class: &str, args: &[Value]) -> Option<Value> {
     }
     let message = format!("{} (Connection: {}, SQL: {query})", string(&property("message")?).ok()?, string(connection).ok()?);
     Some(object(class, vec![("message".into(), text(&message)), ("code".into(), property("code").unwrap_or(Int(0))), ("previous".into(), previous.clone())]))
+}
+
+/// A line of Laravel for a number, in the language of the application.
+#[cfg(rust_data)]
+fn in_language(line: &str, count: i64) -> Result<Value> {
+    super::function("trans_choice", vec![text(line), Int(count)])
+}
+
+#[cfg(not(rust_data))]
+fn in_language(line: &str, count: i64) -> Result<Value> {
+    Ok(text(&line.replace(":count", &count.to_string())))
+}
+
+/// `ValidationException::withMessages(['email' => '...'])`: the messages of each field, and in the exception's own the first
+/// one and how many more there are.
+pub(super) fn of_validation(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let class = class.trim_start_matches('\\');
+    let (VALIDATION, "withMessages", [Array(fields)]) = (class, name, args) else { return Ok(None) };
+    let (mut errors, mut all) = (Vec::new(), Vec::new());
+    for (field, messages) in fields {
+        // The bag of messages keeps each one once, and no field without any.
+        let mut own: Vec<Value> = Vec::new();
+        for message in super::answers::wrapped(messages) {
+            if !matches!(message, Text(_)) {
+                return Err("needs PHP (withMessages() of what is no text)".into());
+            }
+            if !own.contains(&message) {
+                own.push(message);
+            }
+        }
+        all.extend(own.iter().cloned());
+        if !own.is_empty() {
+            errors.push((field.clone(), listed(own.into_iter())));
+        }
+    }
+    let message = match all.split_first() {
+        None => in_language("The given data was invalid.", 0)?,
+        Some((first, [])) => first.clone(),
+        Some((first, more)) => {
+            let line = format!("(and :count more {})", if more.len() == 1 { "error" } else { "errors" });
+            text(&format!("{} {}", string(first)?, string(&in_language(&line, more.len() as i64)?)?))
+        }
+    };
+    let properties = [("message", message), ("code", Int(0)), ("previous", Null), ("errors", Array(errors)), ("status", Int(422)), ("errorBag", text("default")), ("redirectTo", Null), ("response", Null)];
+    Ok(Some(object(class, properties.map(|(name, value)| (name.to_owned(), value)).into())))
 }
 
 /// The exceptions of Flysystem that a double of a disk throws, `UnableToCheckExistence::forLocation($path)`.
@@ -920,7 +1039,7 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
         return Ok(properties.into_iter().find(|(key, _)| *key == property).map(|(_, value)| value));
     }
     // The messages by field, which a helper gives as the property of the same name.
-    if class.trim_start_matches('\\') == "Illuminate\\Validation\\ValidationException" && name == "errors" && args.is_empty() {
+    if class.trim_start_matches('\\') == VALIDATION && name == "errors" && args.is_empty() {
         return Ok(properties.into_iter().find(|(key, _)| key == "errors").map(|(_, value)| value));
     }
     // Of an exception of Symfony that the test made.
@@ -2817,11 +2936,7 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             text(&format!("'{}'", value.replace('\'', "'\\''")))
         }
-        ("var_export", [value, Bool(true)]) => {
-            let mut out = String::new();
-            exported(value, 0, &mut out)?;
-            text(&out)
-        }
+        ("var_export", [value, Bool(true)]) => Text(super::answers::exported(value, 0)?),
         ("pack", [codes, values @ ..]) => Text(packed(&string(codes)?, values)?),
         ("str_getcsv", [line, rest @ ..]) => match row_of_csv(&bytes_of(line)?, 0, &marks_of_csv(rest)?) {
             (Some(row), end) if end >= bytes_of(line)?.len() => row,
@@ -3103,8 +3218,12 @@ fn of_values(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("get_object_vars", [value @ Object(_)]) => match plain_object(value) {
             // PHP's array turns the names that are whole numbers into integers.
             Some((class, properties)) if class == "stdClass" => Array(properties.into_iter().map(|(name, value)| Ok((array_key(&text(&name))?, value))).collect::<Result<_>>()?),
+            // The properties of a data object are the public ones.
+            Some((class, properties)) if super::laravel_data::class_of(&class).is_some() => Array(properties.into_iter().map(|(name, value)| (text(&name), value)).collect()),
             _ => return Ok(None),
         },
+        // A name that isn't of an enum of the application says nothing here.
+        ("enum_exists", [name, ..]) if crate::factories::ENUMS.iter().any(|(owner, ..)| *name == text(owner) && !crate::factories::CONSTANTS.contains(owner)) => Bool(true),
         ("spl_object_id", [Object(id)]) => Int(*id as i64),
         ("call_user_func", [function, rest @ ..]) => call(function, rest.to_vec())?,
         ("call_user_func_array", [function, Array(rest)]) if rest.iter().all(|(key, _)| matches!(key, Int(_))) => call(function, rest.iter().map(|(_, value)| value.clone()).collect())?,
@@ -3797,6 +3916,10 @@ pub(super) fn in_php(class: &str, name: &str) -> Option<&'static str> {
         ("Str", "match") => "function (string $pattern, string $text) { return preg_match($pattern, $text, $found) ? $found[1] ?? $found[0] : ''; }",
         ("Str", "matchAll") => "function (string $pattern, string $text) { return preg_match_all($pattern, $text, $found) ? collect($found[1] ?? $found[0]) : collect(); }",
         ("Str", "numbers") => "fn (string $text) => preg_replace('/[^0-9]/', '', $text)",
+        // One of each kind at least, and the order of chance.
+        ("Str", "password") => {
+            "function (int $length = 32, bool $letters = true, bool $numbers = true, bool $symbols = true, bool $spaces = false) { $kinds = array_filter([$letters ? 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ' : '', $numbers ? '0123456789' : '', $symbols ? '~!#$%^&*()-_.,<>?/\\\\{}[]|:;' : '', $spaces ? ' ' : '']); $all = implode('', $kinds); $made = []; foreach ($kinds as $kind) { $made[] = substr($kind, random_int(0, strlen($kind) - 1), 1); } while (count($made) < $length) { $made[] = substr($all, random_int(0, strlen($all) - 1), 1); } return collect($made)->shuffle()->implode(''); }"
+        }
         ("Str", "pascal") => "fn (string $text) => Str::studly($text)",
         ("Str", "position") => "fn (string $text, string $needle) => mb_strpos($text, $needle)",
         ("Str", "remove") => "fn ($search, $text) => str_replace($search, '', $text)",
@@ -3890,6 +4013,7 @@ pub(super) fn in_php(class: &str, name: &str) -> Option<&'static str> {
         ("Collection", "multiply") => "function (array $items, int $times) { $all = []; for ($time = 0; $time < $times; $time++) { $named = false; foreach ($items as $key => $item) { if ($named && is_int($key)) { throw new Error('Cannot use positional argument after named argument during unpacking'); } $named = is_string($key); $all[] = $item; } } return $all; }",
         ("Collection", "percentage") => "fn (array $items, $function, int $digits = 2) => $items === [] ? null : round(count(array_filter($items, $function, ARRAY_FILTER_USE_BOTH)) / count($items) * 100, $digits)",
         ("Collection", "select") => "fn (array $items, ...$keys) => is_null($keys[0]) ? $items : Arr::select($items, is_array($keys[0]) ? $keys[0] : $keys)",
+        ("Collection", "shuffle") | ("Arr", "shuffle") => "function (array $items) { shuffle($items); return $items; }",
         ("Collection", "sliding") => {
             "function (array $items, int $size = 2, int $step = 1) { if ($size < 1 || $step < 1) { throw new \\InvalidArgumentException(($size < 1 ? 'Size' : 'Step').' value must be at least 1.'); } $all = []; for ($at = 0; $at + $size <= count($items); $at += $step) { $all[] = array_slice($items, $at, $size, true); } return $all; }"
         }
@@ -4073,6 +4197,37 @@ pub(super) fn from_format(format: &str, value: &str) -> Result<Value> {
     Ok(text(&format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")))
 }
 
+/// Notes a timezone whose clocks change.
+pub fn note_clocks(zone: &laravel::time::tz::TimeZone) {
+    if zone.to_fixed_offset().is_err() {
+        STATE.with_borrow_mut(|state| state.clocks_change = true);
+    }
+}
+
+/// `->subHours(3)` of a date at an offset that never changes, by whole units of a known length. None for another one.
+fn moved_there(date: &str, time: Time, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if STATE.with_borrow(|state| state.clocks_change) {
+        return Ok(None);
+    }
+    let Some((sign, unit)) = name.strip_prefix("add").map(|unit| (1, unit)).or_else(|| name.strip_prefix("sub").map(|unit| (-1, unit))) else { return Ok(None) };
+    let length = match unit.strip_suffix('s').unwrap_or(unit) {
+        "Second" => 1,
+        "Minute" => 60,
+        "Hour" => 3600,
+        "Day" => 86400,
+        "Week" => 604_800,
+        _ => return Ok(None),
+    };
+    let count = match args {
+        [] => 1,
+        [Int(count)] => *count,
+        _ => return Ok(None),
+    };
+    let seconds = count.checked_mul(sign * length).ok_or("a date that far")?;
+    let time = time.checked_add(laravel::time::SignedDuration::from_secs(seconds)).map_err(|_| "a date that far")?;
+    Ok(Some(text(&there(date, time)?.strftime("%Y-%m-%d %H:%M:%S%:z").to_string())))
+}
+
 /// A moment as the clocks of a timezone tell it: with its offset, when they aren't those of the application.
 pub fn told_in(time: Time, name: &str) -> Result<Value> {
     // PHP reads the name in any case, and gives it as its list has it.
@@ -4080,6 +4235,7 @@ pub fn told_in(time: Time, name: &str) -> Result<Value> {
     if other.iana_name() == zone().iana_name() {
         return Ok(time_text(time));
     }
+    note_clocks(&other);
     if time.subsec_nanosecond() != 0 {
         return Err("needs PHP (a date of another timezone with a fraction)".into());
     }
@@ -4105,6 +4261,7 @@ pub fn elsewhere(written: &str, name: &str, args: &[Value]) -> Result<Value> {
         }
         _ => match of_offset(written, time, name, args)? {
             Some(value) => Ok(value),
+            None if name.starts_with("add") || name.starts_with("sub") => moved_there(written, time, name, args)?.ok_or_else(|| refused().into()),
             None if args.is_empty() => part_of_clock(&there(written, time)?, name).ok_or_else(|| refused().into()),
             None => Err(refused().into()),
         },
@@ -4839,36 +4996,6 @@ fn exact(name: &str, one: &str, other: &str, scale: usize) -> Result<String> {
 
 // --- What PHP writes of a value -----------------------------------------------------
 
-/// var_export(), at this depth.
-fn exported(value: &Value, depth: usize, out: &mut String) -> Result<()> {
-    match value {
-        Null => out.push_str("NULL"),
-        Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
-        Int(i64::MIN) => out.push_str("-9223372036854775807-1"),
-        Int(number) => out.push_str(&number.to_string()),
-        // Rust writes the same digits, but where PHP has an exponent.
-        Float(number) if *number == 0.0 || (1e-4..1e15).contains(&number.abs()) => out.push_str(&format!("{number:?}")),
-        Text(_) => out.push_str(&format!("'{}'", utf8(value)?.replace('\\', "\\\\").replace('\'', "\\'").replace('\0', "' . \"\\0\" . '"))),
-        Array(items) => {
-            let margin = " ".repeat(depth);
-            out.push_str("array (\n");
-            for (key, item) in items {
-                out.push_str(&format!("{margin}  "));
-                exported(key, 0, out)?;
-                out.push_str(" => ");
-                if matches!(item, Array(_)) {
-                    out.push_str(&format!("\n{margin}  "));
-                }
-                exported(item, depth + 2, out)?;
-                out.push_str(",\n");
-            }
-            out.push_str(&format!("{margin})"));
-        }
-        _ => return Err("needs PHP (var_export() of an object)".into()),
-    }
-    Ok(())
-}
-
 /// pack() of whole numbers, of hexadecimal digits and of texts.
 fn packed(codes: &str, values: &[Value]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
@@ -5038,6 +5165,82 @@ struct Stream {
     at: usize,
     /// Whether a read asked for more than there was.
     ended: bool,
+    file: Option<OpenFile>,
+}
+
+/// The file of a stream that isn't in memory, and what its mode lets do with it.
+struct OpenFile {
+    file: std::fs::File,
+    reads: bool,
+    writes: bool,
+    appends: bool,
+    /// Its size and its time when the stream last read or wrote it.
+    seen: (u64, std::time::SystemTime),
+}
+
+impl OpenFile {
+    fn state(file: &std::fs::File) -> Result<(u64, std::time::SystemTime)> {
+        let known = file.metadata()?;
+        Ok((known.len(), known.modified()?))
+    }
+
+    fn write(&mut self, at: usize, bytes: &[u8]) -> Result<()> {
+        use std::io::{Seek, Write};
+        if !self.appends {
+            self.file.seek(std::io::SeekFrom::Start(at as u64))?;
+        }
+        self.file.write_all(bytes)?;
+        self.seen = Self::state(&self.file)?;
+        Ok(())
+    }
+
+    /// Whether PHP does that with a file of this mode. Else it warns, or what it gives depends on its buffer.
+    fn allows(&self, name: &str) -> Result<bool> {
+        Ok(match name {
+            "fwrite" | "fputs" | "fputcsv" => self.writes,
+            "ftell" => true,
+            "ftruncate" => self.writes && !self.appends,
+            "rewind" | "fseek" => !self.appends,
+            _ => self.reads && !self.appends && self.seen == Self::state(&self.file)?,
+        })
+    }
+}
+
+/// `fopen()` of a file. Whether the test may write that path is for who calls it to say.
+pub fn open_file(path: &std::path::Path, mode: &str) -> Result<Value> {
+    use std::io::Read;
+    let unknown = || format!("needs PHP (fopen() of {} with the mode {mode})", path.display());
+    let mut letters = mode.chars();
+    let kind = letters.next().filter(|kind| "rwaxc".contains(*kind)).ok_or_else(unknown)?;
+    let rest = letters.as_str();
+    if rest.chars().any(|letter| !"b+".contains(letter)) || path.is_dir() {
+        return Err(unknown().into());
+    }
+    let both = rest.contains('+');
+    let (reads, writes) = (kind == 'r' || both, kind != 'r' || both);
+    let mut file = std::fs::OpenOptions::new()
+        .read(reads)
+        .write(writes)
+        .append(kind == 'a')
+        .create(matches!(kind, 'w' | 'a' | 'c'))
+        .create_new(kind == 'x')
+        .truncate(kind == 'w')
+        .open(path)
+        .map_err(|error| format!("{}: {error}", unknown()))?;
+    let mut bytes = Vec::new();
+    if reads && kind != 'a' {
+        file.read_to_end(&mut bytes)?;
+    }
+    let seen = OpenFile::state(&file)?;
+    Ok(new_stream(Stream { bytes, at: 0, ended: false, file: Some(OpenFile { file, reads, writes, appends: kind == 'a', seen }) }))
+}
+
+fn new_stream(stream: Stream) -> Value {
+    let id = STREAMS.with_borrow_mut(|streams| {
+        streams.push(Some(stream));
+        streams.len() - 1
+    });
+    object(STREAM, vec![("id".into(), Int(id as i64))])
 }
 
 thread_local! {
@@ -5045,7 +5248,7 @@ thread_local! {
     static STREAMS: std::cell::RefCell<Vec<Option<Stream>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The functions of a stream of `php://memory` and `php://temp`, and what PHP says of one. None for what is of no stream.
+/// The functions of a stream of `php://memory`, of `php://temp` and of a file, and what PHP says of one. None for what is of no stream.
 fn of_streams(name: &str, args: &[Value]) -> Result<Option<Value>> {
     if name == "fopen" {
         let [Text(path), Text(mode)] = args else { return Ok(None) };
@@ -5053,11 +5256,7 @@ fn of_streams(name: &str, args: &[Value]) -> Result<Option<Value>> {
         if path != "php://memory" && !path.starts_with("php://temp") || !mode.contains(&b'+') || mode.contains(&b'a') {
             return Ok(None);
         }
-        let id = STREAMS.with_borrow_mut(|streams| {
-            streams.push(Some(Stream { bytes: Vec::new(), at: 0, ended: false }));
-            streams.len() - 1
-        });
-        return Ok(Some(object(STREAM, vec![("id".into(), Int(id as i64))])));
+        return Ok(Some(new_stream(Stream { bytes: Vec::new(), at: 0, ended: false, file: None })));
     }
     let Some((class, parts)) = args.first().and_then(plain_object).filter(|(class, _)| class == STREAM) else {
         return Ok(match (name, args) {
@@ -5081,14 +5280,26 @@ fn of_streams(name: &str, args: &[Value]) -> Result<Option<Value>> {
     }
     STREAMS.with_borrow_mut(|streams| {
         let stream = streams[id].as_mut().ok_or("a closed stream")?;
-        let mut write = |stream: &mut Stream, bytes: &[u8]| {
+        if let Some(file) = &stream.file {
+            if !file.allows(name)? {
+                return Err(format!("needs PHP ({name}() of a file opened in this mode, or that changed since)").into());
+            }
+        }
+        let write = |stream: &mut Stream, bytes: &[u8]| -> Result<Value> {
+            if let Some(file) = &mut stream.file {
+                file.write(stream.at, bytes)?;
+                if !file.reads || file.appends {
+                    stream.at += bytes.len();
+                    return Ok(Int(bytes.len() as i64));
+                }
+            }
             // A place after the end is filled up to there.
             if stream.bytes.len() < stream.at + bytes.len() {
                 stream.bytes.resize(stream.at + bytes.len(), 0);
             }
             stream.bytes[stream.at..stream.at + bytes.len()].copy_from_slice(bytes);
             stream.at += bytes.len();
-            Int(bytes.len() as i64)
+            Ok(Int(bytes.len() as i64))
         };
         let take = |stream: &mut Stream, count: usize| {
             let from = stream.at.min(stream.bytes.len());
@@ -5098,16 +5309,27 @@ fn of_streams(name: &str, args: &[Value]) -> Result<Option<Value>> {
             stream.bytes[from..end].to_vec()
         };
         Ok(Some(match (name, &args[1..]) {
-            ("fwrite" | "fputs", [value]) => write(stream, &bytes_of(&text_of(value)?)?),
+            ("fwrite" | "fputs", [value]) => write(stream, &bytes_of(&text_of(value)?)?)?,
             ("rewind", []) => {
                 (stream.at, stream.ended) = (0, false);
                 Bool(true)
             }
             ("ftell", []) => Int(stream.at as i64),
             ("feof", []) => Bool(stream.ended),
-            ("fseek", [Int(to)]) if *to >= 0 && *to as usize <= stream.bytes.len() => {
+            ("fseek", [Int(to)]) if *to >= 0 && (stream.file.is_some() || *to as usize <= stream.bytes.len()) => {
                 (stream.at, stream.ended) = (*to as usize, false);
                 Int(0)
+            }
+            // The place stays, though it is after the end.
+            ("ftruncate", [Int(size)]) if *size >= 0 => {
+                if let Some(file) = &mut stream.file {
+                    file.file.set_len(*size as u64)?;
+                    file.seen = OpenFile::state(&file.file)?;
+                }
+                if stream.file.as_ref().is_none_or(|file| file.reads) {
+                    stream.bytes.resize(*size as usize, 0);
+                }
+                Bool(true)
             }
             ("stream_get_contents", []) => Text(take(stream, usize::MAX)),
             ("fread", [Int(count)]) if *count > 0 => Text(take(stream, *count as usize)),
@@ -5125,7 +5347,7 @@ fn of_streams(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 let end = rest.get(3).map_or(Ok(b"\n".to_vec()), bytes_of)?;
                 let row: Vec<Value> = row.iter().map(|(_, field)| field.clone()).collect();
                 let line = line_of_csv(&row, &marks_of_csv(&rest[..rest.len().min(3)])?, &end)?;
-                write(stream, &line)
+                write(stream, &line)?
             }
             ("fgetcsv", rest) if rest.is_empty() || matches!(rest[0], Null | Int(0)) => {
                 let marks = marks_of_csv(rest.get(1..).unwrap_or_default())?;
@@ -5152,6 +5374,7 @@ fn text_of(value: &Value) -> Result<Value> {
 /// The parameters of the functions of PHP that a test calls by their names, with what each one has by default.
 pub(super) fn signature(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
     Some(match name.trim_start_matches('\\') {
+        "Str::password" => &[("length", "32"), ("letters", "true"), ("numbers", "true"), ("symbols", "true"), ("spaces", "false")],
         "json_encode" => &[("value", ""), ("flags", "0"), ("depth", "512")],
         "json_decode" => &[("json", ""), ("associative", "null"), ("depth", "512"), ("flags", "0")],
         "in_array" | "array_search" => &[("needle", ""), ("haystack", ""), ("strict", "false")],

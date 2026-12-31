@@ -3,6 +3,7 @@
 
 const READER: &str = "OpenSpout\\Reader\\XLSX\\Reader";
 const SHEET: &str = "OpenSpout\\Reader\\XLSX\\Sheet";
+const ZIP: &str = "ZipArchive";
 const ROW: &str = "OpenSpout\\Common\\Entity\\Row";
 
 fn property<'a>(properties: &'a [(String, Value)], name: &str) -> &'a Value {
@@ -14,11 +15,18 @@ fn list(items: Vec<Value>, first: i64) -> Value {
 }
 
 pub(super) fn construct(class: &str, args: &[Value]) -> Option<Value> {
-    (class.trim_start_matches('\\') == READER && args.is_empty()).then(|| object(READER, vec![("path".into(), Null)]))
+    match class.trim_start_matches('\\') {
+        READER if args.is_empty() => Some(object(READER, vec![("path".into(), Null)])),
+        ZIP if args.is_empty() => Some(object(ZIP, vec![("path".into(), Null), ("entries".into(), Null)])),
+        _ => None,
+    }
 }
 
 pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let Some((class, properties)) = plain_object(target) else { return Ok(None) };
+    if class == ZIP {
+        return archive(target, &properties, name, args);
+    }
     let of = |name: &str| property(&properties, name).clone();
     Ok(Some(match (class.as_str(), name, args) {
         (READER, "open", [path]) => {
@@ -530,6 +538,11 @@ impl Zip {
         Ok(Zip { bytes, entries })
     }
 
+    /// The names of its entries, in their order.
+    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|(name, ..)| name.as_str())
+    }
+
     pub(super) fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
         let Some((_, method, checksum, size, at)) = self.entries.iter().find(|(own, ..)| own == name) else { return Ok(None) };
         let wrong = || format!("needs PHP ({name} of a ZIP file)");
@@ -553,6 +566,134 @@ impl Zip {
         let Some(content) = self.read(name)? else { return Ok(None) };
         xml(std::str::from_utf8(&content).map_err(|_| "needs PHP (a spreadsheet that isn't UTF-8)")?).map(Some)
     }
+}
+
+/// `new ZipArchive`: one that is there is read from its file each time, and what is added waits for `close()`.
+fn archive(target: &Value, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let value = match (name, args) {
+        ("open", [path, flags @ ..]) if flags.len() <= 1 => {
+            let flags = flags.first().map_or(Ok(0), int_of)?;
+            let there = std::fs::metadata(string(path)?).is_ok_and(|file| file.len() > 0);
+            let reads = there && matches!(flags, 0 | 1 | 16);
+            if reads {
+                let archive = Zip::open(&string(path)?)?;
+                super::set_property(target, "numFiles", Int(archive.names().count() as i64));
+            } else if !matches!(flags, 1 | 8 | 9) || there && flags & 8 == 0 {
+                return Err("needs PHP (ZipArchive::open() with these flags, or of a file that isn't there)".into());
+            }
+            super::set_property(target, "path", path.clone());
+            super::set_property(target, "entries", if reads { Null } else { list![] });
+            super::set_property(target, "readonly", Bool(flags == 16));
+            Bool(true)
+        }
+        ("getFromName", [name]) if *property(properties, "path") != Null && *property(properties, "entries") == Null => {
+            Zip::open(&string(property(properties, "path"))?)?.read(&string(name)?)?.map_or(Bool(false), Text)
+        }
+        ("getNameIndex" | "getFromIndex", [at]) if *property(properties, "path") != Null && *property(properties, "entries") == Null => {
+            let archive = Zip::open(&string(property(properties, "path"))?)?;
+            let entry = usize::try_from(int_of(at)?).ok().and_then(|at| archive.names().nth(at));
+            match entry {
+                None => Bool(false),
+                Some(entry) if name == "getNameIndex" => text(entry),
+                Some(entry) => archive.read(entry)?.map_or(Bool(false), Text),
+            }
+        }
+        ("count", []) if *property(properties, "path") != Null && *property(properties, "entries") == Null => property(properties, "numFiles").clone(),
+        // Every entry, each in the folder that its name says.
+        ("extractTo", [folder]) if *property(properties, "path") != Null && *property(properties, "entries") == Null => {
+            let archive = Zip::open(&string(property(properties, "path"))?)?;
+            let folder = string(folder)?;
+            if !exists(&folder) {
+                super::php("mkdir($folder, 0777, true)", vec![text(&folder)])?;
+            }
+            for entry in archive.names() {
+                if entry.contains(['/', '\\']) || entry.starts_with('.') {
+                    return Err("needs PHP (ZipArchive->extractTo() of an archive with folders)".into());
+                }
+                let content = archive.read(entry)?.ok_or("an entry of a ZIP file")?;
+                super::php("file_put_contents($path, $content)", vec![text(&format!("{folder}/{entry}")), Text(content)])?;
+            }
+            Bool(true)
+        }
+        ("close", []) if *property(properties, "path") != Null && *property(properties, "entries") == Null => {
+            super::set_property(target, "path", Null);
+            Bool(true)
+        }
+        ("addFromString", [name @ Text(_), content @ Text(_)]) if *property(properties, "path") != Null && *property(properties, "readonly") != Bool(true) => {
+            // Of a file that was there, those that it has stay, and one of the same name gives its place to the new one.
+            let mut entries = array_items(match property(properties, "entries") {
+                Null => {
+                    let zip = Zip::open(&string(property(properties, "path"))?)?;
+                    let own = zip.names().map(|name| Ok(list![text(name), Text(zip.read(name)?.ok_or("an entry of a ZIP file")?)]));
+                    make_list(own.collect::<Result<_>>()?)
+                }
+                entries => entries.clone(),
+            });
+            let mut same = None;
+            for (at, (_, entry)) in entries.iter().enumerate() {
+                if entry.get(&Int(0))? == *name {
+                    same = Some(at);
+                }
+            }
+            let entry = list![name.clone(), content.clone()];
+            match same {
+                Some(at) => entries[at].1 = entry,
+                None => entries.push((Int(entries.len() as i64), entry)),
+            }
+            let entries = Array(entries);
+            super::set_property(target, "entries", entries);
+            Bool(true)
+        }
+        ("close", []) if *property(properties, "path") != Null => {
+            let mut entries = Vec::new();
+            for (_, entry) in array_items(property(properties, "entries").clone()) {
+                let (Text(name), Text(content)) = (entry.get(&Int(0))?, entry.get(&Int(1))?) else { return Err("an entry of a ZIP file".into()) };
+                entries.push((name.to_vec(), content.to_vec()));
+            }
+            let written = zipped(&entries)?;
+            super::php("file_put_contents($path, $content)", vec![property(properties, "path").clone(), Text(written)])?;
+            super::set_property(target, "path", Null);
+            Bool(true)
+        }
+        _ => return Err(format!("needs PHP (ZipArchive->{name}())").into()),
+    };
+    Ok(Some(value))
+}
+
+fn exists(path: &str) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// A new ZIP file with these entries, stored without compression, which any reader takes.
+pub(super) fn zipped(entries: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<u8>> {
+    let size = |bytes: &[u8]| u32::try_from(bytes.len()).map_err(|_| "a ZIP file that large");
+    let (mut file, mut index) = (Vec::new(), Vec::new());
+    for (name, content) in entries {
+        let at = size(&file)?;
+        // Version 2.0, names in UTF-8, stored, and 1 January 1980, the first day that the format has.
+        let mut said = vec![20, 0, 0, 8, 0, 0, 0, 0, 33, 0];
+        said.extend(super::crc32(content).to_le_bytes());
+        said.extend([size(content)?.to_le_bytes(), size(content)?.to_le_bytes()].concat());
+        said.extend(u16::try_from(name.len())?.to_le_bytes());
+        said.extend([0, 0]);
+        file.extend(b"PK\x03\x04");
+        file.extend(&said);
+        file.extend(name);
+        file.extend(content);
+        index.extend(b"PK\x01\x02\x14\0");
+        index.extend(&said);
+        index.extend([0; 10]);
+        index.extend(at.to_le_bytes());
+        index.extend(name);
+    }
+    let (at, count) = (size(&file)?, u16::try_from(entries.len())?.to_le_bytes());
+    file.extend(&index);
+    file.extend(b"PK\x05\x06\0\0\0\0");
+    file.extend([count, count].concat());
+    file.extend(size(&index)?.to_le_bytes());
+    file.extend(at.to_le_bytes());
+    file.extend([0, 0]);
+    Ok(file)
 }
 
 /// The bits of a deflated stream, from the lowest of each byte.

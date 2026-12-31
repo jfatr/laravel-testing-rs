@@ -240,9 +240,17 @@ fn kind_of(content: &[u8]) -> Result<&'static str> {
         _ if starts(b"GIF8") => "image/gif",
         // A document of an office is one too, and PHP tells them apart by what comes next.
         _ if starts(b"PK\x03\x04") && !content.windows(5).any(|name| name == b"word/" || name == b"_rels" || name == b"[Cont") && content.len() > 64 => "application/zip",
+        // A certificate, or one with its key (PKCS#12), in DER: a sequence as long as it says. PHP knows no type for it.
+        _ if matches!(content, [0x30, 0x82, high, low, rest @ ..] if rest.len() == usize::from(*high) << 8 | usize::from(*low)) => "application/octet-stream",
         Ok(words) if words.starts_with("<?xml") => "text/xml",
         Ok(words) if words.starts_with(['{', '[']) && parse_json(content).is_some() => "application/json",
-        Ok(words) if words.starts_with(|letter: char| letter.is_alphanumeric()) && !words.contains(['<', '{', '\0', ';']) && !words.contains(',') => "text/plain",
+        Ok(words) if words.starts_with("-----BEGIN ") => {
+            let first = words.lines().next().unwrap_or_default();
+            let known = crate::factories::PEM_TYPES.iter().find(|(line, kind)| *line == first && !kind.is_empty());
+            known.ok_or("needs PHP (the type of what is in a file)")?.1
+        }
+        // Lines with commas may be a CSV, which one line never is.
+        Ok(words) if words.starts_with(|letter: char| letter.is_alphanumeric()) && !words.contains(['<', '{', '\0', ';']) && !(words.contains(',') && words.trim_end().contains('\n')) => "text/plain",
         _ => return Err("needs PHP (the type of what is in a file)".into()),
     })
 }

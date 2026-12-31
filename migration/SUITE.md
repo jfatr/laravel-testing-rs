@@ -1211,6 +1211,9 @@ test application (`laravel::Application::scope`): a request step goes through
   not have; `resolve(Service::class)` needs a helper for the service.
   `DB::shouldReceive('commit')`, on a partial double of the connection, fails the commit of the application with what the
   double throws; other methods of the connection need PHP.
+  When what is missing is only that place, `Mailer::lacks` says so: it gets the object and gives what the application
+  would need, or null when the application already does what the object does. A case that fails with it then says "the
+  application in Rust lacks ...", and needs no PHP.
   `Mailer::takes` lists the methods of a facade that the application has a place for, where it doesn't have one for
   all of them. A double of `Bus`, or of its dispatcher, answers `dispatch()` and `chain()` as the queue connection of
   the application, without a helper. `app()->bind()`, `singleton()` and `scoped()` with a closure put there the double
@@ -1268,6 +1271,10 @@ test application (`laravel::Application::scope`): a request step goes through
   `assertDispatched`, `assertNotPushed`, `assertNotDispatched`, their counts and
   `assertNothingPushed` of Queue and Bus. Each recorded job counts for the fake that PHP would have
   it in: Bus's when both are faked, and Queue's for the jobs of a batch, which Bus's keeps apart.
+  PHP's fake of the bus keeps every batch, also one made of a list (`Bus::fake([SendInvoiceJob::class])`), and never runs
+  what the batch does when it ends. A job that the PHP application makes only there waits in the fake too, whatever
+  the application in Rust dispatches it in, and no assertion about jobs finds it. One of a batch that a test runs by
+  itself (`(new CheckRowsJob($import, 0))->handle()`) does its part and no more, as in PHP.
   laravel-rust's fake records every job, also those that `Queue::fake([...])` and
   `fakeExcept([...])` leave out, and names them without saying what they are, so a case needs PHP
   when its application dispatched a job that PHP would have run (one the selection leaves out or,
@@ -1319,6 +1326,9 @@ test application (`laravel::Application::scope`): a request step goes through
   tell whether a task may overlap, so the helper `Schedule::overlap` gets its name and gives the minutes of its lock,
   false when it takes none, or null when it doesn't know it. `$event->run(app())` runs the command, or a task without
   one by the helper `Schedule::run`, which says whether it knew the task.
+- **Documents of Word.** `new PhpWord` with its sections, headers, footers, tables and texts without a style, saved by
+  `IOFactory::createWriter()` or `save()`, is a file whose text, headers and footers are those of PHPWord; it has no theme
+  and no fonts. `(new TemplateProcessor($path))->getVariables()` reads the variables of one. The rest of PHPWord needs PHP.
 - **Hashed names.** Laravel hides behind `md5()` the names that a test shares with it, such as the key of a rate
   limiter. `rust_backend::language::text_of_md5` gives a helper the text that the case hashed.
 - **What stays in PHP.** A test that runs a class of the application itself (`resolve(PriceService::class)->total(...)`,
@@ -1485,7 +1495,7 @@ a PHP process for each step.
 | `actingAs` | PHP | Sanctum | the `web` guard; a page that signs out ends it |
 | `travelTo`, `freezeTime`, `travelBack` | PHP | the application's clock | the clock of both applications |
 | `config()`, `cache()`, `session()`, `app()`, a facade's `fake()` | PHP | what the section above lists | some |
-| An accessor, a state or a sequence with a closure, `make`, `recycle`, `afterCreating`, a date in another timezone (`utc()`) | PHP | some | needs PHP |
+| An accessor, a state or a sequence with a closure, `make`, `recycle`, `afterCreating`, a date in a timezone whose clocks change | PHP | some | needs PHP |
 | A model whose observer calls a class of the application, or whose cast or factory has no Rust form | PHP | helper, or a note | needs PHP, with the listener's name |
 
 A database step doesn't wait, as in Pest: assert what the page shows after the click before asking the database.

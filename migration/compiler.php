@@ -2136,7 +2136,9 @@ final class PestCompiler
             // What a callback of the application calls to fail the test.
             if ($x instanceof E\MethodCall && $member==='fail' && $x->var instanceof E\Variable && $x->var->name==='this' && count($x->args)<=1)
                 return $this->invoke('testFailure('.($x->args ? '$args[0]' : '""').')',$x->args ? [$this->value(argsOf($x,1)[0])] : []);
-            must($x instanceof E\PropertyFetch || in_array($member,['shouldSend','__serialize','__unserialize'],true) || !preg_match('/^(assert|expect|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation: '.$member);
+            // $service->expectedTotal() is of the application: what checks is expect(), expects() or expectException().
+            must($x instanceof E\PropertyFetch || in_array($member,['shouldSend','__serialize','__unserialize'],true) ||
+                !preg_match('/^(assert|expect(?!(?-i:(ed|ations)[A-Z]))|mock|should|markTest|fail$|__|toHave|toBe|toContain|toMatch)/i',$member),$x,'test operation: '.$member);
             if ($this->browserPage && $x instanceof E\MethodCall && $x->var instanceof E\Variable &&
                 $x->var->name==='this' && !$x->isFirstClassCallable()) {
                 return $this->pageHelper($x);
@@ -2156,11 +2158,14 @@ final class PestCompiler
             }
             if ($x instanceof E\MethodCall && $x->isFirstClassCallable()) {
                 $owner=$this->fixtureReceivers[$this->callbackKey($x->var)] ?? $this->factoryOwner($x->var);
-                if (!$owner || str_starts_with($owner,'App\\'))
+                if (!$x->getAttribute('containerCalls') && (!$owner || str_starts_with($owner,'App\\')))
                     must(!isset($this->referenceMethods()[strtolower($member)]),$x,'method callable with possible reference parameters');
                 return $this->invoke('$args[0]->'.$member.'(...)',[$object]);
             }
             if ($x instanceof E\PropertyFetch) return $this->invoke('$args[0]->'.$member,[$object]);
+            // app()->call($job->handle(...)): the container finds the arguments, so the method has no variable of the test to write.
+            if ($member==='call' && called($x->var,['app']) && !$x->var->args && ($x->args[0]->value ?? null) instanceof E\MethodCall)
+                $x->args[0]->value->setAttribute('containerCalls',true);
             return $this->call('$args[0]->'.$member,$x,[$object]);
         }
         if ($x instanceof E\StaticPropertyFetch && $x->class instanceof Name &&
@@ -2877,6 +2882,12 @@ final class PestCompiler
                 in_array((string)$x->name,projectNames('static_methods'),true)) {
                 return $this->call('fixtureStaticMethod($args[0],'.var_export((string)$x->name,true).')',$x,[$this->value($x->class)]);
             }
+            // $seeder::definitions(): the class that the variable is of, or names. What takes an argument by reference
+            // isn't known without the class.
+            if ($x instanceof E\StaticCall && $x->class instanceof E\Variable && $x->name instanceof Identifier && !$x->isFirstClassCallable() &&
+                (!$x->args || !isset($this->referenceMethods()[strtolower((string)$x->name)])) &&
+                !preg_match('/^(assert|expect|test|mock|should)/i',(string)$x->name))
+                return $this->call('$args[0]::'.$x->name,$x,[$this->value($x->class)]);
             must($x->class instanceof Name && $x->name instanceof Identifier,$x,'dynamic service');
             if ($x instanceof E\ClassConstFetch && (string)$x->name==='class') {
                 // PHP resolves the name without loading the class.
@@ -4519,7 +4530,7 @@ final class PestCompiler
                 $args = argsOf($call,count($call->args)===2 ? 2 : 1);
                 $keys = $args[0];
                 $detail = $this->assertionDetail($call,$method,$args[1] ?? null);
-                if ($keys instanceof E\Variable || $keys instanceof E\PropertyFetch) {
+                if (!$keys instanceof E\Array_) {
                     $list=$this->value($keys);
                     $this->lines[]='let Array(_keys) = '.$list.' else { return Err("expected key list".into()) };';
                     $this->lines[]='for (_, _key) in _keys {';
@@ -4530,7 +4541,7 @@ final class PestCompiler
                     $negated=false;
                     continue;
                 }
-                must($keys instanceof E\Array_ && $keys->items,$call,'literal key list');
+                must((bool)$keys->items,$call,'literal key list');
                 foreach ($keys->items as $item) {
                     must($item && !$item->byRef && !$item->unpack && !$item->key &&
                         ($this->simpleKey($item->value) || $item->value instanceof E\ClassConstFetch || $item->value instanceof S\String_ || $item->value instanceof E\Variable ||
@@ -4596,7 +4607,7 @@ final class PestCompiler
                 };
                 if ($matches instanceof E\PropertyFetch || $matches instanceof E\Variable || $matches instanceof E\FuncCall ||
                     $matches instanceof E\ArrayDimFetch || $matches instanceof E\MethodCall || $matches instanceof E\StaticCall || ($matches instanceof E\Array_ &&
-                    array_filter($matches->items,static fn($item)=>$item?->unpack || $item?->key instanceof E\PropertyFetch))) {
+                    array_filter($matches->items,static fn($item)=>$item && ($item->unpack || !$item->key || $item->key instanceof E\PropertyFetch)))) {
                     $expected = $this->value($matches);
                     $this->lines[] = 'let Array(_subset) = '.$expected.' else { return Err("expected array subset".into()) };';
                     $array=$project();

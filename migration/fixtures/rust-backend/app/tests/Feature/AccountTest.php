@@ -1,6 +1,9 @@
 <?php
 
 use App\Jobs\AccountJob;
+use App\Jobs\CloseCount;
+use App\Jobs\CountAccount;
+use App\Jobs\RenameAccount;
 use App\Jobs\SyncAccount;
 use App\Mail\Archive\AccountMail;
 use App\Mail\Welcome;
@@ -97,6 +100,17 @@ it('keeps a batch apart from the dispatched jobs', function () {
     $this->postJson('/api/accounts/sync')->assertOk();
 
     Bus::assertNotDispatched(SyncAccount::class);
+    Bus::assertNothingDispatched();
+});
+
+it('keeps every batch, whatever jobs the fake is of', function () {
+    Bus::fake([SyncAccount::class]);
+    User::factory()->count(2)->create();
+
+    $this->postJson('/api/accounts/count')->assertOk();
+
+    Bus::assertNotDispatched(CountAccount::class);
+    Bus::assertNotDispatched(CloseCount::class);
     Bus::assertNothingDispatched();
 });
 
@@ -217,6 +231,15 @@ it('keeps what a step puts in a collection', function () {
     expect($last)->toBe(2)
         ->and($same->all())->toBe([0, 1])
         ->and($other->all())->toBe([1]);
+});
+
+it('runs a job with what the container gives it', function () {
+    $user = User::factory()->create(['name' => 'Ada']);
+
+    app()->call(new RenameAccount($user->id, 'Grace')->handle(...));
+    expect($user->fresh()->name)->toBe('Grace');
+    app()->call([new RenameAccount($user->id, 'Joan'), 'handle']);
+    expect($user->fresh()->name)->toBe('Joan');
 });
 
 it('undoes what a transaction that it began wrote', function () {

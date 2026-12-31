@@ -361,7 +361,9 @@ fn run_with(target: &Value, class: &str, properties: &[(String, Value)], job: &'
         None => 1,
     };
     let body = (job.body)(fields, error);
+    let alone = without_its_batch(class);
     let ended = wait(crate::app_jobs::by_hand(running, body, attempt)).map_err(|error| error.to_string())?;
+    drop(alone);
     super::events::heard()?;
     let (mut released, mut deleted, mut failed, mut thrown) = (Null, false, None, None);
     match ended {
@@ -421,6 +423,17 @@ pub fn without_jobs<T>(of: impl FnOnce(QueueFake) -> QueueFake, work: impl FnOnc
     let is_faked = FAKES.with_borrow(|fakes| fakes.queue.is_some());
     let _dropped = (!is_faked).then(|| of(here(laravel::queue::fake)));
     work()
+}
+
+/// For a job of a batch that the test runs by itself: in PHP it does its part and no more, since the batch has the others
+/// and what comes after them. The application in Rust may go from one to the next, which waits in this fake.
+fn without_its_batch(class: &str) -> Option<QueueFake> {
+    let class = class.trim_start_matches('\\');
+    if !crate::factories::BATCHED.contains(&(class, true)) || FAKES.with_borrow(|fakes| fakes.queue.is_some()) {
+        return None;
+    }
+    let of_batches = all().filter(|job| php_class((job.queued_as)()).is_some_and(|class| crate::factories::BATCHED.iter().any(|(batched, _)| *batched == class)));
+    Some(of_batches.fold(here(laravel::queue::fake), |fake, job| (job.only)(fake)))
 }
 
 /// What the test catches of the error of a job in Rust. Its class in PHP is told by the project's helper
@@ -499,9 +512,10 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
     }))
 }
 
-/// `app()->call([$job, 'handle'])`.
+/// `app()->call([$job, 'handle'])` and `app()->call($job->handle(...))`.
 pub fn called(callable: &Value) -> Result<Option<Value>> {
-    let Array(parts) = callable else { return Ok(None) };
+    let method_of = super::rust_backend::method_of(callable);
+    let Array(parts) = method_of.as_ref().unwrap_or(callable) else { return Ok(None) };
     match parts.as_slice() {
         [(_, job), (_, name)] if is_job(job) && *name == text("handle") => {
             let (class, properties) = plain_object(job).ok_or("a job")?;

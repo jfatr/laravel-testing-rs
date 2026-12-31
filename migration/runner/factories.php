@@ -54,6 +54,8 @@ function rustString(string $value): string
 }
 
 const PLAIN_JSON = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION;
+/** The writes of Eloquent that a model may do in its own way. */
+const OVERRIDDEN = ['save', 'update', 'delete'];
 
 /** @return iterable<SplFileInfo> the PHP files of a folder and of those inside it. */
 function phpFiles(string $directory): iterable
@@ -254,6 +256,11 @@ final class FactoryTranslator
                     method_exists($this->class, $node->name->toString()) && str_starts_with((new ReflectionMethod($this->class, $node->name->toString()))->getDeclaringClass()->getName(), 'Illuminate\\')) {
                     return new E\MethodCall(new E\Variable($this->self), $node->name, $node->args);
                 }
+                // `parent::save()` in the model's own `save()` is Eloquent's, which the evaluator has by a name of its own.
+                if ($this->self === 'model' && $this->class !== null && $node instanceof E\StaticCall && $node->class instanceof Node\Name && strtolower($node->class->toString()) === 'parent' && $node->name instanceof Node\Identifier &&
+                    in_array($node->name->toString(), OVERRIDDEN, true) && str_starts_with((new ReflectionMethod(get_parent_class($this->class), $node->name->toString()))->getDeclaringClass()->getName(), 'Illuminate\\')) {
+                    return new E\MethodCall(new E\Variable($this->self), new Node\Identifier('parent_'.$node->name->toString()), $node->args);
+                }
                 // parent::create() of a factory is Laravel's, which the evaluator has by a name of its own.
                 return $this->self === 'factory' && $node instanceof E\StaticCall && $node->class instanceof Node\Name && strtolower($node->class->toString()) === 'parent' && $node->name instanceof Node\Identifier && $node->name->toString() === 'create'
                     ? new E\MethodCall(new E\Variable($this->self), new Node\Identifier('parent_create'), $node->args) : null;
@@ -406,7 +413,7 @@ final class FactoryTranslator
                 } catch (Throwable) {
                     return null;
                 }
-                return is_scalar($value) || $value === null ? PhpParser\BuilderHelpers::normalizeValue($value) : null;
+                return plainValue($value) ? PhpParser\BuilderHelpers::normalizeValue($value) : null;
             }
         });
         return $traverser->traverse([clone $expr])[0];
@@ -971,6 +978,11 @@ foreach ($models as $class => $info) {
         foreach ($node->getMethods() as $method) {
             $name = $method->name->toString();
             if ($name === 'definition' || $name === 'create' || $method->stmts === null) continue;
+            // What every factory of the model begins with. Without a Rust form it is said, never left out.
+            if ($name === 'configure') {
+                $factoryMethods .= '    '.rustTuple($class, $name, $translator->portable('factory', $method->params, $method->stmts, keeps: $factoryClass) ?? '').",\n";
+                continue;
+            }
             if ($method->isStatic() || !$method->isPublic() || callsItself($method) || !($array = stateArray($method))) {
                 if ($source = $translator->portable('factory', $method->params, $method->stmts ?? [], keeps: $factoryClass)) {
                     $factoryMethods .= '    '.rustTuple($class, $name, $source).",\n";
@@ -1015,6 +1027,10 @@ $rust .= "];\n\n";
 $tokens = class_exists(Laravel\Sanctum\Sanctum::class) ? ltrim(Laravel\Sanctum\Sanctum::$personalAccessTokenModel, '\\') : 'Laravel\\Sanctum\\PersonalAccessToken';
 $rust .= "/// The model of Sanctum's personal access tokens, for actingAs.\npub static TOKEN_MODEL: &str = ".rustString($tokens).";\n\n";
 $rust .= "/// The model of the users that sign in with a session.\npub static AUTH_MODEL: &str = ".rustString(ltrim((string) config('auth.providers.'.config('auth.guards.web.provider').'.model'), '\\')).";\n\n";
+$rust .= "/// The types that PHP gives to a key or a certificate by its first line, which aren't the same in every version.\npub static PEM_TYPES: &[(&str, &str)] = &[\n";
+foreach (['CERTIFICATE', 'CERTIFICATE REQUEST', 'PRIVATE KEY', 'RSA PRIVATE KEY', 'EC PRIVATE KEY', 'PUBLIC KEY', 'RSA PUBLIC KEY', 'ENCRYPTED PRIVATE KEY'] as $of)
+    $rust .= '    '.rustTuple("-----BEGIN $of-----", class_exists(finfo::class) ? (string) (new finfo(FILEINFO_MIME_TYPE))->buffer("-----BEGIN $of-----\nMIID\n") : '').",\n";
+$rust .= "];\n\n";
 $rust .= "/// The application's backed enums and public class constants: class, name and value as JSON.\npub static ENUMS: &[(&str, &str, &str)] = &[\n";
 foreach ($enums as [$class, $case, $value]) $rust .= '    '.rustTuple($class, $case, $value).",\n";
 $rust .= "];\n\n/// The application's mailables, notifications and jobs: each class, with its parents and interfaces.\npub static ANCESTORS: &[(&str, &[&str])] = &[\n";
@@ -1058,8 +1074,6 @@ foreach (classTypes(array_filter($classes, static fn ($class) => !isset($models[
 $used = testUses($root, $testClasses, $makers, $parser, $translator, array_keys($models), $kept);
 $rust .= "];\n\n/// The constants that the tests use, of PHP, of their own files and of classes that ENUMS doesn't have: name and value as JSON.\npub static PHP_CONSTANTS: &[(&str, &str)] = &[\n";
 foreach ($used['constants'] as $name => $value) $rust .= '    '.rustTuple((string) $name, $value).",\n";
-$rust .= "];\n\n/// The parameters, with their defaults in PHP, of what the tests call with a named argument.\npub static PHP_SIGNATURES: &[(&str, &[(&str, &str)])] = &[\n";
-foreach ($used['signatures'] as $name => $params) $rust .= '    ('.rustString((string) $name).', &['.implode(', ', array_map(static fn (array $param) => rustTuple($param[0], $param[1]), $params))."]),\n";
 $rust .= "];\n\n/// The exceptions that the tests name: class, its parents and interfaces, and whether its constructor is PHP's own.\npub static EXCEPTIONS: &[(&str, &[&str], bool)] = &[\n";
 foreach ($used['exceptions'] as $class => [$parents, $plain]) $rust .= '    ('.rustString((string) $class).', &['.implode(', ', array_map(rustString(...), $parents)).'], '.($plain ? 'true' : 'false')."),\n";
 $rust .= "];\n\n/// The collections of other packages that the tests make.\npub static COLLECTIONS: &[&str] = &[\n";
@@ -1089,6 +1103,8 @@ $rust .= "];\n\n/// The exceptions of the application that are made as PHP's own
 foreach ($classes as $class) if (is_subclass_of($class, Throwable::class) && !interface_exists($class) && ($made = (new ReflectionClass($class))->getConstructor()) && $made->isInternal()) $rust .= '    '.rustString($class).",\n";
 $rust .= "];\n\n/// The listeners that the application queues, which Queue::fake() has as CallQueuedListener.\npub static QUEUED_LISTENERS: &[&str] = &[\n";
 foreach (queuedListeners() as $class) $rust .= '    '.rustString($class).",\n";
+$rust .= "];\n\n/// The jobs that the application only dispatches in a batch or when one ends, which Bus::fake() never runs, and whether each is one of the jobs of the batch.\npub static BATCHED: &[(&str, bool)] = &[\n";
+foreach (batchedJobs($root, array_keys($ancestors), $parser) as $class) $rust .= '    ('.rustString($class).', '.(in_array(Illuminate\Bus\Batchable::class, class_uses_recursive($class), true) ? 'true' : 'false')."),\n";
 $observers = [];
 $rust .= "];\n\n/// The closures that a model gives to its events: model, where, and what it does, in PHP.\npub static LISTENERS: &[(&str, &str, &str)] = &[\n";
 $heard = '';
@@ -1106,6 +1122,13 @@ foreach (array_keys($observers) as $class) foreach (observerMethods($class, $par
 }
 preg_match_all('/\\\\(App\\\\[\w\\\\]+)::\w+\(/', $heard, $asked);
 foreach (array_diff(array_unique($asked[1]), array_keys($observers), array_keys($models)) as $class) foreach (contextMethods($class, $parser, $translator) as $name => $source) $rust .= '    '.rustTuple($class, '::'.$name, $source).",\n";
+foreach (array_keys($observers) as $class) {
+    $said = said((string) (new ReflectionClass($class))->getFileName(), $parser, $kept);
+    foreach ($said['reads'] ?? [] as $node) $used['signatures'] += signatures($node, $said['names'], array_keys($models));
+}
+ksort($used['signatures']);
+$rust .= "];\n\n/// The parameters, with their defaults in PHP, of what the tests and the observers call with a named argument.\npub static PHP_SIGNATURES: &[(&str, &[(&str, &str)])] = &[\n";
+foreach ($used['signatures'] as $name => $params) $rust .= '    ('.rustString((string) $name).', &['.implode(', ', array_map(static fn (array $param) => rustTuple($param[0], $param[1]), $params))."]),\n";
 $rust .= "];\n\n/// The properties that the models declare besides their columns, with their first value as JSON.\npub static MODEL_PROPERTIES: &[(&str, &str, &str)] = &[\n";
 foreach (array_keys($models) as $class) foreach (modelProperties($class) as $name => $value) $rust .= '    '.rustTuple($class, $name, $value).",\n";
 $rust .= "];\n\n$functions}\n";
@@ -1473,10 +1496,13 @@ function modelMethods(string $class, PhpParser\Parser $parser, FactoryTranslator
             preg_match('/^scope[A-Z]|^(boot|booted|booting|casts|newFactory|newEloquentBuilder|newCollection)$|^(get|set)\w+Attribute$/', $method->name) ||
             relationType($method) !== '' || $type instanceof ReflectionNamedType && is_a($type->getName(), Illuminate\Database\Eloquent\Casts\Attribute::class, true) ||
             $method->getAttributes('Illuminate\Database\Eloquent\Attributes\Scope')) {
-            if (($source = accessor($method, $class, $parser, $translator, $kept)) !== null) $found['get:'.Illuminate\Support\Str::snake(preg_replace('/^get(\w+)Attribute$/', '$1', $method->name))] = $source;
+            // One that has no Rust form is here without its source: the column alone isn't what PHP reads.
+            if (($get = reads($method, $class)) !== null) $found[$get[0]] = accessor($method, $class, $parser, $translator, $kept) ?? '';
             continue;
         }
         $source = $kept->method('method', $method, $class, $translator, static fn (): ?string => ($node = methodNode($method, $parser)) ? $translator->portable('model', $node->params, $node->stmts ?? [], $class, $method->isStatic()) : null);
+        // One that only puts Eloquent's in a transaction of its connection writes the same: Eloquent's answers it.
+        if ($source !== null && in_array($method->name, OVERRIDDEN, true) && str_contains($source, '->getConnection()->transaction(')) continue;
         if ($source !== null) $found[($method->isStatic() ? '::' : '').$method->name] = $source;
     }
     return $found;
@@ -1486,6 +1512,10 @@ function modelMethods(string $class, PhpParser\Parser $parser, FactoryTranslator
 function returned(string $class): array
 {
     $found = [];
+    if (is_subclass_of($class, Illuminate\Database\Eloquent\Model::class)) foreach ((new ReflectionClass($class))->getMethods() as $method) {
+        $type = ($get = reads($method, $class)) ? $get[1]?->getReturnType() : null;
+        if ($type instanceof ReflectionNamedType && is_subclass_of($type->getName(), BackedEnum::class)) $found[$get[0]] = $type->getName();
+    }
     foreach ((new ReflectionClass($class))->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
         $type = $method->getReturnType();
         // `$x->map()` of a test is more likely of a collection than of a model that has one too.
@@ -1516,6 +1546,26 @@ function serviceReturns(string $class): array
         if ($kind !== null) $found[($method->isStatic() ? '::' : '').$method->name] = $kind;
     }
     return $found;
+}
+
+/**
+ * The name `get:column` of what a method of a model reads, and the function that does, when the method is an accessor of the application.
+ *
+ * @return array{string, ReflectionFunctionAbstract|null}|null
+ */
+function reads(ReflectionMethod $method, string $class): ?array
+{
+    if ($method->isStatic() || $method->isAbstract() || !str_starts_with((string) $method->getFileName(), app_path().'/')) return null;
+    if (preg_match('/^get(\w+)Attribute$/', $method->name, $name)) return ['get:'.Illuminate\Support\Str::snake($name[1]), $method];
+    $type = $method->getReturnType();
+    if (!$type instanceof ReflectionNamedType || !is_a($type->getName(), Illuminate\Database\Eloquent\Casts\Attribute::class, true)) return null;
+    $get = 'get:'.Illuminate\Support\Str::snake($method->name);
+    try {
+        $read = $method->invoke(new $class)->get;
+        return $read === null ? null : [$get, $read instanceof Closure ? new ReflectionFunction($read) : null];
+    } catch (Throwable) {
+        return [$get, null];
+    }
 }
 
 /** The function that reads an accessor: `getNameAttribute($value)`, or the one that Attribute::get() and make() have. */
@@ -1667,7 +1717,7 @@ function testMethods(string $class, string $file, PhpParser\Parser $parser, Fact
     }
     foreach ($methods as $method) {
         $name = $method->name->toString();
-        if ($method->stmts === null || str_starts_with($name, '__') || $name === 'tearDown' || $method->getEndLine() - $method->getStartLine() > 60) continue;
+        if ($method->stmts === null || str_starts_with($name, '__') || $name === 'tearDown') continue;
         // The one of Laravel makes the application, which is there.
         $statements = $name !== 'setUp' ? $method->stmts : array_values(array_filter($method->stmts, static fn (Node $node) => !($node instanceof T\Expression && $node->expr instanceof E\StaticCall && $node->expr->class instanceof Node\Name && $node->expr->class->toString() === 'parent' && $node->expr->name instanceof Node\Identifier && $node->expr->name->toString() === 'setUp')));
         if (($source = $translator->portable('case', $method->params, $statements, $class, $method->isStatic())) !== null) $found[($method->isStatic() ? '::' : '').$name] = $source;
@@ -1821,15 +1871,7 @@ function testUses(string $root, array $testClasses, array $makers, PhpParser\Par
                 $exception($class = $node->class->toString());
                 if (class_exists($class) && is_subclass_of($class, 'Illuminate\Support\Collection') && !str_starts_with($class, 'Illuminate\\')) $found['collections'][$class] = true;
             }
-            if (!$named = namedArguments($node)) continue;
-            foreach (calledWith($node, $named, $models) ?: calledOnNamed($node, $named, $said['names']) as $name => $function) $found['signatures'][$name] ??= array_map(static function (ReflectionParameter $param): array {
-                try {
-                    $default = $param->isDefaultValueAvailable() ? $param->getDefaultValue() : '';
-                } catch (Throwable) {
-                    return [$param->name, ''];
-                }
-                return [$param->name, $param->isDefaultValueAvailable() && plainValue($default) ? var_export($default, true) : ''];
-            }, array_values(array_filter($function->getParameters(), static fn (ReflectionParameter $param) => !$param->isVariadic())));
+            $found['signatures'] += signatures($node, $said['names'], $models);
         }
     }
     $found['classes'] = array_diff_key($declared, $twice);
@@ -1847,6 +1889,26 @@ function testUses(string $root, array $testClasses, array $makers, PhpParser\Par
     ksort($found['exceptions']);
     ksort($found['collections']);
     return $found;
+}
+
+/**
+ * The parameters, with their defaults, of what this call with named arguments may run.
+ *
+ * @param list<string> $names the classes that its file names
+ * @param list<string> $models
+ * @return array<string, list<array{string, string}>>
+ */
+function signatures(Node $node, array $names, array $models): array
+{
+    if (!$node instanceof E\CallLike || !$named = namedArguments($node)) return [];
+    return array_map(static fn (ReflectionFunctionAbstract $function): array => array_map(static function (ReflectionParameter $param): array {
+        try {
+            $default = $param->isDefaultValueAvailable() ? $param->getDefaultValue() : '';
+        } catch (Throwable) {
+            return [$param->name, ''];
+        }
+        return [$param->name, $param->isDefaultValueAvailable() && plainValue($default) ? var_export($default, true) : ''];
+    }, array_values(array_filter($function->getParameters(), static fn (ReflectionParameter $param) => !$param->isVariadic()))), calledWith($node, $named, $models) ?: calledOnNamed($node, $named, $names));
 }
 
 /**
@@ -2190,6 +2252,64 @@ function methodParameters(?ReflectionMethod $method): array
         $params[] = [$param->getName(), (string) $default, $type instanceof ReflectionNamedType ? $type->getName() : ''];
     }
     return $params;
+}
+
+/**
+ * Which of these jobs the application only makes for a batch: with Batchable where it calls Bus::batch(), or in what the
+ * batch does when it ends. One that it dispatches anywhere else too is none of them.
+ *
+ * @return list<string>
+ */
+function batchedJobs(string $root, array $jobs, PhpParser\Parser $parser): array
+{
+    $finder = new PhpParser\NodeFinder;
+    $jobs = array_flip(array_filter($jobs, static fn (string $class): bool => jobParameters($class) !== null));
+    $isBatch = static fn (Node $node): bool => $node instanceof E\StaticCall && $node->class instanceof Node\Name && $node->name instanceof Node\Identifier &&
+        in_array($node->class->toString(), [Illuminate\Support\Facades\Bus::class, 'Bus'], true) && $node->name->toString() === 'batch';
+    // `new SendJob(...)` and `SendJob::dispatch(...)`.
+    $made = static fn (Node $node): ?string => match (true) {
+        !$node instanceof E\New_ && !($node instanceof E\StaticCall && $node->name instanceof Node\Identifier && str_starts_with($node->name->toString(), 'dispatch')),
+        !$node->class instanceof Node\Name, !isset($jobs[$node->class->toString()]) => null,
+        default => $node->class->toString(),
+    };
+    $files = [];
+    foreach (['app', 'routes'] as $folder) {
+        if (is_dir("$root/$folder")) foreach (phpFiles("$root/$folder") as $file) $files[$file->getPathname()] = (string) file_get_contents($file->getPathname());
+    }
+    $batched = $alone = [];
+    foreach ($files as $file => $text) {
+        if (!str_contains($text, 'Bus::batch(')) continue;
+        $tree = parsed($file, $parser);
+        $around = $within = $dispatched = [];
+        foreach ($finder->find($tree, static fn (Node $node) => $node instanceof T\ClassMethod || $node instanceof E\Closure || $node instanceof E\ArrowFunction) as $function) {
+            if ($finder->findFirst([$function], $isBatch) !== null) foreach ($finder->findInstanceOf([$function], E\New_::class) as $node) $around[spl_object_id($node)] = true;
+        }
+        foreach ($finder->findInstanceOf($tree, E\MethodCall::class) as $call) {
+            if (!$call->name instanceof Node\Identifier || !in_array($call->name->toString(), ['then', 'catch', 'finally', 'progress'], true) || $finder->findFirst([$call->var], $isBatch) === null) continue;
+            foreach ($finder->find($call->args, static fn (Node $node) => $made($node) !== null) as $node) $within[spl_object_id($node)] = true;
+        }
+        // `dispatch(new SendJob)` beside a batch.
+        foreach ($finder->findInstanceOf($tree, E\CallLike::class) as $call) {
+            $name = $call instanceof E\New_ ? null : $call->name;
+            if (!($name instanceof Node\Identifier || $name instanceof Node\Name) || !str_starts_with($name->toString(), 'dispatch') || $call->isFirstClassCallable()) continue;
+            foreach ($call->getArgs() as $arg) $dispatched[spl_object_id($arg->value)] = true;
+        }
+        foreach ($finder->find($tree, static fn (Node $node) => $made($node) !== null) as $node) {
+            $class = $made($node);
+            $id = spl_object_id($node);
+            $isPart = isset($around[$id]) && !isset($dispatched[$id]) && in_array(Illuminate\Bus\Batchable::class, class_uses_recursive($class), true);
+            if (isset($within[$id]) || $isPart) $batched[$class] = true;
+            else $alone[$class] = true;
+        }
+    }
+    foreach ($files as $file => $text) {
+        if (str_contains($text, 'Bus::batch(')) continue;
+        $named = array_filter(array_keys($batched), static fn (string $class): bool => str_contains($text, substr($class, (int) strrpos($class, '\\') + 1)));
+        if ($named !== []) foreach ($finder->find(parsed($file, $parser), static fn (Node $node) => in_array($made($node), $named, true)) as $node) $alone[$made($node)] = true;
+    }
+    $only = array_keys(array_diff_key($batched, $alone));
+    sort($only);
+    return $only;
 }
 
 /** @return list<string> the classes of the listeners that go to the queue. */

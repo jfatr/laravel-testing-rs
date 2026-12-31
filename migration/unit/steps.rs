@@ -1,6 +1,8 @@
 // What the steps of a test ask of PHP and Laravel besides its data: the console, files that it uploads, the queries
 // it listens to, the MCP server and more functions. Compiled inside backend.rs, as models.rs.
 
+const LIMIT: &str = "Illuminate\\Cache\\RateLimiting\\Limit";
+const UNLIMITED: &str = "Illuminate\\Cache\\RateLimiting\\Unlimited";
 const FILE: &str = "Illuminate\\Http\\UploadedFile";
 const FILES: &str = "Illuminate\\Http\\Testing\\FileFactory";
 const IMAGE: &str = "GdImage";
@@ -973,7 +975,18 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             app()?;
             Bool(wait(laravel::cache::forget(&string(key)?)).map_err(|error| format!("Cache::forget(): {error:#}"))?)
         }
-        // The locks of the store that the application in Rust locks in.
+        ("Limit", "none", []) if class.trim_start_matches('\\') == LIMIT => object(UNLIMITED, Vec::new()),
+        // The limiters of the application in Rust are in its code. Without a limit the test only sees that no request is
+        // refused, and that no header tells of one: when it sees something else, PHP runs it.
+        ("RateLimiter", "for", [Text(limiter), limit @ Callback(_)]) if cfg!(not(php_application)) => {
+            let limiter = String::from_utf8_lossy(limiter);
+            if !plain_object(&invoke(limit, Vec::new())?).is_some_and(|(class, _)| class == UNLIMITED) {
+                return Err(format!("needs PHP (RateLimiter::for('{limiter}') with a limit: the application in Rust has its own)").into());
+            }
+            skip(format!("RateLimiter::for('{limiter}') without a limit: the application in Rust keeps its own"));
+            STATE.with_borrow_mut(|state| state.unlimited = true);
+            Null
+        }
         // The key of a named limiter is a hash in PHP, and another one in the application in Rust.
         ("RateLimiter", "clear", [key]) if cfg!(not(php_application)) => {
             let key = string(key)?;
@@ -983,9 +996,15 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             wait(laravel::rate_limit::clear(&key)).map_err(|error| format!("RateLimiter::clear(): {error:#}"))?;
             Null
         }
-        ("Cache", "lock", [name, seconds]) if cfg!(not(php_application)) => {
+        // The locks of the store that the application in Rust locks in.
+        ("Cache", "lock", [name, rest @ ..]) if rest.len() <= 1 && cfg!(not(php_application)) => {
             app()?;
-            let ttl = laravel::time::SignedDuration::from_secs(int_of(seconds)?);
+            // One without its seconds never ends in PHP: none of a test lives for a day.
+            let seconds = match rest.first().map(int_of).transpose()? {
+                None | Some(0) => 86_400,
+                Some(seconds) => seconds,
+            };
+            let ttl = laravel::time::SignedDuration::from_secs(seconds);
             let lock = laravel::cache::lock(&string(name)?, ttl).map_err(|error| format!("Cache::lock(): {error:#}"))?;
             LOCKS.with_borrow_mut(|locks| {
                 locks.push(lock);
@@ -1224,6 +1243,16 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             let done = match (name, args) {
                 ("get" | "acquire", []) => wait(lock.acquire()),
                 ("release", []) => wait(lock.release()),
+                ("forceRelease", []) => wait(lock.force_release()).map(|()| true),
+                ("owner", []) => return Ok(Some(text(lock.owner()))),
+                ("get", [function @ Callback(_)]) => {
+                    if !wait(lock.acquire()).map_err(|error| format!("Cache::lock(): {error:#}"))? {
+                        return Ok(Some(Bool(false)));
+                    }
+                    let answer = invoke(function, Vec::new());
+                    wait(lock.release()).map_err(|error| format!("Cache::lock(): {error:#}"))?;
+                    return answer.map(Some);
+                }
                 _ => return Err(format!("->{name}() of a lock").into()),
             };
             Bool(done.map_err(|error| format!("Cache::lock(): {error:#}"))?)

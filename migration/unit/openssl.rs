@@ -353,6 +353,57 @@ fn algorithm(given: Option<&Value>) -> Result<String> {
     })
 }
 
+/// What an Ed25519 private key in DER says before its 32 bytes.
+const ED25519: [u8; 16] = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+
+/// The signatures of sodium, which are those of Ed25519: a secret key is its 32 bytes with the public ones after them, and
+/// a pair is the secret key with the public one again.
+fn sodium(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let last = |der: Vec<u8>| der[der.len() - 32..].to_vec();
+    let sized = |value: &Value, size: usize| -> Result<Vec<u8>> {
+        let bytes = bytes_of(value)?;
+        // PHP throws a SodiumException, which no test asks for.
+        if bytes.len() == size { Ok(bytes) } else { Err(format!("needs PHP ({name}() with {} bytes where it wants {size})", bytes.len()).into()) }
+    };
+    Ok(Some(match (name, args) {
+        ("sodium_crypto_sign_keypair", []) => {
+            let der = sure(&["genpkey", "-algorithm", "ed25519", "-outform", "DER"], &[], None)?;
+            let public = last(sure(&["pkey", "-inform", "DER", "-pubout", "-outform", "DER"], &der, None)?);
+            Text([last(der), public.clone(), public].concat())
+        }
+        ("sodium_crypto_sign_secretkey", [pair]) => Text(sized(pair, 96)?[..64].to_vec()),
+        ("sodium_crypto_sign_publickey", [pair]) => Text(sized(pair, 96)?[64..].to_vec()),
+        ("sodium_crypto_sign_detached", [data, key]) => {
+            let folder = Folder::new()?;
+            let key = folder.file("key", &[&ED25519, &sized(key, 64)?[..32]].concat())?;
+            let data = folder.file("data", &bytes_of(data)?)?;
+            Text(sure(&["pkeyutl", "-sign", "-rawin", "-keyform", "DER", "-inkey", &key, "-in", &data], &[], None)?)
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// `FixtureCertificates`, by which a translated step makes its keys: the functions above by their name, where those that
+/// write an argument answer with both.
+pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if short(class) != "FixtureCertificates" {
+        return Ok(None);
+    }
+    Ok(match (name, args) {
+        ("written", [key]) => Some(key.clone()),
+        ("run", [operation, Array(args)]) => {
+            let (operation, args) = (string(operation)?, args.iter().map(|(_, value)| value.clone()).collect::<Vec<_>>());
+            if writes(&operation).is_some() {
+                let (answer, written) = writing(&operation, &args)?;
+                Some(Array(vec![(Int(0), answer), (Int(1), written.unwrap_or(Null))]))
+            } else {
+                function(&operation, &args)?
+            }
+        }
+        _ => None,
+    })
+}
+
 /// The functions that answer with a value.
 pub(super) fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
     let one = |pem: Option<String>, class: &str| pem.map_or(Bool(false), |pem| made(class, &pem));
@@ -390,6 +441,7 @@ pub(super) fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             let (key, signature) = (folder.file("key", key.as_bytes())?, folder.file("signature", &bytes_of(signature)?)?);
             Int(run(&["dgst", &algorithm(rest.first())?, "-verify", &key, "-signature", &signature], &bytes_of(data)?, None)?.is_ok() as i64)
         }
+        _ if name.starts_with("sodium_") => return sodium(name, args),
         _ if name.starts_with("openssl_") => return Err(format!("needs PHP ({name}() with these arguments)").into()),
         _ => return Ok(None),
     }))
