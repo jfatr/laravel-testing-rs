@@ -240,9 +240,6 @@ pub mod rust_backend {
         RUNTIME.block_on(future)
     }
 
-    /// Held by each case while it runs: shared, or by one that has to run alone.
-    static TURN: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
     /// The outcome of a case, in the application that its configuration asks for.
     fn outcome(name: &'static str, application: &dyn Fn(&[(String, Value)]) -> laravel::Application, uses: &'static [&'static str], case: &dyn Fn() -> Result<()>) -> Outcome {
         let lane = Lane::free();
@@ -262,17 +259,11 @@ pub mod rust_backend {
             data::same_keys(changes > 0);
             #[cfg(rust_data)]
             events::learns_again();
-            // The cases share what the database counts, so an id in the configuration is another in each run. Alone, and with
-            // the counts from their start, it is the same one.
-            let is_alone = changes > 0;
-            let (_alone, _among_others);
-            if is_alone {
-                _alone = TURN.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            } else {
-                _among_others = TURN.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
+            // A rollback leaves what the database counts, so an id in the configuration is another in each run. With the
+            // counts from their start it is the same one: no other case has this copy of the database meanwhile.
+            let counts_again = changes > 0;
             WANTED.take();
-            let outcome = match (attempt(runtime, name, application, uses, case, &overrides, is_alone), WANTED.take()) {
+            let outcome = match (attempt(runtime, name, application, uses, case, &overrides, counts_again), WANTED.take()) {
                 (Ok(Err(error)), Some(wanted)) if !error.is::<Restart>() && !error.is::<Skipped>() => Ok(Err(Box::new(Restart(wanted)) as Box<dyn std::error::Error>)),
                 (Err(_), Some(wanted)) => Ok(Err(Box::new(Restart(wanted)) as Box<dyn std::error::Error>)),
                 (outcome, _) => outcome,
@@ -402,7 +393,7 @@ pub mod rust_backend {
         uses: &'static [&'static str],
         case: &dyn Fn() -> Result<()>,
         overrides: &[(String, Value)],
-        is_alone: bool,
+        counts_again: bool,
     ) -> Outcome {
         CONFIG_ERROR.with_borrow_mut(Option::take);
         let applied = overrides.to_vec();
@@ -445,7 +436,7 @@ pub mod rust_backend {
                         #[cfg(rust_data)]
                         {
                             #[cfg(not(php_application))]
-                            if is_alone {
+                            if counts_again {
                                 data::restart_sequences()?;
                             }
                             #[cfg(not(php_application))]
