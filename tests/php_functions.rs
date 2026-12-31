@@ -3323,7 +3323,9 @@ fn a_pattern_is_only_for_a_text() {
 fn a_variadic_by_reference_that_changes_needs_php() {
     let run = |code: &str| rust_backend::php(code, Vec::new());
     // PHP has [2, 6]: each variable has its own value, and not the array of the parameter.
-    let error = run("(function () { $f = function (&$a, &...$rest) { $a++; $rest[0]++; }; $x = 1; $y = 5; $f($x, $y); return [$x, $y]; })()");
+    let error = run(
+        "(function () { $f = function (&$a, &...$rest) { $a++; $rest[0]++; }; $x = 1; $y = 5; $f($x, $y); return [$x, $y]; })()",
+    );
     let error = error.unwrap_err().to_string();
     assert!(error.contains("needs PHP"), "{error}");
 }
@@ -3332,34 +3334,96 @@ fn a_variadic_by_reference_that_changes_needs_php() {
 fn a_function_that_could_reach_an_argument_by_reference_in_two_ways_needs_php() {
     // What PHP gives, which is not what a copy given back would give.
     for (code, php) in [
-        ("$f = function (&$a, &$b) { $a++; $b++; }; $x = 1; $f($x, $x); return $x;", "3"),
-        ("$f = function (&$a, &$b) { $a++; return $b; }; $x = 1; return $f($x, $x);", "2"),
-        ("$f = function (&$a, &...$rest) { $a++; return $rest[0]; }; $x = 1; return $f($x, $x);", "2"),
-        ("$x = 1; $f = function (&$a) use (&$x) { $a++; $x += 10; }; $f($x); return $x;", "12"),
-        ("$x = 1; $f = function (&$a) use (&$x) { $x += 10; return $a; }; return $f($x);", "11"),
-        ("$x = 1; $f = function (&$a) use (&$x) { $a++; return $x; }; return [$f($x), $x];", "[2,2]"),
-        ("$f = function (&$a) { $a++; }; $r = [1, 2, 3]; $i = 0; $f($r[$i++]); return [$r, $i];", "[[2,2,3],1]"),
-        ("$f = function (&$a, &$i) { $i = 1; $a = 9; }; $r = [1, 2]; $i = 0; $f($r[$i], $i); return $r;", "[9,2]"),
-        ("$o = new ArrayObject(); $o->n = 1; $f = function (&$a) use ($o) { $a++; return $o->n; }; return $f($o->n);", "2"),
-        ("$o = (object) ['value' => 1]; $f = function (&$a) use ($o) { $a++; return $o->value; }; return $f($o->value);", "2"),
-        ("$o = (object) ['value' => 1]; $g = fn () => $o->value; $f = function (&$a) use ($g) { $a++; return $g(); }; return $f($o->value);", "2"),
-        ("$o = (object) ['value' => 1]; $f = function (&$a, $b) { $a++; return $b->value; }; return $f($o->value, $o);", "2"),
-        ("$o = (object) ['value' => 1]; $p = $o; $f = function (&$a, &$b) { $a++; return $b; }; return $f($o->value, $p->value);", "2"),
-        ("$f = function (&$a, $b) { $a++; return $b; }; $x = 1; $f($x, $x = 5); return $x;", "6"),
-        ("$f = function (&$a) { $a = 1; return function () use (&$a) { $a++; }; }; $x = 0; $g = $f($x); $g(); return $x;", "2"),
-        ("$f = function (&$a) { $a = 9; }; $c = collect([1, 2]); $f($c[0]); return $c->all();", "[1,2]"),
-        ("$f = function (&$a) { $a = \\Carbon\\Carbon::parse('2026-01-02'); }; $x = 'a'; $f($x); return is_string($x);", "false"),
+        (
+            "$f = function (&$a, &$b) { $a++; $b++; }; $x = 1; $f($x, $x); return $x;",
+            "3",
+        ),
+        (
+            "$f = function (&$a, &$b) { $a++; return $b; }; $x = 1; return $f($x, $x);",
+            "2",
+        ),
+        (
+            "$f = function (&$a, &...$rest) { $a++; return $rest[0]; }; $x = 1; return $f($x, $x);",
+            "2",
+        ),
+        (
+            "$x = 1; $f = function (&$a) use (&$x) { $a++; $x += 10; }; $f($x); return $x;",
+            "12",
+        ),
+        (
+            "$x = 1; $f = function (&$a) use (&$x) { $x += 10; return $a; }; return $f($x);",
+            "11",
+        ),
+        (
+            "$x = 1; $f = function (&$a) use (&$x) { $a++; return $x; }; return [$f($x), $x];",
+            "[2,2]",
+        ),
+        (
+            "$f = function (&$a) { $a++; }; $r = [1, 2, 3]; $i = 0; $f($r[$i++]); return [$r, $i];",
+            "[[2,2,3],1]",
+        ),
+        (
+            "$f = function (&$a, &$i) { $i = 1; $a = 9; }; $r = [1, 2]; $i = 0; $f($r[$i], $i); return $r;",
+            "[9,2]",
+        ),
+        (
+            "$o = new ArrayObject(); $o->n = 1; $f = function (&$a) use ($o) { $a++; return $o->n; }; return $f($o->n);",
+            "2",
+        ),
+        (
+            "$o = (object) ['value' => 1]; $f = function (&$a) use ($o) { $a++; return $o->value; }; return $f($o->value);",
+            "2",
+        ),
+        (
+            "$o = (object) ['value' => 1]; $g = fn () => $o->value; $f = function (&$a) use ($g) { $a++; return $g(); }; return $f($o->value);",
+            "2",
+        ),
+        (
+            "$o = (object) ['value' => 1]; $f = function (&$a, $b) { $a++; return $b->value; }; return $f($o->value, $o);",
+            "2",
+        ),
+        (
+            "$o = (object) ['value' => 1]; $p = $o; $f = function (&$a, &$b) { $a++; return $b; }; return $f($o->value, $p->value);",
+            "2",
+        ),
+        (
+            "$f = function (&$a, $b) { $a++; return $b; }; $x = 1; $f($x, $x = 5); return $x;",
+            "6",
+        ),
+        (
+            "$f = function (&$a) { $a = 1; return function () use (&$a) { $a++; }; }; $x = 0; $g = $f($x); $g(); return $x;",
+            "2",
+        ),
+        (
+            "$f = function (&$a) { $a = 9; }; $c = collect([1, 2]); $f($c[0]); return $c->all();",
+            "[1,2]",
+        ),
+        (
+            "$f = function (&$a) { $a = \\Carbon\\Carbon::parse('2026-01-02'); }; $x = 'a'; $f($x); return is_string($x);",
+            "false",
+        ),
     ] {
         let error = rust_backend::php(&format!("(function () {{ {code} }})()"), Vec::new());
         let error = error.map_err(|error| error.to_string());
-        assert!(error.as_ref().is_err_and(|error| error.contains("needs PHP")), "{code}: PHP gives {php}, and here {error:?}");
+        assert!(
+            error
+                .as_ref()
+                .is_err_and(|error| error.contains("needs PHP")),
+            "{code}: PHP gives {php}, and here {error:?}"
+        );
     }
     // One way only: other arguments may read it.
     let one = "(function () { $f = function (&$a, $by, &$b) { $a += $by; $b = 'b'; }; $x = 1; $r = [[1]]; $k = 0; $new = null; $f($x, $x, $r[$k][0]); $f($x, 1, $new); return json_encode([$x, $r, $new]); })()";
-    assert_eq!(rust_backend::php(one, Vec::new()).unwrap(), text(r#"[3,[["b"]],"b"]"#));
+    assert_eq!(
+        rust_backend::php(one, Vec::new()).unwrap(),
+        text(r#"[3,[["b"]],"b"]"#)
+    );
     // The variable that a test in Rust lends.
     let slot = "(function () { $f = function (&$a, &$b) { $a++; $b['n'] = 2; }; $o = (object) ['value' => 1]; $p = (object) ['value' => ['n' => 1]]; $f($o->value, $p->value); return json_encode([$o, $p]); })()";
-    assert_eq!(rust_backend::php(slot, Vec::new()).unwrap(), text(r#"[{"value":2},{"value":{"n":2}}]"#));
+    assert_eq!(
+        rust_backend::php(slot, Vec::new()).unwrap(),
+        text(r#"[{"value":2},{"value":{"n":2}}]"#)
+    );
 }
 
 #[test]
