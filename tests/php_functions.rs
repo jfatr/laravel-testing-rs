@@ -2421,6 +2421,85 @@ fn the_evaluator_gives_what_php_gives() {
     );
 }
 
+/// A value in the words of written() in migration/record.php.
+fn written_value(value: &Value) -> String {
+    match value {
+        Null => "null".into(),
+        Bool(flag) => flag.to_string(),
+        Int(number) => number.to_string(),
+        Float(number) => format!("float {:016x}", number.to_bits()),
+        Text(bytes) => {
+            let mut out = String::from("'");
+            for &byte in bytes {
+                match byte {
+                    7..=13 => out.extend(['\\', b"abtnvfr"[usize::from(byte) - 7] as char]),
+                    b'\'' | b'\\' => out.extend(['\\', byte as char]),
+                    b' '..=b'~' => out.push(byte as char),
+                    _ => out.push_str(&format!("\\{byte:03o}")),
+                }
+            }
+            out + "'"
+        }
+        Array(items) => {
+            let items: Vec<String> = items
+                .iter()
+                .map(|(key, item)| format!("{} => {}", written_value(key), written_value(item)))
+                .collect();
+            format!("[{}]", items.join(", "))
+        }
+        Callback(_) => "a function".into(),
+        other => match rust_backend::plain_object(other) {
+            Some((class, parts)) if class.ends_with("\\Stringable") => {
+                format!("Stringable {}", written_value(&parts[0].1))
+            }
+            Some((class, parts)) => {
+                let parts = parts
+                    .into_iter()
+                    .map(|(name, part)| (text(&name), part))
+                    .collect();
+                let class = rust_backend::short(&class);
+                format!("{class} {}", written_value(&Array(parts)))
+            }
+            None => format!("{other:?}"),
+        },
+    }
+}
+
+/// The expressions of a file, which have what PHP says after a tab: migration/record.php writes it.
+#[test]
+#[ignore = "migration/record.php runs it"]
+fn the_evaluator_gives_what_was_recorded() {
+    within_an_application("what was recorded", || {
+        let recorded = std::fs::read_to_string(std::env::var("RECORDED")?)?;
+        let mut answers = String::new();
+        for line in recorded.lines() {
+            let (code, expected) = line.split_once('\t').unwrap();
+            rust_backend::php(
+                "\\Carbon\\Carbon::setTestNow('2026-03-15 10:20:30')",
+                vec![],
+            )?;
+            let given = std::panic::catch_unwind(|| rust_backend::php(code, vec![]))
+                .unwrap_or_else(|_| Ok(text("a panic")));
+            let (kind, given) = match given {
+                Ok(value) => (None, written_value(&value)),
+                // What PHP throws, where it does.
+                Err(error) if error.is::<ServiceException>() => {
+                    let throws = expected.starts_with("throws ");
+                    (
+                        Some(if throws { "right" } else { "wrong" }),
+                        error.to_string(),
+                    )
+                }
+                Err(error) => (Some("needs PHP"), error.to_string()),
+            };
+            let kind = kind.unwrap_or(if given == expected { "right" } else { "wrong" });
+            let given = given.replace(['\n', '\t'], " ");
+            answers.push_str(&format!("{kind}\t{code}\t{expected}\t{given}\n"));
+        }
+        Ok(std::fs::write(std::env::var("ANSWERS")?, answers)?)
+    });
+}
+
 /// What the evaluator reads of Carbon, which `php -n` doesn't have: PHP's own dates do the same.
 #[test]
 fn dates_are_what_php_gives() {
