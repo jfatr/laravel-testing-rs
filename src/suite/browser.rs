@@ -611,6 +611,8 @@ impl<'a> Project<'a> {
     /// PHP of the runner, in the application, on the template's database.
     fn php(&self, script: &str) -> Command {
         let mut command = self.template_php();
+        // As the translator: the trees of all the tests of a large project take more than PHP's own limit.
+        command.args(["-d", "memory_limit=4G"]);
         command.arg(self.suite.asset(script));
         if let Some(boot) = &self.browser.boot {
             command.env("LARAVEL_TEST_BOOT", self.suite.resolve(boot));

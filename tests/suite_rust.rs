@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 /// Writes nothing in each file and folder that the runner's PHP writes of the application, its last argument.
 const PHP: &str = r#"#!/bin/sh
 for last; do :; done
+while [ "$1" = -d ]; do shift 2; done
 case "$1" in
     *factories.php) : > "$last" ;;
     *browser-app.php) mkdir -p "$last" && : > "$last/app.rs" && : > "$last/typed.rs" ;;
