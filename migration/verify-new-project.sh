@@ -179,8 +179,10 @@ foreach (simplexml_load_file($argv[1])->xpath('//testcase') as $case) {
     $name = preg_quote((string) $case['name'], '~');
     if (!preg_match("~^$result +[\d.]+ s  ".preg_quote(str_replace(getcwd().'/', '', $file), '~').": .*$name\$~mi", $log)) { echo "$result $file: $case[name]\n"; exit(1); }
 }
-if (!preg_match('~^\*\*Rust suite\*\* (\d+) passed, (\d+) skipped, (\d+) failed~m', $log, $found) || $found[1] + $found[2] + $found[3] !== $cases || $cases !== 67) { echo "$cases cases in Pest\n"; exit(1); }
+if (!preg_match('~^\*\*Rust suite\*\* (\d+) passed, (\d+) skipped, (\d+) failed~m', $log, $found) || $found[1] + $found[2] + $found[3] !== $cases || $cases !== 69) { echo "$cases cases in Pest\n"; exit(1); }
 if (!str_contains($log, 'scheduled to run whole in PHP')) { echo "Nothing ran whole\n"; exit(1); }
 PHP
 compare PostgreSQL
+grep -qF 'wrong exception type: PHPUnit\Framework\AssertionFailedError, expected DomainException: application denied the request' ../log || fail 'toThrow() does not say the exception that came'
+grep -qF 'wrong exception message: no such año, expected yes' ../log || fail 'toThrow() does not say the message that came'
 echo 'Verified a new project on PostgreSQL against Pest'

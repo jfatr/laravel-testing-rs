@@ -24,3 +24,5 @@ it('is skipped when another exception is expected', function () { Rule::skip(); 
 it('is skipped after expectException', function () { $this->expectException(DomainException::class); Rule::skip(); });
 it('takes a skip by the name of its parent', function () { Rule::skip(); })->throws(AssertionFailedError::class);
 it('is incomplete when another exception is expected', function () { Rule::incomplete(); })->throws(DomainException::class);
+it('fails: another class in toThrow', function () { expect(fn () => Rule::check())->toThrow(DomainException::class); });
+it('fails: another message in toThrow', function () { expect(fn () => throw new DomainException('no such año'))->toThrow(DomainException::class, 'yes'); });

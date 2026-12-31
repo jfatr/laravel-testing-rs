@@ -1504,17 +1504,23 @@ pub fn checked_exception(
                 .unwrap_or_else(|| "service did not throw".into())
         })?
         .downcast::<ServiceException>()?;
+    let says = |value: &Value| match value {
+        Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        other => format!("{other:?}"),
+    };
     assert!(
         error.classes.check("toContain", &class)?,
-        "wrong exception type: {:?}, {:?}",
-        error.classes,
-        error.message
+        "wrong exception type: {}, expected {}: {}",
+        says(&error.classes.get(&Int(0))?),
+        says(&class),
+        says(&error.message)
     );
     if let Some(expected) = message {
         assert!(
             error.message.check("toContain", &expected)?,
-            "wrong exception message: {:?}",
-            error.message
+            "wrong exception message: {}, expected {}",
+            says(&error.message),
+            says(&expected)
         );
     }
     Ok(error.exception)
