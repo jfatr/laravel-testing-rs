@@ -178,14 +178,17 @@ final class Kept
     {
         $parser = Composer\InstalledVersions::isInstalled('nikic/php-parser') ? Composer\InstalledVersions::getVersion('nikic/php-parser').Composer\InstalledVersions::getReference('nikic/php-parser') : '';
         $this->version = hash('sha256', PHP_VERSION.$parser.hash_file('sha256', __FILE__));
+        if (!is_file($file)) return;
         $input = @fopen($file, 'rb');
         if (!$input) return;
-        $version = fgets($input, 66);
-        $sum = fgets($input, 66);
-        $kept = $version === $this->version."\n" ? stream_get_contents($input) : false;
+        $version = @fgets($input, 66);
+        $sum = @fgets($input, 66);
+        $kept = $version === $this->version."\n" ? @stream_get_contents($input) : false;
         fclose($input);
         if ($kept !== false && $sum === ($checksum = hash('sha256', $kept))."\n") {
-            $this->before = unserialize($kept);
+            $entries = @unserialize($kept);
+            if (!is_array($entries)) return;
+            $this->before = $entries;
             $this->checksum = $checksum;
         }
     }
