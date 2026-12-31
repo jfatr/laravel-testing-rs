@@ -1,25 +1,49 @@
-//! `rust_data = true`: `suite test` makes the rows of the factories in Rust.
+//! `rust_data = true`: Rust evaluates supported data operations on the case's connection.
 //!
-//! One process (migration/unit/data.rs) serves the PHP processes of a run. PHP lends it the connection of the
-//! case, so the rows are in the transaction of the case.
+//! PostgreSQL lends its socket to the data process. SQLite has no server socket, so Rust
+//! prepares the supported queries and PHP executes them on the PDO that owns the transaction.
 use super::{Suite, browser};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
+#[cfg(unix)]
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
 pub(super) struct Data {
     process: Child,
-    _application_lock: std::fs::File,
+    _application_lock: Option<std::fs::File>,
     folder: tempfile::TempDir,
+    driver: &'static str,
     /// Where the steps of the last run stay, one per line: who made the rows, the step and why PHP made them.
     kept: PathBuf,
 }
 
 impl Data {
     pub(super) fn start(suite: &Suite) -> Result<Self> {
-        let (binary, application_lock) = browser::data(suite)?;
+        let env = super::rust::php_env(suite);
+        let configured = env.get("DB_CONNECTION").map(String::as_str);
+        let (mut command, driver, application_lock) = match configured {
+            Some("pgsql" | "mysql" | "mariadb") => {
+                let (binary, lock) = browser::data(suite)?;
+                (Command::new(binary), "pgsql", Some(lock))
+            }
+            // Laravel connection names are configurable. The PHP worker checks the actual driver.
+            _ => {
+                // On Linux this still addresses the running build if Cargo replaced its file.
+                #[cfg(target_os = "linux")]
+                let executable = PathBuf::from("/proc/self/exe");
+                #[cfg(not(target_os = "linux"))]
+                let executable = std::env::current_exe()?;
+                let mut command = Command::new(executable);
+                command.args(["suite", "__data-sqlite"]);
+                (command, "sqlite", None)
+            }
+        };
+        let home = suite.base.join(".laravel-test/data");
+        std::fs::create_dir_all(&home)?;
+        super::rust::write_if_changed(&home.join(".gitignore"), b"*\n")?;
         // The path of a Unix socket has at most 103 bytes on macOS, and the temporary folder can be long.
         let folder = tempfile::Builder::new()
             .prefix("laravel-test-")
@@ -30,22 +54,23 @@ impl Data {
                 .iter()
                 .any(|known| name == known)
         });
-        let mut process = Command::new(&binary)
+        let mut process = command
             .env_clear()
             .envs(kept)
             .arg(folder.path().join("data.sock"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .with_context(|| format!("Cannot start {}", binary.display()))?;
+            .with_context(|| format!("Cannot start the {driver} data process"))?;
         let mut ready = String::new();
         let output = process.stdout.take().context("No output of the data")?;
         BufReader::new(output).read_line(&mut ready)?;
-        let kept = suite.base.join(".laravel-test/data/steps.jsonl");
+        let kept = home.join("steps.jsonl");
         let data = Self {
             process,
             _application_lock: application_lock,
             folder,
+            driver,
             kept,
         };
         ensure!(
@@ -59,13 +84,14 @@ impl Data {
         self.folder.path().join("steps.log")
     }
 
-    pub(super) fn variables(&self) -> [(&'static str, PathBuf); 2] {
+    pub(super) fn variables(&self) -> [(&'static str, PathBuf); 3] {
         [
             (
                 "LARAVEL_TESTING_RS_DATA",
                 self.folder.path().join("data.sock"),
             ),
             ("LARAVEL_TESTING_RS_DATA_LOG", self.log()),
+            ("LARAVEL_TESTING_RS_DATA_DRIVER", self.driver.into()),
         ]
     }
 
@@ -109,6 +135,108 @@ pub(super) fn wrap(args: &[String]) -> Result<()> {
         std::process::exit(status.code().unwrap_or(1));
     }
     Ok(())
+}
+
+/// SQLite queries are executed by PHP on its existing PDO, including for in-memory databases.
+#[cfg(unix)]
+pub(super) fn sqlite(path: &str) -> Result<()> {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let listener = UnixListener::bind(path)?;
+    std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        std::process::exit(0);
+    });
+    println!("ready");
+    for stream in listener.incoming() {
+        let mut stream = stream?;
+        std::thread::Builder::new().spawn(move || {
+            if let Err(error) = sqlite_queries(&mut stream) {
+                eprintln!("SQLite data process: {error:#}");
+            }
+        })?;
+    }
+
+    fn sqlite_queries(stream: &mut UnixStream) -> Result<()> {
+        loop {
+            let mut size = [0; 4];
+            if stream.read(&mut size[..1])? == 0 {
+                return Ok(());
+            }
+            stream.read_exact(&mut size[1..])?;
+            let size = u32::from_be_bytes(size);
+            ensure!(size <= 1024 * 1024, "SQLite data request is too large");
+            let mut bytes = vec![0; size as usize];
+            stream.read_exact(&mut bytes)?;
+            let request = serde_json::from_slice(&bytes)?;
+            let response = match sqlite_query(&request) {
+                Ok(query) => serde_json::json!({"query": query}),
+                Err(error) => serde_json::json!({"php": format!("needs PHP ({error})")}),
+            };
+            let bytes = serde_json::to_vec(&response)?;
+            stream.write_all(&u32::try_from(bytes.len())?.to_be_bytes())?;
+            stream.write_all(&bytes)?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn sqlite(_: &str) -> Result<()> {
+    bail!("needs PHP (the SQLite data process requires Unix sockets)")
+}
+
+#[cfg(any(unix, test))]
+fn sqlite_query(request: &serde_json::Value) -> Result<String> {
+    fn identifier(name: &str) -> Result<String> {
+        ensure!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+            "SQLite table or column name requires Laravel's query grammar"
+        );
+        Ok(format!("\"{name}\""))
+    }
+    let table = request["table"]
+        .as_str()
+        .context("SQLite table name is missing")?;
+    let prefix = request["prefix"]
+        .as_str()
+        .context("SQLite table prefix is missing")?;
+    ensure!(!table.is_empty(), "SQLite table name is empty");
+    let table = identifier(&format!("{prefix}{table}"))?;
+    match request["step"].as_u64() {
+        Some(3) => Ok(format!("select count(*) as \"aggregate\" from {table}")),
+        Some(2) => {
+            let columns = request["columns"]
+                .as_array()
+                .context("SQLite columns are missing")?;
+            let conditions = columns
+                .iter()
+                .map(|column| {
+                    let name = identifier(
+                        column[0]
+                            .as_str()
+                            .context("SQLite column name is missing")?,
+                    )?;
+                    let null = column[1]
+                        .as_bool()
+                        .context("SQLite column has no binding type")?;
+                    Ok(format!("{name} {}", if null { "is null" } else { "= ?" }))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let filter = if conditions.is_empty() {
+                String::new()
+            } else {
+                format!(" where ({})", conditions.join(" and "))
+            };
+            Ok(format!(
+                "select exists(select * from {table}{filter}) as \"exists\""
+            ))
+        }
+        _ => bail!("SQLite data step is unsupported"),
+    }
 }
 
 fn summary(log: &str) -> String {

@@ -319,7 +319,7 @@ pub(super) fn data(suite: &Suite) -> Result<(PathBuf, fs::File)> {
     let project = Project::new(suite, browser, home.clone(), true, None)?;
     ensure!(
         project.driver == "pgsql",
-        "rust_data needs PostgreSQL, and DB_CONNECTION is {}",
+        "needs PHP (rust_data supports PostgreSQL and SQLite, and DB_CONNECTION is {})",
         project.driver
     );
     project.models()?;

@@ -30,6 +30,7 @@ final class ReplacementLockTimeout extends \RuntimeException {}
 
 require_once __DIR__.'/rows.php';
 require_once __DIR__.'/whole.php';
+require_once __DIR__.'/login-wait.php';
 
 // The suite configuration that `cargo laravel-test suite` writes for one run,
 // and the project's hooks. Every runner process reads the same file.
@@ -1222,14 +1223,6 @@ final class Suite
             }
             return $connector ??= $app->build(__NAMESPACE__.'\\'.$class)->configure($reuse,$unprepared);
         });
-    }
-
-    // Laravel makes a login that fails, and each step of a password reset, last 200 ms, so that their time does not
-    // say whether the user exists. No case looks at that, and each one would wait. A project's own duration stays.
-    public static function withoutLoginWait(Application $app): void
-    {
-        $config = $app['config'];
-        if (!$config->has('auth.timebox_duration')) $config->set('auth.timebox_duration',0);
     }
 
     // Boot the next application from the configuration and routes compiled once by the pool.

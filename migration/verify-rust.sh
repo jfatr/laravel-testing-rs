@@ -50,8 +50,32 @@ ENV
 cp app/.env app/.env.testing
 
 suite() { "$bin" laravel-test suite "$@"; }
+# SQLite executes the SQL Rust prepared on the case's PDO, including databases in memory.
+cp data/SqliteRowsTest.php app/tests/Feature/
+sqlite_case=tests/Feature/SqliteRowsTest.php
+if (cd app && DB_CONNECTION=sqlite DB_DATABASE=:memory: vendor/bin/pest "$sqlite_case" --log-events-text ../sqlite-pest-events.log > ../sqlite-pest.log 2>&1); then
+    cat sqlite-pest.log
+    exit 1
+fi
+[[ $(grep -c "^Test Passed (" sqlite-pest-events.log) -eq 3 ]]
+[[ $(grep -c "^Test Failed (" sqlite-pest-events.log) -eq 1 ]]
+for database in :memory: testing.sqlite; do
+    { echo 'rust_data = true'; sed -e 's/port_testing/'"$database"'/' -e 's/"pgsql"/"sqlite"/' laravel-testing.toml; } > sqlite.toml
+    if LARAVEL_TESTING_RS_DATA_CHECK=1 suite test --config sqlite.toml --output sqlite-out "$sqlite_case" > sqlite.log 2>&1; then
+        cat sqlite.log
+        exit 1
+    fi
+    grep -q '3 passed, 0 skipped, 1 failed of 4 cases' sqlite.log || { cat sqlite.log; exit 1; }
+    grep -q 'Failed: .*fails an incorrect SQLite count' sqlite.log
+    grep -qE 'Factories: 0 in Rust, 1 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 3 in PHP' sqlite.log
+    grep -q 'the database assertion names a connection' sqlite.log
+    grep -q 'SQLite table or column name requires' sqlite.log
+    if grep -q 'Differs:' sqlite.log; then cat sqlite.log; exit 1; fi
+done
+rm app/tests/Feature/SqliteRowsTest.php
+
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=98 rows=104
+cases=99 rows=105
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
@@ -103,7 +127,7 @@ cp fakes/*.php app/tests/Feature/
 suite translate
 suite contexts
 if suite pipeline --output fakes-out tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php > php-fakes.log 2>&1; then cat php-fakes.log; exit 1; fi
-grep -q '31 passed, 0 skipped, 23 failed of 54 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
+grep -q '32 passed, 0 skipped, 23 failed of 55 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
 
 # An application in Rust that keeps the language it answers in elsewhere leaves APP_LOCALE as it was: nobody chose that one.
 cp language/LanguageTest.php app/tests/Feature/
@@ -123,7 +147,7 @@ export PGHOST=127.0.0.1 PGPORT=$port PGUSER=suite
 # In one run, which compiles the four files once.
 if rust tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
 found() { [[ $(grep -cE "$2" fails.log) == "$1" ]] || { cat fails.log; echo "Expected $1 of: $2"; exit 1; }; }
-found 1 'test result: FAILED\. 0 passed; 55 failed; 0 ignored'
+found 1 'test result: FAILED\. 0 passed; 56 failed; 0 ignored'
 found 1 "^it .*: the PostgreSQL server closed the case's connection"
 found 23 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
 found 4 '^it .*: needs PHP \(.* with a callback'
@@ -138,4 +162,5 @@ found 4 '^it .*: needs PHP \(the rule ".*" of a validator'
 found 1 '^it .*: needs PHP \(has\(\) of the relation newestReading of Dial'
 found 1 '^it .*: needs PHP \(the relation pastReading of Meter'
 found 1 '^it .*: needs PHP \(the message of the rule boolean has more than its field'
+found 1 '^it .*: needs PHP \(a message of a validator for one field'
 echo "Verified $cases cases on PHP and on laravel-rust with PostgreSQL, one that does not apply to Rust, $rows on PHP with their rows in Rust, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP"

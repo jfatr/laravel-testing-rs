@@ -28,7 +28,7 @@ namespace Composer\Autoload {
         public static function getRegisteredLoaders(): array { return self::$loaders; }
         public function findFile(string $name): string|false
         {
-            $file = "$this->root/".['Frame\A'=>'vendor/laravel/framework/A.php','Frame\B'=>'vendor/laravel/framework/B.php',
+            $file = "$this->root/".['Frame\A'=>'vendor/laravel/framework/A.php','Frame\B'=>'vendor/laravel/framework/B.php','Frame\F'=>'vendor/laravel/framework/F.php',
                 'Dep\C'=>'vendor/dep/c/C.php','Other\D'=>'vendor/other/d/D.php','App\E'=>'app/E.php'][$name] ?? '';
             return is_file($file) ? $file : false;
         }
@@ -56,6 +56,11 @@ fn a_pool_loads_what_its_slots_loaded_of_the_framework() {
             "vendor/laravel/framework/B.php",
             "namespace Frame; class B implements A {}",
         ),
+        // The slot declares a double in its place.
+        (
+            "vendor/laravel/framework/F.php",
+            "namespace Frame; class F {}",
+        ),
         ("vendor/dep/c/C.php", "namespace Dep; trait C {}"),
         ("vendor/other/d/D.php", "namespace Other; class D {}"),
         ("app/E.php", "namespace App; class E {}"),
@@ -78,24 +83,25 @@ fn a_pool_loads_what_its_slots_loaded_of_the_framework() {
     };
     installed("1");
     let loaded = r#"
-    $loaded = static fn(): string => implode(' ',array_filter(['Frame\A','Frame\B','Dep\C','Other\D','App\E'],
+    $loaded = static fn(): string => implode(' ',array_filter(['Frame\A','Frame\B','Frame\F','Dep\C','Other\D','App\E'],
         static fn($name) => class_exists($name,false) || interface_exists($name,false) || trait_exists($name,false)));
 "#;
     let first = format!(
         "{LOADER}{loaded}{}",
         r#"
-    KeptClasses::start($argv[2],$argv[4]);
+    KeptClasses::start($argv[2],$argv[4],glob($argv[2].'/tests/*Test.php'));
     if (!$pid = pcntl_fork()) {
         KeptClasses::watch($argv[3]);
         new Frame\B; trait_exists('Dep\C'); new Other\D; new App\E;
         new class {};
+        eval('namespace Frame; class F {}');
         exit(0);
     }
     pcntl_waitpid($pid,$status);
     echo $loaded(),'|';
     KeptClasses::take($argv[3]);
     echo $loaded();
-    KeptClasses::keep($argv[2],$argv[4]);
+    KeptClasses::keep($argv[4]);
 }"#
     );
     assert_eq!(
@@ -105,34 +111,78 @@ fn a_pool_loads_what_its_slots_loaded_of_the_framework() {
     assert_eq!(fs::read_dir(&queue).unwrap().count(), 0);
 
     // The next run starts with them, but not after the packages changed.
-    let next = format!("{LOADER}{loaded}KeptClasses::start($argv[2],$argv[4]); echo $loaded(); }}");
+    let next = format!(
+        "{LOADER}{loaded}KeptClasses::start($argv[2],$argv[4],glob($argv[2].'/tests/*Test.php')); echo $loaded(); }}"
+    );
     assert_eq!(
         php(&next, &[&root, &queue, &kept]),
         "Frame\\A Frame\\B Dep\\C"
     );
+    // A test that doubles A needs that nobody loads it, nor what comes with it: B is an A.
+    fs::create_dir(root.join("tests")).unwrap();
+    for code in [
+        r"Mockery::mock('overload:Frame\A');",
+        "Mockery::mock('alias:'.A::class);",
+        "$name = 'A'; Mockery::mock(\"overload:Frame\\\\$name\");",
+    ] {
+        fs::write(root.join("tests/ATest.php"), format!("<?php {code}")).unwrap();
+        fs::remove_file(&kept).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                php(&first, &[&root, &queue, &kept]).split('|').nth(1),
+                Some("Dep\\C"),
+                "{code}"
+            );
+        }
+    }
+    fs::remove_file(root.join("tests/ATest.php")).unwrap();
+    assert_eq!(php(&next, &[&root, &queue, &kept]), "");
+    fs::remove_file(&kept).unwrap();
+    php(&first, &[&root, &queue, &kept]);
+
+    // One that can't load now stops nothing.
+    fs::remove_file(root.join("vendor/laravel/framework/A.php")).unwrap();
+    assert_eq!(php(&next, &[&root, &queue, &kept]), "Dep\\C");
     installed("2");
     assert_eq!(php(&next, &[&root, &queue, &kept]), "");
 }
 
 #[test]
-fn a_failed_login_does_not_wait_unless_the_project_says_so() {
+fn only_the_wait_of_a_failed_login_goes() {
     let code = r#"
-namespace Illuminate\Foundation {
-    class Application extends \ArrayObject {}
+namespace Illuminate\Support {
+    // As Laravel has them.
+    class Sleep
+    {
+        public static array $said = [];
+        public function __construct(private int $time) {}
+        public static function usleep(int $time): static { return new static($time); }
+        public function __destruct() { self::$said[] = $this->time; (function () { usleep($this->time); })(); }
+    }
+    class Timebox
+    {
+        public function call(\Closure $does, int $time): void { $does(); $this->usleep($time); }
+        protected function usleep(int $time): void { Sleep::usleep($time); }
+    }
+}
+namespace Illuminate\Auth {
+    use Illuminate\Support\{Sleep,Timebox};
+    class SessionGuard
+    {
+        public function attempt(): void { (new Timebox)->call(function () {},300_000); }
+        public function sleeps(): void { (new Timebox)->call(function () { Sleep::usleep(100_000); },1); }
+    }
 }
 namespace {
-    final class Config
-    {
-        public function __construct(public array $all) {}
-        public function has(string $key): bool { return array_key_exists($key,$this->all); }
-        public function set(string $key, mixed $value): void { $this->all[$key] = $value; }
-    }
-    require "$argv[1]/suite.php";
-    foreach ([[],['auth.timebox_duration'=>300]] as $all) {
-        $app = new Illuminate\Foundation\Application(['config'=>new Config($all)]);
-        PestRustUnit\Suite::withoutLoginWait($app);
-        echo $app['config']->all['auth.timebox_duration'],' ';
-    }
+    require "$argv[1]/login-wait.php";
+    $waits = static function (Closure $does): string { $start = hrtime(true); $does(); return hrtime(true)-$start>90_000_000 ? 'waits ' : 'goes on '; };
+    $guard = new Illuminate\Auth\SessionGuard;
+    echo $waits($guard->attempt(...)),$waits($guard->sleeps(...)),
+        $waits(fn() => (new Illuminate\Support\Timebox)->call(function () {},100_000)),
+        $waits(fn() => Illuminate\Support\Sleep::usleep(100_000)),implode(' ',Illuminate\Support\Sleep::$said);
 }"#;
-    assert_eq!(php(code, &[]), "0 300 ");
+    assert_eq!(
+        php(code, &[]),
+        "goes on waits waits waits 300000 100000 1 100000 100000"
+    );
 }
