@@ -5644,6 +5644,30 @@ fn a_data_class_makes_itself_of_an_array_in_its_own_way() {
     }
 }
 
+/// The command must not ask for the password at the terminal, and PHP gives false.
+#[test]
+fn a_key_with_a_password_is_read_only_with_it() {
+    let made = std::process::Command::new("openssl")
+        .args([
+            "genpkey",
+            "-algorithm",
+            "EC",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-aes256",
+            "-pass",
+            "pass:open",
+        ])
+        .output()
+        .unwrap();
+    let pem = text(&String::from_utf8(made.stdout).unwrap());
+    let read = "[openssl_pkey_get_private($pem) === false, openssl_pkey_get_private($pem, 'shut') === false, openssl_pkey_get_private($pem, 'open') === false]";
+    assert_eq!(
+        rust_backend::php(read, vec![pem]).unwrap(),
+        list![true, true, false]
+    );
+}
+
 /// The keys and the certificates of a test, with what PHP's OpenSSL answers of them.
 #[test]
 fn a_test_makes_its_keys_and_certificates() {

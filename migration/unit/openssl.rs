@@ -25,7 +25,8 @@ const NAMES: [(&str, &str); 11] = [
     ("title", "title"),
 ];
 
-/// A folder for the files of one command, which goes with it: a private key doesn't stay on the disk.
+/// A folder for the files of one command, which goes with it: a private key doesn't stay on the disk, and only this user reads
+/// it meanwhile.
 struct Folder(std::path::PathBuf);
 
 impl Folder {
@@ -33,7 +34,10 @@ impl Folder {
         static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let number = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("laravel-test-openssl-{}-{number}", std::process::id()));
-        std::fs::create_dir(&path)?;
+        let mut folder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        folder.create(&path)?;
         Ok(Self(path))
     }
 
@@ -51,11 +55,11 @@ impl Drop for Folder {
 }
 
 /// What the command writes, or nothing when it refuses.
-fn run(args: &[&str], input: &[u8], password: &str) -> Result<std::result::Result<Vec<u8>, String>> {
+fn run(args: &[&str], input: &[u8], password: Option<&str>) -> Result<std::result::Result<Vec<u8>, String>> {
     use std::io::Write;
     let mut child = std::process::Command::new("openssl")
         .args(args)
-        .env("LARAVEL_TEST_PASSWORD", password)
+        .envs(password.map(|password| ("LARAVEL_TEST_PASSWORD", password)))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -68,7 +72,7 @@ fn run(args: &[&str], input: &[u8], password: &str) -> Result<std::result::Resul
 }
 
 /// What a command that has no reason to refuse writes.
-fn sure(args: &[&str], input: &[u8], password: &str) -> Result<Vec<u8>> {
+fn sure(args: &[&str], input: &[u8], password: Option<&str>) -> Result<Vec<u8>> {
     run(args, input, password)?.map_err(|error| format!("needs PHP (openssl {}: {})", args[0], error.lines().next().unwrap_or_default()).into())
 }
 
@@ -95,17 +99,23 @@ fn key_of(value: &Value) -> Result<Option<String>> {
         return Ok(Some(pem));
     }
     if let Text(pem) = value {
-        return key_in(&String::from_utf8_lossy(pem), "", false);
+        return key_in(&String::from_utf8_lossy(pem), None, false);
     }
     Err(format!("needs PHP (a key given as {})", shown(value)).into())
 }
 
 /// The key that a text has, as OpenSSL writes it.
-fn key_in(pem: &str, password: &str, public: bool) -> Result<Option<String>> {
+fn key_in(pem: &str, password: Option<&str>, public: bool) -> Result<Option<String>> {
     if pem.starts_with("file://") {
         return Err("needs PHP (a key in a file)".into());
     }
-    let mut args = vec!["pkey", "-passin", "env:LARAVEL_TEST_PASSWORD"];
+    let mut args = vec!["pkey"];
+    if password.is_some() {
+        args.extend(["-passin", "env:LARAVEL_TEST_PASSWORD"]);
+    } else if pem.contains("ENCRYPTED") {
+        // The command would ask for the password at the terminal.
+        return Ok(None);
+    }
     if public || is_public(pem) {
         args.extend(["-pubin", "-pubout"]);
     }
@@ -118,7 +128,7 @@ fn certificate_of(value: &Value) -> Result<Option<String>> {
     }
     match value {
         Text(pem) if pem.starts_with(b"file://") => Err("needs PHP (a certificate in a file)".into()),
-        Text(pem) => Ok(run(&["x509"], pem, "")?.ok().map(written)),
+        Text(pem) => Ok(run(&["x509"], pem, None)?.ok().map(written)),
         _ => Err(format!("needs PHP (a certificate given as {})", shown(value)).into()),
     }
 }
@@ -150,11 +160,11 @@ fn new_key(options: Option<&Value>) -> Result<Value> {
                 Null => 2048,
                 bits => int_of(&bits)?,
             };
-            sure(&["genpkey", "-algorithm", "RSA", "-pkeyopt", &format!("rsa_keygen_bits:{bits}")], b"", "")?
+            sure(&["genpkey", "-algorithm", "RSA", "-pkeyopt", &format!("rsa_keygen_bits:{bits}")], b"", None)?
         }
         EC => {
             let curve = string(&option(options, "curve_name"))?;
-            sure(&["genpkey", "-algorithm", "EC", "-pkeyopt", &format!("ec_paramgen_curve:{curve}"), "-pkeyopt", "ec_param_enc:named_curve"], b"", "")?
+            sure(&["genpkey", "-algorithm", "EC", "-pkeyopt", &format!("ec_paramgen_curve:{curve}"), "-pkeyopt", "ec_param_enc:named_curve"], b"", None)?
         }
         _ => return Err("needs PHP (openssl_pkey_new() of a key that is neither RSA nor EC)".into()),
     };
@@ -163,8 +173,8 @@ fn new_key(options: Option<&Value>) -> Result<Value> {
 
 fn details(key: &Value) -> Result<Value> {
     let Some(pem) = pem_of(key, KEY) else { return Err(format!("needs PHP (openssl_pkey_get_details() of {})", shown(key)).into()) };
-    let public = if is_public(&pem) { pem } else { written(sure(&["pkey", "-pubout"], pem.as_bytes(), "")?) };
-    let said = written(sure(&["pkey", "-pubin", "-text", "-noout"], public.as_bytes(), "")?);
+    let public = if is_public(&pem) { pem } else { written(sure(&["pkey", "-pubout"], pem.as_bytes(), None)?) };
+    let said = written(sure(&["pkey", "-pubin", "-text", "-noout"], public.as_bytes(), None)?);
     let bits = said.split_once("Public-Key: (").and_then(|(_, rest)| rest.split_once(" bit")).and_then(|(bits, _)| bits.parse().ok()).ok_or("needs PHP (the bits of a key)")?;
     let is_rsa = said.contains("Modulus:");
     // The numbers of the key are only of PHP: whoever reads one gets a value that says so.
@@ -200,7 +210,7 @@ fn request(names: &Value, key: &Value, options: Option<&Value>) -> Result<Value>
     }
     let folder = Folder::new()?;
     let (config, key) = (folder.file("config", config.as_bytes())?, folder.file("key", key.as_bytes())?);
-    let pem = sure(&["req", "-new", "-utf8", &digest(options)?, "-config", &config, "-key", &key], b"", "")?;
+    let pem = sure(&["req", "-new", "-utf8", &digest(options)?, "-config", &config, "-key", &key], b"", None)?;
     Ok(made(REQUEST, &written(pem)))
 }
 
@@ -232,10 +242,10 @@ fn signed(args: &[Value]) -> Result<Value> {
     }
     let bare = command.len();
     command.extend(["-extfile", &extensions, "-extensions", "none"]);
-    let pem = match run(&command, request.as_bytes(), "")? {
+    let pem = match run(&command, request.as_bytes(), None)? {
         Ok(pem) => pem,
         // An older command adds none by itself, and doesn't know how to be told so.
-        Err(_) => sure(&command[..bare], request.as_bytes(), "")?,
+        Err(_) => sure(&command[..bare], request.as_bytes(), None)?,
     };
     Ok(made(CERTIFICATE, &written(pem)))
 }
@@ -259,7 +269,7 @@ fn names_in(lines: &[&str]) -> Result<Value> {
 }
 
 fn parsed(pem: &str) -> Result<Value> {
-    let ask = |args: &[&str]| sure(&[&["x509", "-noout"], args].concat(), pem.as_bytes(), "").map(written);
+    let ask = |args: &[&str]| sure(&[&["x509", "-noout"], args].concat(), pem.as_bytes(), None).map(written);
     let of = |what: &str| -> Result<Value> {
         let said = ask(&[what, "-nameopt", "multiline,utf8,-esc_msb"])?;
         names_in(&said.lines().skip(1).collect::<Vec<_>>())
@@ -307,23 +317,23 @@ fn bundle(certificate: &Value, key: &Value, password: &Value, options: Option<&V
         command.extend(["-name", &name]);
     }
     // A key that isn't the one of the certificate has no bundle.
-    Ok(run(&command, b"", &string(password)?)?.ok())
+    Ok(run(&command, b"", Some(&string(password)?))?.ok())
 }
 
 fn unbundled(bundle: &Value, password: &Value) -> Result<Option<Value>> {
     let folder = Folder::new()?;
     let (file, password) = (folder.file("bundle", &bytes_of(bundle)?)?, string(password)?);
-    let read = |what: &[&str]| run(&[&["pkcs12", "-in", &file, "-passin", "env:LARAVEL_TEST_PASSWORD"], what].concat(), b"", &password);
+    let read = |what: &[&str]| run(&[&["pkcs12", "-in", &file, "-passin", "env:LARAVEL_TEST_PASSWORD"], what].concat(), b"", Some(&password));
     let Ok(certificate) = read(&["-clcerts", "-nokeys"])? else { return Ok(None) };
     let Ok(key) = read(&["-nocerts", "-nodes"])? else { return Ok(None) };
     let others = read(&["-cacerts", "-nokeys"])?.unwrap_or_default();
     let mut found = Vec::new();
     // Around each there is what the bundle calls it.
     if certificate.windows(10).any(|part| part == b"-----BEGIN") {
-        found.push((text("cert"), text(&written(sure(&["x509"], &certificate, "")?))));
+        found.push((text("cert"), text(&written(sure(&["x509"], &certificate, None)?))));
     }
     if key.windows(10).any(|part| part == b"-----BEGIN") {
-        found.push((text("pkey"), text(&written(sure(&["pkey"], &key, "")?))));
+        found.push((text("pkey"), text(&written(sure(&["pkey"], &key, None)?))));
     }
     if others.windows(10).any(|part| part == b"-----BEGIN") {
         found.push((text("extracerts"), object("the other certificates of a bundle, which only PHP reads", Vec::new())));
@@ -350,18 +360,18 @@ pub(super) fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("openssl_pkey_new", [] | [_]) => new_key(args.first())?,
         ("openssl_pkey_get_private" | "openssl_get_privatekey", [key, rest @ ..]) if rest.len() <= 1 => match key {
             Text(pem) => {
-                let password = rest.first().filter(|password| **password != Null).map_or(Ok(String::new()), string)?;
+                let password = rest.first().filter(|password| **password != Null).map(string).transpose()?;
                 let pem = String::from_utf8_lossy(pem);
-                one(if is_public(&pem) { None } else { key_in(&pem, &password, false)? }, KEY)
+                one(if is_public(&pem) { None } else { key_in(&pem, password.as_deref(), false)? }, KEY)
             }
             _ => one(key_of(key)?, KEY),
         },
         ("openssl_pkey_get_public" | "openssl_get_publickey", [Text(pem)]) => {
             let pem = String::from_utf8_lossy(pem).into_owned();
             if pem.contains("-----BEGIN CERTIFICATE") {
-                one(run(&["x509", "-noout", "-pubkey"], pem.as_bytes(), "")?.ok().map(written), KEY)
+                one(run(&["x509", "-noout", "-pubkey"], pem.as_bytes(), None)?.ok().map(written), KEY)
             } else {
-                one(key_in(&pem, "", true)?, KEY)
+                one(key_in(&pem, None, true)?, KEY)
             }
         }
         ("openssl_pkey_get_details", [key]) => details(key)?,
@@ -371,14 +381,14 @@ pub(super) fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("openssl_x509_parse", [certificate]) => certificate_of(certificate)?.map_or(Ok(Bool(false)), |pem| parsed(&pem))?,
         ("openssl_x509_check_private_key", [certificate, key]) => {
             let (Some(certificate), Some(key)) = (certificate_of(certificate)?, key_of(key)?) else { return Ok(Some(Bool(false))) };
-            Bool(sure(&["x509", "-noout", "-pubkey"], certificate.as_bytes(), "")? == sure(&["pkey", "-pubout"], key.as_bytes(), "")?)
+            Bool(sure(&["x509", "-noout", "-pubkey"], certificate.as_bytes(), None)? == sure(&["pkey", "-pubout"], key.as_bytes(), None)?)
         }
         ("openssl_verify", [data, signature, key, rest @ ..]) if rest.len() <= 1 => {
             let Some(key) = key_of(key)? else { return Ok(Some(Bool(false))) };
-            let key = if is_public(&key) { key } else { written(sure(&["pkey", "-pubout"], key.as_bytes(), "")?) };
+            let key = if is_public(&key) { key } else { written(sure(&["pkey", "-pubout"], key.as_bytes(), None)?) };
             let folder = Folder::new()?;
             let (key, signature) = (folder.file("key", key.as_bytes())?, folder.file("signature", &bytes_of(signature)?)?);
-            Int(run(&["dgst", &algorithm(rest.first())?, "-verify", &key, "-signature", &signature], &bytes_of(data)?, "")?.is_ok() as i64)
+            Int(run(&["dgst", &algorithm(rest.first())?, "-verify", &key, "-signature", &signature], &bytes_of(data)?, None)?.is_ok() as i64)
         }
         _ if name.starts_with("openssl_") => return Err(format!("needs PHP ({name}() with these arguments)").into()),
         _ => return Ok(None),
@@ -403,7 +413,7 @@ pub(super) fn writing(name: &str, args: &[Value]) -> Result<(Value, Option<Value
             Some(key) => {
                 let folder = Folder::new()?;
                 let key = folder.file("key", key.as_bytes())?;
-                Some(Text(sure(&["dgst", &algorithm(rest.first())?, "-sign", &key], &bytes_of(data)?, "")?))
+                Some(Text(sure(&["dgst", &algorithm(rest.first())?, "-sign", &key], &bytes_of(data)?, None)?))
             }
         },
         _ => return Err(format!("needs PHP ({name}() with these arguments)").into()),
