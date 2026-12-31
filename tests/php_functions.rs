@@ -301,6 +301,7 @@ mod factories {
         ("App\\Enums\\Door", "says", &[("\"open\"", "\"come in\"")]),
     ];
     pub static STATE_FUNCTIONS: &[(&str, &str, &str)] = &[];
+    pub static TREES: &[(&str, &str, &str)] = &[];
     pub static FACTORY_STATICS: &[(&str, &str)] = &[("AuthorFactory::$ids", "[]")];
     pub static CONSTANTS: &[&str] = &[];
     pub static SEEDERS: &[(&str, &str)] = &[];
@@ -436,8 +437,30 @@ mod factories {
         ),
         (
             "App\\Observers\\TicketObserver",
+            "labels",
+            "function ($__observer, $ticket) { $__observer->marker->mark($ticket); $ticket->slug = \\App\\Support\\Label::of($ticket); }",
+        ),
+        (
+            "App\\Observers\\TicketObserver",
             "deleted",
             "function ($__observer, $ticket) { $ticket->log .= 'gone,'; \\App\\Support\\Shelf::clear($ticket); }",
+        ),
+    ];
+    pub static LISTENER_METHODS: &[(&str, &str, &str)] = &[
+        (
+            "App\\Support\\Label",
+            "::of",
+            "function ($ticket) { return \\App\\Support\\Label::short($ticket->title) . '/'; }",
+        ),
+        (
+            "App\\Support\\Label",
+            "::short",
+            "function ($title) { return substr($title, 0, 2); }",
+        ),
+        (
+            "App\\Support\\Marker",
+            "mark",
+            "function ($__observer, $ticket) { $ticket->log .= 'marked,'; }",
         ),
     ];
     pub static MODEL_PROPERTIES: &[(&str, &str, &str)] = &[
@@ -1542,6 +1565,11 @@ fn laravel_values_answer_as_theirs() {
             "(function () { $all = []; $f = function (string $x) use (&$all) { $all[] = $x; }; $f('a'); $all[] = 'b'; array_map($f, ['c', 'd']); $before = $all; $f('e'); return json_encode([$all, $before]); })()",
             r#"[["a","b","c","d","e"],["a","b","c","d"]]"#,
         ),
+        // A parameter by reference changes the variable of the call, also through another function.
+        (
+            "(function () { $stack = ['n' => 1]; $add = function (int $by, array &$to) { $to['n'] += $by; }; $twice = function (int $by, array &$to) use ($add) { $add($by, $to); $add($by, $to); }; $twice(3, $stack); $rows = ['a' => ['n' => 5]]; $add(1, $rows['a']); return json_encode([$stack, $rows]); })()",
+            r#"[{"n":7},{"a":{"n":6}}]"#,
+        ),
         (
             "json_encode([countedByItself('a'), countedByItself('b')])",
             r#"["a1","b2"]"#,
@@ -1756,6 +1784,10 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     (
         "collect([1, 2])->chunk(2)->diffAssoc(['a' => 1])->reject(-1)",
         None,
+    ),
+    (
+        "[\\Carbon\\Carbon::parse('2026-03-31')->isValid(), \\Carbon\\Carbon::parse('2026-03-31 10:00', 'Europe/Madrid')->isValid()]",
+        Some("[true,true]"),
     ),
     // The second of a time before 1970, and what is no collection among collections.
     (
@@ -3288,6 +3320,113 @@ fn a_pattern_is_only_for_a_text() {
 
 /// PHP reads the variable before or after the change, depending on the rest of the expression.
 #[test]
+fn a_variadic_by_reference_that_changes_needs_php() {
+    let run = |code: &str| rust_backend::php(code, Vec::new());
+    // PHP has [2, 6]: each variable has its own value, and not the array of the parameter.
+    let error = run(
+        "(function () { $f = function (&$a, &...$rest) { $a++; $rest[0]++; }; $x = 1; $y = 5; $f($x, $y); return [$x, $y]; })()",
+    );
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("needs PHP"), "{error}");
+}
+
+#[test]
+fn a_function_that_could_reach_an_argument_by_reference_in_two_ways_needs_php() {
+    // What PHP gives, which is not what a copy given back would give.
+    for (code, php) in [
+        (
+            "$f = function (&$a, &$b) { $a++; $b++; }; $x = 1; $f($x, $x); return $x;",
+            "3",
+        ),
+        (
+            "$f = function (&$a, &$b) { $a++; return $b; }; $x = 1; return $f($x, $x);",
+            "2",
+        ),
+        (
+            "$f = function (&$a, &...$rest) { $a++; return $rest[0]; }; $x = 1; return $f($x, $x);",
+            "2",
+        ),
+        (
+            "$x = 1; $f = function (&$a) use (&$x) { $a++; $x += 10; }; $f($x); return $x;",
+            "12",
+        ),
+        (
+            "$x = 1; $f = function (&$a) use (&$x) { $x += 10; return $a; }; return $f($x);",
+            "11",
+        ),
+        (
+            "$x = 1; $f = function (&$a) use (&$x) { $a++; return $x; }; return [$f($x), $x];",
+            "[2,2]",
+        ),
+        (
+            "$f = function (&$a) { $a++; }; $r = [1, 2, 3]; $i = 0; $f($r[$i++]); return [$r, $i];",
+            "[[2,2,3],1]",
+        ),
+        (
+            "$f = function (&$a, &$i) { $i = 1; $a = 9; }; $r = [1, 2]; $i = 0; $f($r[$i], $i); return $r;",
+            "[9,2]",
+        ),
+        (
+            "$o = new ArrayObject(); $o->n = 1; $f = function (&$a) use ($o) { $a++; return $o->n; }; return $f($o->n);",
+            "2",
+        ),
+        (
+            "$o = (object) ['value' => 1]; $f = function (&$a) use ($o) { $a++; return $o->value; }; return $f($o->value);",
+            "2",
+        ),
+        (
+            "$o = (object) ['value' => 1]; $g = fn () => $o->value; $f = function (&$a) use ($g) { $a++; return $g(); }; return $f($o->value);",
+            "2",
+        ),
+        (
+            "$o = (object) ['value' => 1]; $f = function (&$a, $b) { $a++; return $b->value; }; return $f($o->value, $o);",
+            "2",
+        ),
+        (
+            "$o = (object) ['value' => 1]; $p = $o; $f = function (&$a, &$b) { $a++; return $b; }; return $f($o->value, $p->value);",
+            "2",
+        ),
+        (
+            "$f = function (&$a, $b) { $a++; return $b; }; $x = 1; $f($x, $x = 5); return $x;",
+            "6",
+        ),
+        (
+            "$f = function (&$a) { $a = 1; return function () use (&$a) { $a++; }; }; $x = 0; $g = $f($x); $g(); return $x;",
+            "2",
+        ),
+        (
+            "$f = function (&$a) { $a = 9; }; $c = collect([1, 2]); $f($c[0]); return $c->all();",
+            "[1,2]",
+        ),
+        (
+            "$f = function (&$a) { $a = \\Carbon\\Carbon::parse('2026-01-02'); }; $x = 'a'; $f($x); return is_string($x);",
+            "false",
+        ),
+    ] {
+        let error = rust_backend::php(&format!("(function () {{ {code} }})()"), Vec::new());
+        let error = error.map_err(|error| error.to_string());
+        assert!(
+            error
+                .as_ref()
+                .is_err_and(|error| error.contains("needs PHP")),
+            "{code}: PHP gives {php}, and here {error:?}"
+        );
+    }
+    // One way only: other arguments may read it.
+    let one = "(function () { $f = function (&$a, $by, &$b) { $a += $by; $b = 'b'; }; $x = 1; $r = [[1]]; $k = 0; $new = null; $f($x, $x, $r[$k][0]); $f($x, 1, $new); return json_encode([$x, $r, $new]); })()";
+    assert_eq!(
+        rust_backend::php(one, Vec::new()).unwrap(),
+        text(r#"[3,[["b"]],"b"]"#)
+    );
+    // The variable that a test in Rust lends.
+    let slot = "(function () { $f = function (&$a, &$b) { $a++; $b['n'] = 2; }; $o = (object) ['value' => 1]; $p = (object) ['value' => ['n' => 1]]; $f($o->value, $p->value); return json_encode([$o, $p]); })()";
+    assert_eq!(
+        rust_backend::php(slot, Vec::new()).unwrap(),
+        text(r#"[{"value":2},{"value":{"n":2}}]"#)
+    );
+}
+
+#[test]
 fn an_increment_within_an_expression_needs_php() {
     for code in [
         "$s[++$i] = $i; return $s;",
@@ -3847,6 +3986,27 @@ mod events_of_models {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_listener_runs_what_it_asks_of_other_classes_and_a_test_does_not() {
+        let value = ticket(&[("title", "Title"), ("slug", ""), ("log", "")], true);
+        let class = "App\\Observers\\TicketObserver";
+        let marker = rust_backend::object("App\\Support\\Marker", vec![]);
+        let observer = rust_backend::object(class, vec![("marker".to_owned(), marker.clone())]);
+        assert!(
+            events::observer_method(class, "labels", &observer, std::slice::from_ref(&value))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            of("$value0->slug . $value0->log", &value),
+            text("Ti/marked,")
+        );
+        assert!(
+            rust_backend::php("\\App\\Support\\Label::of($value0)", vec![value.clone()]).is_err()
+        );
+        assert!(rust_backend::php("$value0->mark($value1)", vec![marker, value]).is_err());
     }
 
     #[test]

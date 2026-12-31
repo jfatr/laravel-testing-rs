@@ -367,5 +367,6 @@ it('knows the date that a cast of the application gives', function () {
     $team = Team::factory()->create(['opens_at' => '2026-03-04 10:00:00']);
 
     expect($team->opensOnADate())->toBeTrue()
+        ->and($team->datesAmong('opens_at', 'created_at'))->toBe(['opens_at' => true, 'created_at' => true])
         ->and(Team::factory()->create()->opensOnADate())->toBeFalse();
 });

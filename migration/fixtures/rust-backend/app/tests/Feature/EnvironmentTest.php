@@ -1,5 +1,9 @@
 <?php
 
+use App\Models\User;
+use App\Models\Visit;
+use Illuminate\Support\Facades\Validator;
+
 it('reads a configuration file with the environment of then', function () {
     putenv('SESSION_COOKIE=desk');
     $first = require config_path('session.php');
@@ -24,4 +28,117 @@ it('has the functions of an extension, and knows what can be called', function (
     expect(function_exists('mb_strlen'))->toBeTrue();
     expect(fn () => 1)->toBeCallable();
     expect('no such function')->not->toBeCallable();
+});
+
+it('checks plain fields by the rules of a validator', function () {
+    $rules = [
+        'seats' => ['nullable', 'integer', 'max:9', 'min:2'],
+        'fuel_type' => ['nullable', 'string', 'in:"diesel","gas, or ""oil"""'],
+        'weight' => 'numeric|max:10.5',
+        'name' => 'string|min:2|max:3',
+        'tags' => ['array', 'min:2'],
+    ];
+    $errors = fn (array $data, ?array $by = null) => Validator::make($data, $by ?? $rules)->errors()->getMessages();
+
+    expect($errors([]))->toBe([])
+        ->and($errors(['seats' => 5, 'fuel_type' => 'diesel', 'weight' => '10.5', 'name' => 'añó', 'tags' => [1, 2]]))->toBe([])
+        ->and($errors(['seats' => null, 'fuel_type' => 'gas, or "oil"', 'weight' => ' 10', 'name' => '']))->toBe([])
+        ->and($errors(['seats' => 10, 'fuel_type' => 'coal', 'weight' => '11', 'name' => 'a', 'tags' => []]))->toBe([
+            'seats' => ['El campo seats no pasa de 9.'],
+            'fuel_type' => ['El campo fuel type no es válido.'],
+            'weight' => ['El campo weight no pasa de 10.5.'],
+            'name' => ['El campo name llega a 2 letras.'],
+            'tags' => ['El campo tags llega a 2 elementos.'],
+        ])
+        ->and($errors(['seats' => '1', 'weight' => null, 'name' => 1234]))->toBe([
+            'seats' => ['El campo seats llega a 2.'],
+            'weight' => ['El campo weight debe ser un número.'],
+            'name' => ['El campo name debe ser un texto.', 'El campo name no pasa de 3 letras.'],
+        ])
+        ->and($errors(['seats' => 'x', 'name' => null]))->toBe([
+            'seats' => ['El campo seats debe ser un entero.', 'El campo seats llega a 2.'],
+            'name' => ['El campo name debe ser un texto.', 'El campo name llega a 2 letras.'],
+        ]);
+
+    $worn = Validator::make(['seats' => 10], $rules);
+    expect($worn->errors()->get('seats'))->toBe(['El campo seats no pasa de 9.'])
+        ->and($worn->errors()->get('weight'))->toBe([])
+        ->and($worn->errors()->first('seats'))->toBe('El campo seats no pasa de 9.');
+
+    $either = ['plate' => ['nullable', 'string', 'required_without:frame_id'], 'frame_id' => ['nullable', 'required_without:plate']];
+    expect($errors(['plate' => 'A1'], $either))->toBe([])
+        ->and($errors(['plate' => ' '], $either))->toBe([
+            'plate' => ['El campo plate es obligatorio sin frame id.'],
+            'frame_id' => ['El campo frame id es obligatorio sin plate.'],
+        ])
+        ->and($errors([], ['plate' => ['required', 'string', 'integer']]))->toBe(['plate' => ['El campo plate es obligatorio.']])
+        ->and($errors([], ['plate' => ['required_without:']]))->toBe(['plate' => ['El campo plate es obligatorio sin .']])
+        ->and($errors(['fuel' => 1], ['plate' => ['required_without:']]))->toBe(['plate' => ['El campo plate es obligatorio sin .']]);
+});
+
+it('leaves a field that is not there to no rule when it is there sometimes', function () {
+    $errors = fn (array $data, string $rules) => Validator::make($data, ['plate' => $rules])->errors()->getMessages();
+
+    expect($errors([], 'sometimes|required_without:frame'))->toBe([])
+        ->and($errors([], 'sometimes|required'))->toBe([])
+        ->and($errors([], 'required|sometimes'))->toBe([])
+        ->and($errors(['plate' => null], 'sometimes|required'))->toBe(['plate' => ['El campo plate es obligatorio.']])
+        ->and($errors(['plate' => ''], 'sometimes|required_without:frame'))->toBe(['plate' => ['El campo plate es obligatorio sin frame.']]);
+});
+
+it('writes the name of a field in words', function () {
+    $errors = Validator::make(['engineSize' => 'big'], ['fuelType' => 'required_without:frameId,car_id,VIN', 'engineSize' => 'integer'])->errors();
+
+    expect($errors->getMessages())->toBe([
+        'fuelType' => ['El campo fuel type es obligatorio sin frame id / car id / v i n.'],
+        'engineSize' => ['El campo engine size debe ser un entero.'],
+    ]);
+});
+
+it('says once what two rules say of a field, and knows the blanks of PHP', function () {
+    $errors = fn (array $data, string $rules) => Validator::make($data, ['name' => $rules])->errors()->getMessages();
+
+    expect($errors(['name' => 'abc'], 'max:2|max:2'))->toBe(['name' => ['El campo name no pasa de 2 letras.']])
+        ->and($errors(['name' => "\x0b\0"], 'required'))->toBe(['name' => ['El campo name es obligatorio.']])
+        ->and($errors(['name' => "\x0c"], 'required'))->toBe([]);
+});
+
+it('takes the attributes of a model as its row has them', function () {
+    $user = (new User)->setRawAttributes(['name' => 'Ada', 'email_verified_at' => '2026-01-02 03:04:05'], true);
+    $other = (new User(['name' => 'Joan']))->setRawAttributes(['email' => 'grace@example.org']);
+
+    expect($user->name)->toBe('Ada')
+        ->and($user->email_verified_at->format('d/m/Y H:i'))->toBe('02/01/2026 03:04')
+        ->and($user->isDirty())->toBeFalse()
+        ->and($other->name)->toBeNull()
+        ->and($other->isDirty('email'))->toBeTrue();
+});
+
+it('knows whether a model writes its dates', function () {
+    $still = new User;
+    $still->timestamps = false;
+
+    expect((new User)->usesTimestamps())->toBeTrue()
+        ->and((new User)->getCreatedAtColumn())->toBe('created_at')
+        ->and((new User)->getUpdatedAtColumn())->toBe('updated_at')
+        ->and($still->usesTimestamps())->toBeFalse()
+        ->and((new Visit)->usesTimestamps())->toBeFalse();
+});
+
+it('writes no dates of a model that has them off', function () {
+    $still = User::factory()->make();
+    $still->timestamps = false;
+    $still->save();
+    $user = User::factory()->create(['updated_at' => '2020-01-02 03:04:05']);
+    $user->timestamps = false;
+    $user->update(['name' => 'Ada']);
+
+    expect($still->fresh()->created_at)->toBeNull()
+        ->and($still->fresh()->updated_at)->toBeNull()
+        ->and($user->touch())->toBeFalse()
+        ->and($user->fresh()->name)->toBe('Ada')
+        ->and($user->fresh()->updated_at->format('Y-m-d'))->toBe('2020-01-02')
+        ->and($user->timestamps)->toBeFalse()
+        ->and((new User)->timestamps)->toBeTrue()
+        ->and((new Visit)->timestamps)->toBeFalse();
 });

@@ -28,6 +28,13 @@ pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)> {
             }
         }),
         ("config.session.cookie", cookie),
+        ("Till->withEmpty", |args| {
+            let Array(mut coins) = args[1].clone() else {
+                return Err("expected the coins".into());
+            };
+            coins.push((text("notes"), Null));
+            Ok(Array(coins))
+        }),
         // The cast `Moment`: the value is the first of what it gets.
         ("Moment::get", |args| Ok(args[0].clone())),
         ("Moment::set", |args| Ok(args[0].clone())),

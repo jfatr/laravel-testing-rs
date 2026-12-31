@@ -1388,7 +1388,10 @@ pub(super) fn evaluator(suite: &Suite, krate: Option<&Path>) -> Result<Vec<u8>> 
         });
     let is_before = |minor| version.is_some_and(|version| version < (0, minor));
     if is_before(5) {
-        source = source.replace("Some(laravel::lang::locale())", "None");
+        source = source.replace(
+            "Some(laravel::lang::locale()).filter(|language| *language != laravel::config().app.locale)",
+            "None",
+        );
     }
     if is_before(7) {
         let start = source

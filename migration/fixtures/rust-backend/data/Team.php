@@ -56,6 +56,17 @@ class Team extends Model
         return $this->hasOne(User::class)->latestOfMany();
     }
 
+    /** @return array<string, bool> Whether each one gives a date, by its name. */
+    public function datesAmong(string ...$columns): array
+    {
+        $found = [];
+        foreach ($columns as $column) {
+            $found[$column] = $this->{$column} instanceof CarbonInterface;
+        }
+
+        return $found;
+    }
+
     public function opensOnADate(): bool
     {
         return $this->opens_at instanceof CarbonInterface;
