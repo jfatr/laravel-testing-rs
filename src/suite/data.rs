@@ -27,7 +27,12 @@ impl Data {
             Some("pgsql" | "mysql" | "mariadb") => (Command::new(browser::data(suite)?), "pgsql"),
             // Laravel connection names are configurable. The PHP worker checks the actual driver.
             _ => {
-                let mut command = Command::new(std::env::current_exe()?);
+                // On Linux this still addresses the running build if Cargo replaced its file.
+                #[cfg(target_os = "linux")]
+                let executable = PathBuf::from("/proc/self/exe");
+                #[cfg(not(target_os = "linux"))]
+                let executable = std::env::current_exe()?;
+                let mut command = Command::new(executable);
                 command.args(["suite", "__data-sqlite"]);
                 (command, "sqlite")
             }
