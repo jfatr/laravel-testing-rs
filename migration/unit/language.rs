@@ -1,7 +1,7 @@
 // PHP's own functions, operators and constants for the evaluator, and the classes that a test writes. Compiled
 // inside backend.rs, with the application's data or without it: tests/php_functions.rs compares them with PHP.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 fn listed(values: impl IntoIterator<Item = Value>) -> Value {
     make_list(values.into_iter().collect())
@@ -311,24 +311,24 @@ impl Class {
 }
 
 thread_local! {
-    static CLASSES: RefCell<Vec<Rc<Class>>> = const { RefCell::new(Vec::new()) };
+    static CLASSES: RefCell<Vec<Arc<Class>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(super) fn declare(mut class: Class) -> usize {
     CLASSES.with_borrow_mut(|classes| {
         class.name = format!("{}#{}", class.name, classes.len());
-        classes.push(Rc::new(class));
+        classes.push(Arc::new(class));
         classes.len() - 1
     })
 }
 
-/// How many classes this case has read.
-#[cfg(rust_data)]
+/// How many classes this case has read. When the code that it reads next adds none, no other case tells it apart: a
+/// `new class` has its place among them.
 pub(super) fn classes() -> usize {
     CLASSES.with_borrow(Vec::len)
 }
 
-pub(super) fn declared(index: usize) -> Rc<Class> {
+pub(super) fn declared(index: usize) -> Arc<Class> {
     CLASSES.with_borrow(|classes| classes[index].clone())
 }
 
@@ -339,14 +339,21 @@ fn is_tested(name: &str) -> bool {
     uses.iter().filter_map(|class| class.strip_prefix("$tests ")).any(|subject| bare(short(name)) == bare(subject)) && crate::factories::TEST_CLASSES.iter().any(|(class, _)| *class == name)
 }
 
-/// The class of an object of the tests by its name, read from its PHP the first time.
-fn class_of(name: &str) -> Result<Option<Rc<Class>>> {
+/// The class of an object of the tests by its name, read from its PHP the first time that a case of the run asks for it.
+fn class_of(name: &str) -> Result<Option<Arc<Class>>> {
     let name = name.trim_start_matches('\\');
     if !["Tests\\", "Database\\"].iter().any(|own| name.starts_with(own)) && is_tested(name) {
         return Err(format!("needs PHP ({} is the class that the test is about)", short(name)).into());
     }
     if let Some(found) = CLASSES.with_borrow(|classes| classes.iter().find(|class| class.name == name).cloned()) {
         return Ok(Some(found));
+    }
+    static READ: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<Class>>>> = std::sync::LazyLock::new(Default::default);
+    let read = || READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let known = read().get(name).cloned();
+    if let Some(class) = known {
+        CLASSES.with_borrow_mut(|classes| classes.push(class.clone()));
+        return Ok(Some(class));
     }
     let source = crate::factories::TEST_CLASSES.iter().find(|(class, _)| *class == name).map(|(_, source)| (*source).to_owned());
     let source = match source {
@@ -355,7 +362,11 @@ fn class_of(name: &str) -> Result<Option<Rc<Class>>> {
     };
     let Some(source) = source else { return Ok(None) };
     let mut parser = Parser { tokens: tokens(&source)?, at: 0, depth: 0 };
-    let class = Rc::new(parser.class_body(name).map_err(|error| format!("needs PHP (the class {}: {error})", short(name)))?);
+    let before = classes();
+    let class = Arc::new(parser.class_body(name).map_err(|error| format!("needs PHP (the class {}: {error})", short(name)))?);
+    if classes() == before {
+        read().insert(name.to_owned(), class.clone());
+    }
     CLASSES.with_borrow_mut(|classes| classes.push(class.clone()));
     Ok(Some(class))
 }
@@ -365,7 +376,7 @@ pub(super) fn constructor(class: &Class) -> Option<Closure> {
 }
 
 /// The class and those that it extends, up to one that is not of the tests.
-fn lineage(class: &Rc<Class>) -> Result<Vec<Rc<Class>>> {
+fn lineage(class: &Arc<Class>) -> Result<Vec<Arc<Class>>> {
     let mut found = vec![class.clone()];
     while let Some(parent) = found.last().and_then(|last| last.parents.first().cloned()) {
         match class_of(&parent)? {
@@ -377,7 +388,7 @@ fn lineage(class: &Rc<Class>) -> Result<Vec<Rc<Class>>> {
 }
 
 /// What the properties of an object start with, those of its parents under its own.
-fn property_values(class: &Rc<Class>) -> Result<Vec<(String, Value)>> {
+fn property_values(class: &Arc<Class>) -> Result<Vec<(String, Value)>> {
     let mut found: Vec<(String, Value)> = Vec::new();
     for class in lineage(class)?.iter().rev() {
         if class.parents.iter().any(|parent| parent.trim_start_matches('\\') == super::seeders::SEEDER) {
@@ -403,7 +414,7 @@ fn own_values(class: &Class) -> Result<Vec<(String, Value)>> {
 }
 
 /// An object of a class of the tests.
-pub(super) fn instance(class: &Rc<Class>, args: Vec<Value>, _outside: &[(String, Value)]) -> Result<Value> {
+pub(super) fn instance(class: &Arc<Class>, args: Vec<Value>, _outside: &[(String, Value)]) -> Result<Value> {
     // The methods and the state that a parent has are PHP's, or the application's.
     let lineage = lineage(class)?;
     if let Some(parent) = lineage.last().and_then(|last| last.parents.first()) {
