@@ -3129,9 +3129,18 @@ fn time_text(time: Time) -> Value {
     if time.subsec_nanosecond() == 0 { text(&format_time(time)) } else { text(&clock(time).strftime("%Y-%m-%d %H:%M:%S%.6f").to_string()) }
 }
 
+/// A year has four digits here, so this many units are too far from any date.
+pub(super) fn within_the_years(unit: &str, amount: i64) -> Result<()> {
+    let unit = unit.to_ascii_lowercase();
+    let of_calendar = [("year", 10_000), ("quarter", 40_000), ("month", 120_000), ("week", 1_000_000), ("day", 4_000_000)];
+    let most = of_calendar.iter().find(|(name, _)| unit.starts_with(name)).map_or(1 << 50, |(_, most)| *most);
+    if amount.unsigned_abs() > most { Err(format!("a date {amount} {unit} away").into()) } else { Ok(()) }
+}
+
 /// So many units later. None for what is no unit.
 fn moved(time: Time, unit: &str, amount: i64) -> Result<Option<Time>> {
     use laravel::time::ToSpan;
+    within_the_years(unit, amount)?;
     let unit = unit.to_ascii_lowercase();
     let (unit, clips) = match unit.strip_suffix("nooverflow").or_else(|| unit.strip_suffix("withoutoverflow")) {
         Some(unit) => (unit.to_owned(), true),

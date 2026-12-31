@@ -12236,6 +12236,9 @@ pub mod rust_backend {
         // PHP reads the name of a method in any case, and this one is written in both ways.
         let name = if name.eq_ignore_ascii_case("toISOString") { "toISOString" } else { name };
         let parsed = parse_time(time)?;
+        if let (Some(unit), Some(Int(amount))) = (name.strip_prefix("add").or_else(|| name.strip_prefix("sub")), args.first()) {
+            language::within_the_years(unit, *amount)?;
+        }
         if let Some(value) = language::of_time(parsed, name, args)? {
             return Ok(value);
         }
