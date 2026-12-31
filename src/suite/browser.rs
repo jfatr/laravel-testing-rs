@@ -1053,6 +1053,9 @@ impl<'a> Project<'a> {
                 &self.other_variant.join("models/src"),
             )?;
             write_if_changed(&self.generated.join("models/src/lib.rs"), format!("// Written by `cargo laravel-test suite browser`. Models: {revision}\n#![recursion_limit = \"512\"] // a json! with a whole configuration\npub mod connections;\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n{}", if self.remote { "pub mod backend;\n" } else { "" }).as_bytes())?;
+        } else {
+            // A facts-only refresh cannot stamp models left by a previous browser run as current.
+            remove_dir(&self.generated.join("models"))?;
         }
         Ok(())
     }

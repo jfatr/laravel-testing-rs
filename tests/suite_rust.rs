@@ -617,3 +617,51 @@ fn the_modes_share_the_application_and_see_edits() {
         );
     }
 }
+
+#[test]
+fn facts_only_refresh_cannot_leave_previously_generated_models_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let config_file = base.join("laravel-testing.toml");
+    let config = std::fs::read_to_string(&config_file)
+        .unwrap()
+        .replace("schema = \"schema.sql\"\n", "");
+    write(
+        &config_file,
+        &format!("{config}\n[browser]\ntests = [\"tests\"]\n"),
+    );
+    write(&base.join("rust-only.toml"), &config);
+    write(&base.join("app/tests/Browser/SmokeTest.php"), "<?php\n");
+    let calls = base.join("calls");
+    let browser = || {
+        let output = suite(base, &["browser", "php"])
+            .env("CALLS", &calls)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("fixture needs PHP"),
+            "{output:?}"
+        );
+    };
+    browser();
+    write(
+        &base.join("app/app/Models/Example.php"),
+        "<?php // changed model\n",
+    );
+    let rust = suite(
+        base,
+        &["rust", "tests/Alpha.php", "--config", "rust-only.toml"],
+    )
+    .output()
+    .unwrap();
+    assert!(rust.status.success(), "{rust:?}");
+    std::fs::remove_file(&calls).unwrap();
+    browser();
+    let calls = std::fs::read_to_string(calls).unwrap();
+    assert!(calls.lines().any(|line| line == "models.php"), "{calls}");
+    assert!(
+        calls.lines().any(|line| line == "browser-app.php"),
+        "{calls}"
+    );
+}
