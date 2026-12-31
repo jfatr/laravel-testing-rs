@@ -1610,6 +1610,14 @@ impl Build<'_> {
                 .chain([krate.to_owned()])
                 .collect::<Vec<_>>()
         };
+        let library_command = |krate: &str| {
+            let mut command = command(BATCH_COMMAND, krate);
+            // The group link consumes ordinary objects. Forge's archives use its own format.
+            if !self.rustc.is_forge() {
+                command.push("-Cembed-bitcode=no".into());
+            }
+            command
+        };
         // A partial run has its own output directory (only-...), but may have exactly
         // the same source as a full run. Check both library keys before compiling directly.
         let mut krate = crate_name(&name);
@@ -1620,7 +1628,7 @@ impl Build<'_> {
         if alone && let Some(cache) = &self.cache {
             for candidate in std::iter::once(name.as_str()).chain(name.strip_prefix("only-")) {
                 let id = crate_name(candidate);
-                let key = self.compile_key(&source, &command(BATCH_COMMAND, &id), &inputs)?;
+                let key = self.compile_key(&source, &library_command(&id), &inputs)?;
                 let library = artifacts.join(format!("lib{id}.rlib"));
                 if let Some(sum) = reuse(&cache.join(&key[..32]), &key, &library) {
                     krate = id;
@@ -1635,11 +1643,11 @@ impl Build<'_> {
             (true, None, sum)
         } else {
             // Keep a directly linked executable private until the PHP passes its checks.
-            let flags = if standalone {
+            let command = if standalone {
                 artifact = artifacts.join("standalone");
-                LINK_COMMAND
+                command(LINK_COMMAND, &krate)
             } else {
-                BATCH_COMMAND
+                library_command(&krate)
             };
             let mut runtime = std::ffi::OsString::from("unit_runtime=");
             runtime.push(&self.runtime);
@@ -1647,7 +1655,7 @@ impl Build<'_> {
                 &name,
                 &source,
                 &artifact,
-                &command(flags, &krate),
+                &command,
                 &["--extern".into(), runtime],
                 &inputs,
             )?
