@@ -128,10 +128,14 @@ compile_suite locals
 grep -q 'case_0: 4 checks' "$dest/log"
 grep -q 'case_1: 1 checks' "$dest/log"
 sed 's/for ($i=0; $i<$limit; $i++) {/for ($i=0; $i<$limit; $i++) { $limit = 2;/' "$dest/locals.php" > "$dest/mutating.php"
-# PHP runs a loop that changes its own limit: two turns, and the check after it.
+# The loop ends at the limit that its body gives: two turns and not three.
 compile_suite mutating
 "$dest/mutating/run" --nocapture 2> "$dest/log"
 grep -q 'case_0: 3 checks' "$dest/log"
+sed 's/toBe($i+1)/toBe($i+1+(int)($limit===2))/' "$dest/mutating.php" > "$dest/mutated.php"
+compile_suite mutated
+if "$dest/mutated/run" --exact case_0 > "$dest/log" 2>&1; then exit 1; fi
+grep -q 'toBe at PHP line' "$dest/log"
 cat > "$dest/throws.php" <<'PHP'
 <?php
 use App\Batch;
@@ -257,8 +261,11 @@ namespace Tests\Support;
 final class ExampleCompiler {
     public function __construct(public int $value) {}
 }
-namespace Outside;
 final class OtherCompiler {}
+namespace Outside;
+final class OtherCompiler { public int $value = 42; }
+namespace Tests\Elsewhere;
+final class OtherCompiler { public int $value = 42; }
 PHP
 export UNIT_BOOTSTRAP="$dest/constructor-context.php"
 cat > "$dest/constructor.php" <<'PHP'
@@ -273,10 +280,18 @@ PHP
 compile_suite constructor
 "$dest/constructor/run" --nocapture 2> "$dest/log" || { head -c500 "$dest/log"; exit 1; }
 grep -q 'case_0: 1 checks' "$dest/log"
+# A class of the project that the file does not name is its own object. One of another namespace is refused.
+sed 's/= ExampleCompiler::class/= \\Tests\\Support\\OtherCompiler::class/' "$dest/constructor.php" > "$dest/unnamed.php"
+compile_suite unnamed
+if "$dest/unnamed/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q 'toBe at PHP line' "$dest/log"
 sed 's/= ExampleCompiler::class/= \\Outside\\OtherCompiler::class/' "$dest/constructor.php" > "$dest/unlisted.php"
-compile_suite unlisted
-if "$dest/unlisted/run" > "$dest/log" 2>&1; then exit 1; fi
-grep -q 'Unlisted constructor' "$dest/log"
+sed 's/= ExampleCompiler::class/= \\Tests\\Elsewhere\\OtherCompiler::class/' "$dest/constructor.php" > "$dest/elsewhere.php"
+for name in unlisted elsewhere; do
+    compile_suite "$name"
+    if "$dest/$name/run" > "$dest/log" 2>&1; then exit 1; fi
+    grep -q 'Unlisted constructor' "$dest/log"
+done
 cat > "$dest/enum-context.php" <<'PHP'
 <?php
 namespace App;
