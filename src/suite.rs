@@ -4806,9 +4806,9 @@ pub fn main(args: &[String]) -> Result<()> {
 mod tests {
     use super::{
         Cases, Outcome, Owed, Ran, Suite, Temporary, Timings, broken_batches, case_env,
-        case_millis, case_work, compiled, digest, ini, learn, load, nightwatch, options,
-        parse_size, pools_for, processes, prune_cache, read_results, read_timings, replace, reuse,
-        settle, to_run,
+        case_millis, case_work, compiled, digest, ini, learn, load, memory_processes, nightwatch,
+        options, parse_size, pools_for, processes, prune_cache, read_results, read_timings,
+        replace, reuse, settle, to_run,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
