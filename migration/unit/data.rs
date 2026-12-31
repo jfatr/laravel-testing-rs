@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 /// What the evaluator asks of the case around it. Here there is a request alone.
@@ -130,13 +130,13 @@ fn broken(what: &str) -> std::io::Error {
 // --- The session of PHP ----------------------------------------------------------
 
 /// A message of PostgreSQL: a type byte and a length that counts itself.
-async fn message(stream: &mut (impl AsyncReadExt + Unpin)) -> Io<Vec<u8>> {
-    let mut message = vec![0; 5];
-    stream.read_exact(&mut message).await?;
+async fn message(stream: &mut (impl AsyncReadExt + Unpin), message: &mut Vec<u8>) -> Io<()> {
+    message.resize(5, 0);
+    stream.read_exact(message).await?;
     let length = u32::from_be_bytes([message[1], message[2], message[3], message[4]]) as usize;
     message.resize(length.checked_add(1).filter(|length| *length >= 5).ok_or_else(|| broken("a message without its length"))?, 0);
     stream.read_exact(&mut message[5..]).await?;
-    Ok(message)
+    Ok(())
 }
 
 fn written(kind: u8, body: &[u8]) -> Vec<u8> {
@@ -199,7 +199,10 @@ impl Session {
 type Shared = Arc<tokio::sync::Mutex<Session>>;
 
 /// Answers a connection of laravel-rust from the session of PHP, which is authenticated already.
-async fn relay(mut client: TcpStream, session: Shared) -> Io<()> {
+async fn relay(client: TcpStream, session: Shared) -> Io<()> {
+    // Only the driver of Rust goes through this socket. On PHP's socket, read exactly one
+    // message at a time so that no bytes after this turn's ReadyForQuery get held back from PHP.
+    let mut client = BufReader::new(client);
     let length = client.read_u32().await? as usize;
     if !(8..=10_000).contains(&length) {
         return Err(broken("a connection without its start"));
@@ -212,11 +215,15 @@ async fn relay(mut client: TcpStream, session: Shared) -> Io<()> {
     greeting.extend(written(b'K', &[0; 8]));
     greeting.extend(written(b'Z', b"I"));
     client.write_all(&greeting).await?;
+    let mut turn = Vec::new();
+    let mut buffer = Vec::new();
+    let mut answer = Vec::new();
     loop {
         // All the messages of a turn, up to the one that asks for the answers.
-        let mut turn = Vec::new();
+        turn.clear();
         let mut last = loop {
-            let next = message(&mut client).await?;
+            let mut next = Vec::new();
+            message(&mut client, &mut next).await?;
             match next[0] {
                 b'X' => return Ok(()),
                 b'Q' | b'S' => break next,
@@ -256,19 +263,21 @@ async fn relay(mut client: TcpStream, session: Shared) -> Io<()> {
             }
         }
         let before = session.inserted.len();
-        for message in &mut turn {
+        for mut message in turn.drain(..) {
             if message[0] == b'P' {
-                wall_clock(message);
+                wall_clock(&mut message);
                 if let Some(insert) = inserted(&message[5..]) {
                     session.inserted.push(insert);
                 }
             }
-            session.server()?.write_all(message).await?;
+            buffer.extend_from_slice(&message);
         }
-        session.server()?.write_all(&last).await?;
+        buffer.extend_from_slice(&last);
+        session.server()?.write_all(&buffer).await?;
+        buffer.clear();
         let mut names = Vec::new();
         loop {
-            let answer = message(session.server()?).await?;
+            message(session.server()?, &mut answer).await?;
             if answer[0] == b'E' && session.refused.is_none() {
                 let field = |kind: &[u8]| answer[5..].split(|byte| *byte == 0).find_map(|field| field.strip_prefix(kind)).map(|text| String::from_utf8_lossy(text).into_owned());
                 session.refused = Some((field(b"C").unwrap_or_default(), field(b"M").unwrap_or_default()));
@@ -282,8 +291,14 @@ async fn relay(mut client: TcpStream, session: Shared) -> Io<()> {
                     one.row = row;
                 }
             }
-            client.write_all(&answer).await?;
-            if answer[0] == b'Z' {
+            buffer.extend_from_slice(&answer);
+            let ready = answer[0] == b'Z';
+            // Send a large result in chunks, and finish the turn with its ReadyForQuery.
+            if ready || buffer.len() >= 16 * 1024 {
+                client.write_all(&buffer).await?;
+                buffer.clear();
+            }
+            if ready {
                 break;
             }
         }
@@ -352,8 +367,9 @@ async fn run(session: &Shared, sql: &str) -> Result<()> {
     let mut session = session.lock().await;
     session.server()?.write_all(&written(b'Q', format!("{sql}\0").as_bytes())).await?;
     let mut failed = false;
+    let mut answer = Vec::new();
     loop {
-        let answer = message(session.server()?).await?;
+        message(session.server()?, &mut answer).await?;
         failed |= answer[0] == b'E';
         if answer[0] == b'Z' {
             break;
