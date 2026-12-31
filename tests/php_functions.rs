@@ -1641,8 +1641,8 @@ const RECORDED: &[(&str, Option<&str>)] = &[
         ),
     ),
     (
-        "(function () { $d = \\Carbon\\Carbon::parse('2026-01-31 10:20:30'); $d->day(1); return $d; })()",
-        None,
+        "(function () { $d = \\Carbon\\Carbon::parse('2026-01-31 10:20:30'); $d->day(1); return $d->toDateTimeString(); })()",
+        Some(r#""2026-01-01 10:20:30""#),
     ),
     (
         "[\\Carbon\\Carbon::createFromFormat('!d/m/Y H:i', '03/02/2026 10:05'), \\Carbon\\Carbon::createFromFormat('!Y-m-d', '2026-02-03'), \\Carbon\\Carbon::create(2026, 2, 3, 4)]",
@@ -2627,9 +2627,11 @@ fn the_end_of_a_unit_keeps_its_microseconds() {
         let given = rust_backend::evaluated(&code.replace("DATE", parsed), vec![]).unwrap();
         assert_eq!(written_value(&given), expected, "{code}");
     }
-    // The same date, which has changed though its text here has not.
+    // The same date, which has changed though its text here has not. Of min() nothing says whether it is.
     let changed = "(function () { $d = DATE->setTime(23, 59, 59); $e = $d->endOfDay(); return $e->diffInDays($d); })()";
-    assert!(rust_backend::evaluated(&changed.replace("DATE", parsed), vec![]).is_err());
+    let given = |date: &str| rust_backend::evaluated(&changed.replace("DATE", date), vec![]);
+    assert_eq!(given(parsed).unwrap(), Float(0.0));
+    assert!(given(&format!("{parsed}->min({parsed})")).is_err());
 }
 
 /// What PHPUnit 13 says of `expect($a)->toEqualCanonicalizing($b)`; None where another version says something else.

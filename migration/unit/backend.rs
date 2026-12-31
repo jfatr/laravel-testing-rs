@@ -7374,7 +7374,7 @@ pub mod rust_backend {
         /// Whether PHP counts on from a key that these functions took out of the array, which the value here doesn't tell.
         fn lost_keys(expression: &Expr) -> bool {
             match expression {
-                Expr::Method(object, name, ..) => matches!(name.as_str(), "intersect" | "unique") || matches!(name.as_str(), "each" | "tap" | "when" | "unless") && Self::lost_keys(object),
+                Expr::Method(object, name, ..) => matches!(name.as_str(), "except" | "intersect" | "unique") || matches!(name.as_str(), "each" | "tap" | "when" | "unless") && Self::lost_keys(object),
                 Expr::Call(name, args) => name == "array_intersect" || name == "collect" && args.first().is_some_and(Self::lost_keys),
                 _ => false,
             }
@@ -7382,7 +7382,7 @@ pub mod rust_backend {
 
         /// Whether the items of a collection are collections, which are arrays here.
         fn holds_collections(&self, expression: &Expr) -> bool {
-            const KEEPS: [&str; 43] = ["collect", "concat", "diff", "diffAssoc", "diffKeys", "each", "except", "filter", "forPage", "intersect", "intersectByKeys", "keyBy", "merge", "nth", "only", "pad", "prepend", "push", "put", "reject", "replace", "reverse", "shuffle", "skip", "skipUntil", "skipWhile", "slice", "sort", "sortBy", "sortByDesc", "sortDesc", "sortKeys", "sortKeysDesc", "take", "takeUntil", "takeWhile", "union", "unique", "uniqueStrict", "values", "where", "whereNotNull", "whereNull"];
+            const KEEPS: [&str; 46] = ["collect", "concat", "diff", "diffAssoc", "diffKeys", "each", "except", "filter", "forPage", "intersect", "intersectByKeys", "keyBy", "merge", "nth", "only", "pad", "prepend", "push", "put", "reject", "replace", "reverse", "shuffle", "skip", "skipUntil", "skipWhile", "slice", "sort", "sortBy", "sortByDesc", "sortDesc", "sortKeys", "sortKeysDesc", "take", "takeUntil", "takeWhile", "tap", "union", "unique", "uniqueStrict", "unless", "values", "when", "where", "whereNotNull", "whereNull"];
             let Expr::Method(object, name, ..) = expression else { return false };
             matches!(name.as_str(), "chunk" | "chunkWhile" | "groupBy" | "mapToGroups" | "partition" | "sliding" | "split" | "splitIn" | "zip") && self.made(object) == Some(Made::Collection)
                 || KEEPS.contains(&name.as_str()) && self.holds_collections(object)
@@ -7813,7 +7813,7 @@ pub mod rust_backend {
             };
             let Some(date) = STATE.with_borrow(|state| state.dates.get(id).cloned()) else { return };
             if date.changes != Some(true) {
-                if before != after {
+                if before != after || ends {
                     STATE.with_borrow_mut(|state| state.dates[id].lost = true);
                     self.may_have_changed(before, matches!(object, Expr::Property(..)));
                 }
@@ -8463,6 +8463,10 @@ pub mod rust_backend {
                         && self.holds_collections(object)
                     {
                         return Err(format!("->{name}() of a collection of collections").into());
+                    }
+                    // The function would get arrays.
+                    if matches!(name.as_str(), "first" | "last") && args.len() > 1 && self.holds_collections(object) {
+                        return Err(format!("->{name}(fn, default) of a collection of collections").into());
                     }
                     // An empty collection is true.
                     if name == "filter" && args.is_empty() && self.holds_collections(object) {
