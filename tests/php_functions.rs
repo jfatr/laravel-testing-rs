@@ -1564,6 +1564,13 @@ fn laravel_answers_as_recorded() {
 }
 
 const RECORDED: &[(&str, Option<&str>)] = &[
+    // The slash at the end is no name.
+    (
+        "[class_basename('a/b/'), class_basename('App\\\\Models\\\\User')]",
+        Some(r#"["b","User"]"#),
+    ),
+    // From PHP 8.4 on it rounds beyond 15 digits too.
+    ("round(508052625829.39606, 4)", None),
     // What PHP warns of, Laravel throws.
     ("['a' => 1]['b']", None),
     ("is_null(collect(['a' => 1])['b'])", None),

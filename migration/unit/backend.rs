@@ -9677,7 +9677,11 @@ pub mod rust_backend {
                 let class = model(object).map(|found| found.class).or_else(|| plain_object(object).map(|(class, _)| class)).unwrap_or_default();
                 text(short(&class))
             }
-            ("class_basename", [Text(class)]) => Text(class.rsplit(|byte| matches!(byte, b'\\' | b'/')).next().unwrap_or(class).to_vec()),
+            ("class_basename", [Text(class)]) => {
+                let is_slash = |byte: &u8| matches!(byte, b'\\' | b'/');
+                let end = class.iter().rposition(|byte| !is_slash(byte)).map_or(0, |last| last + 1);
+                Text(class[..end].rsplit(is_slash).next().unwrap_or_default().to_vec())
+            },
             // A file of the test's own, such as the one that tells a proxy where the application is.
             ("file_put_contents", [path, content @ (Text(_) | Int(_))]) => {
                 let content = bytes_of(content)?;

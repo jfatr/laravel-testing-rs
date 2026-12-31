@@ -2544,7 +2544,14 @@ fn of_values(name: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (name, args) {
         ("floor", [value]) => Float(numeric(value)?.floor()),
         ("ceil", [value]) => Float(numeric(value)?.ceil()),
-        ("round", [value, rest @ ..]) if rest.len() <= 1 => Float(rounded(numeric(value)?, rest.first().map_or(Ok(0), int_of)?)),
+        ("round", [value, rest @ ..]) if rest.len() <= 1 => {
+            let (number, places) = (numeric(value)?, rest.first().map_or(Ok(0), int_of)?);
+            // Up to PHP 8.3 a number of so many digits stays as it is.
+            if number.fract() != 0.0 && places > 0 && number.abs().log10() + places as f64 >= 15.0 {
+                return Err("round() to more than 15 digits, which depends on the version of PHP".into());
+            }
+            Float(rounded(number, places))
+        }
         ("sqrt", [value]) => Float(numeric(value)?.sqrt()),
         ("dirname", [path, Int(levels)]) if *levels > 0 => {
             let mut path = utf8(path)?;
@@ -2838,6 +2845,7 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
                 return Err("Str::limit() of letters that may be two columns wide".into());
             }
             let limit = usize::try_from(rest.first().map_or(Ok(100), int_of)?).map_err(|_| "Str::limit() of a negative number")?;
+            // What it leaves as it was has its type too: a number, or null.
             if value.chars().count() <= limit {
                 return Ok(Some(given.clone()));
             }
