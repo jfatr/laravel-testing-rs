@@ -134,6 +134,8 @@ final class Kept
     private array $before = [];
     /** @var array<string, mixed> only what this run asked for, so that what is gone goes from the file too */
     private array $now = [];
+    /** @var array<string, string> */
+    private array $contents = [];
     private string $version;
 
     public function __construct(private string $file)
@@ -147,9 +149,26 @@ final class Kept
     /** What $read gives of a file, whose answer comes from its text alone. */
     public function of(string $what, string $file, Closure $read): mixed
     {
-        $key = $what.' '.hash_file('sha256', $file);
+        $key = $what.' '.$this->content($file);
         if (!array_key_exists($key, $this->now)) $this->now[$key] = array_key_exists($key, $this->before) ? $this->before[$key] : $read();
         return $this->now[$key];
+    }
+
+    /**
+     * The PHP that $write gives of a method of $class. It has the values of the constants that the method reads, of any
+     * class: it is kept with them, and written again when one of them has another value.
+     */
+    public function method(string $what, ReflectionMethod $method, string $class, FactoryTranslator $translator, Closure $write): ?string
+    {
+        $key = implode(' ', [$what, $this->content((string) $method->getFileName()), $class, $method->name, $method->getEndLine(), $method->isStatic() ? 'static' : '']);
+        $kept = $this->before[$key] ?? null;
+        $this->now[$key] = $kept && $translator->stillReads($kept[1]) ? $kept : $translator->reading($write);
+        return $this->now[$key][0];
+    }
+
+    private function content(string $file): string
+    {
+        return $this->contents[$file] ??= hash_file('sha256', $file);
     }
 
     /** It only saves time: a run that can't write it reads everything the next time. */
@@ -164,6 +183,8 @@ final class Kept
 final class FactoryTranslator
 {
     private ConstExprEvaluator $constants;
+    /** @var array<string, array{string, string, string}> the constants that written() was asked for: class, name and what it said */
+    private array $read = [];
 
     public function __construct()
     {
@@ -296,18 +317,41 @@ final class FactoryTranslator
         return ltrim((string) preg_replace('/^.*?\bclass\s+\w+/s', '', $source, 1));
     }
 
+    /** @return array{?string, array<string, array{string, string, string}>} what $write gives, and the constants that it read */
+    public function reading(Closure $write): array
+    {
+        $this->read = [];
+        return [$write(), $this->read];
+    }
+
+    /** @param array<string, array{string, string, string}> $read whether those constants say the same in this run */
+    public function stillReads(array $read): bool
+    {
+        foreach ($read as [$class, $name, $said]) if (serialize(self::constantOf($class, $name)) !== $said) return false;
+        return true;
+    }
+
     /** The value of a class constant in place of the constant. */
     public function written(E\ClassConstFetch $node): ?E
     {
-        if (!$node->name instanceof Node\Identifier || $node->name->toString() === 'class') return null;
+        // The class of `$status::Paid` is only known when it runs.
+        if (!$node->class instanceof Node\Name || !$node->name instanceof Node\Identifier || $node->name->toString() === 'class') return null;
+        [$class, $name] = [$node->class->toString(), $node->name->toString()];
+        $value = self::constantOf($class, $name);
+        $this->read["$class::$name"] = [$class, $name, serialize($value)];
+        return $value;
+    }
+
+    private static function constantOf(string $class, string $name): ?E
+    {
         try {
             // Also one that only its class reads.
-            $constant = $node->class instanceof Node\Name ? new ReflectionClassConstant($node->class->toString(), $node->name->toString()) : null;
+            $constant = new ReflectionClassConstant($class, $name);
             // `Module::Dashboard->value`: the evaluator has the cases by their names.
-            if ($constant?->isEnumCase()) return null;
-            $value = $constant ? $constant->getValue() : $this->constant($node);
+            if ($constant->isEnumCase()) return null;
+            $value = $constant->getValue();
         } catch (Throwable) {
-            return $node->class instanceof Node\Name ? self::ownConstant($node->class->toString(), $node->name->toString()) : null;
+            return self::ownConstant($class, $name);
         }
         return plainValue($value) ? PhpParser\BuilderHelpers::normalizeValue($value) : null;
     }
@@ -951,9 +995,9 @@ $rust .= "];\n\n/// The static properties of the factories, `CountryFactory::\$i
 $rust .= "];\n\n/// The factories, by class, and the model of each one.\npub static FACTORY_CLASSES: &[(&str, &str)] = &[\n";
 foreach ($factories as $class => [$factoryClass]) if (isset($models[$class])) $rust .= '    '.rustTuple($factoryClass, $class).",\n";
 $rust .= "];\n\n/// The other methods of the models (`::` before the static ones), in PHP, with the model as their first argument.\npub static MODEL_METHODS: &[(&str, &str, &str)] = &[\n";
-foreach (array_keys($models) as $class) foreach (modelMethods($class, $parser, $translator) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
+foreach (array_keys($models) as $class) foreach (modelMethods($class, $parser, $translator, $kept) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
 foreach ($classes as $class) if (enum_exists($class) && is_subclass_of($class, BackedEnum::class)) {
-    foreach (modelMethods($class, $parser, $translator) as $name => $source) if (str_starts_with((string) $name, '::')) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
+    foreach (modelMethods($class, $parser, $translator, $kept) as $name => $source) if (str_starts_with((string) $name, '::')) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
 }
 $rust .= "];\n\n/// What the methods of the models and the enums say that they give, a case of an enum or an array: class, method (`::` before a static one) and the enum or `array`.\npub static RETURNS: &[(&str, &str, &str)] = &[\n";
 foreach (array_unique([...array_keys($models), ...array_filter($classes, enum_exists(...))]) as $class) foreach (returned($class) as $name => $type) $rust .= '    '.rustTuple($class, (string) $name, $type).",\n";
@@ -1294,20 +1338,22 @@ function methodNode(ReflectionMethod $method, PhpParser\Parser $parser): ?T\Clas
 }
 
 /** @return array<string, string> what the application wrote for a model, but its relations, scopes and accessors. */
-function modelMethods(string $class, PhpParser\Parser $parser, FactoryTranslator $translator): array
+function modelMethods(string $class, PhpParser\Parser $parser, FactoryTranslator $translator, Kept $kept): array
 {
     $found = [];
+    $app = app_path().'/';
     foreach ((new ReflectionClass($class))->getMethods() as $method) {
         $file = (string) $method->getFileName();
         $type = $method->getReturnType();
-        if ($method->isAbstract() || !str_starts_with($file, app_path().'/') || $method->getEndLine() - $method->getStartLine() > 60 || str_starts_with($method->name, '__') ||
+        if ($method->isAbstract() || !str_starts_with($file, $app) || $method->getEndLine() - $method->getStartLine() > 60 || str_starts_with($method->name, '__') ||
             preg_match('/^scope[A-Z]|^(boot|booted|booting|casts|newFactory|newEloquentBuilder|newCollection)$|^(get|set)\w+Attribute$/', $method->name) ||
             relationType($method) !== '' || $type instanceof ReflectionNamedType && is_a($type->getName(), Illuminate\Database\Eloquent\Casts\Attribute::class, true) ||
             $method->getAttributes('Illuminate\Database\Eloquent\Attributes\Scope')) {
-            if (($source = accessor($method, $class, $parser, $translator)) !== null) $found['get:'.Illuminate\Support\Str::snake(preg_replace('/^get(\w+)Attribute$/', '$1', $method->name))] = $source;
+            if (($source = accessor($method, $class, $parser, $translator, $kept)) !== null) $found['get:'.Illuminate\Support\Str::snake(preg_replace('/^get(\w+)Attribute$/', '$1', $method->name))] = $source;
             continue;
         }
-        if (($node = methodNode($method, $parser)) && ($source = $translator->portable('model', $node->params, $node->stmts ?? [], $class, $method->isStatic())) !== null) $found[($method->isStatic() ? '::' : '').$method->name] = $source;
+        $source = $kept->method('method', $method, $class, $translator, static fn (): ?string => ($node = methodNode($method, $parser)) ? $translator->portable('model', $node->params, $node->stmts ?? [], $class, $method->isStatic()) : null);
+        if ($source !== null) $found[($method->isStatic() ? '::' : '').$method->name] = $source;
     }
     return $found;
 }
@@ -1349,13 +1395,17 @@ function serviceReturns(string $class): array
 }
 
 /** The function that reads an accessor: `getNameAttribute($value)`, or the one that Attribute::get() and make() have. */
-function accessor(ReflectionMethod $method, string $class, PhpParser\Parser $parser, FactoryTranslator $translator): ?string
+function accessor(ReflectionMethod $method, string $class, PhpParser\Parser $parser, FactoryTranslator $translator, Kept $kept): ?string
 {
     $file = (string) $method->getFileName();
     $old = preg_match('/^get\w+Attribute$/', $method->name) === 1;
     $type = $method->getReturnType();
     if ($method->isStatic() || !str_starts_with($file, app_path().'/') || !$old && !($type instanceof ReflectionNamedType && is_a($type->getName(), Illuminate\Database\Eloquent\Casts\Attribute::class, true))) return null;
-    if (!$node = methodNode($method, $parser)) return null;
+    return $kept->method('accessor', $method, $class, $translator, static fn (): ?string => ($node = methodNode($method, $parser)) ? accessorSource($node, $class, $old, $translator) : null);
+}
+
+function accessorSource(T\ClassMethod $node, string $class, bool $old, FactoryTranslator $translator): ?string
+{
     if ($old) return $translator->portable('model', $node->params, $node->stmts ?? [], $class);
     $made = count($node->stmts ?? []) === 1 && $node->stmts[0] instanceof T\Return_ ? $node->stmts[0]->expr : null;
     if ((!$made instanceof E\StaticCall && !$made instanceof E\New_) || !$made->class instanceof Node\Name || ltrim($made->class->toString(), '\\') !== Illuminate\Database\Eloquent\Casts\Attribute::class) return null;
