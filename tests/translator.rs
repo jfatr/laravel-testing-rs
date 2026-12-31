@@ -304,6 +304,17 @@ fn the_saved_index_gives_the_translation_of_the_present_sources() {
         assert_ne!(after, before, "{file}");
         before = after;
     }
+
+    // A key alone says that the sources are read sooner: it stays until one of them changes.
+    let key = saved()[..64].to_vec();
+    std::fs::write(&index, &key).unwrap();
+    assert_eq!(translate(&root, Some(&index)), before);
+    assert_eq!(saved(), key);
+    write(&root.join("tests/Pest.php"), &helper("9"));
+    let after = translate(&root, Some(&index));
+    assert_eq!(after, translate(&root, None));
+    assert_ne!(after, before);
+    assert_ne!(saved()[..64], key[..]);
 }
 
 #[test]

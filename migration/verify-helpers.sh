@@ -146,7 +146,7 @@ test('return exits only its helper',function () {
 PHP
 php migration/unit.php "$dest/guards.php" "$dest/guards"
 rustc --edition 2021 --test -D warnings "$dest/guards/tests.rs" -o "$dest/guards/run"
-UNIT_REPORT_CHECKS=1 "$dest/guards/run" --nocapture > "$dest/guards.log" 2>&1
+UNIT_REPORT_CHECKS=1 "$dest/guards/run" --nocapture 2> "$dest/guards.log"
 grep -q 'case_0: 7 checks' "$dest/guards.log"
 cat > "$dest/boundary.php" <<'PHP'
 <?php

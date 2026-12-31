@@ -431,6 +431,7 @@ if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
     check(proc_close(proc_open([PHP_BINARY,__DIR__.'/test-lifecycle.php'],[], $pipes))===0,'PHPUnit lifecycle');
     $phpunit = __DIR__.'/../baseline/vendor/autoload.php';
     $laravel = getenv('FIXTURE_LARAVEL') ?: __DIR__.'/../tenancy/vendor/autoload.php';
+    check(proc_close(proc_open([PHP_BINARY,__DIR__.'/runner/factories-kept-test.php',$laravel],[], $pipes))===0,'what factories.php keeps');
     foreach ([
         ['verify-plan.sh'],
         ['verify-browser.sh'],

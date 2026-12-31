@@ -3938,7 +3938,11 @@ impl Answers {
                     .into_iter()
                     .chain(answer.properties.iter().map(String::as_str))
                     .map(|property| format!("                public {property};\n"));
-                let body: String = traits.chain(properties).collect();
+                // PHPUnit orders the hooks by the class that declares each one. Before PHP 8.5 the methods of a parent
+                // come before those of the traits, and Pest's class always has one of its own first: its test.
+                let own =
+                    "                public function laravelTestingRsTest(): void {}\n".to_owned();
+                let body: String = traits.chain(properties).chain([own]).collect();
                 let mut parent = format!("\\{base}");
                 if !answer.first.is_empty() {
                     let uses: String = answer
