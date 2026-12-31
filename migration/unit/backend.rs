@@ -11960,10 +11960,10 @@ pub mod rust_backend {
         Ok(Some(text(&with_values(found, array_items(args.get(1).cloned().unwrap_or(Null)))?)))
     }
 
-    /// Whether a language has a line inside of `group` for all the names that a `*` stands for.
+    /// Whether a language has a line for all the names that a `*` stands for, `validation.custom.*.max`, and `key` is one.
     #[cfg(rust_data)]
-    pub fn has_wild_line(group: &str) -> bool {
-        let is_wild = |line: &String| line.strip_prefix(group).is_some_and(|rest| rest.starts_with('.') && rest.contains('*'));
+    pub fn has_wild_line(key: &str) -> bool {
+        let is_wild = |line: &String| line.contains('*') && like_star(line, key);
         LINES["groups"].as_object().is_some_and(|groups| groups.values().filter_map(|lines| lines.as_object()).any(|lines| lines.keys().any(is_wild)))
     }
 
