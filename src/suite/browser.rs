@@ -1143,6 +1143,14 @@ impl<'a> Project<'a> {
                 "copy the database of the project",
             );
         }
+        if let Some(schema) = &self.schema {
+            return self.done(
+                self.php("runner/browser-schema.php")
+                    .arg("load")
+                    .arg(schema),
+                "load [rust] schema",
+            );
+        }
         if self.driver == "sqlite" {
             let _ = fs::remove_file(&self.template);
             fs::write(&self.template, b"")?;
@@ -1151,14 +1159,6 @@ impl<'a> Project<'a> {
                 self.php("runner/browser-schema.php").arg("create"),
                 "create the database of the browser tests",
             )?;
-        }
-        if let Some(schema) = &self.schema {
-            return self.done(
-                self.php("runner/browser-schema.php")
-                    .arg("load")
-                    .arg(schema),
-                "load [rust] schema",
-            );
         }
         let output = self
             .template_php()

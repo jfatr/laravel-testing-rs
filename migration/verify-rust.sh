@@ -84,6 +84,13 @@ grep -q "$cases passed, 0 skipped, 0 failed of $cases cases" php.log
 rust() { env -u CARGO_BUILD_BUILD_DIR "$bin" laravel-test suite rust "$@"; }
 rust | tee rust.log
 grep -q "test result: ok. $cases passed; 0 failed; 0 ignored" rust.log
+# Reloading an edited [rust] schema also replaces objects outside public.
+schema_template=lt_app_00000000000000000000000000000000
+for value in 1 2; do
+    printf 'CREATE SCHEMA billing; CREATE TABLE billing.items (value int); INSERT INTO billing.items VALUES (%s);\n' "$value" > billing.sql
+    (cd app && APP_ENV=testing DB_DATABASE=$schema_template php "$fixtures/../../runner/browser-schema.php" load "$work/billing.sql")
+    [[ $(psql -h 127.0.0.1 -p "$port" -U suite -d "$schema_template" -Atc 'SELECT value FROM billing.items') == "$value" ]]
+done
 # A case declared as one that doesn't apply is told apart there, and runs in PHP. A name without a case is an error.
 apart() { { cat laravel-testing.toml; printf '\n[[rust.not_applicable]]\ntests = "tests/Feature/FactoryTest.php"\nname = "%s"\nreason = "its events are of PHP"\n' "$1"; } > apart.toml; }
 apart 'goes through the create() of the factory'
