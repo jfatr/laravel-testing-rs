@@ -74,8 +74,8 @@ test('bind to the object rather than the test',function() {
 test('expects a PHPUnit assertion from the application',function () {
     Sample::reject();
 })->throws(\PHPUnit\Framework\AssertionFailedError::class,'the service declined');
-test('checks the concrete exception from an application assertion',function () {
-    expect(fn()=>Sample::reject())->toThrow(\PHPUnit\Framework\ExpectationFailedException::class,'the service declined');
+test('checks an application assertion in toThrow',function () {
+    expect(fn()=>Sample::reject())->toThrow(\PHPUnit\Framework\AssertionFailedError::class,'the service declined');
 });
 test('mutate an object by offset and match decimal strings',function() {
     $items = Sample::items();
@@ -203,11 +203,28 @@ grep -q "2 ignored" "$dest/result"
 grep -q "skipped: closure reason" "$dest/result"
 grep -q "skipped: known reason" "$dest/result"
 sed -e "s/toBe('reason')/toBe('wrong')/" -e 's/\$mock->touch();/\$unused = 1;/' -e 's/throw new InvalidArgumentException(\x27expected\x27);/\$unused = 2;/' "$dest/good.php" > "$dest/bad.php"
-sed -i -e "s/AssertionFailedError::class,'the service declined'/AssertionFailedError::class,'wrong detail'/" \
-    -e "s/[^ (]*ExpectationFailedException::class,'the service declined'/DomainException::class,'the service declined'/" "$dest/bad.php"
+sed -i.bak -e "/toThrow/s/[^ (]*AssertionFailedError::class,'the service declined'/DomainException::class,'the service declined'/" \
+    -e "s/AssertionFailedError::class,'the service declined'/AssertionFailedError::class,'wrong detail'/" "$dest/bad.php"
 build bad
 if "$dest/bad/run" > "$dest/errors" 2>&1; then exit 1; fi
 grep -q '5 failed' "$dest/errors"
 grep -q "2 ignored" "$dest/errors"
 grep -q 'wrong exception type' "$dest/errors"
 grep -q 'wrong exception message' "$dest/errors"
+# What Rust asserts is no exception that a test can expect or catch: PHP has these cases whole.
+cat > "$dest/php.php" <<'PHP'
+<?php
+use App\Sample;
+use PHPUnit\Framework\AssertionFailedError;
+use PHPUnit\Framework\ExpectationFailedException;
+test('names the concrete class',function () { Sample::reject(); })->throws(ExpectationFailedException::class);
+test('expects the failure of expect()',function () { expect(1)->toBe(2); })->throws(AssertionFailedError::class);
+test('expects it in toThrow',function () { expect(function () { expect(1)->toBe(2); })->toThrow(AssertionFailedError::class); });
+test('expects any exception in toThrow',function () { expect(function () { expect(1)->toBe(2); })->toThrow(Throwable::class); });
+test('nests toThrow',function () {
+    expect(function () { expect(fn()=>Sample::reject())->toThrow(DomainException::class); })->toThrow(AssertionFailedError::class);
+});
+PHP
+php migration/unit.php "$dest/php.php" "$dest/php" > "$dest/php.log" 2>&1 || true
+[[ $(grep -c 'an assertion made in Rust' "$dest/php/report.json") -eq 4 ]] || { cat "$dest/php.log" "$dest/php/report.json"; exit 1; }
+[[ $(grep -c 'only application classes may be called: ' "$dest/php/report.json") -eq 1 ]] || { cat "$dest/php/report.json"; exit 1; }
