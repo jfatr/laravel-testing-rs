@@ -1418,14 +1418,15 @@ of its own on the PHP suite's server, `<database>_rust`. The `array` drivers of 
 and `APP_KEY` is that of the PHP tests. Tests run with the crate's own
 `Cargo.lock`, in a target folder of their own, `.laravel-test/rust/target` (ignored by git), whose
 dependencies, the application included, build optimized (`opt-level = 3`): only the tests build
-unoptimized, and a case runs several times faster than in a debug build. The cases share one
-Tokio runtime. The crate's library registers the migrations (`src/lib.rs`), apart from the tests:
+unoptimized, and a case runs several times faster than in a debug build. Each case that runs at a
+time has a Tokio runtime with one worker, which it leaves to the next case. The crate's library registers the migrations (`src/lib.rs`), apart from the tests:
 laravel-rust rebuilds its test databases whenever the crate that calls `migrations!` recompiles,
 so they last until the schema changes, not until the next translation. The application reaches
 PostgreSQL through a relay on `127.0.0.1` that the crate starts (`DATABASE_URL` points to it):
 when a case's application closes its connection, the relay rolls the session back, runs `DISCARD
 ALL` and keeps it for the next connection to the same database, so a case does not start a server
-process. `LARAVEL_TEST_NO_RELAY=1` connects directly.
+process. The savepoint that laravel-rust makes around each query of a test goes to the server with
+the query, and not in trips of its own. `LARAVEL_TEST_NO_RELAY=1` connects directly.
 Only PostgreSQL is supported.
 
 A case's rows are in a transaction, so they go when the server closes its connection. laravel-rust
