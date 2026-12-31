@@ -137,6 +137,8 @@ trait UnitHelpers
         if ($this->pestVisits) $tree = $this->lowerVisits($tree,$path);
         $file = realpath($path);
         if ($file===false) throw new InvalidArgumentException('Cannot resolve unit source');
+        // Only these magic constants need a visit. Browser lowering can supply a different tree.
+        if (!$this->pestVisits && stripos($source,'__DIR__')===false && stripos($source,'__FILE__')===false) return $tree;
         $visitor = new class($file) extends PhpParser\NodeVisitorAbstract {
             public function __construct(private string $file) {}
             public function enterNode(PhpParser\Node $node) {
