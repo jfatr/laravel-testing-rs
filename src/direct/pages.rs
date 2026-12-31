@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use laravel_browser::direct::{Browser, Context, LaunchOptions};
+use laravel_browser::direct::{Browser, Context};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
@@ -24,6 +24,7 @@ mod locators;
 mod value;
 mod visit;
 
+use super::chosen;
 use value::quoted;
 use visit::{Failure, Visit};
 
@@ -57,7 +58,7 @@ fn host() -> Option<&'static Host> {
             .spawn(move || runtime.block_on(std::future::pending::<()>()))
             .ok()?;
         // While PHP boots the application of the first case.
-        let first = handle.spawn(async { launch().ok() });
+        let first = handle.spawn(async { launch().await.ok() });
         Some(Host {
             runtime: handle,
             idle: Mutex::new(vec![first]),
@@ -66,10 +67,9 @@ fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
-fn launch() -> Result<Idle, laravel_browser::direct::Error> {
-    let _alone = crate::starting();
+async fn launch() -> Result<Idle, laravel_browser::direct::Error> {
     Ok(Idle {
-        browser: Browser::launch(&LaunchOptions::default())?,
+        browser: chosen::launch().await?,
         blank: None,
     })
 }
@@ -80,7 +80,7 @@ impl Host {
         loop {
             let last = self.idle().pop();
             let Some(last) = last else {
-                return launch();
+                return launch().await;
             };
             if let Ok(Some(idle)) = last.await
                 && idle.browser.is_running()
@@ -144,6 +144,8 @@ struct Case {
     lacks: Mutex<Option<String>>,
     /// Whether the application may have answered a page.
     has_opened: AtomicBool,
+    /// A page acquired Blood Browser. Opening the socket alone does not count.
+    used_blood: AtomicBool,
     listeners: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -175,6 +177,9 @@ pub fn run_case<E>(name: &str, run: impl Fn() -> Result<(), E>) -> Result<(), E>
     for listener in &*listeners.unwrap_or_else(PoisonError::into_inner) {
         listener.abort();
     }
+    if case.used_blood.load(Ordering::Relaxed) {
+        chosen::note(true);
+    }
     let Some(lacks) = case.lacks() else {
         return result.unwrap_or_else(|panic| resume_unwind(panic));
     };
@@ -188,6 +193,7 @@ pub fn run_case<E>(name: &str, run: impl Fn() -> Result<(), E>) -> Result<(), E>
         "{name}: the direct engine lacks {lacks}, so the case begins again on Playwright\n"
     );
     let _ = std::io::Write::write_all(&mut std::io::stderr(), note.as_bytes());
+    chosen::note(false);
     run()
 }
 
@@ -272,7 +278,14 @@ async fn page(host: &'static Host, stream: UnixStream, case: Arc<Case>) {
             }
             if browser.is_none() {
                 let taken = host.take().await;
-                browser = Some(taken.map_err(|error| Failure::Lacks(error.to_string()))?);
+                browser = Some(taken.map_err(|error| match chosen::is_quick() {
+                    Ok(false) => Failure::Lacks(error.to_string()),
+                    // Who asks for Blood Browser, or for something unknown, isn't given another one.
+                    _ => Failure::Failed(error.to_string()),
+                })?);
+                if chosen::is_quick() == Ok(true) {
+                    case.used_blood.store(true, Ordering::Relaxed);
+                }
             }
             let browser = browser.as_ref().map(|idle| &idle.browser);
             visit.answer(&call, browser).await

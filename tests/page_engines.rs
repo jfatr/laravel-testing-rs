@@ -545,28 +545,36 @@ fn pages_at_the_same_time_share_nothing() {
 }
 
 #[test]
-#[ignore = "needs a Chrome: bash migration/verify-page-engines.sh"]
+#[ignore = "needs a direct browser: bash migration/verify-page-engines.sh"]
 fn a_browser_that_stops_is_not_lent_again() {
     let url = serve();
     let directory = tempfile::tempdir().unwrap();
     let mark = format!("--user-agent=stops-{}", std::process::id());
-    // A Chrome of its own, to find its processes by a switch.
-    let real = laravel_browser::direct::find_chrome().unwrap();
-    let chrome = directory.path().join("chrome");
+    // Name the selected browser's processes so the test only stops its own browser.
+    let (variable, real) = if laravel_testing::direct::is_quick().unwrap() {
+        let variable = "LARAVEL_BROWSER_BLOOD";
+        (variable, PathBuf::from(std::env::var_os(variable).unwrap()))
+    } else {
+        (
+            "LARAVEL_BROWSER_CHROME",
+            laravel_browser::direct::find_chrome().unwrap(),
+        )
+    };
+    let launcher = directory.path().join("browser");
     std::fs::write(
-        &chrome,
+        &launcher,
         format!("#!/bin/sh\nexec '{}' '{mark}' \"$@\"\n", real.display()),
     )
     .unwrap();
     let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-    std::fs::set_permissions(&chrome, executable).unwrap();
+    std::fs::set_permissions(&launcher, executable).unwrap();
     let socket = directory.path().join("s");
     // A process of its own has the browsers, and its variable.
     let program = Path::new(env!("CARGO_BIN_EXE_cargo-laravel-test"));
     let program = program.parent().unwrap().join("examples/page-host");
     let process = Command::new(program)
         .arg(&socket)
-        .env("LARAVEL_BROWSER_CHROME", &chrome)
+        .env(variable, &launcher)
         .stdin(Stdio::piped())
         .spawn()
         .expect("cargo build --example page-host");

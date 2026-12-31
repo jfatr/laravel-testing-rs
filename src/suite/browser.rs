@@ -175,6 +175,7 @@ pub(super) fn run(
     let (mode, only) = given.split_first().context(
         "Say against which application: suite browser php|rust|compare [TEST_FILE_OR_FOLDER]...",
     )?;
+    laravel_testing::direct::is_quick().map_err(anyhow::Error::msg)?;
     let sides: &[Side] = match mode.as_str() {
         "php" => &[Side::Php],
         "rust" => &[Side::Rust],
@@ -210,6 +211,7 @@ pub(super) fn run(
         }
     }
     let mut outcomes = BTreeMap::new();
+    let mut browsers = BTreeMap::new();
     for &side in sides {
         let started = Instant::now();
         let found = if chosen.is_empty() {
@@ -228,6 +230,14 @@ pub(super) fn run(
             chosen.len() - found.len(),
             started.elapsed().as_secs_f64(),
         );
+        // A good run on Blood Browser must not look like one on Chrome.
+        let output = fs::read(project.log(side)).unwrap_or_default();
+        if let Some(line) = laravel_testing::direct::told(&String::from_utf8_lossy(&output))
+            .filter(|_| !chosen.is_empty())
+        {
+            println!("  {line}");
+            browsers.insert(side.name(), line.to_owned());
+        }
         outcomes.insert(side.name(), found);
     }
     let rows: Vec<Row> = cases
@@ -254,7 +264,7 @@ pub(super) fn run(
         let list: Vec<Value> = rows.iter().map(Row::json).collect();
         fs::write(
             &path,
-            serde_json::to_vec_pretty(&json!({"mode": mode, "engine": engine()?, "workers": threads, "totals": totals, "files": files, "cases": list}))?,
+            serde_json::to_vec_pretty(&json!({"mode": mode, "engine": engine()?, "browsers": browsers, "workers": threads, "totals": totals, "files": files, "cases": list}))?,
         )
         .with_context(|| format!("Cannot write {}", path.display()))?;
     }
@@ -1657,6 +1667,11 @@ impl<'a> Project<'a> {
         Ok((found, others))
     }
 
+    /// Where the output of the tests of a side goes.
+    fn log(&self, side: Side) -> PathBuf {
+        self.home.join(format!("run-{}.log", side.name()))
+    }
+
     /// Runs the chosen cases of a side: the result of each one, from the file that they write.
     fn execute(
         &self,
@@ -1675,7 +1690,7 @@ impl<'a> Project<'a> {
             command.env("RUST_MIN_STACK", (16 << 20).to_string());
         }
         // Its output is of the failures, which the results have too: kept whole for who looks for more.
-        let log = self.home.join(format!("run-{}.log", side.name()));
+        let log = self.log(side);
         let output = fs::File::create(&log)?;
         let status = command
             .stdout(output.try_clone()?)
