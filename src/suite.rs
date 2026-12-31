@@ -1544,19 +1544,62 @@ impl Build<'_> {
         Ok(())
     }
 
-    // Compile the runtime crate, or take it from the cache. Its key covers the sources and toolchain.
-    // Its digest is in the key of every batch.
+    // The runtime has no project inputs. Keep it across projects under the same compiler,
+    // command and source digests, with the project cache as a fallback.
     fn runtime(&self, command: &[String]) -> Result<String> {
-        Ok(self
-            .compile(
-                "unit_runtime",
-                &self.output.join("unit_runtime.rs"),
-                &self.runtime,
-                command,
-                &[],
-                &[],
-            )?
-            .2)
+        let source = self.output.join("unit_runtime.rs");
+        let project = || self.compile("unit_runtime", &source, &self.runtime, command, &[], &[]);
+        let Some((cache, _lock)) = runtime_cache(&self.runtime) else {
+            return Ok(project()?.2);
+        };
+        let Some(compiler) = self.rustc.executable() else {
+            return Ok(project()?.2);
+        };
+        let Some(output) = self.output.to_str() else {
+            return Ok(project()?.2);
+        };
+        // Remap the source names recorded in the library so diagnostics in another
+        // project never refer to the checkout that originally compiled it.
+        const RUNTIME_SOURCE_ROOT: &str = "/laravel-testing-runtime";
+        let project_key = self.compile_key(&source, command, &[])?;
+        let key = hex(&Sha256::digest(
+            [
+                project_key.as_bytes(),
+                compiler.as_os_str().as_encoded_bytes(),
+                RUNTIME_SOURCE_ROOT.as_bytes(),
+            ]
+            .concat(),
+        ));
+        let entry = cache.join(&key[..32]);
+        let started = std::time::SystemTime::now();
+        if let Some(sum) = reuse(&entry, &key, &self.runtime) {
+            return Ok(sum);
+        }
+        let remap = format!("--remap-path-prefix={output}={RUNTIME_SOURCE_ROOT}");
+        let sum = self.compile_source(
+            "unit_runtime",
+            &source,
+            &self.runtime,
+            command,
+            &[remap.into()],
+        )?;
+        // The lock covers both compilation and publication. A killed publisher leaves
+        // either a complete entry or a miss. Keep the project's copy independent.
+        let publish = || -> Result<()> {
+            let stage = tempfile::tempdir_in(&cache)?;
+            fs::copy(&self.runtime, stage.path().join("run"))?;
+            fs::write(stage.path().join("stamp"), format!("{key} {sum}\n"))?;
+            if entry.symlink_metadata().is_ok() {
+                fs::remove_dir_all(&entry)?;
+            }
+            fs::rename(stage.path(), entry)?;
+            Ok(())
+        };
+        if let Err(error) = publish() {
+            eprintln!("unit_runtime is not in the user cache: {error:#}");
+        }
+        prune_cache(&cache, started, max_cache_size());
+        Ok(sum)
     }
 
     // Compile a batch or take it from the cache, and check its PHP.
@@ -1828,6 +1871,24 @@ impl Build<'_> {
         {
             return Ok((true, Some(entry.clone()), sum));
         }
+        let sum = self.compile_source(name, source, binary, command, unkeyed)?;
+        // The build has what it compiled: without its entry, only the next one compiles it again.
+        if let Some(entry) = &entry
+            && let Err(error) = publish(binary, entry, &format!("{key} {sum}\n"))
+        {
+            eprintln!("{name} is not in the cache: {error:#}");
+        }
+        Ok((false, entry, sum))
+    }
+
+    fn compile_source(
+        &self,
+        name: &str,
+        source: &Path,
+        binary: &Path,
+        command: &[String],
+        unkeyed: &[std::ffi::OsString],
+    ) -> Result<String> {
         let _ = fs::remove_file(binary);
         // command[0] is "rustc" in the key; the compiler that runs is self.rustc, also in the key.
         let done = self
@@ -1850,14 +1911,51 @@ impl Build<'_> {
             );
             bail!("rustc failed for batch {name}{}", self.rustc.advice());
         }
-        let sum = digest(binary)?;
-        // The build has what it compiled: without its entry, only the next one compiles it again.
-        if let Some(entry) = &entry
-            && let Err(error) = publish(binary, entry, &format!("{key} {sum}\n"))
-        {
-            eprintln!("{name} is not in the cache: {error:#}");
+        digest(binary)
+    }
+}
+
+// Compare ownership with the private build directory created by this invocation. Never
+// read a shared runtime out of a directory writable or searchable by another user.
+fn runtime_cache(runtime: &Path) -> Option<(PathBuf, fs::File)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .map(|path| path.join(".cache"))
+            })?;
+        let cache = base.join("laravel-testing-rs/suite-runtime");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&cache)
+            .ok()?;
+        let directory = cache.symlink_metadata().ok()?;
+        let owner = runtime.parent()?.metadata().ok()?.uid();
+        if !directory.is_dir() || directory.uid() != owner || directory.mode() & 0o077 != 0 {
+            return None;
         }
-        Ok((false, entry, sum))
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(cache.join("lock"))
+            .ok()?;
+        lock.lock().ok()?;
+        Some((cache, lock))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = runtime;
+        None
     }
 }
 

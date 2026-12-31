@@ -158,6 +158,18 @@ impl Rustc {
         }
     }
 
+    pub fn executable(&self) -> Option<PathBuf> {
+        if self.program.components().count() > 1 {
+            return self.program.canonicalize().ok();
+        }
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(&self.program))
+            .find(|path| path.is_file())?
+            .canonicalize()
+            .ok()
+    }
+
     pub fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.args(&self.args);

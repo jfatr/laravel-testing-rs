@@ -99,6 +99,7 @@ fn other_durations_keep_the_linked_binary() {
     let run = |first: &str, second: &str| {
         let output = Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"))
             .current_dir(base)
+            .env("XDG_CACHE_HOME", base.join("user-cache"))
             .env("PATH", format!("{}:{path}", base.join("bin").display()))
             .env("FIRST", first)
             .env("SECOND", second)
@@ -136,6 +137,7 @@ fn one_batch_links_directly_and_a_failed_check_cannot_publish_it() {
         write(&log, "");
         let output = Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"))
             .current_dir(base)
+            .env("XDG_CACHE_HOME", base.join("user-cache"))
             .env("PATH", format!("{}:{path}", base.join("bin").display()))
             .env("COMPILES", &log)
             .env("LINT_STATUS", lint)
@@ -189,6 +191,7 @@ fn unchanged_file_links_the_library_from_a_full_build() {
         write(&log, "");
         let output = Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"))
             .current_dir(base)
+            .env("XDG_CACHE_HOME", base.join("user-cache"))
             .env(
                 "PATH",
                 format!(
@@ -224,4 +227,53 @@ fn unchanged_file_links_the_library_from_a_full_build() {
         changed.contains("/tests.rs") && !changed.contains("--crate-type=rlib"),
         "{changed}"
     );
+}
+
+#[test]
+fn the_runtime_is_shared_across_concurrent_projects_and_checked_on_reuse() {
+    let compiler = fixture();
+    let first = fixture();
+    let second = fixture();
+    let cache = compiler.path().join("user-cache");
+    let path = format!(
+        "{}:{}",
+        compiler.path().join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let build = |project: &Path| {
+        let log = project.join("compiles");
+        write(&log, "");
+        Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"))
+            .current_dir(project)
+            .env("PATH", &path)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("COMPILES", log)
+            .env_remove("LARAVEL_TESTING_CODEGEN")
+            .args(["suite", "build", "--output", "out", "--cache", "cache"])
+            .spawn()
+            .unwrap()
+    };
+    let compiles = |project: &Path| {
+        std::fs::read_to_string(project.join("compiles"))
+            .unwrap()
+            .matches("/unit_runtime.rs")
+            .count()
+    };
+    let mut left = build(first.path());
+    let mut right = build(second.path());
+    assert!(left.wait().unwrap().success());
+    assert!(right.wait().unwrap().success());
+    assert_eq!(compiles(first.path()) + compiles(second.path()), 1);
+
+    let entry = std::fs::read_dir(cache.join("laravel-testing-rs/suite-runtime"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|entry| entry.is_dir())
+        .unwrap();
+    write(&entry.join("run"), "corrupted runtime");
+    assert!(build(second.path()).wait().unwrap().success());
+    assert_eq!(compiles(second.path()), 1);
+    assert!(build(first.path()).wait().unwrap().success());
+    assert_eq!(compiles(first.path()), 0);
 }

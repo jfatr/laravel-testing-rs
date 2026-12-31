@@ -237,6 +237,12 @@ and takes the same files and folders.
 | `bisect` | Finds the earlier case that makes one fail. |
 | `rust` | Runs the tests of `[rust]` against the application in Rust instead of PHP. |
 
+The runtime library is shared between projects in the private user cache
+(`$XDG_CACHE_HOME/laravel-testing-rs/suite-runtime`, with `~/.cache` as the default).
+Its key covers the runtime sources, compiler and flags. The runner checks the library's
+digest before linking, and a lock lets simultaneous builds reuse one compilation.
+When the user cache is unavailable the runtime uses the project's cache.
+
 Larger groups share a binary and cache each batch as a library. A batch running alone
 can link that library when the generated source, compiler, flags and runtime still match,
 even when the partial run uses a different output directory. Otherwise one invocation of
