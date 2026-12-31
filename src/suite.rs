@@ -1413,9 +1413,22 @@ fn digest_text(text: &str) -> String {
 }
 
 pub(crate) fn digest(path: &Path) -> Result<String> {
-    Ok(hex(&Sha256::digest(fs::read(path).with_context(|| {
-        format!("Cannot read {}", path.display())
-    })?)))
+    let read = || -> std::io::Result<String> {
+        let mut file = fs::File::open(path)?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 32 * 1024];
+        loop {
+            let count = match file.read(&mut buffer) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if count == 0 {
+                return Ok(hex(&hash.finalize()));
+            }
+            hash.update(&buffer[..count]);
+        }
+    };
+    read().with_context(|| format!("Cannot read {}", path.display()))
 }
 
 // The digest of a source as the translation records it (usedSources in migration/unit/sources.php):
@@ -2029,15 +2042,15 @@ pub(crate) fn publish(binary: &Path, entry: &Path, stamp: &str) -> Result<()> {
 fn compress(from: &Path, to: &Path) -> Result<()> {
     let mut file =
         flate2::write::GzEncoder::new(fs::File::create(to)?, flate2::Compression::fast());
-    file.write_all(&fs::read(from)?)?;
+    std::io::copy(&mut fs::File::open(from)?, &mut file)?;
     file.finish()?;
     Ok(())
 }
 
 fn decompress(from: &Path, to: &Path) -> Result<()> {
-    let mut bytes = Vec::new();
-    flate2::read::GzDecoder::new(fs::File::open(from)?).read_to_end(&mut bytes)?;
-    fs::write(to, bytes)?;
+    let mut compressed = flate2::read::GzDecoder::new(fs::File::open(from)?);
+    let mut file = fs::File::create(to)?;
+    std::io::copy(&mut compressed, &mut file)?;
     Ok(())
 }
 
