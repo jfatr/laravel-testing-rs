@@ -9029,6 +9029,10 @@ pub mod rust_backend {
                     if model(&array).is_some() {
                         return model_property(&array, &string(&index)?);
                     }
+                    // A number has no keys, as if it lacked this one.
+                    if matches!(array, Null | Bool(_) | Int(_) | Float(_)) {
+                        return Err(format!("{NO_KEY} {} of {}", shown(&index), shown(&array)).into());
+                    }
                     let Array(items) = &array else { return Err(format!("[] of {}", shown(&array)).into()) };
                     // $request['key'] of a request of the HTTP client.
                     if let [(key, Array(parts))] = items.as_slice() {
@@ -9894,7 +9898,7 @@ pub mod rust_backend {
             ("array_sum", [Array(items)]) => {
                 let mut sum = Int(0);
                 for (_, item) in items {
-                    sum = sum.binary("plus", item.clone())?;
+                    sum = sum.binary("plus", language::operand(item.clone())?)?;
                 }
                 sum
             }
@@ -13588,7 +13592,7 @@ pub mod rust_backend {
                 Bool(keys.iter().all(|key| items.iter().any(|(found, _)| array_key(found).is_ok_and(|found| found == *key))))
             }
             ("sum", [] | [_]) => {
-                items.iter().try_fold(Int(0), |sum, entry| sum.binary("plus", part(chosen, entry)?))?
+                items.iter().try_fold(Int(0), |sum, entry| sum.binary("plus", language::operand(part(chosen, entry)?)?))?
             }
             ("max" | "min", [] | [_]) => {
                 let mut found = Null;

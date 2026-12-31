@@ -1564,6 +1564,14 @@ fn laravel_answers_as_recorded() {
 }
 
 const RECORDED: &[(&str, Option<&str>)] = &[
+    (
+        "[collect(['10', '9.5', 2])->sum(), collect([['total' => '1.10'], ['total' => null]])->sum('total'), array_sum(['10', '9']), collect(['1', '2'])->avg()]",
+        Some(r#"[21.5,1.1,19,1.5]"#),
+    ),
+    (
+        "[isset(['a' => 1]['a']['b']), ['a' => 1]['a']['b'] ?? 'none']",
+        Some(r#"[false,"none"]"#),
+    ),
     // The second of a time before 1970, and what is no collection among collections.
     (
         "\\Carbon\\Carbon::parse('1960-01-01 00:00:00.5')->timestamp",
