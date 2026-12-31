@@ -104,7 +104,7 @@ struct Config {
     tia_granularity: String,
     /// The application in Rust that the tests of `tests` also run against (`suite rust`).
     rust: Option<rust::Backend>,
-    /// `suite test` makes the rows of the factories in Rust, on the connection of each case (PostgreSQL).
+    /// `suite test` evaluates supported database steps in Rust, on the connection of each case.
     #[serde(default)]
     rust_data: bool,
     /// The browser tests whose data is written in Rust (`suite browser`).
@@ -4508,6 +4508,11 @@ fn lock_output(output: &Path, reads: bool) -> Result<fs::File> {
 const NOTHING_AFFECTED: &str = "TIA: the change affects no test; nothing to run";
 
 pub fn main(args: &[String]) -> Result<()> {
+    if let [phase, path] = args
+        && phase == "__data-sqlite"
+    {
+        return data::sqlite(path);
+    }
     if args.first().is_some_and(|phase| phase == "data") {
         return data::wrap(&args[1..]);
     }

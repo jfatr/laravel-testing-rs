@@ -50,6 +50,29 @@ ENV
 cp app/.env app/.env.testing
 
 suite() { "$bin" laravel-test suite "$@"; }
+# SQLite executes the SQL Rust prepared on the case's PDO, including databases in memory.
+cp data/SqliteRowsTest.php app/tests/Feature/
+sqlite_case=tests/Feature/SqliteRowsTest.php
+if (cd app && DB_CONNECTION=sqlite DB_DATABASE=:memory: vendor/bin/pest "$sqlite_case" --log-events-text ../sqlite-pest-events.log > ../sqlite-pest.log 2>&1); then
+    cat sqlite-pest.log
+    exit 1
+fi
+[[ $(grep -c "^Test Passed (" sqlite-pest-events.log) -eq 2 ]]
+[[ $(grep -c "^Test Failed (" sqlite-pest-events.log) -eq 1 ]]
+for database in :memory: testing.sqlite; do
+    { echo 'rust_data = true'; sed -e 's/port_testing/'"$database"'/' -e 's/"pgsql"/"sqlite"/' laravel-testing.toml; } > sqlite.toml
+    if LARAVEL_TESTING_RS_DATA_CHECK=1 suite test --config sqlite.toml --output sqlite-out "$sqlite_case" > sqlite.log 2>&1; then
+        cat sqlite.log
+        exit 1
+    fi
+    grep -q '2 passed, 0 skipped, 1 failed of 3 cases' sqlite.log || { cat sqlite.log; exit 1; }
+    grep -q 'Failed: .*fails an incorrect SQLite count' sqlite.log
+    grep -qE 'Factories: 0 in Rust, 1 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 1 in PHP' sqlite.log
+    grep -q 'the database assertion names a connection' sqlite.log
+    if grep -q 'Differs:' sqlite.log; then cat sqlite.log; exit 1; fi
+done
+rm app/tests/Feature/SqliteRowsTest.php
+
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
 cases=67 rows=73
 suite translate

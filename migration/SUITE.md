@@ -415,7 +415,7 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 | `cached_boot` | `true` | Cases boot from configuration, routes, event listeners, commands and `blade-icons` sets read once. A folder of the application, but not `storage/`, that a package lists while it boots is listed once for each process. Laravel does not load the route files then: when they register anything else, such as a `Route::bind()` or a middleware, the run says so and each case loads them. |
 | `split_isolated` | `false` | In a `shared` folder, only the cases that need their own process run alone. The others of their files reuse one, as in the rest of the folder. Off, a case that needs its own process gives one to every case of its batch. |
 | `codegen` | `"forge"` | The code generator of the compiled tests. With `"forge"`, [Forge](https://github.com/0xtlt/forge) generates the code instead of LLVM where a release of it is known (Apple silicon and Linux with glibc on x86_64 or aarch64): a build takes about a third less CPU. The first build of a machine installs Rust 1.101.0 with rustup and downloads the release into `~/.cache/laravel-testing-rs/forge`, checked against its digest. When any of it is missing, or cannot compile a small program, the batches compile with the `rustc` on PATH, as with `"llvm"`. If Forge fails later, on a batch, the run stops: set `"llvm"`. On a CI that starts each job with an empty home, keep that folder and rustup's toolchains between jobs, or the archive (54–75 MB) and the toolchain are downloaded each time. `suite rust` builds its crate the same way, in `.laravel-test/rust/target/forge`: a cold build takes about half the time and a third of the CPU, and the tests run as fast. It uses Rust 1.101.0 also when there is a `rust-toolchain.toml`, and LLVM when a cargo configuration has `rustflags`. `LARAVEL_TESTING_CODEGEN` overrides it. |
-| `rust_data` | `false` | `suite test` makes the rows of the factories, and asks for those of `assertDatabaseHas()` and the like, in Rust. PostgreSQL only. See [The data in Rust](#the-data-in-rust). |
+| `rust_data` | `false` | `suite test` makes the rows of the factories, and asks for those of `assertDatabaseHas()` and the like, in Rust on PostgreSQL. SQLite supports plain-table assertions. See [The data in Rust](#the-data-in-rust). |
 | `reuse_postgres` | `true` | Each connection name of the worker database keeps its PostgreSQL session between cases, after `DISCARD ALL`. It also applies when a package binds its own connector. |
 | `[template]` | none | Build the suite database once and copy it for each worker, without hooks. See below. |
 | `parallel_prepare` | `false` | The `prepare` hook copies the worker databases at the same time, in one child process per worker. Turn it on only when the hook does not lock the database. |
@@ -985,7 +985,10 @@ rust_data = true
 The first run writes the models and compiles one more program, in `.laravel-test/data/`; later runs compile it
 again only when the models, the factories or the schema change. One process of it serves all the workers. PHP
 lends it the connection of the case, so its rows are in the transaction of the case, PHP sees them at once and
-the rollback takes them away.
+the rollback takes them away. On SQLite, Rust prepares `assertDatabaseHas()`, `assertDatabaseMissing()`
+and count queries for plain tables. The PHP worker executes that SQL on Laravel's existing write PDO,
+including for `:memory:` databases. SQLite factories, queries requiring Laravel's grammar, and cases
+without an active transaction stay in PHP with a reason in the data report.
 
 What belongs to the application stays in PHP, around each row: the events of the model and its observers, its
 mutators and casts for what a test gives, its unique ids, and the `afterMaking()` of a factory's `configure()`
