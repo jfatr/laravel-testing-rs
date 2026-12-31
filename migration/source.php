@@ -822,6 +822,10 @@ function translateAll(UnitCompiler $compiler, array $files, array $config, array
         try {
             $out = fopen($rows,'w');
             $enums = [];
+            // Looking for cycles goes through the whole index of the project each time, which is in use until the end, and
+            // finds little: it is done when a process has grown, and not whenever many objects could be in one.
+            gc_disable();
+            $kept = memory_get_usage();
             $save = static fn(string $path, array $row)=>fwrite($out,json_encode([$path,$row],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n");
             // Files that turn out to need Pest: this process asks for them, and goes on with others meanwhile.
             $later = [];
@@ -846,6 +850,10 @@ function translateAll(UnitCompiler $compiler, array $files, array $config, array
                 }
                 $save($path,$row);
                 $answered(false);
+                if (memory_get_usage()-$kept>256<<20) {
+                    gc_collect_cycles();
+                    $kept = memory_get_usage();
+                }
             }
             $answered(true);
             fwrite($out,json_encode([null,array_keys($enums)],JSON_THROW_ON_ERROR)."\n");
