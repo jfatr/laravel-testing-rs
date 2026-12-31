@@ -539,13 +539,14 @@ pub mod rust_backend {
             };
             #[cfg(rust_data)]
             let mut wire = wire::Wire::of(&greeting);
+            let mut checkout = checkout::Checkout::default();
             // Relay until the application closes its connection. The messages that came together leave together: a query
             // and its answer are several, and a write for each one wakes who reads it as many times.
             loop {
                 tokio::select! {
                     message = client.next() => {
                         let (mut next, mut asked) = (message?, Vec::new());
-                        let mut ends = next.is_none();
+                        let (mut ends, mut answers) = (next.is_none(), Vec::new());
                         while let Some(message) = next {
                             if message[0] == b'X' {
                                 ends = true;
@@ -553,11 +554,16 @@ pub mod rust_backend {
                             }
                             #[cfg(rust_data)]
                             let message = wire::allowed(wire.process(), message);
-                            #[cfg(rust_data)]
-                            wire.sent(&message);
-                            asked.extend(message);
+                            match checkout.asked(&message, &mut asked) {
+                                Some(answer) => answers.extend(answer),
+                                None => {
+                                    #[cfg(rust_data)]
+                                    wire.sent(&message);
+                                }
+                            }
                             next = client.ready();
                         }
+                        client.stream.write_all(&answers).await?;
                         if let Err(error) = server.stream.write_all(&asked).await {
                             note_lost(&startup);
                             return Err(error);
@@ -572,11 +578,17 @@ pub mod rust_backend {
                             Ok(mut next) => loop {
                                 let Some(message) = next else { break Some(Ok(())) };
                                 let fatal = is_fatal(&message);
-                                #[cfg(rust_data)]
-                                if !fatal {
-                                    wire.received(&message);
+                                match checkout.answered(&message) {
+                                    checkout::Answer::Application => {
+                                        #[cfg(rust_data)]
+                                        if !fatal {
+                                            wire.received(&message);
+                                        }
+                                        answers.extend(message);
+                                    }
+                                    checkout::Answer::Relay => {}
+                                    checkout::Answer::Failed => break Some(Ok(())),
                                 }
-                                answers.extend(message);
                                 if fatal {
                                     break Some(Ok(()));
                                 }
@@ -660,6 +672,10 @@ pub mod rust_backend {
                 Ok(result) => result,
                 Err(_) => Ok(false),
             }
+        }
+
+        mod checkout {
+            include!("checkout.rs");
         }
 
         #[cfg(rust_data)]

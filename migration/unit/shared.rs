@@ -2,6 +2,7 @@
 // connection of the test; laravel-tenancy-rs opens one for each tenant, whose own transaction would not see the rows
 // that the test wrote and never commits. Each connection keeps its search_path and its prepared statements, and the
 // transaction of the first one, which is the test's, is that of all. Compiled inside the relay of backend.rs.
+use super::checkout::Answer;
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +19,8 @@ struct Line {
     active: Option<u64>,
     /// The connection that began the transaction.
     owner: Option<u64>,
+    /// The savepoint around a query, which is of the session: the statements of all the connections keep their order.
+    checkout: super::checkout::Checkout,
 }
 
 /// The sessions of an application, by their database and user.
@@ -218,7 +221,7 @@ async fn serve(mut stream: TcpStream, target: String, lines: Lines) -> std::io::
                         None => return Ok(()),
                     },
                 };
-                let line = Arc::new(Turns::new(Line { server: Some(server), greeting, startup: startup.clone(), clients: 1, active: None, owner: None }));
+                let line = Arc::new(Turns::new(Line { server: Some(server), greeting, startup: startup.clone(), clients: 1, active: None, owner: None, checkout: super::checkout::Checkout::default() }));
                 lines.insert(key.clone(), line.clone());
                 line
             }
@@ -292,29 +295,52 @@ async fn relay(client: &mut Framed, id: u64, line: &Arc<Turns<Line>>, mut path: 
 /// Sends a turn and gives back its answers: whether the unnamed statement that it prepared waits for its values.
 async fn asked(client: &mut Framed, id: u64, line: &mut Line, turn: Vec<Vec<u8>>, path: &mut Vec<u8>, sql: &str) -> std::io::Result<bool> {
     let active = line.active;
+    let checkout = &mut line.checkout;
     let server = line.server.as_mut().ok_or_else(gone)?;
     if active != Some(id) {
-        server.stream.write_all(path).await?;
+        let mut sent = Vec::new();
+        checkout.asked(path, &mut sent);
+        server.stream.write_all(&sent).await?;
         // In a transaction that failed, the server refuses it, as what comes next.
-        while server.next().await?.ok_or_else(gone)?[0] != b'Z' {}
+        loop {
+            let answer = server.next().await?.ok_or_else(gone)?;
+            match checkout.answered(&answer) {
+                Answer::Failed => return Err(gone()),
+                Answer::Application if answer[0] == b'Z' => break,
+                _ => {}
+            }
+        }
     }
     if is_path(sql) {
         *path = query(sql);
     }
     let unnamed = turn.iter().any(|message| message[0] == b'P' && message[5] == 0);
     let runs = turn.iter().any(|message| message[0] == b'E');
-    let turn: Vec<u8> = turn.into_iter().flat_map(|message| renamed(id, message)).collect();
-    server.stream.write_all(&turn).await?;
+    let mut sent = Vec::new();
+    for message in turn {
+        if let Some(answer) = checkout.asked(&renamed(id, message), &mut sent) {
+            client.stream.write_all(&answer).await?;
+            line.active = Some(id);
+            return Ok(false);
+        }
+    }
+    server.stream.write_all(&sent).await?;
     loop {
         // The messages that came together leave together, up to the one after which something else is due.
         let (mut answers, mut last) = (Vec::new(), None);
         let mut next = Some(server.next().await?.ok_or_else(gone)?);
         while let Some(answer) = next {
-            answers.extend_from_slice(&answer);
-            let is_due = matches!(answer[0], b'Z' | b'G') || is_fatal(&answer);
-            last = Some(answer).filter(|_| is_due);
-            if is_due {
-                break;
+            match checkout.answered(&answer) {
+                Answer::Failed => return Err(gone()),
+                Answer::Relay => {}
+                Answer::Application => {
+                    answers.extend_from_slice(&answer);
+                    let is_due = matches!(answer[0], b'Z' | b'G') || is_fatal(&answer);
+                    last = Some(answer).filter(|_| is_due);
+                    if is_due {
+                        break;
+                    }
+                }
             }
             next = server.ready();
         }
