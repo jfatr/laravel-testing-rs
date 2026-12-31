@@ -42,10 +42,12 @@ Each turn reverses the order of the variants. Measurements include wall time,
 user and system CPU time, and GNU time's maximum RSS for a process in the job.
 That RSS is distinct from aggregate memory across workers. The script keeps
 logs and raw samples and prints medians. It makes an untimed warmup for each
-runtime mode. Standalone translation clears its translator cache, then
+runtime mode. Pass `--already-warm` when both variants have completed a warmup. Standalone translation clears its translator cache, then
 translates again after a one-file edit. It also times a selected translation.
 Factory and model generation use a new output directory per turn, then
-regenerate into it after changing a factory default or a model's hidden columns. Use a new log directory
+regenerate into it after changing a factory default or a model's hidden columns.
+Pass `--source-app` with one fixture's application directory to compare the
+standalone PHP scripts on the same files. Use a new log directory
 for each invocation.
 
 A successful process exit and the expected case count are both required.

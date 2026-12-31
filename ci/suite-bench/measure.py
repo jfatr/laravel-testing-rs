@@ -18,6 +18,10 @@ parser.add_argument("--time", default="/usr/bin/time")
 parser.add_argument("--phases", nargs="+", default=["translate", "factories", "models", "php", "data", "rust"],
                     choices=["translate", "factories", "models", "php", "data", "rust"])
 parser.add_argument("--logs", type=Path, required=True)
+parser.add_argument("--source-app", type=Path,
+                    help="use one application for both standalone PHP translators")
+parser.add_argument("--already-warm", action="store_true",
+                    help="skip the untimed runtime warmups when both fixtures are already warm")
 args = parser.parse_args()
 args.logs = args.logs.resolve()
 args.logs.mkdir(parents=True, exist_ok=True)
@@ -88,11 +92,12 @@ for turn in range(args.repeats):
                 cold = args.logs / f"{directory.name}-{phase}-first-{turn}"
                 cold.mkdir(exist_ok=False)
                 output = cold / "factories.rs" if phase == "factories" else cold
+                app = args.source_app.resolve() if args.source_app else directory / "app"
                 command = ["php", repo / ("migration/runner/factories.php" if phase == "factories" else "migration/models.php"),
-                           directory / "app", output]
+                           app, output]
                 measure(f"{phase}-first", directory, command)
                 filename = "database/factories/Entry000Factory.php" if phase == "factories" else "app/Models/Entry000.php"
-                path = directory / "app" / filename
+                path = app / filename
                 content = path.read_text()
                 if phase == "factories":
                     edited = content.replace("'score' => 3", "'score' => 4", 1)
@@ -116,7 +121,7 @@ for turn in range(args.repeats):
                 if phase == "data":
                     # The normal result line comes after the Rust-data counters.
                     expected = r"Factories: [1-9][0-9]* in Rust, [0-9]+ in PHP\. Questions about the rows: [1-9][0-9]* in Rust,[\s\S]*" + expected
-                if turn == 0:
+                if turn == 0 and not args.already_warm:
                     measure(phase, directory, command, expected, timed=False)
                 measure(phase, directory, command, expected)
 
