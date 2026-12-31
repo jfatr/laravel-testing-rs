@@ -9,13 +9,14 @@
 //! - `tests/suite.rs`: the cases of the selected files, and the tables of `facts.rs`.
 use super::{Suite, workers};
 use crate::source;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,14 +188,79 @@ pub(super) fn lock(suite: &Suite, phase: &str) -> Result<File> {
     Ok(lock)
 }
 
+/// How long the phases of a run took.
+#[derive(Default)]
+struct Times {
+    waited: Duration,
+    /// Translating the tests, and reading the application in PHP meanwhile.
+    prepared: Duration,
+    translated: Duration,
+    read: Duration,
+    written: Duration,
+    compiled: Duration,
+    ran: Duration,
+}
+
+impl std::fmt::Display for Times {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seconds = |time: Duration| format!("{:.1} s", time.as_secs_f64());
+        let all = self.waited + self.prepared + self.written + self.compiled + self.ran;
+        write!(f, "Times: {}", seconds(all))?;
+        if self.waited > Duration::from_millis(50) {
+            write!(f, ", {} waiting for another run", seconds(self.waited))?;
+        }
+        write!(
+            f,
+            ", {} preparing (tests {}, models {}), {} writing the crates, {} compiling, {} running the cases",
+            seconds(self.prepared),
+            seconds(self.translated),
+            seconds(self.read),
+            seconds(self.written),
+            seconds(self.compiled),
+            seconds(self.ran)
+        )
+    }
+}
+
+/// The time since `from`, which begins again now.
+fn lap(from: &mut Instant) -> Duration {
+    let now = Instant::now();
+    now - std::mem::replace(from, now)
+}
+
 pub(super) fn run(
     suite: &Suite,
     only: &[String],
     threads: Option<usize>,
-    cargo_args: &[String],
+    jobs: usize,
 ) -> Result<bool> {
     let backend = suite.backend()?;
     let targets = suite.select(&backend.tests)?;
+    let mut times = Times::default();
+    let mut clock = Instant::now();
+    let _lock = lock(suite, "rust")?;
+    times.waited = lap(&mut clock);
+    let home = suite.base.join(".laravel-test/rust");
+    // The tests of [rust] tests that changed are translated again, as `suite test` does.
+    let mut selected = suite.test_files(only)?;
+    selected.retain(|path| source::selected(&targets, path));
+    // The models of the application in PHP, its factories and what else a step may ask of it. Neither needs the other.
+    let project = std::thread::scope(|scope| {
+        let models = scope.spawn(|| {
+            let started = Instant::now();
+            let project = super::browser::Project::of_rust(suite, backend, &home);
+            (project, started.elapsed())
+        });
+        let translated = super::prepare(suite, jobs, &selected);
+        times.translated = clock.elapsed();
+        let (project, read) = models
+            .join()
+            .map_err(|_| anyhow!("The thread of the models panicked"))?;
+        times.read = read;
+        translated.and(project)
+    })?;
+    suite.check_enums()?;
+    times.prepared = lap(&mut clock);
     let manifest = source::read_manifest(&suite.tests)?;
     let files: Vec<(&String, &serde_json::Value)> = manifest
         .iter()
@@ -239,7 +305,6 @@ pub(super) fn run(
         plan.len(),
         krate.display()
     );
-    let home = suite.base.join(".laravel-test/rust");
     fs::create_dir_all(home.join("migrations"))?;
     fs::create_dir_all(home.join("tests"))?;
 
@@ -251,8 +316,6 @@ pub(super) fn run(
         )?;
     }
     write_if_changed(&home.join("backend.rs"), &evaluator(suite, Some(&krate))?)?;
-    // The models of the application in PHP, its factories and what else a step may ask of it.
-    let project = super::browser::Project::of_rust(suite, backend, &home)?;
     let models = project.write_facts(&home)?;
     write_signatures(suite, &home)?;
     let schema = match &backend.schema {
@@ -405,9 +468,11 @@ pub(super) fn run(
         rustc.cargo(&mut command);
         command
     };
+    times.written = lap(&mut clock);
     project.fit(super::browser::Side::Rust, &home.join("typed.rs"), &|| {
         Ok(cargo())
     })?;
+    times.compiled = lap(&mut clock);
     let mut command = cargo();
     command
         .arg("--")
@@ -417,8 +482,7 @@ pub(super) fn run(
             threads
                 .unwrap_or(suite.config.workers.min(workers()))
                 .max(1)
-        ))
-        .args(cargo_args);
+        ));
     // All of them: by the filters of [rust] cases; some files: by the names of their cases.
     if only.is_empty() {
         command.args(&backend.cases);
@@ -432,7 +496,10 @@ pub(super) fn run(
     if std::env::var_os("RUST_MIN_STACK").is_none() {
         command.env("RUST_MIN_STACK", (16 << 20).to_string());
     }
-    Ok(command.status().context("Cannot start cargo")?.success())
+    let passed = command.status().context("Cannot start cargo")?.success();
+    times.ran = lap(&mut clock);
+    println!("{times}");
+    Ok(passed)
 }
 
 /// The Rust helpers of the project, or none.
@@ -1567,6 +1634,30 @@ mod tests {
         assert_eq!(
             facts,
             "#[export_name = \"laravel_test_app_NAMES\"]\npub static APP_NAMES: &[(&str, &[&str])] = &[(\"a; b\", &[\"pub static X: &str = \"])];\n"
+        );
+    }
+
+    #[test]
+    fn the_times_name_each_phase() {
+        let seconds = Duration::from_secs;
+        let mut times = Times {
+            prepared: seconds(2),
+            translated: seconds(1),
+            read: seconds(2),
+            written: seconds(1),
+            compiled: seconds(4),
+            ran: seconds(3),
+            ..Times::default()
+        };
+        assert_eq!(
+            times.to_string(),
+            "Times: 10.0 s, 2.0 s preparing (tests 1.0 s, models 2.0 s), 1.0 s writing the crates, 4.0 s compiling, 3.0 s running the cases"
+        );
+        times.waited = seconds(5);
+        assert!(
+            times
+                .to_string()
+                .starts_with("Times: 15.0 s, 5.0 s waiting for another run, 2.0 s preparing")
         );
     }
 

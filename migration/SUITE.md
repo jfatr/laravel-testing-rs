@@ -1050,6 +1050,13 @@ source graph, among those of `[rust] tests`. The map knows the PHP application o
 the `[rust]` crate, its `helpers` or `schema`, or `laravel-testing.toml` runs every case. With
 `--changed`, give their paths relative to the application (`../backend-rust/src/lib.rs`).
 
+The last line has the time of each phase:
+
+```text
+Times: 27.3 s, 1.9 s preparing (tests 0.3 s, models 1.9 s), 1.1 s writing the crates, 4.7 s compiling, 19.6 s running the cases
+```
+
+`tests` is their translation, and `models` what PHP says of the application; both go on at once.
 The workspace in `.laravel-test/rust/` has a crate for the evaluator and others for the tests, so that a change compiles
 little:
 
