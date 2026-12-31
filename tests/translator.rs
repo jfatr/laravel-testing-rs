@@ -1732,6 +1732,57 @@ foreach ([[['one',1],['one',1]], [['',1]], [['bad']], [[42,1]]] as $rows) {
     );
 }
 
+// Each question boots the application, and one at the end of the translation makes a project with one such file wait.
+#[test]
+fn pest_is_asked_at_once_for_the_first_file_that_needs_it_and_once_for_the_others() {
+    for count in [1, 5] {
+        let dir = application("<?php it('plain', function () { expect(1)->toBe(1); });");
+        for n in 0..count {
+            write(
+                &dir.path().join(format!("tests/Late{n}Test.php")),
+                &format!(
+                    "<?php\nclass Late{n} {{}}\nit('goes', function (int $a) {{ expect($a)->toBe($a); }})->with([...array_map(fn ($x) => [$x], range(1, 2))]);\n"
+                ),
+            );
+        }
+        let discover = dir.path().join("discover.php");
+        write(
+            &discover,
+            r#"<?php $files = json_decode(file_get_contents($argv[2]), true);
+file_put_contents(__DIR__.'/asked', count($files)."\n", FILE_APPEND);
+file_put_contents($argv[1], json_encode(array_fill_keys($files, [['it goes', [['(1)', 1], ['(2)', 1]], false]])));"#,
+        );
+        let target = tempfile::tempdir().unwrap();
+        let config = target.path().join("config.json");
+        let options = json!({"target": target.path(), "helpers": [], "sources": [], "jobs": 2,
+            "files": test_files(dir.path()), "preserve_inactive": false, "datasets": discover});
+        write(&config, &options.to_string());
+        let output = Command::new("php")
+            .current_dir(dir.path())
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("migration/source.php"))
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let asked = std::fs::read_to_string(dir.path().join("asked")).unwrap();
+        assert_eq!(asked, if count == 1 { "1\n" } else { "1\n4\n" });
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(target.path().join("manifest.json")).unwrap())
+                .unwrap();
+        for n in 0..count {
+            let row = &manifest[format!("tests/Late{n}Test.php")];
+            assert_eq!(row["cases"].as_array().unwrap().len(), 2, "{manifest}");
+            assert!(row.get("asked").is_none(), "{manifest}");
+        }
+        let left = std::fs::read_dir(target.path()).unwrap();
+        assert!(
+            !left
+                .flatten()
+                .any(|file| file.file_name().to_string_lossy().starts_with("rows"))
+        );
+    }
+}
+
 // The runner gives the cases of such a file one at a time: they can use the same path.
 #[test]
 fn a_file_that_writes_in_the_application_says_so() {

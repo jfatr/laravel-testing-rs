@@ -838,7 +838,8 @@ function translateAll(UnitCompiler $compiler, array $files, array $config, array
             gc_disable();
             $kept = memory_get_usage();
             $save = static fn(string $path, array $row)=>fwrite($out,json_encode([$path,$row],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n");
-            // Files that turn out to need Pest: this process asks for them, and goes on with others meanwhile.
+            // The first file that turns out to need Pest: this process asks for it, and goes on with others meanwhile, so a
+            // project with one waits for nothing. One question answers for the rest at the end: each boots the application.
             $later = [];
             $answered = static function (bool $wait) use (&$later,&$enums,$compiler,$config,$root,$target,$save): void {
                 foreach ($later as $path=>[$asking,$answer,$row]) {
@@ -854,7 +855,8 @@ function translateAll(UnitCompiler $compiler, array $files, array $config, array
                 $row = $manifest[$path] ?? translate($compiler,$path,$root,$target,$enums);
                 if (isset($early[$path]) && pestHelps($row,"$root/$path",$config)) $known ??= pestTests("$target/rows-early.json");
                 if (isset($known[$path]) && pestHelps($row,"$root/$path",$config)) $row = translateAgain($compiler,$path,$known[$path],$row,$config,$root,$target,$enums);
-                elseif (!$manifest && !isset($early[$path]) && isset($config['datasets']) && !($config['whole'] ?? false) && count($later)<2 && pestHelps($row,"$root/$path",$config)) {
+                elseif (!$manifest && !isset($early[$path]) && isset($config['datasets']) && !($config['whole'] ?? false) &&
+                    pestHelps($row,"$root/$path",$config) && @fopen("$target/rows-asked.json",'x')) {
                     $answer = "$target/rows-".getmypid().'-'.unpack('N',$next)[1].'.json';
                     $later[$path] = [askPest($config,[$path],$answer),$answer,$row];
                     continue;
