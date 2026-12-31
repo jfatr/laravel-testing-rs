@@ -68,7 +68,7 @@ impl Data {
         let kept = home.join("steps.jsonl");
         let data = Self {
             process,
-            application_lock: application_lock,
+            application_lock,
             folder,
             driver,
             kept,
