@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Casts\Moment;
 use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -69,6 +70,18 @@ class Team extends Model
     public function owner(): MorphTo
     {
         return $this->morphTo();
+    }
+
+    /** One of the project's own, as those that choose the column of the owner. */
+    protected function newMorphTo(Builder $query, Model $parent, $foreignKey, $ownerKey, $type, $relation): MorphTo
+    {
+        return new class($query, $parent, $foreignKey, $ownerKey, $type, $relation) extends MorphTo
+        {
+            public function addConstraints(): void
+            {
+                parent::addConstraints();
+            }
+        };
     }
 
     /** A number for a column of text, which the database takes as one. */

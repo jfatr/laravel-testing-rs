@@ -284,8 +284,9 @@ foreach (array_unique($classes) as $class) {
             if ($relation instanceof R\BelongsToMany) $joined[] = '    ('.rust($class).', ('.implode(', ', array_map(rust(...), [
                 $method->name, TenantTables::name($relation->getRelated()->getConnectionName(), $relation->getTable()), $relation->getForeignPivotKeyName(), $relation->getRelatedPivotKeyName(), $relation->getParentKeyName(), $relation->getRelatedKeyName(), $relation->createdAt() ?? '', $relation->updatedAt() ?? '',
             ])).', '.(in_array($relation->createdAt(), $relation->getPivotColumns(), true) ? 'true' : 'false').'), '.($relation instanceof R\MorphToMany ? rust($relation->getMorphType()).', '.rust($relation->getMorphClass()) : '"", ""').'),';
-            // One of a package, as belongsToJson(), finds its rows in a way of its own.
-            if (!str_starts_with((new ReflectionMethod($relation, 'addConstraints'))->getDeclaringClass()->getName(), 'Illuminate\\')) {
+            // One of a package, as belongsToJson(), finds its rows in a way of its own. That of a morphTo() is only the column
+            // of the other row, which $morphOwners has by asking the relation.
+            if (!$relation instanceof R\MorphTo && !str_starts_with((new ReflectionMethod($relation, 'addConstraints'))->getDeclaringClass()->getName(), 'Illuminate\\')) {
                 $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
                 continue;
             }
