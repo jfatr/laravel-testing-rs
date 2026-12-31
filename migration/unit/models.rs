@@ -592,12 +592,23 @@ pub fn json_rows(sql: &str, binds: Vec<Value>) -> Result<Vec<Value>> {
     Ok(values)
 }
 
+/// The type of a column that isn't NULL. Not every laravel-rust that an application has gives it (0.7 does), and all of them
+/// name it when they refuse to read a boolean there.
+fn type_at(row: &Row, at: usize) -> Result<Option<String>> {
+    let error = match row.try_get::<Option<bool>>(at) {
+        Ok(value) => return Ok(value.map(|_| "bool".to_owned())),
+        Err(error) => format!("{error:#}"),
+    };
+    let named = error.split_once("PostgreSQL type `").and_then(|(_, rest)| rest.split_once('`'));
+    named.map(|(name, _)| Some(name.to_ascii_lowercase())).ok_or_else(|| format!("the type of a column: {error}").into())
+}
+
 /// The rows of a query whose first column is JSON, each with the types of its other columns; none for that of a NULL.
 pub fn typed_rows(sql: &str, binds: Vec<Value>) -> Result<Vec<(Value, Vec<Option<String>>)>> {
     let rows = select(sql, binds)?;
     let typed = rows.iter().map(|row| {
         let json: Option<String> = decoded_at(row, 0)?;
-        let types = (1..row.len()).map(|at| row.raw(at).ok().map(|column| column.type_name.to_ascii_lowercase())).collect();
+        let types = (1..row.len()).map(|at| type_at(row, at)).collect::<Result<_>>()?;
         Ok((json.and_then(|json| parse_json(json.as_bytes())).unwrap_or(Null), types))
     });
     typed.collect()
@@ -1273,11 +1284,31 @@ fn by_name(table: &'static [(&'static str, &'static str, &'static str)]) -> Hash
     table.iter().rev().map(|(class, name, value)| ((*class, *name), *value)).collect()
 }
 
+/// The cast of a column. The timestamps are dates unless the model says something else of them.
 fn cast_of(info: &ModelInfo, column: &str) -> Option<&'static str> {
-    if [info.created_at, info.updated_at].contains(&Some(column)) {
-        return Some("datetime");
+    CASTS.get(&(info.class, column)).copied().or_else(|| is_timestamp(info, column).then_some("datetime"))
+}
+
+fn is_timestamp(info: &ModelInfo, column: &str) -> bool {
+    [info.created_at, info.updated_at].contains(&Some(column))
+}
+
+/// A cast that a class of PHP does, whose helper or evaluated class has to give what the column stores.
+fn is_of_class(info: &ModelInfo, column: &str) -> bool {
+    cast_of(info, column).is_some_and(|cast| cast.contains('\\') && !cast.starts_with("enum:"))
+}
+
+/// The timestamps that the write of a model adds, when a cast of the project's own says how they are stored: Eloquent
+/// sets them as any other column. The others are left to the model.
+fn with_own_timestamps(info: &ModelInfo, row: &[(String, Value)], creates: bool) -> Result<Vec<(String, Value)>> {
+    let mut row = row.to_vec();
+    for column in info.created_at.filter(|_| creates).into_iter().chain(info.updated_at) {
+        if is_of_class(info, column) && !row.iter().any(|(name, _)| name == column) {
+            let stamp = super::cast_set(info, column, text(&now()), &row)?;
+            row.push((column.to_owned(), stamp));
+        }
     }
-    CASTS.get(&(info.class, column)).copied()
+    Ok(row)
 }
 
 const DATES: [&str; 6] = ["date", "datetime", "immutable_date", "immutable_datetime", "custom_datetime", "timestamp"];
@@ -1327,7 +1358,7 @@ pub fn cast_set(info: &ModelInfo, column: &str, value: Value, row: &[(String, Va
         kind if DATES.contains(&kind) => match &value {
             Int(seconds) => text(&stored_time(info, laravel::time::Timestamp::from_second(*seconds)?)?),
             // Eloquent leaves the text of a cast with a format of its own, such as `datetime:Y-m-d H:i:s.v`, as it is.
-            Text(_) if cast.contains(':') => value,
+            Text(_) if cast.contains(':') && !is_timestamp(info, column) => value,
             // fromDateTime(): a day alone starts at midnight, and one of another timezone is written as its clocks tell it.
             Text(written) if super::rust_backend::told_with_offset(written) => text(&string(&value)?[..19]),
             Text(_) => text(&stored_time(info, parse_time(&string(&value)?)?)?),
@@ -1668,6 +1699,7 @@ fn other_key(info: &ModelInfo, model: &TypedModel, key: &Value, of_php: bool) ->
 /// The model of the application asks for each column that can't be null. Eloquent has the value of PHP's `$attributes` for
 /// those that nobody gave, and leaves out the others, where the database puts their default, or null.
 fn create_with_defaults(info: &ModelInfo, model: &TypedModel, states: Vec<Layer>, factory: bool, row: &[(String, Value)]) -> Result<Value> {
+    let row = &with_own_timestamps(info, row, true)?;
     let create = |row: &[(String, Value)]| (model.create)(states.clone(), factory, row).and_then(|key| other_key(info, model, &key, false));
     let made = create(row);
     let Err(error) = &made else { return made };
@@ -1808,7 +1840,7 @@ fn save_row(value: &Value, events: bool) -> Result<bool> {
     }
     let key = row_key(value)?;
     if events {
-        match (typed.update)(&other_key(info, typed, &key, true)?, &changed) {
+        match (typed.update)(&other_key(info, typed, &key, true)?, &with_own_timestamps(info, &changed, false)?) {
             Err(error) if here && leaves_to_php(&error) => return events::told(&told(info, false), || write_row(value, events)),
             done => done?,
         }
@@ -1816,7 +1848,8 @@ fn save_row(value: &Value, events: bool) -> Result<bool> {
     } else {
         // Without its events nothing of the model runs: the columns, and updated_at.
         if let Some(updated) = info.updated_at.filter(|updated| !changed.iter().any(|(name, _)| name == updated)) {
-            changed.push((updated.to_owned(), text(&now())));
+            let stamp = super::cast_set(info, updated, text(&now()), &found.attributes)?;
+            changed.push((updated.to_owned(), stamp));
         }
         let changes: Vec<(Value, Value)> = changed.iter().map(|(column, value)| (text(column), value.clone())).collect();
         update_rows(info.table, &changes, &[list![key_name(info)?, "=", key.clone()]])?;
@@ -2647,8 +2680,8 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
                 return Err("an update of a query with a limit".into());
             }
             let mut changes = changes.clone();
-            if let Some(updated) = model_info.and_then(|info| info.updated_at).filter(|updated| !changes.iter().any(|(column, _)| *column == text(updated))) {
-                changes.push((text(updated), text(&now())));
+            if let Some((info, updated)) = model_info.and_then(|info| Some((info, info.updated_at?))).filter(|(_, updated)| !changes.iter().any(|(column, _)| *column == text(updated))) {
+                changes.push((text(updated), super::cast_set(info, updated, text(&now()), &[])?));
             }
             return Ok(Int(update_rows(&table, &changes, &conditions)?));
         }
@@ -3256,14 +3289,35 @@ fn array_with(value: &Value, with_relations: bool) -> Result<Value> {
             return Err(format!("->toArray() of a model whose {column} has an accessor").into());
         }
         // The texts of every language.
-        let read = objects::aside(|| if super::packages::translatable(info, column).is_some() { attribute(value, column).and_then(|stored| cast_get(info, column, stored, &found.attributes)) } else { model_property(value, column) })?;
+        let own_timestamp = is_timestamp(info, column) && is_of_class(info, column);
+        let read = objects::aside(|| {
+            if super::packages::translatable(info, column).is_some() {
+                attribute(value, column).and_then(|stored| cast_get(info, column, stored, &found.attributes))
+            } else if own_timestamp {
+                // Eloquent writes the timestamps as dates of an array first, and gives that text to their cast.
+                match attribute(value, column)? {
+                    Null => Ok(Null),
+                    stored => {
+                        let written = parse_time(&string(&stored)?)?.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string();
+                        super::cast_get(info, column, text(&written), &found.attributes)
+                    }
+                }
+            } else {
+                model_property(value, column)
+            }
+        })?;
         let cast = cast_of(info, column).unwrap_or_default();
         let (kind, format) = cast.split_once(':').unwrap_or((cast, ""));
         let dated = DATES.contains(&kind) || Some(column.as_str()) == info.created_at || Some(column.as_str()) == info.updated_at;
         let read = match read {
             Text(time) if dated && kind != "timestamp" => {
                 let time = parse_time(&String::from_utf8_lossy(&time))?;
-                if format.is_empty() { text(&time.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()) } else { text(&clock(time).strftime(&strftime_of(format)?).to_string()) }
+                if format.is_empty() || own_timestamp {
+                    text(&time.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
+                } else if is_timestamp(info, column) {
+                    // By then they are a text in UTC.
+                    text(&time.strftime(&strftime_of(format)?).to_string())
+                } else { text(&clock(time).strftime(&strftime_of(format)?).to_string()) }
             }
             // What is Arrayable gives its own array, as a data class of a cast is.
             read if plain_object(&read).is_some_and(|(class, _)| super::laravel_data::class_of(&class).is_some()) => super::laravel_data::to_array(&read)?,
@@ -3828,10 +3882,6 @@ fn keyed_query(value: &Value, name: &str) -> Result<Option<Value>> {
     }
     if let Some((.., path, owner)) = crate::app_facts::JSON_KEYS.iter().find(|(class, relation, ..)| *class == own.class && *relation == name) {
         return query_method(&query_of(info(related_class(own, name)?)?)?, "whereIn", &[text(owner), keys_in_json(value, path)?]).map(Some);
-    }
-    if let Some((.., through, keys)) = crate::app_facts::THROUGH.iter().find(|(class, relation, ..)| *class == own.class && *relation == name).filter(|_| !crate::app_facts::CONSTRAINED.contains(&(own.class, name))) {
-        let args: Vec<Value> = [related_class(own, name)?, through].into_iter().chain(keys.iter().copied()).map(text).collect();
-        return has_many_through(value, &args).map(Some);
     }
     if crate::app_facts::CONSTRAINED.contains(&(own.class, name)) {
         return Err(format!("needs PHP (the relation {name} of {} has conditions or an order)", short(own.class)).into());
@@ -4988,6 +5038,7 @@ pub mod objects {
             "enum" => Kind::Case(rest.trim_start_matches('\\').to_owned()),
             "timestamp" => Kind::Plain,
             name if DATES.contains(&name) => Kind::Date,
+            _ if crate::app_facts::CAST_DATES.contains(&kind.trim_start_matches('\\')) => Kind::Date,
             "collection" => Kind::Collection,
             _ if kind.trim_start_matches('\\') == super::super::laravel_data::COLLECTION => Kind::Collection,
             _ => Kind::Plain,

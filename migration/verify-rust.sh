@@ -51,7 +51,7 @@ cp app/.env app/.env.testing
 
 suite() { "$bin" laravel-test suite "$@"; }
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=66 rows=70
+cases=67 rows=73
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
@@ -64,7 +64,7 @@ grep -q "test result: ok. $cases passed; 0 failed; 0 ignored" rust.log
 apart() { { cat laravel-testing.toml; printf '\n[[rust.not_applicable]]\ntests = "tests/Feature/FactoryTest.php"\nname = "%s"\nreason = "its events are of PHP"\n' "$1"; } > apart.toml; }
 apart 'goes through the create() of the factory'
 if rust --config apart.toml > apart.log 2>&1; then cat apart.log; exit 1; fi
-grep -q 'matches no case' apart.log
+grep -q 'matches no case' apart.log || { cat apart.log; exit 1; }
 apart 'it goes through the create() of the factory'
 suite pipeline --config apart.toml --output apart-out | grep "$cases passed, 0 skipped, 0 failed of $cases cases"
 rust --config apart.toml | tee apart.log

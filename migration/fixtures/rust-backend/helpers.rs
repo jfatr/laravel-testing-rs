@@ -3,6 +3,22 @@ use super::*;
 
 pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)> {
     vec![
+        // The cast `App\Casts\Abroad`: a moment kept as a clock in Tokyo tells it.
+        ("Abroad::set", |args| {
+            let time = rust_backend::parse_time(&rust_backend::string(&args[0])?)?;
+            let there = laravel::time::tz::TimeZone::get("Asia/Tokyo")?;
+            Ok(text(
+                &time
+                    .to_zoned_datetime(there)
+                    .strftime("%Y-%m-%d %H:%M:%S")
+                    .to_string(),
+            ))
+        }),
+        ("Abroad::get", |args| {
+            let kept = rust_backend::string(&args[0])?;
+            let time = rust_backend::parse_time(&format!("{kept}+09:00"))?;
+            Ok(text(&rust_backend::format_time(time)))
+        }),
         ("closeConnection", close_connection),
         ("config", |args| {
             let key = rust_backend::string(&args[0])?;
@@ -12,6 +28,9 @@ pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)> {
             }
         }),
         ("config.session.cookie", cookie),
+        // The cast `Moment`: the value is the first of what it gets.
+        ("Moment::get", |args| Ok(args[0].clone())),
+        ("Moment::set", |args| Ok(args[0].clone())),
     ]
 }
 

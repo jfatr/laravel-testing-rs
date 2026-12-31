@@ -2,10 +2,13 @@
 
 namespace App\Models;
 
+use App\Casts\Moment;
+use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasManyThrough;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Support\Facades\DB;
@@ -34,12 +37,27 @@ class Team extends Model
 
     protected function casts(): array
     {
-        return ['meta' => 'array', 'created_at' => 'datetime'];
+        return ['meta' => 'array', 'created_at' => 'datetime', 'opens_at' => Moment::class];
     }
 
     public function users(): HasMany
     {
         return $this->hasMany(User::class);
+    }
+
+    public function lastByCode(): HasOne
+    {
+        return $this->hasOne(User::class)->ofMany('code', 'max');
+    }
+
+    public function newestUser(): HasOne
+    {
+        return $this->hasOne(User::class)->latestOfMany();
+    }
+
+    public function opensOnADate(): bool
+    {
+        return $this->opens_at instanceof CarbonInterface;
     }
 
     /** The team itself while Ada is in it: its condition is of the table in between. */

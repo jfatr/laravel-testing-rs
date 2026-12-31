@@ -168,7 +168,7 @@ function nestedRelation(string $class, ReflectionMethod $method): ?array
 
 $parser = (new PhpParser\ParserFactory)->createForHostVersion();
 $remote = getenv('LARAVEL_TEST_MODELS_EVENTS') === 'php';
-$castKinds = $through = $jsonKeys = $defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $constrained = $shaped = $nested = $pivots = $joined = $pivotKeys = $serialized = $polymorph = $morphClasses = $morphTos = $morphOwners = [];
+$castKinds = $castDates = $jsonKeys = $defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $constrained = $shaped = $nested = $pivots = $joined = $pivotKeys = $serialized = $polymorph = $morphClasses = $morphTos = $morphOwners = [];
 $typed = '';
 $hard = $unheard = [];
 foreach (array_unique($classes) as $class) {
@@ -273,7 +273,6 @@ foreach (array_unique($classes) as $class) {
             if ($json && is_string($relation->getForeignKeyName()) && !str_contains($relation->getForeignKeyName(), '[]->') && !$relation->getQuery()->getQuery()->wheres && !$relation->getQuery()->getQuery()->orders)
                 $jsonKeys[] = '    ('.rust($class).', '.rust($method->name).', '.rust($relation->getForeignKeyName()).', '.rust($relation->getOwnerKeyName()).'),';
             if ($relation instanceof R\BelongsTo && !$json || $relation instanceof R\HasOne || $relation instanceof R\MorphOne || $relation instanceof R\HasOneThrough) $one[] = '    ('.rust($class).', '.rust($method->name).'),';
-            if ($relation instanceof R\HasManyThrough || $relation instanceof R\HasOneThrough) $through[] = '    ('.rust($class).', '.rust($method->name).', '.rust($relation->getParent()::class).', '.$names([$relation->getFirstKeyName(), $relation->getForeignKeyName(), $relation->getLocalKeyName(), $relation->getSecondLocalKeyName()]).'),';
             // `hasMany(...)->where(...)->latest()`: the evaluator knows its keys, and not the rest.
             $query = $relation->getQuery()->getQuery();
             if ($relation instanceof R\MorphOneOrMany) $polymorph[] = '    ('.implode(', ', array_map(rust(...), [$class, $method->name, $relation->getRelated()::class, $relation->getMorphType(), $relation->getMorphClass(), $relation->getForeignKeyName(), $relation->getLocalKeyName()])).'),';
@@ -296,7 +295,9 @@ foreach (array_unique($classes) as $class) {
                 else $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
                 continue;
             }
-            if (!$query->wheres && !$query->orders && !$query->limit && !$relation instanceof R\MorphToMany) continue;
+            // `->latestOfMany()`: which of the rows it is, is in a join.
+            $ofMany = method_exists($relation, 'isOneOfMany') && $relation->isOneOfMany();
+            if (!$query->wheres && !$query->orders && !$query->limit && !$ofMany && !$relation instanceof R\MorphToMany) continue;
             // Columns compared with a value, and orders by them; anything else is of PHP.
             $table = $relation->getRelated()->getTable();
             $column = static fn (mixed $name) => is_string($name) && preg_match('/^(?:'.preg_quote($table, '/').'\.)?(\w+)$/D', $name, $found) ? $found[1] : null;
@@ -314,7 +315,7 @@ foreach (array_unique($classes) as $class) {
             }
             foreach ($query->orders ?? [] as $order) $orders[] = ($name = $column($order['column'] ?? null)) !== null ? '('.rust($name).', '.rust(strtolower($order['direction'])).')' : null;
             // The constraints of its parent's class, which every query of it has, are not the relation's.
-            if ($query->limit || $relation instanceof R\BelongsToMany || changes($method) || in_array(null, [...$wheres, ...$orders], true)) {
+            if ($query->limit || $ofMany || $relation instanceof R\BelongsToMany || changes($method) || in_array(null, [...$wheres, ...$orders], true)) {
                 if ($sql = nestedRelation($class, $method)) $nested[] = '    ('.rust($class).', '.rust($method->name).', '.implode(', ', $sql).'),';
                 else $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
             }
@@ -332,6 +333,9 @@ foreach (array_unique($classes) as $class) {
     foreach ($model->getCasts() as $column => $cast) {
         if (!is_string($cast)) continue;
         if (class_exists($cast)) $castKinds[$cast] ??= '    ('.rust($cast).', '.$names([...array_values(class_parents($cast)), ...array_values(class_implements($cast))]).'),';
+        $caster = explode(':', $cast)[0];
+        $gives = method_exists($caster, 'get') ? (new ReflectionMethod($caster, 'get'))->getReturnType() : null;
+        if ($gives instanceof ReflectionNamedType && is_a($gives->getName(), DateTimeInterface::class, true)) $castDates[$caster] = '    '.rust($caster).',';
         $casts[] = '    ('.rust($class).', '.rust((string) $column).', '.rust(enum_exists($cast) ? "enum:$cast" : $cast).'),';
     }
 }
@@ -653,8 +657,8 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// The relations: class, name, the class that they give.\npub static RELATED: &[(&str, &str, &str)] = &[\n".implode("\n", $related)."\n];\n\n".
     "/// Those that give one model.\npub static ONE: &[(&str, &str)] = &[\n".implode("\n", $one)."\n];\n\n".
     "/// Those with more than their keys: conditions or an order.\npub static CONSTRAINED: &[(&str, &str)] = &[\n".implode("\n", $constrained)."\n];\n\n".
-    "/// Those through the rows of another model: class, name, that model, and the four keys as hasManyThrough() takes them.\npub static THROUGH: &[(&str, &str, &str, &[&str])] = &[\n".implode("\n", $through)."\n];\n\n".
     "/// The casts that are a class: its name, its parents and its interfaces.\npub static CAST_KINDS: &[(&str, &[&str])] = &[\n".implode("\n", $castKinds)."\n];\n\n".
+    "/// The casts of a class whose get() says that it gives a date.\npub static CAST_DATES: &[&str] = &[\n".implode("\n", $castDates)."\n];\n\n".
     "/// Those whose keys are in a column of JSON: class, name, the path of the keys, the column that has each one.\npub static JSON_KEYS: &[(&str, &str, &str, &str)] = &[\n".implode("\n", $jsonKeys)."\n];\n\n".
     "/// Those with conditions and orders on their columns: class, name, the conditions (column, operator, JSON), the orders.\n#[allow(clippy::type_complexity)]\npub static SHAPED: &[(&str, &str, &[(&str, &str, &str)], &[(&str, &str)])] = &[\n".implode("\n", $shaped)."\n];\n\n".
     "/// Those that SQL says: class, name, the column of the model that they compare, the query of their keys, its values as JSON (`parent`, that column) and the orders.\n#[allow(clippy::type_complexity)]\npub static NESTED: &[(&str, &str, &str, &str, &[&str], &[(&str, &str)])] = &[\n".implode("\n", $nested)."\n];\n\n".

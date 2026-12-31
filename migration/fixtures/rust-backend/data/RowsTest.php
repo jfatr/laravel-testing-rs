@@ -335,7 +335,7 @@ it('reaches the rows behind another table by a method that is told its class', f
 });
 
 it('knows which casts of a model are classes', function () {
-    expect(Team::factory()->create()->castClasses())->toBe(['created_at' => true]);
+    expect(Team::factory()->create()->castClasses())->toBe(['created_at' => true, 'opens_at' => false]);
 });
 
 it('finds the rows whose keys are in the JSON of a column', function () {
@@ -346,4 +346,26 @@ it('finds the rows whose keys are in the JSON of a column', function () {
         ->and($team->host->pluck('id')->all())->toBe([$grace->id])
         ->and($team->guests()->count())->toBe(2)
         ->and(Team::factory()->create(['meta' => []])->guests)->toBeEmpty();
+});
+
+it('finds the one of many that a relation is of', function () {
+    $team = Team::factory()->create();
+    $users = collect(['b', 'c', 'a'])->map(function (string $code) use ($team) {
+        $user = User::factory()->create();
+        $user->forceFill(['team_id' => $team->id, 'code' => $code])->save();
+
+        return $user->id;
+    });
+
+    expect($team->lastByCode->id)->toBe($users[1])
+        ->and($team->newestUser->id)->toBe($users[2])
+        ->and($team->newestUser()->where('code', 'b')->exists())->toBeFalse()
+        ->and(Team::factory()->create()->newestUser)->toBeNull();
+});
+
+it('knows the date that a cast of the application gives', function () {
+    $team = Team::factory()->create(['opens_at' => '2026-03-04 10:00:00']);
+
+    expect($team->opensOnADate())->toBeTrue()
+        ->and(Team::factory()->create()->opensOnADate())->toBeFalse();
 });

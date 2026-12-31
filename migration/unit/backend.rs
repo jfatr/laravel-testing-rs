@@ -3278,7 +3278,8 @@ pub mod rust_backend {
         events::cast(info, &mut row, &mut stored)?;
         if let Some(updated) = info.updated_at.filter(|_| events::stamps(Some(value))) {
             if !row.iter().any(|(name, _)| name == updated) {
-                row.push((updated.to_owned(), text(&now())));
+                let stamp = cast_set(info, updated, text(&now()), &row)?;
+                row.push((updated.to_owned(), stamp));
             }
         }
         if row.is_empty() {
@@ -3758,9 +3759,10 @@ pub mod rust_backend {
             ("update", [Array(changes)]) => {
                 let mut changes = changes.clone();
                 if let Null = class {
-                } else if let Some(updated) = info(&string(&class)?)?.updated_at {
-                    if !changes.iter().any(|(column, _)| *column == text(updated)) {
-                        changes.push((text(updated), text(&now())));
+                } else {
+                    let info = info(&string(&class)?)?;
+                    if let Some(updated) = info.updated_at.filter(|updated| !changes.iter().any(|(column, _)| *column == text(updated))) {
+                        changes.push((text(updated), cast_set(info, updated, text(&now()), &[])?));
                     }
                 }
                 let columns: Vec<String> = changes.iter().map(|(column, _)| quote(&string(column)?)).collect::<Result<_>>()?;
@@ -13199,6 +13201,25 @@ pub mod rust_backend {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    /// Without u, PCRE reads a letter such as é as its bytes: é+ repeats only the last one, and [é] is either.
+    fn in_bytes(pattern: &str) -> String {
+        let mut out = String::new();
+        let mut escaping = false;
+        for letter in pattern.chars() {
+            if letter.is_ascii() {
+                escaping = letter == '\\' && !escaping;
+                out.push(letter);
+                continue;
+            }
+            // A backslash before one of them says nothing.
+            if std::mem::take(&mut escaping) {
+                out.pop();
+            }
+            out.extend(letter.encode_utf8(&mut [0; 4]).bytes().map(|byte| format!("\\x{byte:02X}")));
+        }
+        out
+    }
+
     /// A PCRE pattern, `~...~flags`, as the regex crate reads it: over bytes, where \w, \d and \s are
     /// ASCII without the flag u. What the crate would match otherwise needs PHP.
     fn pcre(pattern: &str, subject: &[u8]) -> Result<regex::bytes::Regex> {
@@ -13213,7 +13234,8 @@ pub mod rust_backend {
         let end = pattern.rfind(closing).filter(|end| *end > 0).ok_or("a pattern without its closing delimiter")?;
         let (body, flags) = (&pattern[delimiter.len_utf8()..end], &pattern[end + closing.len_utf8()..]);
         let unicode = flags.contains('u');
-        let body = &language::line_breaks(body, unicode);
+        let body = language::line_breaks(body, unicode);
+        let body = &if unicode { body } else { in_bytes(&body) };
         let mut regex = regex::bytes::RegexBuilder::new(body);
         regex.unicode(unicode);
         for flag in flags.chars() {
@@ -13232,10 +13254,6 @@ pub mod rust_backend {
         }
         if unicode && std::str::from_utf8(subject).is_err() {
             return Err("a pattern with the flag u on bytes that aren't UTF-8".into());
-        }
-        // Without u, PCRE reads a letter such as é as its bytes: é+ repeats only the last one.
-        if !unicode && !body.is_ascii() {
-            return Err("a pattern with letters outside ASCII and no flag u".into());
         }
         // Operators of the crate's character classes, which PCRE reads as characters.
         if ["&&", "--", "~~"].iter().any(|operator| body.contains(operator)) {

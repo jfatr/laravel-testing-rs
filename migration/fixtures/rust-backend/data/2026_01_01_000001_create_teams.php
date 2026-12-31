@@ -14,6 +14,7 @@ return new class extends Migration
             $table->string('slug')->unique();
             $table->decimal('price', 8, 2)->nullable();
             $table->json('meta')->nullable();
+            $table->timestamp('opens_at')->nullable();
             $table->nullableMorphs('owner');
             $table->timestamps();
         });

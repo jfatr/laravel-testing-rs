@@ -1,5 +1,6 @@
 //! The port of the PHP application beside it.
 pub mod jobs;
+pub mod models;
 pub mod testing;
 
 use laravel::event::{Event, listener};

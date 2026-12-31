@@ -12,6 +12,8 @@ cd "$(dirname "$0")/.."
 root=$PWD
 fixtures=$root/migration/fixtures/browser-data
 work=${WORK:-$(mktemp -d)}
+# As the command says it: the temporary folder of macOS is behind a link.
+work=$(cd "$work" && pwd -P)
 cleanup() { if [[ -n "${KEEP:-}${WORK:-}" ]]; then echo "Kept $work"; else rm -rf -- "$work"; fi; }
 trap cleanup EXIT
 driver=${DB_CONNECTION:-sqlite}
@@ -93,7 +95,7 @@ echo '2. Both applications, on both engines, with one file'
 compare playwright
 LARAVEL_TEST_BROWSER_ENGINE=direct compare direct
 for side in php rust; do
-    grep -Fq "its output is in $home/run-$side.log" "$work/direct.log"
+    grep -Fq "its output is in $home/run-$side.log" "$work/direct.log" || die "$(cat "$work/direct.log")"
 done
 php -r '
     $report = json_decode(file_get_contents($argv[1]), true, flags: JSON_THROW_ON_ERROR);
