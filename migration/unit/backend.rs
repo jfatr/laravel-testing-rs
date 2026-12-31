@@ -448,21 +448,37 @@ pub mod rust_backend {
         struct Framed {
             stream: TcpStream,
             buffer: Vec<u8>,
+            /// Where the messages that nobody took begin.
+            from: usize,
         }
 
         impl Framed {
-            fn complete(&self) -> Option<usize> {
-                let header = self.buffer.get(..5)?;
-                let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize + 1;
-                (self.buffer.len() >= length).then_some(length)
+            /// Each read asks for as much as this: an answer of many rows comes in a few of them.
+            const READ: usize = 16 << 10;
+
+            fn new(stream: TcpStream) -> Self {
+                Self { stream, buffer: Vec::with_capacity(Self::READ), from: 0 }
+            }
+
+            /// The next message, when all of it is here already.
+            fn ready(&mut self) -> Option<Vec<u8>> {
+                let rest = &self.buffer[self.from..];
+                let header = rest.get(1..5)?;
+                let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize + 1;
+                let message = rest.get(..length)?.to_vec();
+                self.from += length;
+                Some(message)
             }
 
             /// The next message; None when the stream ends.
             async fn next(&mut self) -> std::io::Result<Option<Vec<u8>>> {
                 loop {
-                    if let Some(length) = self.complete() {
-                        return Ok(Some(self.buffer.drain(..length).collect()));
+                    if let Some(message) = self.ready() {
+                        return Ok(Some(message));
                     }
+                    self.buffer.drain(..self.from);
+                    self.from = 0;
+                    self.buffer.reserve(Self::READ);
                     if self.stream.read_buf(&mut self.buffer).await? == 0 {
                         return Ok(None);
                     }
@@ -510,7 +526,7 @@ pub mod rust_backend {
         async fn serve(mut client: TcpStream, target: String) -> std::io::Result<()> {
             let Some(startup) = started(&mut client, &target).await? else { return Ok(()) };
             let kept = locked(&IDLE).get_or_insert_with(HashMap::new).get_mut(&startup).and_then(Vec::pop);
-            let mut client = Framed { stream: client, buffer: Vec::new() };
+            let mut client = Framed::new(client);
             let (mut server, greeting) = match kept {
                 Some((server, greeting)) => {
                     client.stream.write_all(&greeting).await?;
@@ -523,38 +539,63 @@ pub mod rust_backend {
             };
             #[cfg(rust_data)]
             let mut wire = wire::Wire::of(&greeting);
-            // Relay until the application closes its connection.
+            // Relay until the application closes its connection. The messages that came together leave together: a query
+            // and its answer are several, and a write for each one wakes who reads it as many times.
             loop {
                 tokio::select! {
-                    message = client.next() => match message? {
-                        Some(message) if message[0] == b'X' => break,
-                        Some(message) => {
+                    message = client.next() => {
+                        let (mut next, mut asked) = (message?, Vec::new());
+                        let mut ends = next.is_none();
+                        while let Some(message) = next {
+                            if message[0] == b'X' {
+                                ends = true;
+                                break;
+                            }
                             #[cfg(rust_data)]
                             let message = wire::allowed(wire.process(), message);
                             #[cfg(rust_data)]
                             wire.sent(&message);
-                            if let Err(error) = server.stream.write_all(&message).await {
-                                note_lost(&startup);
-                                return Err(error);
-                            }
+                            asked.extend(message);
+                            next = client.ready();
                         }
-                        None => break,
-                    },
-                    // Noted before the application can see it, and so before its case ends.
-                    message = server.next() => match message {
-                        Ok(Some(message)) if !is_fatal(&message) => {
-                            #[cfg(rust_data)]
-                            wire.received(&message);
-                            client.stream.write_all(&message).await?;
-                        }
-                        ended => {
+                        if let Err(error) = server.stream.write_all(&asked).await {
                             note_lost(&startup);
-                            if let Some(message) = ended? {
-                                client.stream.write_all(&message).await?;
-                            }
-                            return Ok(());
+                            return Err(error);
                         }
-                    },
+                        if ends {
+                            break;
+                        }
+                    }
+                    message = server.next() => {
+                        let mut answers = Vec::new();
+                        let ended = match message {
+                            Ok(mut next) => loop {
+                                let Some(message) = next else { break Some(Ok(())) };
+                                let fatal = is_fatal(&message);
+                                #[cfg(rust_data)]
+                                if !fatal {
+                                    wire.received(&message);
+                                }
+                                answers.extend(message);
+                                if fatal {
+                                    break Some(Ok(()));
+                                }
+                                next = server.ready();
+                                if next.is_none() {
+                                    break None;
+                                }
+                            },
+                            Err(error) => Some(Err(error)),
+                        };
+                        // Noted before the application can see it, and so before its case ends.
+                        if ended.is_some() {
+                            note_lost(&startup);
+                        }
+                        client.stream.write_all(&answers).await?;
+                        if let Some(ended) = ended {
+                            return ended;
+                        }
+                    }
                 }
             }
             drop(client);
@@ -570,7 +611,7 @@ pub mod rust_backend {
         async fn greet(client: &mut Framed, startup: &[u8], target: &str) -> std::io::Result<Option<(Framed, Vec<u8>)>> {
             let stream = TcpStream::connect(target).await?;
             let _ = stream.set_nodelay(true);
-            let mut server = Framed { stream, buffer: Vec::new() };
+            let mut server = Framed::new(stream);
             server.stream.write_all(startup).await?;
             let mut greeting = Vec::new();
             loop {

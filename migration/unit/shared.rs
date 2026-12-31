@@ -189,7 +189,7 @@ async fn serve(mut stream: TcpStream, target: String, lines: Lines) -> std::io::
         }
     }
     let key = format!("{user}\0{database}").into_bytes();
-    let mut client = Framed { stream, buffer: Vec::new() };
+    let mut client = Framed::new(stream);
     let line = {
         let mut lines = lines.lock().await;
         let known = lines.get(&key).cloned();
@@ -306,9 +306,21 @@ async fn asked(client: &mut Framed, id: u64, line: &mut Line, turn: Vec<Vec<u8>>
     let turn: Vec<u8> = turn.into_iter().flat_map(|message| renamed(id, message)).collect();
     server.stream.write_all(&turn).await?;
     loop {
-        let answer = server.next().await?.ok_or_else(gone)?;
-        client.stream.write_all(&answer).await?;
-        match answer[0] {
+        // The messages that came together leave together, up to the one after which something else is due.
+        let (mut answers, mut last) = (Vec::new(), None);
+        let mut next = Some(server.next().await?.ok_or_else(gone)?);
+        while let Some(answer) = next {
+            answers.extend_from_slice(&answer);
+            let is_due = matches!(answer[0], b'Z' | b'G') || is_fatal(&answer);
+            last = Some(answer).filter(|_| is_due);
+            if is_due {
+                break;
+            }
+            next = server.ready();
+        }
+        client.stream.write_all(&answers).await?;
+        let Some(last) = last else { continue };
+        match last[0] {
             b'Z' => break,
             // COPY ... FROM STDIN: its rows come now.
             b'G' => loop {
@@ -318,8 +330,7 @@ async fn asked(client: &mut Framed, id: u64, line: &mut Line, turn: Vec<Vec<u8>>
                     break;
                 }
             },
-            _ if is_fatal(&answer) => return Err(gone()),
-            _ => {}
+            _ => return Err(gone()),
         }
     }
     line.active = Some(id);
