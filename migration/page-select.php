@@ -282,7 +282,7 @@ trait BrowserSelects
         $max=$this->literal($cond->right,$class,$params);
         must($max instanceof S\Int_ && $max->value>0 && $max->value<=100,$loop,'invalid retry limit');
         [$open,$guard,$close,$wait]=$loop->stmts;
-        $return=$guard->stmts[array_key_last($guard->stmts ?? [])] ?? null;
+        $return=$guard->stmts[array_key_last($guard->stmts ?? []) ?? 0] ?? null;
         must($initial instanceof T\Expression && $initial->expr instanceof E\MethodCall &&
             $initial->expr->var instanceof E\Variable && $initial->expr->var->name==='this' &&
             $open instanceof T\Expression && $this->onField($open->expr,$field,'click') &&

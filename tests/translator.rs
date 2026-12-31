@@ -26,6 +26,11 @@ fn translate(root: &Path, index: Option<&Path>) -> Vec<(PathBuf, String)> {
     let text = String::from_utf8_lossy(&output.stdout).to_string()
         + &String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{text}");
+    // What the PHP of the machine says of the translator itself, such as a null as the offset of an array in 8.5.
+    assert!(
+        !text.contains("Deprecated: ") && !text.contains("Warning: "),
+        "{text}"
+    );
     std::fs::remove_file(config).unwrap();
     let mut files: Vec<(PathBuf, String)> = std::fs::read_dir(target.path())
         .unwrap()
@@ -799,6 +804,60 @@ it('missing nullable variable', function () { $s = collect([new NullableSvc])->f
 
 // Only PHP knows the class of an object: the adapter checks what it takes by reference, in the files that
 // call a class outside the translator's list and in no other of the same process.
+// The classes of the test file are of no namespace of Composer, and nothing else of the file asks for those.
+#[test]
+fn a_file_creates_with_arguments_the_classes_that_it_declares() {
+    let found = reasons(&[
+        (
+            "",
+            r#"<?php
+namespace Tests;
+final class HomeTest extends TestCase
+{
+    public function test_it_keeps_its_amount(): void { $price = new Price(3); $this->assertSame(3, $price->amount); }
+    public function test_it_is_made_with_an_amount(): void { $this->assertSame(4, Price::of(4)->amount); }
+}
+class Price
+{
+    public function __construct(public int $amount) {}
+    public static function of(int $amount): self { return new self($amount); }
+}
+"#,
+        ),
+        (
+            "tests/TestCase.php",
+            "<?php\nnamespace Tests;\nabstract class TestCase extends \\Illuminate\\Foundation\\Testing\\TestCase {}\n",
+        ),
+    ]);
+    for name in ["it keeps its amount", "it is made with an amount"] {
+        assert_eq!(found[name], "translated", "{found:?}");
+    }
+}
+
+#[test]
+fn a_callable_of_what_no_variable_has_and_an_empty_body_are_rust() {
+    let found = reasons(&[(
+        "",
+        r#"<?php
+it('takes a method of a new object', function () {
+    $count = (new ArrayObject([1]))->count(...);
+    expect($count())->toBe(1);
+});
+it('leaves a branch empty', function () {
+    $seen = 0;
+    foreach ([1, 2] as $one) {
+        if ($one === 1) { $seen++; } elseif ($one === 2) { }
+    }
+    expect($seen)->toBe(1);
+});
+"#,
+    )]);
+    assert!(
+        found.values().all(|reason| reason == "translated"),
+        "{found:?}"
+    );
+}
+
 #[test]
 fn factory_states_can_write_a_local_when_the_model_is_created() {
     let dir = application(

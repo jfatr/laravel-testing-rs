@@ -2157,7 +2157,7 @@ final class PestCompiler
                 return $this->call('fakeMethod($args[0],'.var_export($member,true).')',$x,[$object]);
             }
             if ($x instanceof E\MethodCall && $x->isFirstClassCallable()) {
-                $owner=$this->fixtureReceivers[$this->callbackKey($x->var)] ?? $this->factoryOwner($x->var);
+                $owner=$this->fixtureReceivers[$this->callbackKey($x->var) ?? ''] ?? $this->factoryOwner($x->var);
                 if (!$x->getAttribute('containerCalls') && (!$owner || str_starts_with($owner,'App\\')))
                     must(!isset($this->referenceMethods()[strtolower($member)]),$x,'method callable with possible reference parameters');
                 return $this->invoke('$args[0]->'.$member.'(...)',[$object]);

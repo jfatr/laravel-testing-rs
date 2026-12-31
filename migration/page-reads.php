@@ -126,7 +126,7 @@ trait BrowserPageReads
             if ($method->returnType instanceof Identifier &&
                 in_array((string)$method->returnType,['array','string','bool','int','float'],true)) return true;
             if ($typedOnly) return false;
-            $last=$method->stmts[array_key_last($method->stmts ?? [])] ?? null;
+            $last=$method->stmts[array_key_last($method->stmts ?? []) ?? 0] ?? null;
             return $last instanceof T\Return_ && $last->expr && !($last->expr instanceof E\Variable && $last->expr->name==='this');
         }
         return false;

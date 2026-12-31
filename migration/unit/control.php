@@ -590,7 +590,7 @@ trait UnitControl
             $flag = null;
             if ($loop instanceof T\TryCatch && !$loop->finally && count($loop->catches)===1) {
                 $catch = $loop->catches[0];
-                $exit = $loop->stmts[array_key_last($loop->stmts)] ?? null;
+                $exit = $loop->stmts[array_key_last($loop->stmts) ?? 0] ?? null;
                 $last=$catch->stmts ? end($catch->stmts) : null;
                 $retry=$last instanceof T\Continue_ && !$last->num;
                 // With the page, the try itself says whether it threw, whatever it does.
@@ -637,7 +637,7 @@ trait UnitControl
             if ($loop instanceof T\If_ && $loop->elseifs && !$loop->else) {
                 $k = array_key_last($loop->elseifs);
                 $last = $loop->elseifs[$k];
-                $guard = $last->stmts[array_key_last($last->stmts)] ?? null;
+                $guard = $last->stmts[array_key_last($last->stmts) ?? 0] ?? null;
                 if ($guard instanceof T\If_ && !$guard->else && !$guard->elseifs && $guard->stmts) {
                     $exit = $guard->stmts[array_key_last($guard->stmts)];
                     if ($exit instanceof T\Break_ && !$exit->num) {
@@ -653,7 +653,7 @@ trait UnitControl
                         continue;
                     }
                 }
-                $end = $last->stmts[array_key_last($last->stmts)] ?? null;
+                $end = $last->stmts[array_key_last($last->stmts) ?? 0] ?? null;
                 if ($end instanceof T\Continue_ && !$end->num) {
                     $loop = clone $loop;
                     $last = $loop->elseifs[$k] = clone $last;
