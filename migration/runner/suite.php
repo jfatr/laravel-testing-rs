@@ -623,7 +623,13 @@ final class Suite
         foreach (self::config()['databases'] as $database) {
             $copy = self::workerDatabase($database,$token);
             self::clearReplacements($pdo,$copy,timeout:30);
-            self::copyDatabase($pdo,$database,$copy);
+            try {
+                $strategy = self::copyStrategy($pdo,$database);
+            } catch (\PDOException) {
+                // A role that can clone a template may have no access to its size.
+                $strategy = 'file_copy';
+            }
+            self::replaceCopy($pdo,$database,$copy,$strategy);
         }
     }
 
@@ -908,9 +914,7 @@ final class Suite
                 $next = $copies[$i].'_new';
                 if (strlen($next)>63) return false;
                 self::clearReplacements($pdo,$copies[$i]);
-                // Through the log, a small copy does not wait for a checkpoint, which the other workers make long.
-                $small = $pdo->query('select pg_database_size('.$pdo->quote($database).') < 32*1024*1024')->fetchColumn();
-                self::createCopy($pdo,$database,$next,$small ? 'wal_log' : 'file_copy');
+                self::createCopy($pdo,$database,$next,self::copyStrategy($pdo,$database));
                 // Even if this worker dies between the renames, the next case has a database.
                 $pdo->beginTransaction();
                 $pdo->exec('alter database '.self::quoted($copies[$i]).' rename to '.self::quoted($changed));
@@ -1118,6 +1122,11 @@ final class Suite
     // renamed here; run.php drops it once the pools run, off the path to the first case.
     public static function copyDatabase(\PDO $pdo, string $template, string $copy): void
     {
+        self::replaceCopy($pdo,$template,$copy,'file_copy');
+    }
+
+    private static function replaceCopy(\PDO $pdo, string $template, string $copy, string $strategy): void
+    {
         $old = $copy.'_old';
         if (strlen($old)>63) throw new \RuntimeException("The database name $copy is too long");
         if (self::hasDatabase($pdo,$copy)) {
@@ -1125,12 +1134,23 @@ final class Suite
             $pdo->exec('alter database '.self::quoted($copy).' rename to '.self::quoted($old));
             file_put_contents(self::temporaryDirectory().'/old-databases',$old."\n",FILE_APPEND|LOCK_EX);
         }
-        self::createCopy($pdo,$template,$copy);
+        self::createCopy($pdo,$template,$copy,$strategy);
     }
 
-    private static function createCopy(\PDO $pdo, string $template, string $copy, string $strategy = 'file_copy'): void
+    private static function copyStrategy(\PDO $pdo, string $template): string
+    {
+        // Small templates can go through the log and avoid two checkpoints per copy.
+        $small = $pdo->query('select pg_database_size('.$pdo->quote($template).') < 32*1024*1024')->fetchColumn();
+        return $small ? 'wal_log' : 'file_copy';
+    }
+
+    private static function createCopy(\PDO $pdo, string $template, string $copy, string $strategy): void
     {
         $create = 'create database '.self::quoted($copy).' template '.self::quoted($template).' strategy '.$strategy;
+        if ($strategy==='wal_log') {
+            $pdo->exec($create);
+            return;
+        }
         // PostgreSQL 18 can clone the template's files (APFS, Btrfs, XFS) instead of writing and
         // syncing each of them again: about half the time for a large template. Older servers do
         // not know the setting, and a file system that cannot clone refuses it: both copy as before.
