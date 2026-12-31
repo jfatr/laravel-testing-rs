@@ -16,6 +16,16 @@ return new class extends Migration
             $table->json('meta')->nullable();
             $table->timestamps();
         });
+        Schema::create('badges', function (Blueprint $table): void {
+            $table->id();
+            $table->foreignId('team_id')->constrained();
+            $table->foreignId('first_team_id')->nullable();
+            $table->string('label');
+            $table->decimal('price', 8, 2);
+            $table->timestamp('given_at')->nullable();
+            $table->timestamp('counted_from')->nullable();
+            $table->timestamps();
+        });
         Schema::table('users', fn (Blueprint $table) => $table->foreignId('team_id')->nullable()->constrained());
     }
 };

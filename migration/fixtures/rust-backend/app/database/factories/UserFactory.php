@@ -22,4 +22,10 @@ class UserFactory extends Factory
     {
         return $this->state(fn (array $attributes) => ['name' => 'Dr. '.$attributes['name']]);
     }
+
+    // The password as the test gives it, which the model hashes later.
+    public function hinted(): static
+    {
+        return $this->state(fn (array $attributes) => ['remember_token' => 'like '.$attributes['password']]);
+    }
 }

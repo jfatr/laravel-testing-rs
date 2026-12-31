@@ -64,14 +64,29 @@ pub struct Setter<M: Typed> {
     given: &'static str,
     create: Create<M>,
     update: Update<M>,
+    leave: Leave,
 }
+
+/// `left_to_states` for the type of a column. The models of the application itself have states of their own.
+#[cfg(php_application)]
+type Leave = fn(&'static str, &'static str, &Row, bool) -> laravel::Result<()>;
+#[cfg(not(php_application))]
+type Leave = ();
 
 type Create<M> = fn(CreateBuilder<M>, &Row) -> laravel::Result<CreateBuilder<M>>;
 type Update<M> = for<'a> fn(UpdateBuilder<'a, M>, &Row) -> laravel::Result<UpdateBuilder<'a, M>>;
 
-fn setter<M: Typed>(model: &str, name: &'static str, create: Create<M>, update: Update<M>) -> Setter<M> {
-    Setter { name, given: Box::leak(format!("{model}.{name}").into_boxed_str()), create, update }
+fn setter<M: Typed>(model: &str, name: &'static str, create: Create<M>, update: Update<M>, leave: Leave) -> Setter<M> {
+    Setter { name, given: Box::leak(format!("{model}.{name}").into_boxed_str()), create, update, leave }
 }
+
+#[cfg(php_application)]
+fn leaves<M, T: laravel::db::Decode + Clone + Send + 'static>(_: Column<M, T>) -> Leave {
+    left_to_states::<T>
+}
+
+#[cfg(not(php_application))]
+fn leaves<M, T>(_: Column<M, T>) -> Leave {}
 
 /// Compiled once for the columns of a model that have the same type, as `updated` is.
 fn created<M: Typed, T: laravel::db::Decode + Send + 'static>(create: CreateBuilder<M>, column: Column<M, T>, row: &Row) -> laravel::Result<CreateBuilder<M>>
@@ -93,6 +108,32 @@ where
 fn given_to_row(column: &'static str) {
     #[cfg(php_application)]
     crate::php_models::fake::give(column);
+}
+
+/// Keeps what the test gave to a column for the states after it, which read it as the ones before leave theirs. One that
+/// the column has in another way than the test wrote it, such as a hash, is PHP's to read.
+#[cfg(php_application)]
+fn left_to_states<T: laravel::db::Decode + Clone + Send + 'static>(name: &'static str, given: &'static str, row: &Row, is_same: bool) -> laravel::Result<()> {
+    let value = if is_same { Ok(row.try_get::<T>(name)?) } else { Err(laravel::Error::msg(format!("needs PHP (a state reads {given}, which the row has in another way than the test gives it)"))) };
+    crate::php_models::fake::leave(given, &crate::php_models::fake::row(std::future::ready(value)));
+    Ok(())
+}
+
+/// Whether a state reads the same in the column as in what the test gave to it.
+#[cfg(php_application)]
+fn is_as_given(table: &str, column: &str, stored: &Value, given: &Value) -> Result<bool> {
+    if *stored == Null || *given == Null {
+        return Ok(stored == given);
+    }
+    let known = column_type(table, column)?;
+    Ok(match (known.kind, given) {
+        // Neither the key of a parent nor the value of a case is another one: only what it is written as.
+        _ if model(given).is_some() => true,
+        (Kind::Int, Int(_)) | (Kind::Bool, Bool(_)) | (Kind::Float, Float(_) | Int(_)) => stored == given,
+        // A text of a fixed width gets spaces.
+        (Kind::Text, Text(_)) => stored == given && !(known.declared.starts_with("character(") || known.declared.starts_with("bpchar") || known.declared.starts_with("char(")),
+        _ => false,
+    })
 }
 
 /// An argument of a factory's state, as the type that it declares.
@@ -236,6 +277,7 @@ macro_rules! typed_model {
                         $name::$column.name(),
                         |create, row| created(create, $name::$column, row),
                         |update, row| updated(update, $name::$column, row),
+                        leaves($name::$column),
                     )),*]
                 })
             }
@@ -249,7 +291,7 @@ macro_rules! typed_model {
             fn create(layers: Vec<Layer>, factory: bool, given: &Array_) -> Result<Value> {
                 let create = if factory {
                     // create([...]) is one more state.
-                    wait_for(made([layers, vec![Layer::Columns(given.to_vec())]].concat()))?
+                    wait_for(made([layers, vec![Layer::Columns(given.to_vec(), Vec::new())]].concat()))?
                 } else {
                     state_of(setters(), $class, given)?(CreateBuilder::<$name>::new())
                 };
@@ -288,16 +330,33 @@ macro_rules! typed_model {
             let mut factory = $name::factory();
             for layer in layers {
                 factory = match layer {
-                    Layer::Columns(row) if row.is_empty() => factory,
-                    Layer::Columns(row) => {
+                    Layer::Columns(row, _) if row.is_empty() => factory,
+                    Layer::Columns(row, given) => {
                         // The columns that the factory computes others from tell them their value, unless the
                         // test gives those too.
                         const WITHS: &[&str] = &[$($with),*];
-                        let named: Vec<&'static str> = columns_of(setters(), $class, &row)?.into_iter().map(|setter| setter.given).collect();
+                        let chosen = columns_of(setters(), $class, &row)?;
+                        let named: Vec<&'static str> = chosen.iter().map(|setter| setter.given).collect();
+                        // create([...]) is the last state: nothing reads what it gives.
+                        #[cfg(php_application)]
+                        let leaves = {
+                            let table = <$name as laravel::model::Model>::META.table;
+                            let values = decoded(table, &row)?;
+                            let mut leaves = Vec::new();
+                            for (setter, (column, stored)) in chosen.iter().zip(&row).filter(|_| !given.is_empty()) {
+                                let is_same = given.iter().rev().find(|(name, _)| name == column).map_or(Ok(false), |(_, given)| is_as_given(table, column, stored, given))?;
+                                leaves.push((setter.name, setter.given, setter.leave, is_same));
+                            }
+                            (values, leaves)
+                        };
                         let (read, row): (Vec<_>, Vec<_>) = row.into_iter().partition(|(column, _)| WITHS.contains(&column.as_str()));
                         let state = state_of(setters(), $class, &row)?;
                         let mut factory = factory.state(move |create, _| {
                             named.iter().copied().for_each(given_to_row);
+                            #[cfg(php_application)]
+                            for (name, given, leave, is_same) in &leaves.1 {
+                                leave(name, given, &leaves.0, *is_same).expect("the same row was decoded before");
+                            }
                             create
                         });
                         for (column, value) in read {
@@ -310,7 +369,8 @@ macro_rules! typed_model {
                         }
                         factory.state(move |create, _| state(create.into()).into())
                     }
-                    Layer::Function(_) => return Err(lacks("a state of a function".to_owned())),
+                    Layer::Raw(_) => return Err(lacks("the columns of a row that is not written".to_owned())),
+                    Layer::Function(..) => return Err(lacks("a state of a function".to_owned())),
                     Layer::State(name, given) => match name.as_str() {
                         $($state => { let $factory = factory; let $arguments = given; $call })*
                         other => return Err(lacks(format!("the factory of {} in Rust has no state {other}", short($class)))),
@@ -1380,6 +1440,26 @@ fn stored(info: &ModelInfo, attributes: Vec<(Value, Value)>) -> Result<Vec<(Stri
     Ok(row)
 }
 
+/// The same of what a state gives, but for what waits for the whole row: a function of the others, and a factory, which
+/// makes no row when a later state takes its place. The models of PHP in Rust take none of those.
+fn stored_or_waiting(info: &ModelInfo, given: Vec<(String, Value)>) -> Result<Vec<(String, Value)>> {
+    let (waiting, given): (Vec<_>, Vec<_>) = given.into_iter().partition(|(_, value)| !cfg!(php_application) && super::is_waiting(value));
+    let mut row = stored(info, given.into_iter().map(|(column, value)| (text(&column), value)).collect())?;
+    row.extend(waiting);
+    Ok(row)
+}
+
+/// The columns of a state whose values waited, with the row of each factory made.
+fn settled(info: &ModelInfo, layer: Layer) -> Result<Layer> {
+    let Layer::Columns(row, given) = layer else { return Ok(layer) };
+    if !row.iter().any(|(_, value)| super::is_waiting(value)) {
+        return Ok(Layer::Columns(row, given));
+    }
+    let (waiting, mut row): (Vec<_>, Vec<_>) = row.into_iter().partition(|(_, value)| super::is_waiting(value));
+    row.extend(stored(info, waiting.into_iter().map(|(column, value)| (text(&column), value)).collect())?);
+    Ok(Layer::Columns(row, given))
+}
+
 /// What a mass assignment leaves of these columns: Eloquent drops, without a word, those that the model doesn't take.
 pub fn assignable(info: &ModelInfo, given: Vec<(Value, Value)>) -> Result<Vec<(Value, Value)>> {
     let Some((_, listed, guarded, strict)) = crate::app_facts::ASSIGNABLE.iter().find(|(class, ..)| *class == info.class) else { return Ok(given) };
@@ -1508,6 +1588,8 @@ fn insert_new(info: &ModelInfo, class: &str, factory: bool, states: Vec<Layer>, 
             Err(error) => return Err(error),
         }
     }
+    // The model of the application takes only what its columns have.
+    let states = states.into_iter().map(|layer| settled(info, layer)).collect::<Result<Vec<_>>>()?;
     let mut row = stored(info, attributes.clone())?;
     if listens {
         if let Some(stopped) = told_before(info, &mut row, &["saving", "creating"])? {
@@ -3899,7 +3981,7 @@ fn with_recycled(factory: &Value) -> Result<Value> {
 }
 
 /// `Model::factory()`: `["__factory" => [class, states, relations, count]]`. A state is
-/// `["state", name, arguments]`, `["columns", [...]]` or `["sequence", [[...], ...]]`; a relation,
+/// `["state", name, arguments]`, `["columns", [...]]` or `["sequence", [[...], ...], number]`; a relation,
 /// `["for", name, parent]` or `["has", name, factory, pivot]`.
 pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Value> {
     let parts = items_of(factory.plain_entry(&text("__factory")).ok_or("expected a factory")?);
@@ -3948,7 +4030,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
         ("state" | "set", [Text(column), value]) if name == "set" => states.push_item(list!["columns", Array(vec![(Text(column.clone()), value.clone())])])?,
         ("state", [sequence]) if plain_object(sequence).is_some_and(|(class, _)| class == steps::ROWS) => {
             let rows = plain_object(sequence).and_then(|(_, properties)| properties.into_iter().find(|(name, _)| name == "rows")).ok_or("the rows of a sequence")?.1;
-            states.push_item(list!["sequence", rows])?;
+            states.push_item(list!["sequence", rows, new_sequence()])?;
         }
         ("state", [Array(columns)]) => states.push_item(list!["columns", Array(columns.clone())])?,
         ("state", [function @ Callback(_)]) => states.push_item(list!["function", function.clone()])?,
@@ -4002,34 +4084,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
         // The columns as they are, with the keys of the parents that they make.
         ("raw", given) if given.len() <= 1 => {
             let given = array_items(given.first().cloned().unwrap_or(Null));
-            // A state gives its columns to the casts of the model here, which some change for good.
-            let changes = |cast: &str| cast == "hashed" || cast.starts_with("encrypted") || cast.contains('\\') && !cast.starts_with("enum:");
-            let set = |column: &Value| {
-                let has = |row: &Value| matches!(row, Callback(_)) || row.plain_entry(column).is_some();
-                items_of(&states).iter().map(items_of).any(|state| match string(&state[0]).as_deref() {
-                    Ok("columns") => has(&state[1]),
-                    Ok("sequence") => items_of(&state[1]).iter().any(has),
-                    _ => false,
-                })
-            };
-            let made = all_of(own, &states, &relations, &count, given.clone(), Made::Columns)?;
-            let one = |row: Value| -> Result<Value> {
-                let mut row = array_items(row);
-                for (column, value) in &mut row {
-                    match given.iter().rev().find(|(name, _)| name == column) {
-                        Some((_, own @ (Null | Bool(_) | Int(_) | Float(_) | Text(_)))) => *value = own.clone(),
-                        _ if (set(column) || given.iter().any(|(name, _)| name == column)) && cast_of(own, &string(column)?).is_some_and(changes) => {
-                            return Err(format!("needs PHP (->raw() of a factory whose model casts {})", shown(column)).into());
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(Array(row))
-            };
-            return match (&count, made) {
-                (Int(_), Array(rows)) => Ok(Array(rows.into_iter().map(|(at, row)| Ok((at, one(row)?))).collect::<Result<_>>()?)),
-                (_, row) => one(row),
-            };
+            return all_of(own, &states, &relations, &count, given, Made::Columns);
         }
         ("make" | "makeOne", given) if given.len() <= 1 => {
             if name == "makeOne" {
@@ -4041,7 +4096,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
             if name == "forEachSequence" {
                 count = Int(rows.len() as i64);
             }
-            states.push_item(list!["sequence", make_list(rows.to_vec())])?;
+            states.push_item(list!["sequence", make_list(rows.to_vec()), new_sequence()])?;
         }
         ("for", [parent, rest @ ..]) if rest.len() <= 1 => {
             let relation = match rest.first() {
@@ -4125,6 +4180,34 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
     Ok(array!["__factory" => list![class.as_str(), states, relations, count]])
 }
 
+/// A factory whose rows are of that model: its functions get it after the attributes, or after the row.
+fn made_for(factory: &Value, parent: &Value) -> Result<Value> {
+    let mut parts = items_of(factory.plain_entry(&text("__factory")).ok_or("expected a factory")?);
+    parts[1].push_item(list!["parent", parent.clone()])?;
+    Ok(array!["__factory" => make_list(parts)])
+}
+
+thread_local! {
+    /// How many rows took something from each sequence. A factory and those made from it have one Sequence in PHP.
+    static SEQUENCES: std::cell::RefCell<std::collections::HashMap<i64, usize>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The number of a sequence that no other one has.
+fn new_sequence() -> Value {
+    static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    Int(LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// How many rows a sequence had before this one.
+fn next_of(sequence: &Value) -> Result<usize> {
+    let number = int_of(sequence)?;
+    Ok(SEQUENCES.with_borrow_mut(|taken| {
+        let taken = taken.entry(number).or_default();
+        *taken += 1;
+        *taken - 1
+    }))
+}
+
 /// Calls the functions of `->afterCreating()` with a row that the factory made.
 fn after_creating(states: &Value, made: &Value, parent: &Value) -> Result<()> {
     for state in items_of(states) {
@@ -4190,7 +4273,8 @@ fn all_of(info: &'static ModelInfo, states: &Value, relations: &Value, count: &V
 }
 
 fn all_with(info: &'static ModelInfo, states: &Value, relations: &Value, count: &Value, given: Vec<(Value, Value)>, made_as: Made) -> Result<Value> {
-    let total = if let Int(count) = count { *count } else { 1 };
+    // The model that `->has()` of another factory makes these rows for.
+    let parent = items_of(states).iter().map(items_of).rfind(|state| state[0] == text("parent")).map_or(Null, |state| state[1].clone());
     let is_factory = |value: &Value| value.plain_entry(&text("__factory")).is_some();
     let relations: Vec<Vec<Value>> = items_of(relations).iter().map(items_of).collect();
     // The parents first: one for all the rows, and any state may still replace its key.
@@ -4205,29 +4289,34 @@ fn all_with(info: &'static ModelInfo, states: &Value, relations: &Value, count: 
     let one = |index: i64| -> Result<Value> {
         let mut layers = Vec::new();
         if !parents.is_empty() {
-            layers.push(Layer::Columns(stored(info, parents.clone())?));
+            layers.push(Layer::Raw(super::by_name(parents.clone())?));
         }
         for state in items_of(states) {
             let state = items_of(&state);
             let kind = string(&state[0])?;
-            if matches!(kind.as_str(), "after" | "making" | "recycle") {
+            if matches!(kind.as_str(), "after" | "making" | "recycle" | "parent") {
                 continue;
             }
             layers.push(match kind.as_str() {
-                "function" => Layer::Function(state[1].clone()),
+                "function" => Layer::Function(state[1].clone(), Vec::new(), parent.clone()),
                 "state" => Layer::State(string(&state[1])?, items_of(&state[2])),
                 "sequence" => {
                     let rows = items_of(&state[1]);
-                    let row = match &rows[index as usize % rows.len()] {
+                    let index = next_of(&state[2])?;
+                    match &rows[index % rows.len()] {
                         function @ Callback(_) => {
-                            let sequence = object("Illuminate\\Database\\Eloquent\\Factories\\Sequence", vec![("index".into(), Int(index)), ("count".into(), Int(total))]);
-                            invoke(function, vec![sequence])?
+                            let sequence = object("Illuminate\\Database\\Eloquent\\Factories\\Sequence", vec![("index".into(), Int(index as i64)), ("count".into(), Int(rows.len() as i64))]);
+                            // One that reads the attributes waits for them, as a state does.
+                            if closure_of(function).is_some_and(|function| function.params.len() > 1 || function.params.iter().any(|param| param.variadic)) {
+                                Layer::Function(function.clone(), vec![sequence], parent.clone())
+                            } else {
+                                Layer::Raw(super::by_name(array_items(invoke(function, vec![sequence])?))?)
+                            }
                         }
-                        row => row.clone(),
-                    };
-                    Layer::Columns(stored(info, array_items(row))?)
+                        row => Layer::Raw(super::by_name(array_items(row.clone()))?),
+                    }
                 }
-                _ => Layer::Columns(stored(info, array_items(state[1].clone()))?),
+                _ => Layer::Raw(super::by_name(array_items(state[1].clone()))?),
             });
         }
         // PHP merges the states before any of their values reaches the database: one that the next takes the place
@@ -4235,12 +4324,24 @@ fn all_with(info: &'static ModelInfo, states: &Value, relations: &Value, count: 
         let mut later = given.iter().map(|(column, _)| string(column)).collect::<Result<Vec<String>>>()?;
         for layer in layers.iter_mut().rev() {
             match layer {
-                Layer::Columns(row) => {
+                Layer::Columns(row, _) | Layer::Raw(row) => {
                     row.retain(|(column, _)| !later.contains(column));
                     later.extend(row.iter().map(|(column, _)| column.clone()));
                 }
                 // What a state gives may come from the columns before it.
-                Layer::State(..) | Layer::Function(_) => later.clear(),
+                Layer::State(..) | Layer::Function(..) => later.clear(),
+            }
+        }
+        // What raw() gives is as it was given. A row takes it as the casts of its model leave it.
+        if !matches!(made_as, Made::Columns) {
+            let last = layers.iter().rposition(|layer| matches!(layer, Layer::State(..) | Layer::Function(..))).unwrap_or(0);
+            for (at, layer) in layers.iter_mut().enumerate() {
+                if let Layer::Raw(row) = layer {
+                    let given = std::mem::take(row);
+                    let row = stored_or_waiting(info, given.clone())?;
+                    // The models of PHP in Rust read it in their states alone.
+                    *layer = Layer::Columns(row, if at < last || !cfg!(php_application) { given } else { Vec::new() });
+                }
             }
         }
         let making: Vec<Value> = items_of(states).iter().map(items_of).filter(|state| state[0] == text("making")).map(|state| state[1].clone()).collect();
@@ -4283,18 +4384,18 @@ fn all_with(info: &'static ModelInfo, states: &Value, relations: &Value, count: 
             let name = string(&relation[1])?;
             match relation_kind(info, &name) {
                 Some(Relation::Children(foreign, local)) => {
-                    let children = factory_method(&with_recycled(&relation[2])?, "state", &[array![foreign => attribute(&made, local)?]])?;
+                    let children = factory_method(&made_for(&with_recycled(&relation[2])?, &made)?, "state", &[array![foreign => attribute(&made, local)?]])?;
                     factory_method(&children, "create", &[])?;
                 }
                 Some(Relation::Pivot) => {
-                    let children = if is_factory(&relation[2]) { factory_method(&with_recycled(&relation[2])?, "create", &[])? } else { relation[2].clone() };
+                    let children = if is_factory(&relation[2]) { factory_method(&made_for(&with_recycled(&relation[2])?, &made)?, "create", &[])? } else { relation[2].clone() };
                     let children = if let Array(_) = children { children } else { list![children] };
                     pivot(&made, &name, "attach", &[children, relation[3].clone()])?;
                 }
                 _ => return Err(format!("needs PHP (->has() through {name} of {})", short(info.class)).into()),
             }
         }
-        after_creating(states, &made, &Null)?;
+        after_creating(states, &made, &parent)?;
         Ok(made)
     };
     Ok(match count {

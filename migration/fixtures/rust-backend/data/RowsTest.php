@@ -1,11 +1,13 @@
 <?php
 
+use App\Models\Badge;
 use App\Models\Team;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 
 uses(RefreshDatabase::class);
 
@@ -79,6 +81,47 @@ it('takes from PHP what a state gives', function () {
     $user = User::factory()->verifiedOn(now()->setDate(2026, 3, 4))->create();
 
     expect($user->refresh()->email_verified_at->toDateTimeString())->toBe('2026-03-04 00:00:00');
+});
+
+it('gives a state what the test gave before it', function () {
+    $names = [['name' => 'Ada'], ['name' => 'Grace']];
+
+    expect(User::factory()->state(['name' => 'Ada'])->titled()->create()->name)->toBe('Dr. Ada')
+        ->and(User::factory(['name' => 'Ada'])->titled()->create()->name)->toBe('Dr. Ada')
+        ->and(User::factory()->state(['name' => 'Ada'])->titled()->titled()->create()->name)->toBe('Dr. Dr. Ada')
+        ->and(User::factory()->titled()->create(['name' => 'Ada'])->name)->toBe('Ada')
+        ->and(User::factory()->titled()->create()->name)->toStartWith('Dr. ')
+        ->and(User::factory()->count(3)->sequence(...$names)->titled()->create()->pluck('name')->all())->toBe(['Dr. Ada', 'Dr. Grace', 'Dr. Ada'])
+        ->and(User::factory()->titled()->createMany($names)->pluck('name')->all())->toBe(['Ada', 'Grace'])
+        ->and(User::factory()->sequence(...$names)->titled()->createMany([[], []])->pluck('name')->all())->toBe(['Dr. Ada', 'Dr. Grace']);
+
+    $team = Team::factory()->has(User::factory()->count(2)->sequence(...$names)->titled())->create();
+    expect($team->users()->orderBy('id')->pluck('name')->all())->toBe(['Dr. Ada', 'Dr. Grace']);
+
+    $teams = Team::factory()->count(2)->has(User::factory()->sequence(...$names))->create();
+    expect($teams->map(fn (Team $team) => $team->users()->sole()->name)->all())->toBe(['Ada', 'Grace']);
+});
+
+it('gives a state what the test gave, and not what the model makes of it', function () {
+    $user = User::factory()->state(['password' => 'sesame-1'])->hinted()->create();
+
+    expect($user->code)->toBe('sesame-1')->and(Hash::check('sesame-1', $user->password))->toBeTrue();
+});
+
+it('gives a state the parent of its row', function () {
+    $team = Team::factory()->create();
+    $badge = Badge::factory()->for($team)->repeated()->create();
+    expect($badge->team_id)->toBe($team->id)->and($badge->first_team_id)->toBe($team->id);
+
+    $badge = Badge::factory()->state(['team_id' => $team->id])->repeated()->create();
+    expect($badge->first_team_id)->toBe($team->id)->and(Team::count())->toBe(1);
+
+    // The row has a date in another way than the test writes it, so PHP makes the second one.
+    expect(Badge::factory()->state(['given_at' => null])->counted()->create()->counted_from)->toBeNull()
+        ->and(Badge::factory()->state(['given_at' => '2026-01-02 03:04:05'])->counted()->create()->counted_from)->toBe('2026-01-02 03:04:05');
+
+    $badge = Badge::factory()->state(['price' => 10, 'given_at' => '2026-01-02 03:04:05'])->dearer()->create();
+    expect($badge->label)->toBe('10 at 2026-01-02 03:04:05')->and($badge->fresh()->price)->toBe('30.00');
 });
 
 it('stores a text of a fixed width and an instant in the zone of the application', function () {

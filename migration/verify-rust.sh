@@ -51,7 +51,7 @@ cp app/.env app/.env.testing
 
 suite() { "$bin" laravel-test suite "$@"; }
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=49 rows=56
+cases=56 rows=59
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
@@ -73,12 +73,12 @@ grep -q '^- 1 of tests/Feature/FactoryTest.php ("it goes through the create() of
 rm app/tests/Feature/FactoryTest.php
 
 # The application in PHP and the rows of its tests in Rust, but for the ones that the factory goes on with after it
-# creates them, and those whose events a case hears.
+# creates them, those whose events a case hears, and those with a state that reads what only PHP has as the test gave it.
 cp data/RowsTest.php app/tests/Feature/
 cp app/database/factories/UserFactory.php factory.php
 cp data/UserFactory.php app/database/factories/
-cp data/TeamFactory.php app/database/factories/
-cp data/Team.php app/app/Models/
+cp data/{Team,Badge}Factory.php app/database/factories/
+cp data/{Team,Badge}.php app/app/Models/
 cp data/2026*.php app/database/migrations/
 cp app/config/app.php app.php
 cp app/config/database.php database.php
@@ -90,11 +90,11 @@ suite translate
 suite contexts
 env -u CARGO_BUILD_BUILD_DIR LARAVEL_TESTING_RS_DATA_CHECK=1 "$bin" laravel-test suite test --config data.toml --output data-out | tee data.log
 grep -q "$rows passed, 0 skipped, 0 failed of $rows cases" data.log
-grep -qE '^Factories: [1-9][0-9]* in Rust, 3 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 0 in PHP' data.log
+grep -qE '^Factories: [1-9][0-9]* in Rust, 6 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 0 in PHP' data.log
 if grep -q 'Differs' data.log; then exit 1; fi
 rm app/tests/Feature/RowsTest.php
 mv factory.php app/database/factories/UserFactory.php
-rm app/database/migrations/2026* app/database/factories/TeamFactory.php app/app/Models/Team.php
+rm app/database/migrations/2026* app/database/factories/{Team,Badge}Factory.php app/app/Models/{Team,Badge}.php
 mv app.php database.php app/config/
 
 # Cases that expect of a fake what the application didn't do fail on both. Those that ask what

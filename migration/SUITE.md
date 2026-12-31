@@ -999,6 +999,8 @@ A step that Rust cannot make runs in PHP, as without `rust_data`. This is the ca
 
 - a factory whose `definition()` `models` does not translate (`report.json` says why), and a state that it does
   not translate and does more than give values, such as one with `afterCreating()`;
+- a state that reads a column which the test gave before it, when the row has it in another way: a password that
+  the model hashes, a date or a decimal. A state reads what the test gave, not what the database keeps;
 - a model with a `$dateFormat` of its own, on another connection than the default one, or with a global scope
   that limits its queries at that moment;
 - a case that counts, logs or listens to its queries, listens to the events of models, replaces the database with

@@ -2919,10 +2919,19 @@ pub mod rust_backend {
     /// A state of a factory: one of its methods with its arguments, or columns.
     #[derive(Clone)]
     pub enum Layer {
-        Columns(Vec<(String, Value)>),
+        /// The columns as the row takes them, and as the test gave them: a state reads those.
+        Columns(Vec<(String, Value)>, Vec<(String, Value)>),
+        /// Those of `->raw()`, which no cast changes.
+        Raw(Vec<(String, Value)>),
         State(String, Vec<Value>),
-        /// `->state(fn (array $attributes) => [...])`.
-        Function(Value),
+        /// `->state(fn (array $attributes, $parent) => [...])`: what goes before the attributes, as a sequence does,
+        /// and the model that a factory with `has()` makes the row of.
+        Function(Value, Vec<Value>, Value),
+    }
+
+    /// A value that a factory works out once it knows the whole row: a function, or a parent that has no row yet.
+    pub fn is_waiting(value: &Value) -> bool {
+        matches!(value, Callback(_)) || value.plain_entry(&text("__factory")).is_some()
     }
 
     /// The parent that the definition of a factory asks for: a new one, unless `->recycle()` gave one.
@@ -2999,6 +3008,7 @@ pub mod rust_backend {
             events::put(&mut row, column, default_of(column, json)?);
         }
         let given = by_name(attributes)?;
+        let layers_given = layers.is_some();
         let mut definition = Vec::new();
         #[cfg(rust_data)]
         let factory = if layers.is_some() { data::factory_object(info)? } else { Null };
@@ -3019,7 +3029,10 @@ pub mod rust_backend {
         // overridden closure or parent factory never runs.
         // The columns of a layer are as the database has them already.
         let mut written: Vec<(String, Value)> = Vec::new();
+        // The same columns before a cast, which is what PHP gives to a function that reads them.
+        let mut raw: Vec<(String, Value)> = Vec::new();
         for layer in layers.into_iter().flatten() {
+            let (mut stored, mut before) = (Vec::new(), Vec::new());
             let changes: Vec<(String, Attr)> = match layer {
                 Layer::State(state, arguments) if crate::factories::STATE_FUNCTIONS.iter().any(|(owner, name, _)| *owner == info.class && *name == state) => {
                     let (_, _, source) = crate::factories::STATE_FUNCTIONS.iter().find(|(owner, name, _)| *owner == info.class && *name == state).ok_or("a state")?;
@@ -3042,7 +3055,7 @@ pub mod rust_backend {
                     }
                     made(&mut faker)?.into_iter().map(|(column, attr)| (column.to_owned(), attr)).collect()
                 }
-                Layer::Function(function) => {
+                Layer::Function(function, mut arguments, parent) => {
                     // It may read any column before it: PHP has their values by now, and a parent is still its factory.
                     let mut known = Vec::new();
                     let mut variables: Vec<(String, Value)> = Vec::new();
@@ -3063,18 +3076,29 @@ pub mod rust_backend {
                         // The variables of the definition, which its columns read.
                         match column.strip_prefix('$') {
                             Some(name) => variables.push((name.to_owned(), value)),
-                            None => known.push((text(column), value)),
+                            None => {
+                                let given = raw.iter().find(|(name, _)| name == column).map(|(_, given)| given.clone());
+                                known.push((text(column), given.unwrap_or(value)));
+                            }
                         }
                     }
-                    let columns = invoke(&function, vec![Array(known)])?;
+                    arguments.extend([Array(known), parent]);
+                    let columns = invoke(&function, arguments)?;
                     array_items(columns).into_iter().map(|(column, value)| Ok((string(&column)?, Attr::Value(value)))).collect::<Result<_>>()?
                 }
-                Layer::Columns(columns) => {
-                    written.retain(|(name, _)| !columns.iter().any(|(column, _)| column == name));
-                    written.extend(columns.iter().cloned());
-                    columns.into_iter().map(|(column, value)| (column, Attr::Value(value))).collect()
+                Layer::Columns(columns, given) => {
+                    let changes = columns.iter().map(|(column, value)| (column.clone(), Attr::Value(value.clone()))).collect();
+                    stored = columns.into_iter().filter(|(_, value)| !is_waiting(value)).collect();
+                    before = given;
+                    changes
                 }
+                Layer::Raw(columns) => columns.into_iter().map(|(column, value)| (column, Attr::Value(value))).collect(),
             };
+            for kept in [&mut written, &mut raw] {
+                kept.retain(|(name, _)| !changes.iter().any(|(column, _)| column == name));
+            }
+            written.extend(stored);
+            raw.extend(before);
             for (column, attr) in changes {
                 match definition.iter_mut().find(|(name, _)| *name == column) {
                     Some(entry) => entry.1 = attr,
@@ -3126,11 +3150,20 @@ pub mod rust_backend {
             replaced.push(column);
         }
         for (column, value) in given {
+            if layers_given && matches!(value, Callback(_)) {
+                functions.push((column, value));
+                continue;
+            }
             events::put(&mut row, &column, expanded(value)?);
             replaced.push(column);
         }
+        // What a function gets for a column is what the test gave to it, and the key of a model or of a factory.
+        let known = |row: &[(String, Value)]| {
+            let given = |column: &str| raw.iter().find(|(name, given)| name == column && !is_waiting(given) && !is_model(given)).map(|(_, given)| given.clone());
+            events::columns(&row.iter().map(|(column, value)| (column.clone(), given(column).filter(|_| written.contains(&(column.clone(), value.clone()))).unwrap_or_else(|| value.clone()))).collect::<Vec<_>>())
+        };
         for (column, php) in closures {
-            let attributes = events::columns(&row);
+            let attributes = known(&row);
             let value = read(php, &locals)
                 .and_then(|function| invoke(&function, vec![attributes]))
                 .and_then(expanded)
@@ -3139,7 +3172,7 @@ pub mod rust_backend {
             replaced.push(column);
         }
         for (column, function) in functions {
-            let attributes = events::columns(&row);
+            let attributes = known(&row);
             events::put(&mut row, &column, expanded(invoke(&function, vec![attributes])?)?);
             replaced.push(column);
         }
