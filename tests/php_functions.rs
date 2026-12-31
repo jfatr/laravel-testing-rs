@@ -580,6 +580,11 @@ impl Random {
 
 /// An expression and the kind of each of its variables, $a, $b and $c.
 const EXPRESSIONS: &[(&str, &str)] = &[
+    ("strnatcmp($a, $b)", "nn"),
+    ("strnatcasecmp($a, $b)", "ss"),
+    ("strnatcmp($a . $b, $a . $c)", "inn"),
+    ("(function ($a) { natsort($a); return $a; })($a)", "l"),
+    ("(function ($a) { natcasesort($a); return $a; })($a)", "l"),
     (
         "(function ($a) { $r=[]; foreach ([['1'=>'x']] as ['1'=>$v]) $r[] = $v; return $r; })($a)",
         "s",
@@ -2247,6 +2252,92 @@ const RECORDED: &[(&str, Option<&str>)] = &[
         Some(r#""2026-01-022026-01-01""#),
     ),
 ];
+
+/// Of strcmp() PHP gives what memcmp() of the C library does: -1 or 1 on arm64, and other numbers on x86-64. The
+/// comparisons that read the sign have the same answer on all of them, and those that read the size need PHP.
+#[test]
+fn the_size_of_what_strcmp_gives_needs_php() {
+    for (code, expected) in [
+        ("strcmp('b', 'a') > 0", Some("true")),
+        ("strcmp('a', 'b') < 0 && 0 > strcmp('a', 'b')", Some("true")),
+        ("strcmp('a', 'b') <=> 0", Some("-1")),
+        (
+            "strcmp('a', 'b') === 0 || strcmp('a', 'b') == 1",
+            Some("false"),
+        ),
+        ("strcmp('a', 'b') ? 'other' : 'same'", Some("\"other\"")),
+        ("!strcmp('a', 'b')", Some("false")),
+        ("-strcmp('a', 'b') > 0", Some("true")),
+        (
+            "(function () { $a = strcmp('a', 'b'); return $a < 0; })()",
+            Some("true"),
+        ),
+        // PHP itself gives these.
+        (
+            "[strcmp('a', 'a'), strcmp('abc', 'a'), strcmp('a', 'abc')]",
+            Some("[0,1,-1]"),
+        ),
+        (
+            "[strncmp('abc', 'abd', 2), substr_compare('hello', 'llo', -3)]",
+            Some("[0,0]"),
+        ),
+        (
+            "['b' <=> 'a', 'a' <=> 'z', strcasecmp('A', 'd'), strncasecmp('Ab', 'ad', 2)]",
+            Some("[1,-1,-3,-2]"),
+        ),
+        (
+            "[substr_compare('HELLO', 'la', 3, 2, true), strnatcmp('a10', 'a9'), strnatcasecmp('A1', 'b1')]",
+            Some("[14,1,-1]"),
+        ),
+        // The size of these is the one of the machine.
+        ("strcmp('a', 'b')", None),
+        ("strcmp('a', 'b') === -1", None),
+        ("strcmp('a', 'c') < -1", None),
+        ("strcmp('a', 'b') + 1", None),
+        ("[strncmp('b', 'a', 1)]", None),
+        ("substr_compare('hello', 'help', 0)", None),
+        ("strcmp('a', 'b') + 5 > 0", None),
+        ("abs(strcmp('a', 'b')) < 0", None),
+        (
+            "array_map(fn ($text) => strcmp($text, 'b'), ['a']) < 0",
+            None,
+        ),
+        (
+            "(function () { switch (strcmp('a', 'b')) { case -1: return 1; } return 2; })() < 0",
+            None,
+        ),
+        (
+            "(function () { $a = strcmp('a', 'b'); return $a; })()",
+            None,
+        ),
+    ] {
+        let given = evaluated_json(code);
+        match expected {
+            Some(expected) => assert_eq!(given.as_deref(), Ok(expected), "{code}"),
+            None => assert!(
+                given
+                    .as_ref()
+                    .is_err_and(|error| error.contains("needs PHP")),
+                "{code}: {given:?}"
+            ),
+        }
+    }
+    // The next step has the result of this one.
+    within_an_application("the size of strcmp()", || {
+        let kept = rust_backend::evaluated("strcmp('a', 'b')", vec![])?;
+        let next = |code: &str| rust_backend::evaluated(code, vec![kept.clone()]);
+        assert_eq!(next("$order < 0\0order")?, Bool(true));
+        assert!(next("$order + 1\0order").is_err());
+        let says = |matcher: &str, want: i64| {
+            rust_backend::language::matches_unsized(&kept, matcher, &Int(want))
+        };
+        assert_eq!(says("toBeLessThan", 0)?, Some(true));
+        assert_eq!(says("toBeInt", 0)?, Some(true));
+        assert_eq!(says("toBe", 0)?, Some(false));
+        assert!(says("toBe", -1).is_err());
+        Ok(())
+    });
+}
 
 /// What PHPUnit 13 says of `expect($a)->toEqualCanonicalizing($b)`; None where another version says something else.
 #[test]

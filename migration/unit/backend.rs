@@ -5090,7 +5090,12 @@ pub mod rust_backend {
         #[cfg(rust_data)]
         data::objects::begin();
         STATE.with_borrow_mut(|state| state.moved.retain(|(_, of_case)| *of_case));
-        let (expression, value, mut scope) = expression(code, args)?;
+        let found = expression(code, args);
+        // The next step may read only its sign.
+        if let Some(only) = language::only_sign(&found) {
+            return Ok(language::unsized_value(only));
+        }
+        let (expression, value, mut scope) = found?;
         #[cfg(rust_data)]
         {
             bindings::ended()?;
@@ -5160,7 +5165,7 @@ pub mod rust_backend {
             locals.push(("args".to_owned(), all));
         }
         let mut scope = Scope { locals };
-        let value = scope.eval(&expression).map_err(|error| told(code, error))?;
+        let value = scope.signed(&expression).map_err(|error| told(code, error))?;
         Ok((expression, value, scope))
     }
 
@@ -6872,7 +6877,12 @@ pub mod rust_backend {
             for statement in statements {
                 match statement {
                     Stmt::Expr(expression) => {
-                        let value = self.eval(expression)?;
+                        let value = self.signed(expression);
+                        // Nobody reads its size here.
+                        if language::only_sign(&value).is_some() {
+                            continue;
+                        }
+                        let value = value?;
                         // `$query->where(...);` changes the query of the variable, which here is a value.
                         #[cfg(rust_data)]
                         if let Some(name) = changed_query(expression) {
@@ -6884,7 +6894,7 @@ pub mod rust_backend {
                         #[cfg(not(rust_data))]
                         let _ = value;
                     }
-                    Stmt::Return(value) => return Ok(Flow::Return(value.as_ref().map(|value| self.eval(value)).transpose()?.unwrap_or(Null))),
+                    Stmt::Return(value) => return Ok(Flow::Return(value.as_ref().map(|value| self.signed(value)).transpose()?.unwrap_or(Null))),
                     Stmt::Foreach(items, key, target, body) => {
                         let listed = items;
                         let items = self.eval(items)?;
@@ -6936,7 +6946,7 @@ pub mod rust_backend {
                             // Only the last condition decides, and none is always true.
                             let mut goes_on = true;
                             for condition in conditions {
-                                goes_on = self.eval(condition)?.truthy();
+                                goes_on = self.truth(condition)?;
                             }
                             if !goes_on {
                                 break;
@@ -6957,8 +6967,7 @@ pub mod rust_backend {
                     Stmt::If(branches, otherwise) => {
                         let mut taken = false;
                         for (condition, body) in branches {
-                            let asked = self.eval(condition)?;
-                            if self.holds(condition, &asked) {
+                            if self.truth(condition)? {
                                 taken = true;
                                 match self.run(body)? {
                                     Flow::Next => {}
@@ -7153,6 +7162,13 @@ pub mod rust_backend {
             value.truthy() || self.made(expression) == Some(Made::Collection)
         }
 
+        /// Whether PHP takes for true what an expression gives.
+        fn truth(&mut self, expression: &Expr) -> Result<bool> {
+            let value = self.signed(expression);
+            // It is no 0, whatever its size.
+            Ok(language::only_sign(&value).is_some() || self.holds(expression, &value?))
+        }
+
         /// The last moment of a unit with its microseconds, for what reads them.
         fn to_the_end(&self, expression: &Expr, value: Value) -> Value {
             // The clock that stopped there: `$this->travelTo(now()->endOfDay())`.
@@ -7173,7 +7189,7 @@ pub mod rust_backend {
             let name = name.trim_start_matches('\\');
             Ok(match (name, made) {
                 ("is_object", Made::Dates) => None,
-                ("is_object", _) | ("(bool)" | "(boolean)" | "boolval", Made::Collection) => Some(Bool(true)),
+                ("is_object", _) => Some(Bool(true)),
                 ("is_string" | "is_scalar", Made::Date | Made::End) | ("is_array", Made::Collection) => Some(Bool(false)),
                 ("gettype", Made::Date | Made::End | Made::Collection) => Some(text("object")),
                 ("(string)" | "strval", Made::Date | Made::End) => match value {
@@ -7775,7 +7791,29 @@ pub mod rust_backend {
         }
 
         fn eval(&mut self, expression: &Expr) -> Result<Value> {
-            let mut value = self.value_of(expression)?;
+            let value = self.signed(expression);
+            // Who asks here may read its size.
+            if let Some(only) = language::only_sign(&value) { Err(only.to_string().into()) } else { value }
+        }
+
+        /// The same for what reads only the sign of strcmp(), or gives on what it gets: the error is an OnlySign then.
+        fn signed(&mut self, expression: &Expr) -> Result<Value> {
+            let value = self.value_of(expression);
+            if let Some(only) = language::only_sign(&value) {
+                // Any other function got it from a callback of its own.
+                let gives = match expression {
+                    Expr::Call(name, _) => matches!(name.trim_start_matches('\\'), "strcmp" | "strncmp" | "substr_compare"),
+                    Expr::Method(..) | Expr::Static(..) | Expr::New(..) | Expr::NewDynamic(..) | Expr::Anonymous(..) => false,
+                    _ => true,
+                };
+                if !gives {
+                    return Err(only.to_string().into());
+                }
+            }
+            let mut value = value?;
+            if let Some(only) = language::read_unsized(&value) {
+                return Err(only.into());
+            }
             if matches!(expression, Expr::Variable(_) | Expr::Property(..) | Expr::Index(..)) {
                 self.as_it_is(expression, &mut value)?;
             }
@@ -7815,7 +7853,11 @@ pub mod rust_backend {
                 }
                 Expr::Assign(target, value) => {
                     let given = value;
-                    let value = self.eval(given)?;
+                    let value = self.signed(given);
+                    let value = match (language::only_sign(&value), &**target) {
+                        (Some(only), Expr::Variable(_) | Expr::Property(..)) => language::unsized_value(only),
+                        _ => value?,
+                    };
                     let made = self.made(given);
                     let dates = self.dates_in(given, &value);
                     let kept = self.kept_dates(target);
@@ -7869,7 +7911,7 @@ pub mod rust_backend {
                 }
                 Expr::Ternary(condition, then, otherwise) => {
                     let asked = condition;
-                    let condition = match (self.eval(condition), then) {
+                    let condition = match (self.signed(condition), then) {
                         // `$module instanceof Module ? $module->value : $module` of what may be a case or its value: the
                         // answer is known when it's the same for both.
                         #[cfg(rust_data)]
@@ -7879,15 +7921,16 @@ pub mod rust_backend {
                                 _ => Err(error),
                             };
                         }
+                        (condition, Some(then)) if language::only_sign(&condition).is_some() => return self.signed(then),
                         (condition, _) => condition?,
                     };
                     match (self.holds(asked, &condition), then) {
-                        (true, Some(then)) => self.eval(then)?,
+                        (true, Some(then)) => self.signed(then)?,
                         (true, None) => condition,
-                        (false, _) => self.eval(otherwise)?,
+                        (false, _) => self.signed(otherwise)?,
                     }
                 }
-                Expr::Keeping(_, body) => self.eval(body)?,
+                Expr::Keeping(_, body) => self.signed(body)?,
                 Expr::Block(statements) => match self.run(statements)? {
                     Flow::Return(value) => value,
                     _ => Null,
@@ -8263,6 +8306,7 @@ pub mod rust_backend {
                     }
                     Null
                 }
+                Expr::Call(name, args) if args.len() == 1 && matches!(name.trim_start_matches('\\'), "(bool)" | "(boolean)" | "boolval") => Bool(self.truth(&args[0])?),
                 Expr::Call(name, args) if name == "compact" => {
                     let mut names = Vec::new();
                     for arg in args {
@@ -8271,8 +8315,14 @@ pub mod rust_backend {
                             name => names.push(name),
                         }
                     }
-                    let known = |name: &Value| string(name).ok().and_then(|name| self.locals.iter().find(|(local, _)| *local == name)).map(|(_, value)| (name.clone(), in_cell(value)));
-                    Array(names.iter().filter_map(known).collect())
+                    let mut found = Vec::new();
+                    for name in names {
+                        let local = string(&name)?;
+                        if self.locals.iter().any(|(known, _)| *known == local) {
+                            found.push((name, self.eval(&Expr::Variable(local))?));
+                        }
+                    }
+                    Array(found)
                 }
                 // once(fn () => ...): one answer for each place and each value of its variables, `$this` among them.
                 Expr::Call(name, args) if name.trim_start_matches('\\') == "once" && matches!(args.as_slice(), [Expr::Lambda(..)]) => {
@@ -8496,25 +8546,30 @@ pub mod rust_backend {
                 }
                 Expr::Binary(op, left, right) => {
                     let (left_of, right_of) = (&**left, &**right);
-                    let left = if *op == "??" { self.set_or_null(left_of)? } else { self.eval(left_of)? };
                     if *op == "??" {
+                        let left = self.set_or_null(left_of)?;
                         #[cfg(rust_data)]
                         if let Some(value) = bindings::or_else(&left, || self.eval(right))? {
                             return Ok(value);
                         }
-                        return if left == Null { self.eval(right) } else { Ok(left) };
+                        return if left == Null { self.signed(right) } else { Ok(left) };
                     }
                     // && and || stop at the left operand, as PHP does.
-                    if *op == "&&" && !self.holds(left_of, &left) {
-                        return Ok(Bool(false));
-                    }
-                    if *op == "||" && self.holds(left_of, &left) {
-                        return Ok(Bool(true));
-                    }
-                    let right = self.eval(right)?;
                     if matches!(*op, "&&" | "||") {
-                        return Ok(Bool(self.holds(right_of, &right)));
+                        let left = self.truth(left_of)?;
+                        return Ok(Bool(if left == (*op == "||") { left } else { self.truth(right_of)? }));
                     }
+                    // Of strcmp() a comparison may read only the sign.
+                    let compares = matches!(*op, "===" | "!==" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "<=>");
+                    let left = if compares { self.signed(left_of) } else { self.eval(left_of) };
+                    if let Some(only) = language::only_sign(&left).filter(|_| compares) {
+                        return language::of_any_size(op, only, &self.eval(right_of)?, true);
+                    }
+                    let (left, right) = (left?, if compares { self.signed(right_of) } else { self.eval(right_of) });
+                    if let Some(only) = language::only_sign(&right).filter(|_| compares) {
+                        return language::of_any_size(op, only, &left, false);
+                    }
+                    let right = right?;
                     #[cfg(rust_data)]
                     bindings::unread(op, &[&left, &right])?;
                     let object = |made: Option<Made>| made.is_some_and(|made| made != Made::Dates);
@@ -8597,10 +8652,7 @@ pub mod rust_backend {
                         other => return Err(format!("the operator {other}").into()),
                     }
                 }
-                Expr::Not(value) => {
-                    let found = self.eval(value)?;
-                    Bool(!self.holds(value, &found))
-                }
+                Expr::Not(value) => Bool(!self.truth(value)?),
                 Expr::Lambda(params, body) => {
                     // `use (&$name)`: the variable is the same one inside and outside, also when nothing has set it yet.
                     let kept: &[String] = if let Expr::Keeping(kept, _) = &**body { kept } else { &[] };
@@ -8643,10 +8695,16 @@ pub mod rust_backend {
                     value
                 }
                 // PHP multiplies by -1: of 0.0 that is -0.0.
-                Expr::Negate(value) => match self.eval(value)? {
-                    Float(number) => Float(-number),
-                    value => Int(0).binary("minus", value)?,
-                },
+                Expr::Negate(value) => {
+                    let value = self.signed(value);
+                    if let Some(language::OnlySign(sign)) = language::only_sign(&value) {
+                        return Err(language::OnlySign(-sign).into());
+                    }
+                    match value? {
+                        Float(number) => Float(-number),
+                        value => Int(0).binary("minus", value)?,
+                    }
+                }
                 Expr::Index(array, index) => {
                     let (array, index) = (self.eval(array)?, self.eval(index)?);
                     // `$text[$n]`: a byte, counted from the end when it is negative.
@@ -8943,7 +9001,7 @@ pub mod rust_backend {
         let of_parameter = |local: &str| closure.params.iter().any(|param| [DATED, MADE, ENUM_OF].iter().any(|note| local.strip_suffix(note) == Some(&param.name)));
         locals.extend(closure.captured.iter().filter(|(local, _)| !of_parameter(local)).cloned());
         let mut scope = Scope { locals };
-        let value = scope.eval(&closure.body);
+        let value = scope.signed(&closure.body);
         for param in closure.params.iter().filter(|param| param.by_reference) {
             let after = scope.locals.iter().find(|(name, _)| *name == param.name).map(|(_, value)| in_cell(value));
             if value.is_ok() && after != given.iter().find(|(name, _)| *name == param.name).map(|(_, value)| value.clone()) {

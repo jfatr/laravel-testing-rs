@@ -858,7 +858,7 @@ pub(super) fn call(callable: &Value, args: Vec<Value>) -> Result<Value> {
 pub(super) fn changes_first(name: &str) -> bool {
     matches!(
         name.trim_start_matches('\\'),
-        "sort" | "rsort" | "usort" | "uasort" | "uksort" | "asort" | "arsort" | "ksort" | "krsort" | "shuffle" | "array_push" | "array_pop" | "array_shift" | "array_unshift" | "array_splice" | "data_set" | "data_fill" | "data_forget"
+        "sort" | "rsort" | "usort" | "uasort" | "uksort" | "asort" | "arsort" | "ksort" | "krsort" | "natsort" | "natcasesort" | "shuffle" | "array_push" | "array_pop" | "array_shift" | "array_unshift" | "array_splice" | "data_set" | "data_fill" | "data_forget"
     )
 }
 
@@ -882,14 +882,16 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
         ("rsort", rest) if rest.len() <= 1 => relist(ordered(items, rest.first(), true)?),
         ("asort", rest) if rest.len() <= 1 => keep(ordered(items, rest.first(), false)?),
         ("arsort", rest) if rest.len() <= 1 => keep(ordered(items, rest.first(), true)?),
+        ("natsort", []) => keep(ordered(items, Some(&Int(6)), false)?),
+        ("natcasesort", []) => keep(ordered(items, Some(&Int(6 | 8)), false)?),
         ("ksort" | "krsort", rest) if rest.len() <= 1 => {
             // By the keys, which carry their items.
             let keys: Vec<(Value, Value)> = items.iter().enumerate().map(|(index, (key, _))| (Int(index as i64), key.clone())).collect();
             keep(ordered(&keys, rest.first(), name == "krsort")?.into_iter().map(|(index, _)| items[int_of(&index).unwrap_or(0) as usize].clone()).collect())
         }
-        ("usort", [function]) => relist(sorted_with(items.clone(), &|a, b| ordering_of(call(function, vec![a.1.clone(), b.1.clone()])?))?),
-        ("uasort", [function]) => keep(sorted_with(items.clone(), &|a, b| ordering_of(call(function, vec![a.1.clone(), b.1.clone()])?))?),
-        ("uksort", [function]) => keep(sorted_with(items.clone(), &|a, b| ordering_of(call(function, vec![a.0.clone(), b.0.clone()])?))?),
+        ("usort", [function]) => relist(sorted_with(items.clone(), &|a, b| ordering_of(call(function, vec![a.1.clone(), b.1.clone()])))?),
+        ("uasort", [function]) => keep(sorted_with(items.clone(), &|a, b| ordering_of(call(function, vec![a.1.clone(), b.1.clone()])))?),
+        ("uksort", [function]) => keep(sorted_with(items.clone(), &|a, b| ordering_of(call(function, vec![a.0.clone(), b.0.clone()])))?),
         ("shuffle", []) => {
             let mut items = items.clone();
             for index in (1..items.len()).rev() {
@@ -974,12 +976,16 @@ fn ordered(items: &[(Value, Value)], flag: Option<&Value>, descending: bool) -> 
         Some(Int(1)) => by(&|a, b| a.number()?.partial_cmp(&b.number()?).ok_or_else(|| "a comparison with NAN".into())),
         Some(Int(2)) => by(&|a, b| Ok(bytes_of(a)?.cmp(&bytes_of(b)?))),
         Some(Int(10)) => by(&|a, b| Ok(bytes_of(a)?.to_ascii_lowercase().cmp(&bytes_of(b)?.to_ascii_lowercase()))),
+        Some(Int(flag @ (6 | 14))) => by(&|a, b| Ok(natural(&bytes_of(a)?, &bytes_of(b)?, *flag == 14))),
         Some(other) => Err(format!("a sort with the flag {}", shown(other)).into()),
     }
 }
 
-fn ordering_of(answer: Value) -> Result<std::cmp::Ordering> {
-    Ok(match answer {
+fn ordering_of(answer: Result<Value>) -> Result<std::cmp::Ordering> {
+    if let Some(OnlySign(sign)) = only_sign(&answer) {
+        return Ok(sign.cmp(&0));
+    }
+    Ok(match answer? {
         Int(number) => number.cmp(&0),
         Float(number) => (float_to_int(number)).cmp(&0),
         other => return Err(format!("an order that says {}", shown(&other)).into()),
@@ -1448,6 +1454,136 @@ fn wordwrap(value: &[u8], width: i64, glue: &[u8], cut: bool) -> Result<Vec<u8>>
     }
     out.extend(&value[start..]);
     Ok(out)
+}
+
+/// strcmp(), when the two texts differ in a byte: PHP gives what memcmp() of the C library does, and only its sign is
+/// always the same. glibc gives -1 or 1 on arm64, and on x86-64 the distance of the bytes or another number, as the
+/// processor and the length of the texts have it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OnlySign(pub i64);
+
+impl std::fmt::Display for OnlySign {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("needs PHP (the size of what strcmp() gives, which depends on the machine)")
+    }
+}
+
+impl std::error::Error for OnlySign {}
+
+/// strcmp(). PHP itself gives 0 for the same text, and -1 or 1 when one is the start of the other.
+fn byte_order(a: &[u8], b: &[u8]) -> Result<i64> {
+    let order = a.cmp(b) as i64;
+    if a.starts_with(b) || b.starts_with(a) { Ok(order) } else { Err(OnlySign(order).into()) }
+}
+
+/// Whether what an expression gives is a result without its size.
+pub(super) fn only_sign<T>(value: &Result<T>) -> Option<OnlySign> {
+    value.as_ref().err()?.downcast_ref().copied()
+}
+
+const UNSIZED: &str = " the result of strcmp()";
+
+/// Such a result as a value, for a variable or for the next step. Who reads it gets the error again.
+pub(super) fn unsized_value(only: OnlySign) -> Value {
+    object(UNSIZED, vec![("sign".into(), Int(only.0))])
+}
+
+pub(super) fn read_unsized(value: &Value) -> Option<OnlySign> {
+    let Object(id) = value else { return None };
+    STATE.with_borrow(|state| match state.objects.get(id.checked_sub(OBJECTS)? as usize)? {
+        (class, parts) if class == UNSIZED => integer(&parts[0].1).map(OnlySign),
+        _ => None,
+    })
+}
+
+/// `strcmp($a, $b) < 0`: the answer when every size gives the same one.
+pub(super) fn of_any_size(op: &'static str, only: OnlySign, other: &Value, is_left: bool) -> Result<Value> {
+    // An answer changes only where the two are the same.
+    let near = match other {
+        Int(number) => number.saturating_abs(),
+        Float(number) => float_to_int(number.abs()),
+        Null | Bool(_) | Array(_) => 1,
+        _ => return Err(only.into()),
+    };
+    let sizes = [1, near - 1, near, near + 1, i64::from(i32::MAX)].into_iter().filter(|size| (1..=i64::from(i32::MAX)).contains(size));
+    let mut answers = sizes.map(|size| {
+        let (size, other) = (Box::new(Expr::Literal(Int(only.0 * size))), Box::new(Expr::Literal(other.clone())));
+        let (left, right) = if is_left { (size, other) } else { (other, size) };
+        Scope { locals: Vec::new() }.eval(&Expr::Binary(op, left, right))
+    });
+    let first = answers.next().ok_or("a size")??;
+    for answer in answers {
+        if answer? != first {
+            return Err(only.into());
+        }
+    }
+    Ok(first)
+}
+
+/// What a matcher of Pest says of such a result, or None for what isn't one.
+pub fn matches_unsized(value: &Value, matcher: &str, want: &Value) -> Result<Option<bool>> {
+    let Some(only) = read_unsized(value) else {
+        return if let Some(only) = read_unsized(want) { Err(only.into()) } else { Ok(None) };
+    };
+    let compared = |op: &'static str| Ok(Some(of_any_size(op, only, want, true)?.truthy()));
+    Ok(match matcher {
+        "toBe" => return compared("==="),
+        "toBeGreaterThan" => return compared(">"),
+        "toBeGreaterThanOrEqual" => return compared(">="),
+        "toBeLessThan" => return compared("<"),
+        "toBeLessThanOrEqual" => return compared("<="),
+        "toBeInt" | "toBeNumeric" | "toBeScalar" | "toBeTruthy" => Some(true),
+        "toBeNull" | "toBeTrue" | "toBeFalse" | "toBeFalsy" | "toBeEmpty" | "toBeString" | "toBeFloat" | "toBeBool" | "toBeArray" | "toBeObject" | "toBeIterable" => Some(false),
+        _ => return Err(only.into()),
+    })
+}
+
+/// strnatcmp(), as PHP's strnatcmp.c compares: numbers by their value, and no spaces.
+fn natural(a: &[u8], b: &[u8], caseless: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering::Equal;
+    if a.is_empty() || b.is_empty() {
+        return a.len().cmp(&b.len());
+    }
+    let at = |text: &[u8], index: usize| text.get(index).copied().unwrap_or(0);
+    let start = |text: &[u8]| (0..).find(|&index| at(text, index) != b'0' || !at(text, index + 1).is_ascii_digit()).unwrap_or(0);
+    let (mut i, mut j) = (start(a), start(b));
+    loop {
+        let space = |byte: u8| matches!(byte, b' ' | 9..=13);
+        while space(at(a, i)) {
+            i += 1;
+        }
+        while space(at(b, j)) {
+            j += 1;
+        }
+        if at(a, i).is_ascii_digit() && at(b, j).is_ascii_digit() {
+            // After a zero the first digit that differs decides; otherwise the longer number, and then that digit.
+            let fraction = at(a, i) == b'0' || at(b, j) == b'0';
+            let mut first = Equal;
+            loop {
+                let (one, other) = (at(a, i), at(b, j));
+                match (one.is_ascii_digit(), other.is_ascii_digit()) {
+                    (true, true) => first = first.then(one.cmp(&other)),
+                    (false, false) => break,
+                    (longer, _) => return if longer { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less },
+                }
+                if fraction && first != Equal {
+                    return first;
+                }
+                (i, j) = (i + 1, j + 1);
+            }
+            let ends = (i >= a.len()).cmp(&(j >= b.len())).reverse();
+            if first != Equal || ends != Equal || i >= a.len() {
+                return first.then(ends);
+            }
+        }
+        let folded = |byte: u8| if caseless { byte.to_ascii_uppercase() } else { byte };
+        let order = folded(at(a, i)).cmp(&folded(at(b, j)));
+        (i, j) = (i + 1, j + 1);
+        let ends = (i >= a.len()).cmp(&(j >= b.len())).reverse();
+        if order != Equal || ends != Equal || i >= a.len() {
+            return order.then(ends);
+        }
+    }
 }
 
 /// strcasecmp(): how far apart the first two letters that differ are, or 1 and -1 for the longer text.
@@ -2087,8 +2223,7 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             Text(out)
         }
-        // Only the sign says something: some builds of PHP give the difference of the bytes.
-        ("strcmp", [_, _]) => order(bytes(0)?.cmp(&bytes(1)?)),
+        ("strcmp", [_, _]) => Int(byte_order(&bytes(0)?, &bytes(1)?)?),
         ("strcasecmp", [_, _]) => Int(caseless(&bytes(0)?, &bytes(1)?)),
         ("strncmp" | "strncasecmp", [_, _, Int(size @ 0..)]) => {
             let cut = |at: usize| -> Result<Vec<u8>> {
@@ -2097,7 +2232,22 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 Ok(value)
             };
             let (a, b) = (cut(0)?, cut(1)?);
-            if name == "strncmp" { order(a.cmp(&b)) } else { Int(caseless(&a, &b)) }
+            Int(if name == "strncmp" { byte_order(&a, &b)? } else { caseless(&a, &b) })
+        }
+        ("strnatcmp" | "strnatcasecmp", [_, _]) => order(natural(&bytes(0)?, &bytes(1)?, name == "strnatcasecmp")),
+        ("substr_compare", [_, _, Int(offset), rest @ ..]) if rest.len() <= 2 => {
+            let (whole, mut b) = (bytes(0)?, bytes(1)?);
+            let start = if *offset < 0 { (whole.len() as i64 + offset).max(0) } else { *offset } as usize;
+            let mut a = whole.get(start..).ok_or("substr_compare() from past the end, which throws")?.to_vec();
+            match rest.first() {
+                None | Some(Null) => {}
+                Some(Int(size @ 0..)) => {
+                    a.truncate(*size as usize);
+                    b.truncate(*size as usize);
+                }
+                Some(_) => return Err("substr_compare() of a negative length, which throws".into()),
+            }
+            Int(if rest.get(1).is_some_and(Value::truthy) { caseless(&a, &b) } else { byte_order(&a, &b)? })
         }
         ("str_ireplace", [search, replace, _]) if !matches!(search, Array(_)) && !matches!(replace, Array(_)) => {
             let (search, replace, value) = (bytes(0)?.to_ascii_lowercase(), bytes(1)?, bytes(2)?);
@@ -3126,7 +3276,7 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
             }
             listed([Array(passed), Array(failed)])
         }
-        ("sort", [function @ Callback(_)]) => Array(sorted_with(items.to_vec(), &|a, b| Ok(int_of(&call(function, vec![a.1.clone(), b.1.clone()])?)?.cmp(&0)))?),
+        ("sort", [function @ Callback(_)]) => Array(sorted_with(items.to_vec(), &|a, b| ordering_of(call(function, vec![a.1.clone(), b.1.clone()])))?),
         ("avg" | "average", [] | [_]) => {
             let mut values = Vec::new();
             for entry in items {
