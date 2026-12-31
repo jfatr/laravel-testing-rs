@@ -8,13 +8,17 @@ Run `cargo build --locked --bin cargo-laravel-test` in the repository. From the 
 
 | Command | Generated units and profiles | Local reuse |
 | --- | --- | --- |
-| `suite test` | One runtime rlib, one rlib per batch in a multi-batch group, and one executable per group. A lone batch can compile straight to an executable. Direct rustc uses O0 and no incremental compilation. The linker strips symbols, and batches in a link group share the executable by hard link where possible. | The optional `--cache` keys compiler identity, source digest, flags and input artifacts. It verifies both the artifacts and the executable's case list. Use a single private cache for trusted checkouts of the project. |
+| `suite test` | One runtime rlib, one rlib per batch in a multi-batch group, and one executable per group. A lone batch can compile straight to an executable. Direct rustc uses O0 and no incremental compilation. The linker strips symbols, and batches in a link group share the executable by hard link where possible. | The batch cache keys compiler identity, source digest, flags and input artifacts. `suite test` defaults to `.laravel-test/cache` and `--cache` selects another directory. The build verifies its artifacts and the executable's case list. Use a single private cache for trusted checkouts of the project. |
 | `suite rust` | The reference fixture has 450 Cargo units, including 39 generated test-group crates, the evaluator plus its build script, a jobs rlib, the application, the migrations rlib and one test executable. The evaluator, groups and final test use O0 and line tables. Jobs use O1 in one codegen unit with debug information off. The application and 364 registry compile units use O3. | Cargo incrementally builds the workspace and the path application. The evaluator, groups and harness default to 256 codegen units. Non-incremental dependencies default to 16. The generated migrations live apart from the tests so changing a test preserves the migration artifact. LLVM and Forge have separate local targets. |
 | `suite browser` | One workspace per side, sharing a target directory. Each side compiles the browser support library and one test executable. The direct Rust-side graph has 521 Cargo units, including 460 registry compile units and 54 build-script runs. The PHP side uses a separate generated models crate and the Rust side uses the application and jobs crate. Application and generated models override O1 dependency defaults to O0 and disable debug information. Jobs use O1 with one codegen unit. | Cargo fingerprints the selected side, dependencies and browser-engine feature. The generated evaluator sources are included in the side's library. The stand-alone data relay used by `suite test` with `rust_data = true` has its own Cargo target, O1 for the binary, O2 for dependencies and O0 for generated models. |
 
 `suite rust` keeps factory bodies, signatures and PHP function tables in the test executable. The evaluator declares their types and links the tables by symbol. This keeps edits to table contents off the evaluator's dependency graph. Each test group imports the evaluator. A group with a file left out can use separate crates for just the files in the invocation.
 
 On the first LLVM build the evaluator's rlib occupied 122 MiB and its incremental state occupied 294 MiB. The jobs rlib contained one codegen object plus archive bookkeeping. Total LLVM incremental state was 811 MiB of the 2.8 GiB debug target after the initial build.
+
+The dispatchers have different invalidation boundaries. In `suite test` a change to translated code invalidates its batch and the group binary that links it. PHP application code alone leaves that artifact key alone when the translation and inputs are unchanged. The optional Rust data relay tracks generated model and factory inputs through Cargo. In `suite browser` the evaluator and factory bodies belong to the side's library and a changed library relinks its harness. The Rust application is a dependency of the Rust-side build.
+
+The incremental compiler invocation in `migration/unit-build.php` belongs to the standalone unit-batch compiler. The dispatcher that builds the ordinary `suite test` batches uses the artifact cache described above. For `suite rust`, PHP test helper tables can change in the harness alone, while the Rust helpers are source modules of the evaluator.
 
 ## Compiler observations
 
@@ -28,6 +32,8 @@ Cranelift came from `nightly-2026-11-13`. A probe put an intentional panic insid
 | Forge v0.3.0, direct backend | 229.5 s | 0.8 s | 36.19 s |
 
 Each repeat passed all 9,000 cases. The LLVM setup trial compiled before the benchmark fixture's schema bug was fixed. Its first-run test results were excluded, and its compile included dependency resolution and a model-fit retry. The Forge build used the corrected schema and an already resolved lockfile. The two cold samples are indicative, and the repeat comparison uses the same successful fixture. Forge built the cold pilot faster. LLVM ran the cases faster on repeat.
+
+Cranelift also compiled the branch's generated Rust workspace with `cargo test --test suite --no-run` and a separate target. The first build took 251.74 seconds, the median repeat took 0.34 seconds, and the target occupied 2.07 GiB. Those are compiler-only timings on the nightly frontend. The application cases were left unrun in this configuration because of the panic probe.
 
 For the PHP-backed suite, use `suite build --jobs 4 --cache CACHE --output OUT tests/Feature` to isolate the build. Use a fresh cache for each cold sample and the same cache for its repeat. The fixture generated 20 batches and four linked binaries. The batch timer includes case-list verification. The full pipeline was timed with `suite test --jobs 4 --workers 4` using an already populated cache.
 
@@ -97,12 +103,14 @@ The 0.44 second difference is smaller than the spread of repeated runs. The bran
 
 The browser checkout has one case that visits a local application route and checks its response. The run used `suite browser rust --config browser.toml`, the direct browser engine, and Chromium 156.0.8078.79. The browser command inherits Cargo's compiler configuration. The suite's pinned Forge selection applies to the Rust and batch commands.
 
-| LLVM browser run | Whole command | Case execution |
-| --- | ---: | ---: |
-| Empty target | 431.35 s | 2.3 s |
-| Repeat, median of two | 1.85 s | 1.1 s |
+| Browser backend | Empty target, whole command | Repeat, median of 3 | Case on repeat, median of 3 | Target |
+| --- | ---: | ---: | ---: | ---: |
+| LLVM | 431.35 s | 2.08 s | 0.9 s | 2.34 GiB |
+| Forge v0.3.0 | 240.13 s | 2.55 s | 0.8 s | 1.83 GiB |
 
-The browser times include model preparation, Cargo and application startup. The generated library carries the evaluator, and the final link happens in the integration test harness. One browser case checks this entry point and provides no estimate for the run time of a large browser suite.
+Each browser run passed the case. The Forge browser builds selected the pinned backend library through `RUSTFLAGS` with its matching rustc and used a separate target. The warm differences are at the scale of process startup. A PHP configuration repair for verification fell between the cold samples, and a short baseline package check overlapped the Forge cold sample. The browser times include model preparation, Cargo and application startup. The generated library carries the evaluator, and the final link happens in the integration test harness. One browser case checks this entry point and provides no estimate for the run time of a large browser suite.
+
+Cranelift was also tried with `cargo test --test suite --features direct --no-run` on a separate target. Compilation took 253.47 seconds on an empty target and a median of 0.39 seconds on three repeats. Its target occupied 1.90 GiB. This compile-only result has no browser verdict or browser execution time.
 
 ## Forge store and Git worktrees
 
@@ -121,3 +129,19 @@ A separate Forge v0.3.0 experiment ran a one-test Rust crate with `serde_json` o
 The explicit seed reported 10 of 13 units seeded, 27.0 MB copied and two incremental snapshot references. The stored units and seeded units both saved work in the third checkout. The store occupied 29 MiB and the target directories occupied 40, 29 and 36 MiB when measured separately, which can count hard-linked files more than once. Keep the store and target on the same filesystem for hard links and reflinks where supported.
 
 [Forge v0.3.0 cache and worktree documentation](https://github.com/0xtlt/forge/blob/v0.3.0/docs/cli.md#forge-worktree-seed) · [Unreleased worktree change](https://github.com/0xtlt/forge/pull/1863)
+
+## Verification
+
+The fixture script reproduced 300 translated files with 9,000 active cases. Local formatting, Clippy with warnings denied, and the PHP migration test passed. The full local Cargo suite passed on retry with 715 passed, zero failed and six repository-marked ignores. The retry used the same tests serially after fixing library lookup for the task-local PHP binary and enabling Zend OPcache. These local repository builds omitted debug information to fit the test targets on disk.
+
+GitHub Actions passed the Rust, public fixture and CodeQL workflows on the draft's code and initial benchmark commit. Public verification included both database-template engines, the browser page comparisons, models, conditions and lifecycle checks.
+
+The local PostgreSQL `verify-rust.sh` check passed. It compared 49 cases on PHP and Rust, checked the excluded case, passed 56 cases with their rows supplied by Rust, and exercised the expected fake and connection-loss failures. `verify-unit.sh` also passed.
+
+The local template, new-project, conditions, browser and MariaDB template checks passed. The template run includes the PHPUnit mock-boundary fixture. The browser check used system Chromium because the Playwright browser download was unavailable on this machine.
+
+The supplementary `verify-packages.sh` run with Livewire 4.4 and Inertia 3.8 found three of seven expected `Box::fill` reference-parameter diagnostics. The same check against the unmodified `befaef3` sources with the same dependencies also found three. Its positive group passed and both revisions produced all 23 expected failing verdicts in the negative group.
+
+## Measurement limits
+
+The cold Rust and browser figures are individual samples. Coverage used one Linux host, the synthetic application and a single browser case. Forge changes after v0.3.0 were reviewed in source. The store experiments exercised a local store and real Git worktrees, with portable incremental restores after an edit in a second full-suite worktree and remote S3 outside measured scope.
