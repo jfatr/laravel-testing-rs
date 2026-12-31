@@ -225,6 +225,9 @@ pub(super) fn run(
         .or(browser.workers)
         .unwrap_or(suite.config.workers.min(workers()))
         .max(1);
+    // Carry the record for this build into both runs without making Cargo depend on its contents.
+    let inputs = tempfile::NamedTempFile::new_in(&home)?;
+    fs::copy(project.generated.join("inputs.txt"), inputs.path())?;
     // Both are built before any runs: a build takes the processor that the times would need.
     for &side in sides {
         // Keep the compiled suite for the selected files reusable when only the case name changes.
@@ -241,7 +244,7 @@ pub(super) fn run(
             BTreeMap::new()
         } else {
             let files = RunFiles::new(&home, side);
-            let found = project.execute(side, &chosen, threads, &files)?;
+            let found = project.execute(side, &chosen, threads, &files, inputs.path())?;
             runs.insert(side.name(), files.json());
             found
         };
@@ -1834,13 +1837,13 @@ impl<'a> Project<'a> {
         let marked = self.database_url("\u{1}");
         let (before, after) = marked.split_once('\u{1}').context("a database URL")?;
         Ok(format!(
-            "mod settings {{\n    pub const DRIVER: &str = {:?};\n    pub const TEMPLATE: &str = {:?};\n    pub const ROOT: &str = {:?};\n    pub const LANES: &str = {:?};\n    pub const SERVER: &str = {:?};\n    pub const INPUTS: &str = include_str!({:?});\n    pub static ENV: &[(&str, &str)] = &[{env}];\n    pub fn lane(number: usize) -> String {{\n        {lane}\n    }}\n    pub fn database_url(database: &str) -> String {{\n        format!(\"{{}}{{database}}{{}}\", {before:?}, {after:?})\n    }}\n}}\n",
+            "mod settings {{\n    pub const DRIVER: &str = {:?};\n    pub const TEMPLATE: &str = {:?};\n    pub const ROOT: &str = {:?};\n    pub const LANES: &str = {:?};\n    pub const SERVER: &str = {:?};\n    pub const INPUTS: &str = {:?};\n    pub static ENV: &[(&str, &str)] = &[{env}];\n    pub fn lane(number: usize) -> String {{\n        {lane}\n    }}\n    pub fn database_url(database: &str) -> String {{\n        format!(\"{{}}{{database}}{{}}\", {before:?}, {after:?})\n    }}\n}}\n",
             self.driver,
             self.template,
             self.suite.root.display().to_string(),
             lanes.display().to_string(),
             server.display().to_string(),
-            self.included(&self.generated.join("inputs.txt"), "../../.."),
+            self.included(&self.generated.join("inputs.txt"), "../.."),
         ))
     }
 
@@ -1983,6 +1986,7 @@ impl<'a> Project<'a> {
         cases: &[&Case],
         threads: usize,
         files: &RunFiles,
+        inputs: &Path,
     ) -> Result<BTreeMap<String, Outcome>> {
         let _ = fs::remove_file(&files.results);
         fs::write(&files.results, b"")?;
@@ -1990,6 +1994,7 @@ impl<'a> Project<'a> {
         command.args(["--", "--exact", &format!("--test-threads={threads}")]);
         command.args(cases.iter().filter_map(|case| case.test.as_ref()));
         command.env("LARAVEL_TEST_RESULTS", &files.results);
+        command.env("LARAVEL_TEST_BROWSER_INPUTS", inputs);
         if std::env::var_os("RUST_MIN_STACK").is_none() {
             command.env("RUST_MIN_STACK", (16 << 20).to_string());
         }

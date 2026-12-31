@@ -665,3 +665,49 @@ fn facts_only_refresh_cannot_leave_previously_generated_models_current() {
         "{calls}"
     );
 }
+
+#[test]
+fn a_controller_edit_updates_the_browser_record_without_a_compile_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let config_file = base.join("laravel-testing.toml");
+    let config = std::fs::read_to_string(&config_file).unwrap() + "\n[browser]\n";
+    write(&config_file, &config);
+    write(&base.join("app/tests/Browser/SmokeTest.php"), "<?php\n");
+    let controller = base.join("app/app/Http/Controllers/Example.php");
+    write(&controller, "<?php // first\n");
+    let browser = || {
+        let output = suite(base, &["browser", "php"]).output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("fixture needs PHP"),
+            "{output:?}"
+        );
+    };
+    browser();
+    let application = base.join(".laravel-test/application");
+    let record = std::fs::read_dir(application)
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| std::fs::read_dir(entry.path()).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join("inputs.txt"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let before = std::fs::read_to_string(&record).unwrap();
+    let source = base.join(".laravel-test/browser/php/tests/suite.rs");
+    let code = std::fs::read_to_string(&source).unwrap();
+    let setting = code
+        .lines()
+        .find(|line| line.contains("const INPUTS"))
+        .unwrap();
+    assert!(
+        setting.contains("inputs.txt") && !setting.contains("include_str!"),
+        "{setting}"
+    );
+    write(&controller, "<?php // edited\n");
+    browser();
+    assert_ne!(before, std::fs::read_to_string(record).unwrap());
+    assert_eq!(code, std::fs::read_to_string(source).unwrap());
+}
