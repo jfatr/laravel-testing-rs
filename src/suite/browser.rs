@@ -196,6 +196,7 @@ pub(super) fn run(
     let (mode, only) = given.split_first().context(
         "Say against which application: suite browser php|rust|compare [TEST_FILE_OR_FOLDER]...",
     )?;
+    laravel_testing::direct::is_quick().map_err(anyhow::Error::msg)?;
     let sides: &[Side] = match mode.as_str() {
         "php" => &[Side::Php],
         "rust" => &[Side::Rust],
@@ -233,6 +234,7 @@ pub(super) fn run(
         }
     }
     let mut outcomes = BTreeMap::new();
+    let mut browsers = BTreeMap::new();
     let mut runs = BTreeMap::new();
     for &side in sides {
         let started = Instant::now();
@@ -255,6 +257,14 @@ pub(super) fn run(
             chosen.len() - found.len(),
             started.elapsed().as_secs_f64(),
         );
+        // A good run on Blood Browser must not look like one on Chrome.
+        let output = fs::read(RunFiles::new(&home, side).log).unwrap_or_default();
+        if let Some(line) = laravel_testing::direct::told(&String::from_utf8_lossy(&output))
+            .filter(|_| !chosen.is_empty())
+        {
+            println!("  {line}");
+            browsers.insert(side.name(), line.to_owned());
+        }
         outcomes.insert(side.name(), found);
     }
     let rows: Vec<Row> = cases
@@ -281,7 +291,7 @@ pub(super) fn run(
         let list: Vec<Value> = rows.iter().map(Row::json).collect();
         super::write_report(
             &path,
-            &json!({"mode": mode, "engine": engine()?, "workers": threads, "totals": totals, "files": files, "cases": list, "runs": runs}),
+            &json!({"mode": mode, "engine": engine()?, "browsers": browsers, "workers": threads, "totals": totals, "files": files, "cases": list, "runs": runs}),
         )
         .with_context(|| format!("Cannot write {}", path.display()))?;
     }
