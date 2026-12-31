@@ -839,6 +839,8 @@ if (is_dir($directory)) {
     }
 }
 
+unset($candidates, $found, $chosen, $candidate);
+
 // The models: every Eloquent model of app/, the factories' models and Sanctum's tokens.
 $classes = array_keys($factories);
 foreach (phpFiles($root.'/app') as $file) {
@@ -877,6 +879,7 @@ foreach (["$root/database/seeders", "$root/database/operations"] as $directory) 
     if (is_dir($directory)) foreach (phpFiles($directory) as $file) $named .= file_get_contents($file->getPathname());
 }
 preg_match_all('/^use\s+\\\\?([\w\\\\]+)/m', $named, $imports);
+unset($named);
 foreach (array_unique($imports[1]) as $class) {
     try {
         // Looking for a class of a test's file would run the file.
@@ -897,6 +900,7 @@ $factorySources = implode('', array_map(static fn (array $factory) => file_get_c
 $enumSources = implode('', array_map(static fn (string $class) => enum_exists($class) ? (string) file_get_contents((string) (new ReflectionClass($class))->getFileName()) : '', $classes));
 preg_match_all('/(?:->|::)([\w\x80-\xff]+)\s*\(/', $testSources.$enumSources.$factorySources, $called);
 $called = array_fill_keys($called[1], true);
+unset($enumSources);
 $enumMethods = [];
 $ancestors = [];
 foreach ($classes as $class) {
@@ -1030,6 +1034,7 @@ foreach ($models as $class => $info) {
     if (isset($factories[$class])) {
         [$factoryClass, $path, $node] = $factories[$class];
         $translator->factory = $factoryClass;
+        unset($factories[$class][2]);
         $node = withTraits($node, $root, $parser);
         $ident = rustIdent($class);
         $definition = definitionArray($node->getMethod('definition'));
@@ -1136,7 +1141,16 @@ $rust .= "];\n\n/// What the methods of the models and the enums say that they g
 foreach (array_unique([...array_keys($models), ...array_filter($classes, enum_exists(...))]) as $class) foreach (returned($class) as $name => $type) $rust .= '    '.rustTuple($class, (string) $name, $type).",\n";
 // By the words of the tests, which are read once for all the classes.
 $words = [];
-foreach (['/\w+/', '/[\w\x80-\xff]+/'] as $word) if (preg_match_all($word, $testSources, $found)) $words += array_fill_keys($found[0], true);
+// Split at newlines so that even a word spanning two source files is unchanged.
+// On ASCII text the two definitions of a word agree.
+for ($offset = 0; $offset < strlen($testSources); $offset = $end) {
+    $end = $offset + 65536;
+    $end = $end < strlen($testSources) ? (strpos($testSources, "\n", $end) ?: strlen($testSources)) : strlen($testSources);
+    $chunk = substr($testSources, $offset, $end - $offset);
+    if (preg_match_all('/\w+/', $chunk, $found)) $words += array_fill_keys($found[0], true);
+    if (preg_match('/[\x80-\xff]/', $chunk) && preg_match_all('/[\w\x80-\xff]+/', $chunk, $found)) $words += array_fill_keys($found[0], true);
+}
+unset($found, $chunk, $testSources);
 $services = array_filter($classes, static fn (string $class): bool => !isset($models[$class]) && isset($words[substr((string) strrchr('\\'.$class, '\\'), 1)]) && class_exists($class) && !enum_exists($class));
 $rust .= "];\n\n/// The same of the other classes of the application that the tests name, with `date` and `collection` too.\npub static SERVICE_RETURNS: &[(&str, &str, &str)] = &[\n";
 foreach ($services as $class) foreach (serviceReturns($class) as $name => $type) $rust .= '    '.rustTuple($class, (string) $name, $type).",\n";
@@ -1560,10 +1574,12 @@ function namedArguments(E\CallLike $node): array
     return array_map(static fn (Node\Arg $arg) => $arg->name->toString(), array_values(array_filter($node->getRawArgs(), static fn ($arg) => $arg instanceof Node\Arg && $arg->name !== null)));
 }
 
-/** The code of a file of the application that is asked for again: its tree is kept. */
+/** Keep a short window for consecutive lookups of methods, traits and scopes.
+ * Bound both indexes: a method node itself retains its entire body. */
 function parsed(string $file, PhpParser\Parser $parser): array
 {
     static $known = [];
+    if (!isset($known[$file]) && count($known) >= 16) array_shift($known);
     return $known[$file] ??= tree($file, $parser);
 }
 
@@ -1573,6 +1589,7 @@ function methodNode(ReflectionMethod $method, PhpParser\Parser $parser): ?T\Clas
     static $known = [];
     $file = (string) $method->getFileName();
     if (!isset($known[$file])) {
+        if (count($known) >= 16) array_shift($known);
         $known[$file] = [];
         foreach ((new PhpParser\NodeFinder)->findInstanceOf(parsed($file, $parser), T\ClassMethod::class) as $node) $known[$file][$node->name->toString().':'.$node->getEndLine()] ??= $node;
     }
