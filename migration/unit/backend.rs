@@ -7226,6 +7226,27 @@ pub mod rust_backend {
             }
         }
 
+        /// An array written in the step, with its dates as json_encode() writes them.
+        fn with_json_dates(&self, expression: &Expr, value: &Value) -> Result<Option<Value>> {
+            let (Expr::Array(written), Array(items)) = (expression, value) else { return Ok(None) };
+            if written.len() != items.len() || written.iter().any(|(_, _, spread)| *spread) {
+                return Ok(None);
+            }
+            let mut all = Vec::new();
+            for ((_, of, _), (key, item)) in written.iter().zip(items) {
+                let item = match self.made(of) {
+                    Some(Made::Date | Made::End) if *item != Null => method(&self.to_the_end(of, item.clone()), &Expr::Literal(Null), "toJSON", Vec::new())?,
+                    Some(Made::Dates) => match self.with_json_dates(of, item)? {
+                        Some(item) => item,
+                        None => return Ok(None),
+                    },
+                    _ => item.clone(),
+                };
+                all.push((key.clone(), item));
+            }
+            Ok(Some(Array(all)))
+        }
+
         /// What a function asks of an object that is a text or an array here, when that answers another thing.
         fn of_object(&self, name: &str, args: &[Expr], value: &Value) -> Result<Option<Value>> {
             let Some(made) = args.first().and_then(|arg| self.made(arg)).filter(|_| *value != Null) else { return Ok(None) };
@@ -7238,6 +7259,10 @@ pub mod rust_backend {
                 ("(string)" | "strval", Made::Date | Made::End) => match value {
                     Text(date) if date.get(19) == Some(&b'.') => Some(Text(date[..19].to_vec())),
                     _ => None,
+                },
+                ("json_encode", Made::Dates) if args.len() == 1 => match self.with_json_dates(&args[0], value)? {
+                    Some(value) => Some(function("json_encode", vec![value])?),
+                    None => return Err("needs PHP (json_encode() of dates in an array)".into()),
                 },
                 ("json_encode", Made::Date | Made::End) if args.len() == 1 => {
                     let date = method(&self.to_the_end(&args[0], value.clone()), &Expr::Literal(Null), "toJSON", Vec::new())?;
