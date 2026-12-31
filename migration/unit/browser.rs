@@ -167,6 +167,9 @@ pub mod browser_data {
 
     // --- The application in Rust ------------------------------------------------------
 
+    /// The page stays signed in from a request to the next.
+    pub fn signed_out() {}
+
     pub fn sign_in(user: SignIn) -> Result<()> {
         SIGNED.with_borrow(|signed| *locked(signed) = Some(user));
         Ok(())
@@ -276,6 +279,19 @@ pub mod browser_data {
     pub fn routed() -> Result<()> {
         Ok(())
     }
+
+    /// The log of the application is not read here.
+    pub fn logs() -> Result<()> {
+        Err("needs PHP (the log of the application)".into())
+    }
+
+    pub fn logged() -> Result<Vec<(String, Value, Value)>> {
+        Ok(Vec::new())
+    }
+
+    pub fn forget_logs() {}
+
+    pub fn quiet_reports() {}
 
     #[cfg(not(php_application))]
     pub fn hears() -> Result<()> {
@@ -401,8 +417,7 @@ pub mod browser_data {
         }
 
         pub fn acting_as(user: &Value, model: &rust_backend::data::TypedModel) -> Result<()> {
-            let mut key = String::new();
-            rust_backend::encode_json(&rust_backend::key(user)?, &mut key)?;
+            let key = rust_backend::json_text(&rust_backend::key(user)?)?;
             tell("user", serde_json::json!([model.class, serde_json::from_str::<serde_json::Value>(&key)?]))
         }
 
@@ -410,8 +425,7 @@ pub mod browser_data {
         pub fn configured(values: &[(Value, Value)]) -> Result<()> {
             let mut set = STATE.with_borrow(|(_, state)| state["config"].as_object().cloned()).unwrap_or_default();
             for (key, value) in values {
-                let mut json = String::new();
-                rust_backend::encode_json(value, &mut json)?;
+                let json = rust_backend::json_text(value)?;
                 set.insert(rust_backend::string(key)?, serde_json::from_str(&json)?);
             }
             tell("config", serde_json::Value::Object(set))

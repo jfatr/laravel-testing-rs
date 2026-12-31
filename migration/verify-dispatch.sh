@@ -19,6 +19,12 @@ final class Ship implements ShouldQueue {
     use Dispatchable, Queueable;
     public function __construct(public string $id) {}
 }
+final class Sender {
+    public function dispatch(string $id): \Illuminate\Foundation\Bus\PendingDispatch
+    {
+        return Ship::dispatch($id)->onQueue('high');
+    }
+}
 final class Recorder implements Dispatcher {
     public function dispatch($job) {
         if ($job->id === 'broken') throw new \RuntimeException('queue unavailable');
@@ -38,6 +44,7 @@ $app->instance(Dispatcher::class, new Recorder);
 Log::$seen = [];
 return new class('dispatches') extends \PHPUnit\Framework\TestCase {
     public function seen(): array { return Log::$seen; }
+    public function sender(): Sender { return new Sender; }
 };
 PHP
 cat > "$dest/example.php" <<'PHP'
@@ -72,6 +79,11 @@ test('chained helper', function () {
     dispatch(new Ship('a'))->onQueue('high')->delay(5);
     expect($this->seen())->toBe(['a:high:5']);
 });
+test('discarded instance dispatch runs before the next assertion', function () {
+    $sender = $this->sender();
+    $sender->dispatch('a');
+    expect($this->seen())->toBe(['a:high:0']);
+});
 test('stored until released', function () {
     $pending = Ship::dispatch('a');
     expect($this->seen())->toBe([]);
@@ -91,4 +103,4 @@ sed -E "s/:(default|high):/:other:/g" "$dest/example.php" > "$dest/bad.php"
 php migration/unit.php "$dest/bad.php" "$dest/bad"
 rustc --edition 2021 --test -D warnings "$dest/bad/tests.rs" -o "$dest/bad/run"
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
-grep -q '1 passed; 8 failed' "$dest/log"
+grep -q '1 passed; 9 failed' "$dest/log"

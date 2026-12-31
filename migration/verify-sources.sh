@@ -335,7 +335,7 @@ test('protected disk', function () {
 test('independent', function () { expect(true)->toBeTrue(); });
 PHP
 compile_suite disk
-test "$(grep -c 'FAKE_DISK.lock()' "$dest/disk/tests.rs")" -eq 1
+test "$(grep -c 'fake_disk_guard()' "$dest/disk/tests.rs")" -eq 1
 cat > "$dest/forward.php" <<'PHP'
 <?php
 function visitNumber(int $n,Closure $verify): void {

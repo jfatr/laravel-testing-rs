@@ -193,6 +193,23 @@ function browserRoleName(string $name): bool
         browserRoleSource()!==null;
 }
 
+/** The arguments of a call at the places of its parameters, also those with a name. */
+function placedArguments(E $call, array $names, string $invalid, string $unknown): array
+{
+    $args=[];
+    $named=false;
+    foreach ($call->args as $i=>$arg) {
+        must($arg instanceof PhpParser\Node\Arg && !$arg->byRef && !$arg->unpack,$call,$invalid);
+        if ($arg->name) {
+            $named=true;
+            $i=array_search((string)$arg->name,$names,true);
+        } else must(!$named,$call,'positional after named argument');
+        must($i!==false && isset($names[$i]) && !isset($args[$i]),$call,$unknown);
+        $args[$i]=$arg->value;
+    }
+    return $args;
+}
+
 function browserRole(E\MethodCall $call, ?string $page): array
 {
     $method = (string)$call->name;
@@ -203,17 +220,7 @@ function browserRole(E\MethodCall $call, ?string $page): array
             $call,'a provisioned browser model is required');
         $names=$staff ? (projectNames('platform_parameters') ?: ['page','role','email']) :
             ($employee ? (projectNames('employee_parameters') ?: ['page','account','scope','email']) : (projectNames('sign_in_parameters') ?: ['page','user']));
-        $args=[];
-        $named=false;
-        foreach ($call->args as $i=>$arg) {
-            must($arg instanceof PhpParser\Node\Arg && !$arg->byRef && !$arg->unpack,$call,'invalid role model');
-            if ($arg->name) {
-                $named=true;
-                $i=array_search((string)$arg->name,$names,true);
-            } else must(!$named,$call,'positional after named argument');
-            must($i!==false && isset($names[$i]) && !isset($args[$i]),$call,'unknown or duplicate role parameter');
-            $args[$i]=$arg->value;
-        }
+        $args=placedArguments($call,$names,'invalid role model','unknown or duplicate role parameter');
         if ($staff) {
             must($page!==null && ($args[0] ?? null) instanceof E\Variable && $args[0]->name===$page,
                 $call,'expected current platform page');
@@ -235,18 +242,8 @@ function browserRole(E\MethodCall $call, ?string $page): array
     must($modulesAllowed || $admin || in_array($method,projectNames('plain_roles'),true),
         $call,'unsupported browser role');
     $names=$admin ? ['email','page'] : (projectNames('role_parameters') ?: ['page','email','modules']);
-    $args=[];
-    $named=false;
-    foreach ($call->args as $i=>$arg) {
-        must($arg instanceof PhpParser\Node\Arg && !$arg->unpack && !$arg->byRef,$call,'unsupported role argument');
-        if ($arg->name) {
-            $named=true;
-            $i=array_search((string)$arg->name,$names,true);
-        } else must(!$named,$call,'positional after named argument');
-        must($i!==false && isset($names[$i]) && !isset($args[$i]) && ($i!==2 || $modulesAllowed),
-            $call,'unknown or duplicate role argument');
-        $args[$i]=$arg->value;
-    }
+    if (!$modulesAllowed) unset($names[2]);
+    $args=placedArguments($call,$names,'unsupported role argument','unknown or duplicate role argument');
     must($page!==null && count($args)>=1 && count($args)<=($modulesAllowed?3:2),$call,'expected role on current frontend page');
     $screen = $args[$admin?1:0] ?? null;
     must($screen instanceof E\Variable && $screen->name===$page,$call,'role requires current frontend page');

@@ -285,14 +285,11 @@ pub fn share(dir: &Path, files: &[PathBuf]) -> Result<()> {
                 .as_ref()
                 .map_or(String::new(), |l| format!("//loaders\n{l}\n//functions\n"));
             let text = format!("\n{loaders}{}\n", own.join("\n"));
-            let mut marks = "#".to_string();
-            while text.contains(&format!("\"{marks}")) {
-                marks.push('#');
-            }
             writeln!(
                 tail,
-                "php_items{}!(r{marks}\"{text}\"{marks});",
-                if mode == 1 { "_strict" } else { "" }
+                "php_items{}!({});",
+                if mode == 1 { "_strict" } else { "" },
+                raw_string(&text)
             )?;
         }
         fs::write(
@@ -308,6 +305,15 @@ pub fn share(dir: &Path, files: &[PathBuf]) -> Result<()> {
         write_shared(dir, mode, items.values().copied())?;
     }
     Ok(())
+}
+
+/// The text as a raw string of Rust, with the marks that it needs.
+pub fn raw_string(text: &str) -> String {
+    let mut marks = "#".to_string();
+    while text.contains(&format!("\"{marks}")) {
+        marks.push('#');
+    }
+    format!("r{marks}\"{text}\"{marks}")
 }
 
 fn shared_name(function: &str) -> Option<&str> {
@@ -475,6 +481,26 @@ pub fn file_php_uses(code: &str) -> Result<Vec<String>> {
     )?;
     let [uses, _] = php.uses;
     Ok(uses)
+}
+
+/// The classes and traits that a translated file gives its test case, `pest()->use(FakesPayments::class)`: Laravel calls
+/// their `setUpFakesPayments()` before each case, whether a step names them or not.
+pub fn file_php_context(code: &str) -> Vec<String> {
+    let named: BTreeSet<&str> = code
+        .split("require_context(")
+        .skip(1)
+        .filter_map(|rest| rest.split_once("::class()").map(|(class, _)| class))
+        .collect();
+    // `classes!` has the full name of each one.
+    code.lines()
+        .filter_map(|line| line.trim().split_once(" {").map(|(class, _)| class))
+        .filter(|class| {
+            class.contains("::") && named.contains(class.rsplit("::").next().unwrap_or_default())
+        })
+        .map(|class| class.replace("::", "\\"))
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect()
 }
 
 // The shared functions that this code names, and those that they name in turn.
@@ -855,35 +881,28 @@ pub(crate) fn skip_php_literal(rest: &str) -> Option<usize> {
     if let Some(length) = php_literal(rest) {
         return Some(length);
     }
-    if let Some(body) = rest.strip_prefix('"') {
-        let mut escaped = false;
-        return Some(
-            body.char_indices()
-                .find(|(_, c)| {
-                    let end = *c == '"' && !escaped;
-                    escaped = *c == '\\' && !escaped;
-                    end
-                })
-                .map_or(rest.len(), |(i, _)| i + 2),
-        );
+    if rest.starts_with('"') {
+        return Some(quoted_end(rest));
     }
     rest.starts_with("<<<")
         .then(|| document(rest, 3 + usize::from(rest.starts_with("<<<\""))))
 }
 
+/// The length of the PHP string that starts here, up to the quote like its first one that no
+/// backslash escapes.
+fn quoted_end(rest: &str) -> usize {
+    let bytes = rest.as_bytes();
+    let mut at = 1;
+    while at < bytes.len() && bytes[at] != bytes[0] {
+        at += if bytes[at] == b'\\' { 2 } else { 1 };
+    }
+    (at + 1).min(rest.len())
+}
+
 /// The length of the single-quoted string, nowdoc or comment that starts here.
 pub(crate) fn php_literal(rest: &str) -> Option<usize> {
-    if let Some(body) = rest.strip_prefix('\'') {
-        let mut escaped = false;
-        return Some(
-            body.char_indices()
-                .find(|(_, c)| {
-                    let end = *c == '\'' && !escaped;
-                    escaped = *c == '\\' && !escaped;
-                    end
-                })
-                .map_or(rest.len(), |(i, _)| i + 2),
-        );
+    if rest.starts_with('\'') {
+        return Some(quoted_end(rest));
     }
     if let Some(body) = rest.strip_prefix("/*") {
         return Some(body.find("*/").map_or(rest.len(), |i| i + 4));
@@ -907,7 +926,7 @@ fn factory_steps(function: &str, strict: bool) -> String {
     let mut at = 0;
     while at < function.len() {
         let rest = &function[at..];
-        if let Some(length) = php_text(rest) {
+        if let Some(length) = skip_php_literal(rest) {
             at += length;
             continue;
         }
@@ -943,26 +962,6 @@ fn factory_steps(function: &str, strict: bool) -> String {
     out
 }
 
-/// The length of a text or a comment of PHP that starts here.
-fn php_text(rest: &str) -> Option<usize> {
-    if rest.starts_with("<<<") {
-        return Some(document(
-            rest,
-            3 + usize::from(rest.starts_with("<<<\"") || rest.starts_with("<<<'")),
-        ));
-    }
-    let Some(body) = rest.strip_prefix('"') else {
-        return php_literal(rest);
-    };
-    let mut escaped = false;
-    let end = body.char_indices().find(|(_, c)| {
-        let end = *c == '"' && !escaped;
-        escaped = *c == '\\' && !escaped;
-        end
-    });
-    Some(end.map_or(rest.len(), |(i, _)| i + 2))
-}
-
 /// Where the chain that starts with `::factory(` makes its rows: after its first `->create(...)`.
 fn rows_end(chain: &str) -> Option<usize> {
     let mut at = 2;
@@ -976,7 +975,7 @@ fn rows_end(chain: &str) -> Option<usize> {
         loop {
             let rest = &chain[at..];
             let next = rest.chars().next()?;
-            at += php_text(rest).unwrap_or(next.len_utf8());
+            at += skip_php_literal(rest).unwrap_or(next.len_utf8());
             match next {
                 '(' | '[' | '{' => depth += 1,
                 ')' | ']' | '}' => depth -= 1,
@@ -1002,7 +1001,7 @@ fn step_of(code: &str) -> Option<(String, Vec<String>)> {
     let mut at = 0;
     while at < code.len() {
         let rest = &code[at..];
-        if let Some(length) = php_text(rest) {
+        if let Some(length) = skip_php_literal(rest) {
             let text = &rest[..length];
             if !text.starts_with('\'') && (!text.starts_with('"') || text.contains('$')) {
                 return None;
@@ -1452,6 +1451,61 @@ fn arguments(code: &str) -> Result<Vec<&str>> {
         at += c.len_utf8();
     }
     bail!("Unclosed macro")
+}
+
+/// A `pub static` declaration and initializer of generated code.
+pub struct Table<'a> {
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub value: &'a str,
+    pub range: std::ops::Range<usize>,
+}
+
+/// The tables of generated code. One with a type of its own, or with functions, is not among them.
+pub fn tables(code: &str) -> Result<Vec<Table<'_>>> {
+    let mut found = statics(code)?;
+    found.retain(|entry| {
+        entry
+            .kind
+            .split(|c: char| "&[](), ".contains(c))
+            .all(|word| ["", "str", "bool", "i64", "u64", "usize", "f64"].contains(&word))
+    });
+    Ok(found)
+}
+
+/// The public statics of a generated module, including ones whose values call for its Rust types.
+pub fn statics(code: &str) -> Result<Vec<Table<'_>>> {
+    const START: &str = "pub static ";
+    let (mut found, mut at) = (Vec::new(), 0);
+    while at < code.len() {
+        if let Some(end) = skip(code, at)? {
+            at = end;
+            continue;
+        }
+        if !code[at..].starts_with(START) {
+            at += code[at..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let head = &code[at + START.len()..];
+        let (declared, _) = head.split_once(" = ").context("A static without a value")?;
+        let (name, kind) = declared
+            .split_once(": ")
+            .context("A static without a type")?;
+        let value = at + START.len() + declared.len() + " = ".len();
+        let mut end = value;
+        while !code[end..].starts_with(';') {
+            let next = code[end..].chars().next().context("Unclosed static")?;
+            end = skip(code, end)?.unwrap_or(end + next.len_utf8());
+        }
+        found.push(Table {
+            name,
+            kind,
+            value: &code[value..end],
+            range: at..end + 1,
+        });
+        at = end + 1;
+    }
+    Ok(found)
 }
 
 /// rustfmt does not know where the body of `php_class!` and `php_fn!` goes, nor formats a line that it
@@ -1906,5 +1960,27 @@ check_exception(catching(move || -> Result<()> { g('?').or_raise(); Ok(()) }), t
 'outer: loop { break 'outer; }
 "##
         );
+    }
+
+    #[test]
+    fn tables_are_the_statics_of_plain_data() {
+        let code = "// pub static A: &str = \"\";\npub static NAMES: &[(&str, bool)] = &[(\"it's; \\\"b\\\"\", true)];\npub static RUN: fn() = go;\npub static RAW: &str = r#\"a\"; b\"#;\npub const C: u8 = 1;\n";
+        let found = tables(code).unwrap();
+        let read: Vec<_> = found
+            .iter()
+            .map(|table| (table.name, table.kind, table.value))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("NAMES", "&[(&str, bool)]", "&[(\"it's; \\\"b\\\"\", true)]"),
+                ("RAW", "&str", "r#\"a\"; b\"#"),
+            ]
+        );
+        assert!(
+            code[found[0].range.clone()].starts_with("pub static NAMES")
+                && code[found[1].range.clone()].ends_with("b\"#;")
+        );
+        assert!(tables("pub static A: &str = \"\"").is_err());
     }
 }

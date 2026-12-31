@@ -1,18 +1,23 @@
 //! `suite rust`: the translated tests of `[rust] tests`, run against the application in Rust.
 //!
-//! The test files stay the ones that PHP runs. This writes a Cargo crate in
-//! `.laravel-test/rust/` with the runtime, `backend.rs` (which answers their steps with the
-//! application in Rust), the factories generated from the PHP ones, the project's Rust helpers and
-//! the selected files, and runs it with `cargo test`.
+//! The test files stay the ones that PHP runs. This writes a Cargo workspace in
+//! `.laravel-test/rust/` and runs it with `cargo test`:
+//!
+//! - `evaluator/`: the runtime, `backend.rs` (which answers the steps with the application in Rust), the
+//!   factories generated from the PHP ones and the project's Rust helpers.
+//! - `relay/`: what is between the cases and PostgreSQL, compiled once.
+//! - `files/`: the test files, a few in each crate, so that a change of one compiles only those.
+//! - `tests/suite.rs`: the cases of the selected files, and the tables of `facts.rs`.
 use super::{Suite, workers};
 use crate::source;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,12 +30,22 @@ pub(super) struct Backend {
     pub(super) application: String,
     /// Rust versions of the PHP test helpers that the cases call: a file with
     /// `pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)>`.
+    /// Of a PHP class whose work the application in Rust does: `Class->method`, whose first argument is the object,
+    /// `Class::method` for a static one, and `Class::__construct` and `Class::resolve` (the one of the container) for
+    /// an object that needs more than its arguments.
     pub(super) helpers: Option<PathBuf>,
     /// The test files and folders whose cases run against it.
     pub(super) tests: Vec<String>,
+    /// Folders and files of the application in PHP, such as `app/Support/Fabrication`, whose classes only make the data of
+    /// tests and seeders: the cases run their PHP in Rust, as that of the factories. Never the classes under test.
+    #[serde(default)]
+    pub(super) data: Vec<String>,
     /// Only the cases whose Rust test name (`InvoiceSearchTest__it_finds_…`) contains one of these.
     #[serde(default)]
     cases: Vec<String>,
+    /// The cases that say nothing of the application in Rust, such as those that read the PHP source.
+    #[serde(default)]
+    not_applicable: Vec<NotApplicable>,
     /// The test files in the crate: those with a case to run, or every file of `tests`.
     #[serde(default)]
     compile: Compile,
@@ -41,6 +56,77 @@ pub(super) struct Backend {
     /// PHP test database without Laravel's `migrations` table, with the connection of the
     /// application's .env.testing or .env. A file is loaded as it is.
     pub(super) schema: Option<PathBuf>,
+    /// The rows that the PHP test case finds in its database before the first case, as SQL: what
+    /// its preparation seeds.
+    rows: Option<PathBuf>,
+    /// The crates that its helpers use beside those of the generated one, as Cargo.toml has them.
+    #[serde(default)]
+    dependencies: BTreeMap<String, toml::Value>,
+}
+
+/// Cases that don't apply to the application in Rust: they neither run nor pass there, and are counted apart. In PHP
+/// they run as the others.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotApplicable {
+    /// A test file, a folder of them or a glob.
+    tests: String,
+    /// Only the test with this PHP name, with all its data sets.
+    name: Option<String>,
+    reason: String,
+}
+
+impl std::fmt::Display for NotApplicable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.tests)?;
+        self.name
+            .iter()
+            .try_for_each(|name| write!(f, " ({name:?})"))
+    }
+}
+
+/// An entry of `not_applicable` and its test files.
+struct Apart<'a> {
+    entry: &'a NotApplicable,
+    files: BTreeSet<&'a str>,
+}
+
+impl Apart<'_> {
+    fn has(&self, path: &str, name: &str) -> bool {
+        self.files.contains(path)
+            && self
+                .entry
+                .name
+                .as_ref()
+                .is_none_or(|test| source::excluded_case(name, std::slice::from_ref(test)))
+    }
+}
+
+/// The files of each entry, among those of `[rust] tests`. One without a reason or without a file is an error.
+fn apart<'a>(entries: &'a [NotApplicable], files: &'a BTreeSet<String>) -> Result<Vec<Apart<'a>>> {
+    entries
+        .iter()
+        .map(|entry| {
+            ensure!(
+                !entry.reason.trim().is_empty(),
+                "[[rust.not_applicable]] {entry}: say the reason"
+            );
+            let glob = globset::Glob::new(&entry.tests)
+                .context("[[rust.not_applicable]] tests")?
+                .compile_matcher();
+            let folder = [entry.tests.trim_end_matches('/').to_owned()];
+            let files: BTreeSet<&str> = files
+                .iter()
+                .map(String::as_str)
+                .filter(|path| source::selected(&folder, path) || glob.is_match(path))
+                .collect();
+            ensure!(
+                !files.is_empty(),
+                "[[rust.not_applicable]] {entry} matches no test file of [rust] tests"
+            );
+            Ok(Apart { entry, files })
+        })
+        .collect()
 }
 
 /// `selected` builds in a fraction of the time and disk when few cases of a large suite run.
@@ -57,32 +143,78 @@ enum Compile {
 /// The cases of a test file in the crate.
 struct FileCases<'a> {
     path: &'a str,
-    /// Its place among all the files of `[rust] tests`, whichever are compiled.
-    index: usize,
     /// The translated function, the PHP name and the Rust test name of each.
     cases: Vec<(&'a str, &'a str, String)>,
     /// The Rust test names of those to run.
     chosen: Vec<String>,
+    /// Of those that would run, the ones that don't apply: the entry of each.
+    apart: Vec<usize>,
 }
 
 impl FileCases<'_> {
     fn compiled(&self, compile: Compile) -> bool {
-        compile == Compile::All || !self.chosen.is_empty()
+        compile == Compile::All && !self.cases.is_empty() || !self.chosen.is_empty()
     }
 }
 
 /// The generated crate's library: the migrations, which only a new schema recompiles.
-pub(super) const LIB: &str = "//! Written by `cargo laravel-test suite rust`: the test database's migrations. laravel-rust rebuilds\n//! its test databases when the crate that registers them recompiles, so they live apart from the\n//! tests, which change on each translation.\nlaravel::db::migrations!(pub fn schema = \"migrations\");\n";
+const LIB: &str = "//! Written by `cargo laravel-test suite rust`: the test database's migrations. laravel-rust rebuilds\n//! its test databases when the crate that registers them recompiles, so they live apart from the\n//! tests, which change on each translation.\nlaravel::db::migrations!(pub fn schema = \"migrations\");\n";
 
-/// The generated crate's build script.
+/// The connections that the application in Rust has a schema dump for, in `database/schema`.
+fn dumped(krate: &Path) -> Vec<String> {
+    let mut found: Vec<String> = fs::read_dir(krate.join("database/schema"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.strip_suffix("-schema.sql")
+                .or_else(|| name.strip_suffix("-schema.dump"))
+                .map(str::to_owned)
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Write the library of the test database. laravel-rust loads the application's own dump of a
+/// connection before the migrations, and the tables of schema.sql would then be there twice: a
+/// dump that makes nothing goes in its place.
+pub(super) fn write_library(home: &Path, krate: &Path) -> Result<()> {
+    let dumps = dumped(krate);
+    let mut library = LIB.to_owned();
+    if !dumps.is_empty() {
+        library.push_str("\n/// In place of the application's own schema dumps: schema.sql makes the tables.\npub fn dumps() -> laravel::db::SchemaDumps {\n    laravel::db::schema!(\"dumps\")\n}\n");
+    }
+    for connection in dumps {
+        write_if_changed(
+            &home.join(format!("dumps/{connection}-schema.sql")),
+            b"SELECT 1;\n",
+        )?;
+    }
+    write_if_changed(&home.join("src/lib.rs"), library.as_bytes())
+}
+
+/// The call that gives the application the dumps of [`write_library`], when it wrote any.
+pub(super) fn with_dumps(krate: &Path, library: &str) -> String {
+    if dumped(krate).is_empty() {
+        String::new()
+    } else {
+        format!("\n        .with_schema({library}::dumps())")
+    }
+}
+
+/// The evaluator's build script. The other crates have none of these: what they use of it is compiled there.
 const BUILD: &str = r#"fn main() {
     println!("cargo:rustc-cfg=rust_backend");
     println!("cargo:rustc-cfg=rust_data");
-    for name in ["rust_backend", "rust_data", "php_application", "rust_events", "unit_runtime"] {
+    // The macros of the runtime are those of the crates of the tests.
+    println!("cargo:rustc-cfg=unit_runtime");
+    println!("cargo:rustc-cfg=relay_crate");
+    for name in ["rust_backend", "rust_data", "php_application", "relay_crate", "rust_events", "unit_runtime"] {
         println!("cargo::rustc-check-cfg=cfg({name})");
     }
-    // Without it, any change to the tests reruns this script and recompiles the library, whose
-    // migrations then rebuild every test database.
     println!("cargo::rerun-if-changed=build.rs");
 }
 "#;
@@ -95,7 +227,13 @@ pub(super) fn inputs(suite: &Suite) -> Vec<PathBuf> {
     };
     let mut paths = vec![suite.resolve(&backend.krate)];
     paths.extend(backend.helpers.iter().map(|path| suite.resolve(path)));
-    paths.extend(backend.schema.iter().map(|path| suite.resolve(path)));
+    paths.extend(
+        backend
+            .schema
+            .iter()
+            .chain(&backend.rows)
+            .map(|path| suite.resolve(path)),
+    );
     paths
 }
 
@@ -103,40 +241,102 @@ pub(super) fn application() -> String {
     "app::testing::configure".into()
 }
 
-/// One `suite rust` of a project at a time: they share the crate, whose tests depend on the files
-/// chosen, and the binary that cargo builds from it. Take it before reading what to translate or
-/// run, and keep it until the tests end.
-pub(super) fn lock(suite: &Suite) -> Result<File> {
-    let home = suite.base.join(".laravel-test/rust");
+/// One run of `suite rust`, or of `suite browser`, of a project at a time: they share the crate,
+/// whose tests depend on the files chosen, and the binary that cargo builds from it. Take it before
+/// reading what to translate or run, and keep it until the tests end.
+pub(super) fn lock(suite: &Suite, phase: &str) -> Result<File> {
+    let home = suite.base.join(".laravel-test").join(phase);
     fs::create_dir_all(&home)?;
     // All of it is written again, and some has values of the application's configuration.
     write_if_changed(&home.join(".gitignore"), b"*\n")?;
     let lock = File::create(home.join("run.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            println!("Waiting for another `suite rust` of this project to finish.");
-            lock.lock().context("Cannot lock .laravel-test/rust")?;
+    if let Err(error) = lock.try_lock() {
+        if let TryLockError::WouldBlock = error {
+            println!("Waiting for another `suite {phase}` of this project to finish.");
         }
-        Err(TryLockError::Error(error)) => {
-            return Err(error).context("Cannot lock .laravel-test/rust");
-        }
+        lock.lock()
+            .with_context(|| format!("Cannot lock .laravel-test/{phase}"))?;
     }
     Ok(lock)
+}
+
+/// How long the phases of a run took.
+#[derive(Default)]
+struct Times {
+    waited: Duration,
+    /// Translating the tests, and reading the application in PHP meanwhile.
+    prepared: Duration,
+    translated: Duration,
+    read: Duration,
+    written: Duration,
+    compiled: Duration,
+    ran: Duration,
+}
+
+impl std::fmt::Display for Times {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seconds = |time: Duration| format!("{:.1} s", time.as_secs_f64());
+        let all = self.waited + self.prepared + self.written + self.compiled + self.ran;
+        write!(f, "Times: {}", seconds(all))?;
+        if self.waited > Duration::from_millis(50) {
+            write!(f, ", {} waiting for another run", seconds(self.waited))?;
+        }
+        write!(
+            f,
+            ", {} preparing (tests {}, models {}), {} writing the crates, {} compiling, {} running the cases",
+            seconds(self.prepared),
+            seconds(self.translated),
+            seconds(self.read),
+            seconds(self.written),
+            seconds(self.compiled),
+            seconds(self.ran)
+        )
+    }
+}
+
+/// The time since `from`, which begins again now.
+fn lap(from: &mut Instant) -> Duration {
+    let now = Instant::now();
+    now - std::mem::replace(from, now)
 }
 
 pub(super) fn run(
     suite: &Suite,
     only: &[String],
     threads: Option<usize>,
-    cargo_args: &[String],
+    jobs: usize,
 ) -> Result<bool> {
-    let backend = suite
-        .config
-        .rust
-        .as_ref()
-        .context("Add a [rust] section to run the tests against the application in Rust")?;
+    let backend = suite.backend()?;
     let targets = suite.select(&backend.tests)?;
+    let mut times = Times::default();
+    let mut clock = Instant::now();
+    let _lock = lock(suite, "rust")?;
+    times.waited = lap(&mut clock);
+    let home = suite.base.join(".laravel-test/rust");
+    let mut all: BTreeSet<String> = suite.test_files(&[])?.into_iter().collect();
+    all.extend(source::read_manifest(&suite.tests)?.into_keys());
+    all.retain(|path| source::selected(&targets, path));
+    let apart = apart(&backend.not_applicable, &all)?;
+    // The tests of [rust] tests that changed are translated again, as `suite test` does.
+    let mut selected = suite.test_files(only)?;
+    selected.retain(|path| source::selected(&targets, path));
+    // The models of the application in PHP, its factories and what else a step may ask of it. Neither needs the other.
+    let project = std::thread::scope(|scope| {
+        let models = scope.spawn(|| {
+            let started = Instant::now();
+            let project = super::browser::Project::of_rust(suite, backend, &home);
+            (project, started.elapsed())
+        });
+        let translated = super::prepare(suite, jobs, &selected);
+        times.translated = clock.elapsed();
+        let (project, read) = models
+            .join()
+            .map_err(|_| anyhow!("The thread of the models panicked"))?;
+        times.read = read;
+        translated.and(project)
+    })?;
+    suite.check_enums()?;
+    times.prepared = lap(&mut clock);
     let manifest = source::read_manifest(&suite.tests)?;
     let files: Vec<(&String, &serde_json::Value)> = manifest
         .iter()
@@ -162,18 +362,22 @@ pub(super) fn run(
         .resolve(&backend.krate)
         .canonicalize()
         .context("The [rust] crate does not exist")?;
-    let plan = plan(&files, &excluded, only, &backend.cases)?;
+    check_apart(&apart, &files, &excluded, only)?;
+    let plan = plan(&files, &excluded, &apart, only, &backend.cases)?;
+    let (left_out, reasons) = not_applicable(&apart, &plan);
     let chosen: Vec<&String> = plan.iter().flat_map(|file| &file.chosen).collect();
     let cases: usize = plan.iter().map(|file| file.cases.len()).sum();
     if chosen.is_empty() {
         println!(
-            "Rust backend: 0 of {cases} cases, of {} files; no case of these files is in [rust] cases, nothing to run",
-            plan.len()
+            "Rust backend: 0 of {cases} cases, of {} files{left_out}; no {}case of these files is in [rust] cases, nothing to run",
+            plan.len(),
+            if left_out.is_empty() { "" } else { "other " }
         );
+        print!("{reasons}");
         return Ok(true);
     }
     println!(
-        "Rust backend: {} of {cases} cases, compiling {} of {} files, against {}",
+        "Rust backend: {} of {cases} cases{left_out}, compiling {} of {} files, against {}",
         chosen.len(),
         plan.iter()
             .filter(|file| file.compiled(backend.compile))
@@ -181,27 +385,34 @@ pub(super) fn run(
         plan.len(),
         krate.display()
     );
-    let home = suite.base.join(".laravel-test/rust");
     fs::create_dir_all(home.join("migrations"))?;
     fs::create_dir_all(home.join("tests"))?;
 
     // The runtime, as each batch has it, and the backend that answers its steps.
-    for name in ["runtime.rs", "testing.rs", "language.rs"] {
+    for name in [
+        "runtime.rs",
+        "testing.rs",
+        "language.rs",
+        "spreadsheets.rs",
+        "word.rs",
+        "xml.rs",
+        "openssl.rs",
+    ] {
         write_if_changed(
             &home.join(name),
             &fs::read(suite.asset(&format!("unit/{name}")))?,
         )?;
     }
     write_if_changed(&home.join("backend.rs"), &evaluator(suite, Some(&krate))?)?;
-    // The models of the application in PHP, its factories and what else a step may ask of it.
-    let project = super::browser::Project::of_rust(suite, backend, &home)?;
     let models = project.write_facts(&home)?;
-    let mut signatures = signatures(&suite.root.join("tests"))?;
-    signatures.push_str(&php_test_env(suite));
-    write_if_changed(&home.join("signatures.rs"), signatures.as_bytes())?;
+    write_signatures(suite, &home)?;
     let schema = match &backend.schema {
         Some(path) => fs::read(suite.resolve(path))?,
         None => dump_schema(suite)?,
+    };
+    let schema = match &backend.rows {
+        Some(path) => [schema, fs::read(suite.resolve(path))?].join(&b"\n"[..]),
+        None => schema,
     };
     write_if_changed(&home.join("schema.sql"), &schema)?;
     write_if_changed(
@@ -211,7 +422,7 @@ pub(super) fn run(
 
     // laravel-rust rebuilds its test databases whenever the crate that calls `migrations!`
     // recompiles: in a library of their own, they outlive a new translation of the tests.
-    write_if_changed(&home.join("src/lib.rs"), LIB.as_bytes())?;
+    write_library(&home, &krate)?;
 
     let (package, laravel) = app_package(&krate)?;
     super::jobs::write_crate(
@@ -223,14 +434,13 @@ pub(super) fn run(
             krate.display().to_string()
         ),
     )?;
-    let cargo = format!(
-        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\n{jobs}app = {{ package = {package:?}, path = {:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n{jobs_profile}\n[workspace]\n",
-        krate.display().to_string(),
-        jobs = super::jobs::DEPENDENCY,
-        jobs_profile = super::jobs::PROFILE,
+    let app = format!(
+        "{{ package = {package:?}, path = {:?} }}",
+        krate.display().to_string()
     );
-    write_if_changed(&home.join("Cargo.toml"), cargo.as_bytes())?;
-    write_if_changed(&home.join("build.rs"), BUILD.as_bytes())?;
+    let laravel = format!("{{ package = \"laravel-rust\", {laravel}, default-features = false }}");
+    write_evaluator_manifest(&home, backend, &app, &laravel)?;
+    write_relay(&home)?;
     // The application's versions of the crates they share, again whenever its lockfile changes.
     if krate.join("Cargo.lock").is_file() {
         let digest = super::digest(&krate.join("Cargo.lock"))?;
@@ -243,54 +453,62 @@ pub(super) fn run(
         }
     }
 
-    let mut rust = String::from(
-        "// Written by `cargo laravel-test suite rust`: the translated tests, against the application in Rust.\n#![recursion_limit = \"512\"]\n#![allow(dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\ninclude!(\"../signatures.rs\");\nuse laravel_test_jobs as app_jobs;\ninclude!(\"../cases.rs\");\n#[path = \"../app.rs\"]\nmod app_facts;\n",
+    let mut evaluator = format!(
+        "// Written by `cargo laravel-test suite rust`: what answers the steps of the translated tests.\n{ATTRIBUTES}include!(\"../../runtime.rs\");\ninclude!(\"../../testing.rs\");\ninclude!(\"../../backend.rs\");\ninclude!(\"../factories.rs\");\ninclude!(\"../signatures.rs\");\npub use laravel_test_jobs as app_jobs;\ninclude!(\"../../cases.rs\");\n#[path = \"../app.rs\"]\npub mod app_facts;\n"
     );
-    rust.push_str(&super::browser::models_module(&krate, &models)?);
+    evaluator.push_str(&super::browser::models_module(&krate, &models)?);
     // The helpers file may also have `configure`, which sets a key of config([...]).
     let mut configure = "None";
-    match &backend.helpers {
-        Some(path) => {
-            let path = suite.resolve(path).canonicalize().context("The [rust] helpers file does not exist")?;
-            if fs::read_to_string(&path)?.contains("pub fn configure(") {
-                configure = "Some(helpers::configure)";
-            }
-            writeln!(rust, "#[path = {:?}]\nmod helpers;", path.display().to_string())?;
-        }
-        None => rust.push_str("mod helpers {\n    pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {\n        Vec::new()\n    }\n}\n"),
+    let helpers = backend
+        .helpers
+        .as_ref()
+        .map(|path| suite.resolve(path).canonicalize())
+        .transpose()
+        .context("The [rust] helpers file does not exist")?;
+    if let Some(path) = &helpers
+        && fs::read_to_string(path)?.contains("pub fn configure(")
+    {
+        configure = "Some(helpers::configure)";
     }
+    evaluator.push_str(&helpers_module(helpers.as_deref()));
     let enums = suite.tests.join(source::ENUMS);
     let enums = if enums.is_file() {
         fs::read_to_string(enums)?
     } else {
         String::new()
     };
-    writeln!(rust, "mod enums {{\nuse super::*;\n{enums}\n}}")?;
-    writeln!(rust, "use laravel_test_rust_backend::schema;\n")?;
+    writeln!(evaluator, "pub mod enums {{\nuse super::*;\n{enums}\n}}")?;
+    let tests = test_crates(&suite.tests, &plan, backend.compile, &bases(suite))?;
+    let mut facts = String::new();
+    evaluator.push_str(&linked(&tests.functions, "tests", &mut facts)?);
+    write_if_changed(&home.join("evaluator/src/lib.rs"), evaluator.as_bytes())?;
+    let factories = fs::read_to_string(home.join("factories.rs"))?;
+    let declarations = linked_factories(&factories, &mut facts)?;
+    write_if_changed(
+        &home.join("evaluator/factories.rs"),
+        declarations.as_bytes(),
+    )?;
+    for name in ["app", "signatures"] {
+        let whole = fs::read_to_string(home.join(format!("{name}.rs")))?;
+        let types = linked(&whole, name, &mut facts)?;
+        write_if_changed(&home.join(format!("evaluator/{name}.rs")), types.as_bytes())?;
+    }
+    write_if_changed(&home.join("facts.rs"), facts.as_bytes())?;
+    write_test_crates(&home, &plan, &tests.crates)?;
+    write_if_changed(
+        &home.join("Cargo.toml"),
+        workspace_manifest(backend, &tests.crates, &app, &laravel).as_bytes(),
+    )?;
+    let mut rust = format!(
+        "// Written by `cargo laravel-test suite rust`: the translated tests, against the application in Rust.\n{ATTRIBUTES}use laravel_test_evaluator::*;\nuse laravel_test_rust_backend::schema;\nmod facts {{\n    include!(\"../facts.rs\");\n}}\n\n"
+    );
     let mut env = backend.env.clone();
     if !env.contains_key("DATABASE_URL") {
         // A database of its own beside the PHP one, on the same server.
-        let php = php_env(suite);
-        let get = |key: &str, default: &str| {
-            php.get(key)
-                .filter(|v| !v.is_empty())
-                .cloned()
-                .unwrap_or_else(|| default.to_string())
-        };
-        let password = php
-            .get("DB_PASSWORD")
-            .filter(|v| !v.is_empty())
-            .map(|p| format!(":{}", userinfo(p)))
-            .unwrap_or_default();
+        let database = format!("{}_rust", suite.config.database);
         env.insert(
             "DATABASE_URL".into(),
-            format!(
-                "postgres://{}{password}@{}:{}/{}_rust",
-                userinfo(&get("DB_USERNAME", "postgres")),
-                get("DB_HOST", "127.0.0.1"),
-                get("DB_PORT", "5432"),
-                suite.config.database
-            ),
+            database_url(&php_env(suite), "pgsql", &database),
         );
     }
     // The `array` drivers of PHP, by the name that laravel-rust has for them.
@@ -310,15 +528,11 @@ pub(super) fn run(
     }
     writeln!(
         rust,
-        "pub fn application(overrides: &[(String, Value)]) -> laravel::Application {{\n    let overrides = overrides.to_vec();\n    {}()\n        .with_migrations(schema())\n        .refresh_database()\n        .with_envs(rust_backend::relayed(&[{envs}]))\n        .with_config(move |config, _| rust_backend::configure(config, &overrides, {configure}))\n        .with_middleware(|middleware, _| {{\n            middleware.prepend(browser_data::front());\n        }})\n        .with_errors(|errors, _| {{\n            errors.report_all(rust_backend::facades::reporter());\n        }})\n        .create()\n}}\n",
-        backend.application
+        "pub fn application(overrides: &[(String, Value)]) -> laravel::Application {{\n    let overrides = overrides.to_vec();\n    let environment = rust_backend::environment::over(rust_backend::relayed(&[{envs}]), &overrides);\n    let application = {}()\n        .with_migrations(schema()){};\n    // Another application that goes on with a case has the database as the case left it.\n    let application = if rust_backend::settings::goes_on() {{ application }} else {{ application.refresh_database() }};\n    application\n        .with_envs(environment)\n        .with_config(move |config, _| rust_backend::configure(config, &overrides, {configure}))\n        .with_middleware(|middleware, _| {{\n            middleware.prepend(browser_data::front());\n        }})\n        .with_services(rust_backend::doubles::queue::register)\n        .with_errors(|errors, _| {{\n            errors.report_all(rust_backend::facades::reporter());\n        }})\n        .create()\n}}\n",
+        backend.application,
+        with_dumps(&krate, "laravel_test_rust_backend")
     )?;
-    rust.push_str(&modules(
-        &suite.tests,
-        &plan,
-        backend.compile,
-        &bases(suite),
-    )?);
+    rust.push_str(&tests.cases);
     write_if_changed(&home.join("tests/suite.rs"), rust.as_bytes())?;
 
     // As the batches of the PHP path: Forge where it is, else LLVM. Forge builds the crate cold in
@@ -349,9 +563,11 @@ pub(super) fn run(
         rustc.cargo(&mut command);
         command
     };
+    times.written = lap(&mut clock);
     project.fit(super::browser::Side::Rust, &home.join("typed.rs"), &|| {
         Ok(cargo())
     })?;
+    times.compiled = lap(&mut clock);
     let mut command = cargo();
     command
         .arg("--")
@@ -361,8 +577,7 @@ pub(super) fn run(
             threads
                 .unwrap_or(suite.config.workers.min(workers()))
                 .max(1)
-        ))
-        .args(cargo_args);
+        ));
     // All of them: by the filters of [rust] cases; some files: by the names of their cases.
     if only.is_empty() {
         command.args(&backend.cases);
@@ -376,7 +591,43 @@ pub(super) fn run(
     if std::env::var_os("RUST_MIN_STACK").is_none() {
         command.env("RUST_MIN_STACK", (16 << 20).to_string());
     }
-    Ok(command.status().context("Cannot start cargo")?.success())
+    let passed = command.status().context("Cannot start cargo")?.success();
+    times.ran = lap(&mut clock);
+    print!("{reasons}");
+    println!("{times}");
+    Ok(passed)
+}
+
+/// The Rust helpers of the project, or none, and their file: the queries that they make are no query of the application.
+pub(super) fn helpers_module(path: Option<&Path>) -> String {
+    let file = path
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let module = match path {
+        Some(_) => format!("#[path = {file:?}]\npub mod helpers;\n"),
+        None => "pub mod helpers {\n    pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {\n        Vec::new()\n    }\n}\n".into(),
+    };
+    format!("{module}pub const HELPERS_FILE: &str = {file:?};\n")
+}
+
+/// A database on the server that this environment of PHP names.
+pub(super) fn database_url(env: &BTreeMap<String, String>, driver: &str, database: &str) -> String {
+    let given = |key: &str| env.get(key).filter(|value| !value.is_empty());
+    let get = |key: &str, default: &str| given(key).cloned().unwrap_or_else(|| default.to_owned());
+    let password = given("DB_PASSWORD")
+        .map(|value| format!(":{}", userinfo(value)))
+        .unwrap_or_default();
+    let (scheme, user, port) = match driver {
+        "pgsql" => ("postgres", "postgres", "5432"),
+        "mariadb" => ("mariadb", "root", "3306"),
+        _ => ("mysql", "root", "3306"),
+    };
+    format!(
+        "{scheme}://{}{password}@{}:{}/{database}",
+        userinfo(&get("DB_USERNAME", user)),
+        get("DB_HOST", "127.0.0.1"),
+        get("DB_PORT", port)
+    )
 }
 
 /// Whether the application in Rust sends notifications through laravel-rust, whose fake is what the
@@ -408,10 +659,17 @@ fn notifies(krate: &Path) -> bool {
     false
 }
 
+/// What a step of the tests needs to know of their PHP.
+pub(super) fn write_signatures(suite: &Suite, home: &Path) -> Result<()> {
+    let mut signatures = signatures(&suite.root.join("tests"))?;
+    signatures.push_str(&php_test_env(suite));
+    write_if_changed(&home.join("signatures.rs"), signatures.as_bytes())
+}
+
 /// The parameters of the PHP functions and methods under the application's tests, for the named
 /// arguments of a step: `("makeUser", &[("role", ""), ("projects", "[]")])`, each with its
 /// default ("" when it has none). A method is `Class::method`.
-pub(super) fn signatures(tests: &Path) -> Result<String> {
+fn signatures(tests: &Path) -> Result<String> {
     let mut files = Vec::new();
     let mut pending = vec![tests.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -428,7 +686,7 @@ pub(super) fn signatures(tests: &Path) -> Result<String> {
         }
     }
     files.sort();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut out = String::from(
         "// Written by `cargo laravel-test suite rust`: the PHP signatures of the tests' functions.\npub mod signatures {\n    pub static SIGNATURES: &[(&str, &[(&str, &str)])] = &[\n",
     );
@@ -452,7 +710,7 @@ pub(super) fn signatures(tests: &Path) -> Result<String> {
 /// The `APP_KEY` and `APP_CIPHER` the PHP tests run with, for the casts the evaluator encrypts as
 /// Laravel does: the suite's `[env]`, then phpunit.xml's `<env>` or `<server>`, then
 /// `.env.testing`. The application's `.env` is not read: its key is not the tests'.
-pub(super) fn php_test_env(suite: &Suite) -> String {
+fn php_test_env(suite: &Suite) -> String {
     let key = php_test_value(suite, "APP_KEY").filter(|key| !key.is_empty());
     let cipher = php_test_value(suite, "APP_CIPHER").filter(|cipher| !cipher.is_empty());
     format!(
@@ -639,6 +897,7 @@ fn literal_at(code: &str, at: usize) -> Option<usize> {
 fn plan<'a>(
     files: &[(&'a String, &'a serde_json::Value)],
     excluded: &BTreeMap<String, Vec<String>>,
+    apart: &[Apart],
     only: &[String],
     filters: &[String],
 ) -> Result<Vec<FileCases<'a>>> {
@@ -651,9 +910,9 @@ fn plan<'a>(
             .unwrap_or("test");
         let mut file = FileCases {
             path,
-            index,
             cases: Vec::new(),
             chosen: Vec::new(),
+            apart: Vec::new(),
         };
         for case in row["cases"].as_array().into_iter().flatten() {
             let (Some(function), Some(name)) = (case[0].as_str(), case[1].as_str()) else {
@@ -666,10 +925,14 @@ fn plan<'a>(
                 continue;
             }
             let test = test_name(stem, function, index, &mut names);
-            if source::selected(only, path)
+            let chosen = source::selected(only, path)
                 && (filters.is_empty()
-                    || filters.iter().any(|filter| test.contains(filter.as_str())))
-            {
+                    || filters.iter().any(|filter| test.contains(filter.as_str())));
+            if let Some(entry) = apart.iter().position(|entry| entry.has(path, name)) {
+                file.apart.extend(chosen.then_some(entry));
+                continue;
+            }
+            if chosen {
                 file.chosen.push(test.clone());
             }
             file.cases.push((function, name, test));
@@ -679,12 +942,56 @@ fn plan<'a>(
     Ok(plan)
 }
 
+/// An entry of `not_applicable` without a case is an error: its test has another name now, or is gone. Only the entries
+/// whose files were all selected can tell, as the others may have an old translation.
+fn check_apart(
+    apart: &[Apart],
+    files: &[(&String, &serde_json::Value)],
+    excluded: &BTreeMap<String, Vec<String>>,
+    only: &[String],
+) -> Result<()> {
+    let whole = |entry: &&Apart| entry.files.iter().all(|path| source::selected(only, path));
+    for entry in apart.iter().filter(whole) {
+        let found = files.iter().any(|(path, row)| {
+            let left_out = excluded.get(*path).map_or(&[][..], Vec::as_slice);
+            let mut names = row["cases"].as_array().into_iter().flatten();
+            names.any(|case| {
+                case[1].as_str().is_some_and(|name| {
+                    entry.has(path, name) && !source::excluded_case(name, left_out)
+                })
+            })
+        });
+        ensure!(
+            found,
+            "[[rust.not_applicable]] {} matches no case",
+            entry.entry
+        );
+    }
+    Ok(())
+}
+
+/// How many cases of a run don't apply, for its first line, and why, for its last ones.
+fn not_applicable(apart: &[Apart], plan: &[FileCases]) -> (String, String) {
+    let mut counts = vec![0; apart.len()];
+    for entry in plan.iter().flat_map(|file| &file.apart) {
+        counts[*entry] += 1;
+    }
+    let all: usize = counts.iter().sum();
+    if all == 0 {
+        return Default::default();
+    }
+    let mut reasons = format!("{all} don't apply to the application in Rust:\n");
+    for (Apart { entry, .. }, count) in apart.iter().zip(counts).filter(|(_, count)| *count > 0) {
+        reasons.push_str(&format!("- {count} of {entry}: {}\n", entry.reason));
+    }
+    (format!(", {all} don't apply"), reasons)
+}
+
 /// The class and the traits that `uses(...)->in(...)` of Pest.php gives to each file, from what
 /// `suite contexts` wrote.
 fn bases(suite: &Suite) -> BTreeMap<String, Vec<String>> {
-    let answers: serde_json::Value = suite
-        .map()
-        .and_then(|map| fs::read(map.with_extension("answers.json")).ok())
+    let answers: serde_json::Value = fs::read(suite.map().with_extension("answers.json"))
+        .ok()
         .and_then(|text| serde_json::from_slice(&text).ok())
         .unwrap_or_default();
     let files = answers["files"].as_object().into_iter().flatten();
@@ -715,20 +1022,31 @@ pub(super) fn begins_with_rows(root: &Path) -> bool {
     })
 }
 
-/// The modules and tests of the compiled files, and the PHP functions of every file.
-fn modules(
+/// What the translated files give to the workspace.
+struct Tests {
+    /// The crates of the compiled files: the name and the library of each one.
+    crates: BTreeMap<String, String>,
+    /// Their cases, as the functions of tests/suite.rs.
+    cases: String,
+    /// The table with the PHP functions of every file.
+    functions: String,
+}
+
+/// The crates of the compiled files with their cases, and the PHP functions of every file.
+fn test_crates(
     tests: &Path,
     plan: &[FileCases],
     compile: Compile,
     bases: &BTreeMap<String, Vec<String>>,
-) -> Result<String> {
-    let mut rust = String::new();
+) -> Result<Tests> {
+    let mut modules: BTreeMap<&str, String> = BTreeMap::new();
+    let mut cases = String::new();
     // The shared helpers' functions once, then each file's own: a case can call a function that
     // another file declares, so those of the files left out too.
-    let mut functions: std::collections::BTreeSet<String> =
+    let mut functions: BTreeSet<String> =
         source::shared_php_functions(tests)?.into_iter().collect();
     for file in plan {
-        let FileCases { path, index, .. } = file;
+        let path = file.path;
         let source = source::rust_path(tests, path)?;
         let code = fs::read_to_string(&source).with_context(|| {
             format!(
@@ -742,37 +1060,261 @@ fn modules(
         }
         let mut uses = source::file_php_uses(&code)?;
         // The class and traits of its test case, whose properties and methods `$this` has.
-        let given = bases.get(*path).into_iter().flatten();
-        uses.extend(given.map(|class| format!("$this {class}")));
+        let own = source::file_php_context(&code);
+        for class in bases.get(path).into_iter().flatten().chain(&own) {
+            let given = format!("$this {class}");
+            if !uses.contains(&given) {
+                uses.push(given);
+            }
+        }
+        // Its path, for the hooks that Pest.php gives to its folder.
+        uses.push(format!("$file {path}"));
+        // The class that it tests by its name, whose PHP says nothing of the application in Rust.
+        let stem = Path::new(path).file_stem().and_then(|stem| stem.to_str());
+        uses.extend(stem.and_then(|stem| Some(format!("$tests {}", stem.strip_suffix("Test")?))));
         let code = source::raising(&code)
             .with_context(|| format!("Cannot read the Rust of {}", source.display()))?;
-        writeln!(
-            rust,
-            "// {path}\n#[rustfmt::skip]\nmod f{index} {{\nuse super::*;\nconst PHP_FILE: usize = {index};\npub const PHP_USES: &[&str] = &{uses:?};\n{code}\n}}"
-        )?;
-        for (function, name, test) in &file.cases {
+        let module = module_name(path);
+        writeln!(cases, "// {path}")?;
+        for (function, title, test) in &file.cases {
             let call = if code.contains(&format!("pub async fn {function}(")) {
-                format!("|| run(f{index}::{function}())")
+                format!("|| run({module}::{function}())")
             } else {
-                format!("f{index}::{function}")
+                format!("{module}::{function}")
             };
             writeln!(
-                rust,
-                "// {name}\n#[test]\nfn {test}() {{\n    rust_backend::run({name:?}, application, f{index}::PHP_USES, {call});\n}}"
+                cases,
+                "// {title}\n#[test]\nfn {test}() {{\n    rust_backend::run({title:?}, application, {module}::PHP_USES, {call});\n}}"
             )?;
         }
+        // PHP_FILE tells the PHP of one file from that of another, and here no PHP runs.
+        let code = format!(
+            "// {path}\n#[rustfmt::skip]\npub mod {module} {{\nuse super::*;\nconst PHP_FILE: usize = 0;\npub const PHP_USES: &[&str] = &{uses:?};\n{code}\n}}\n"
+        );
+        modules.insert(path, code);
     }
-    // The PHP functions of the files, which the evaluator runs when it reads all they do.
-    rust.push_str("pub static PHP_FUNCTIONS: &[&str] = &[\n");
-    for function in &functions {
-        let mut marks = "#".to_string();
-        while function.contains(&format!("\"{marks}")) {
-            marks.push('#');
+    let mut crates: BTreeMap<String, String> = BTreeMap::new();
+    let mut imports = String::new();
+    for (name, paths) in groups(plan) {
+        // A group with a file that this run leaves out gives a crate to each of the others: a file that doesn't compile
+        // stops only the runs that choose it, and a run of one file doesn't change what the next of all of them has.
+        let whole = paths.iter().all(|path| modules.contains_key(path));
+        for path in paths {
+            let Some(code) = modules.remove(path) else {
+                continue;
+            };
+            let module = module_name(path);
+            let krate = if whole { &name } else { &module };
+            writeln!(imports, "use {krate}::{module};")?;
+            crates
+                .entry(krate.clone())
+                .or_insert_with(|| {
+                    format!("// Written by `cargo laravel-test suite rust`.\n{ATTRIBUTES}use laravel_test_evaluator::*;\n")
+                })
+                .push_str(&code);
         }
-        writeln!(rust, "    r{marks}\"{function}\"{marks},")?;
     }
-    rust.push_str("];\n");
-    Ok(rust)
+    Ok(Tests {
+        crates,
+        cases: imports + &cases,
+        functions: functions_table(&functions),
+    })
+}
+
+/// The files that compile together, by the name of their crate. The hash of a path says where a group begins, so a file
+/// that comes or goes changes its own group alone. rustc takes longer to start than to compile a small file.
+fn groups<'a>(plan: &[FileCases<'a>]) -> BTreeMap<String, Vec<&'a str>> {
+    const FILES: u64 = 8;
+    const MOST: usize = 16;
+    let mut groups: Vec<Vec<&str>> = Vec::new();
+    for file in plan {
+        match groups.last_mut() {
+            Some(group) if group.len() < MOST && !path_hash(file.path).is_multiple_of(FILES) => {
+                group.push(file.path);
+            }
+            _ => groups.push(vec![file.path]),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|group| (format!("group_{:016x}", path_hash(group[0])), group))
+        .collect()
+}
+
+fn path_hash(path: &str) -> u64 {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(path);
+    digest[..8]
+        .iter()
+        .fold(0, |hash, byte| hash << 8 | u64::from(*byte))
+}
+
+/// The module of a test file, and its crate when it has one of its own. It depends on the path alone.
+fn module_name(path: &str) -> String {
+    let stem = Path::new(path).file_stem().and_then(|stem| stem.to_str());
+    let stem: String = stem
+        .unwrap_or("test")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("tests_{stem}_{:016x}", path_hash(path))
+}
+
+/// Writes the crates of the test files, and removes those of the files that are gone. The ones that this run leaves
+/// out stay as they were.
+fn write_test_crates(
+    home: &Path,
+    plan: &[FileCases],
+    crates: &BTreeMap<String, String>,
+) -> Result<()> {
+    let files = home.join("files");
+    for (name, library) in crates {
+        write_if_changed(
+            &files.join(name).join("Cargo.toml"),
+            format!("# Written by `cargo laravel-test suite rust`.\n[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[dependencies]\nlaravel-test-evaluator = {{ path = \"../../evaluator\" }}\n").as_bytes(),
+        )?;
+        write_if_changed(&files.join(name).join("src/lib.rs"), library.as_bytes())?;
+    }
+    let mut known: BTreeSet<String> = plan.iter().map(|file| module_name(file.path)).collect();
+    known.extend(groups(plan).into_keys());
+    for entry in fs::read_dir(&files)? {
+        let entry = entry?;
+        if !known.contains(entry.file_name().to_string_lossy().as_ref()) {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// The attributes of the crates of the workspace: what is written has no style, nor uses all that it can.
+const ATTRIBUTES: &str = "#![recursion_limit = \"512\"]\n#![allow(dead_code, private_interfaces, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unused_must_use, unreachable_code, non_snake_case, clippy::all)]\n";
+
+/// The manifest of the workspace. What the tests need is a dependency of the tests alone: laravel-rust makes its test
+/// databases again whenever the library with the migrations compiles again.
+fn workspace_manifest(
+    backend: &Backend,
+    crates: &BTreeMap<String, String>,
+    app: &str,
+    laravel: &str,
+) -> String {
+    let files: String = crates
+        .keys()
+        .map(|name| format!("{name} = {{ path = \"files/{name}\" }}\n"))
+        .collect();
+    // Here, so that a path of the configuration still starts from this folder.
+    let given: String = backend
+        .dependencies
+        .iter()
+        .map(|(name, version)| format!("{name} = {version}\n"))
+        .collect();
+    format!(
+        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = false\n\n[dependencies]\nlaravel = {laravel}\n\n[dev-dependencies]\napp = {app}\nlaravel-test-evaluator = {{ path = \"evaluator\" }}\n{files}\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the evaluator and the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n{}{RELAY_PROFILE}\n[workspace]\n\n[workspace.dependencies]\n{given}",
+        super::jobs::PROFILE,
+    )
+}
+
+/// Each byte between a case and its database goes through the relay (unit/relay.rs). Nothing in it is of the project, so
+/// it compiles once, and optimized it costs a case a fraction.
+const RELAY_PROFILE: &str =
+    "\n[profile.dev.package.laravel-test-relay]\nopt-level = 3\ncodegen-units = 1\n";
+
+/// The crate of the relay in `home`.
+fn write_relay(home: &Path) -> Result<()> {
+    write_if_changed(
+        &home.join("relay/src/lib.rs"),
+        format!("// Written by `cargo laravel-test suite rust`.\n{ATTRIBUTES}include!(\"../../relay.rs\");\n").as_bytes(),
+    )?;
+    write_if_changed(
+        &home.join("relay/Cargo.toml"),
+        b"# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-relay\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\ntokio = { version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }\n",
+    )?;
+    write_if_changed(&home.join("relay/build.rs"), BUILD.as_bytes())
+}
+
+fn write_evaluator_manifest(
+    home: &Path,
+    backend: &Backend,
+    app: &str,
+    laravel: &str,
+) -> Result<()> {
+    let given: String = backend
+        .dependencies
+        .keys()
+        .map(|name| format!("{name} = {{ workspace = true }}\n"))
+        .collect();
+    let cargo = format!(
+        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-evaluator\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[dependencies]\nlaravel_test_jobs = {{ package = \"laravel-test-jobs\", path = \"../jobs\" }}\nlaravel_test_relay = {{ package = \"laravel-test-relay\", path = \"../relay\" }}\napp = {app}\nlaravel = {laravel}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nlaravel_core = {{ package = \"laravel-rust-core\", version = \"*\" }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\ntracing = \"0.1\"\n{given}"
+    );
+    write_if_changed(&home.join("evaluator/Cargo.toml"), cargo.as_bytes())?;
+    write_if_changed(&home.join("evaluator/build.rs"), BUILD.as_bytes())
+}
+
+/// The code of a generated file whose tables the linker joins: here they have only their types, and `facts` gets their
+/// content, which is compiled with the cases. Most of it comes from the PHP of the tests, and a change of one of their
+/// helpers would compile the evaluator again, and with it every test.
+fn linked(code: &str, file: &str, facts: &mut String) -> Result<String> {
+    let mut types = String::with_capacity(code.len());
+    let mut from = 0;
+    for table in source::tables(code)? {
+        let symbol = format!("laravel_test_{file}_{}", table.name);
+        types.push_str(&code[from..table.range.start]);
+        // Without a content, the program doesn't link: a table can't be missing in silence.
+        write!(
+            types,
+            "unsafe extern \"Rust\" {{ #[link_name = {symbol:?}] pub safe static {}: {}; }}",
+            table.name,
+            table.kind.replace('&', "&'static ")
+        )?;
+        writeln!(
+            facts,
+            "#[export_name = {symbol:?}]\npub static {}_{}: {} = {};",
+            file.to_uppercase(),
+            table.name,
+            table.kind,
+            table.value
+        )?;
+        from = table.range.end;
+    }
+    types.push_str(&code[from..]);
+    Ok(types)
+}
+
+/// The harness owns the generated factory functions and their model table. The evaluator sees the
+/// same model and factory types it defines, through the Rust linker symbols for those statics.
+fn linked_factories(code: &str, facts: &mut String) -> Result<String> {
+    let mut declarations = String::from("pub mod factories {\nuse crate::rust_backend::*;\n");
+    let mut from = 0;
+    for table in source::statics(code)? {
+        let symbol = format!("laravel_test_factories_{}", table.name);
+        writeln!(
+            declarations,
+            "unsafe extern \"Rust\" {{ #[link_name = {symbol:?}] pub safe static {}: {}; }}",
+            table.name,
+            table.kind.replace('&', "&'static ")
+        )?;
+        facts.push_str(&code[from..table.range.start]);
+        writeln!(facts, "#[unsafe(export_name = {symbol:?})]")?;
+        facts.push_str(&code[table.range.clone()]);
+        from = table.range.end;
+    }
+    facts.push_str(&code[from..]);
+    declarations.push_str("}\n");
+    Ok(declarations)
+}
+
+/// The PHP functions of the files, which the evaluator runs when it reads all they do.
+pub(super) fn functions_table(functions: &BTreeSet<String>) -> String {
+    let rows: String = functions
+        .iter()
+        .map(|function| format!("    {},\n", source::raw_string(function)))
+        .collect();
+    format!("pub static PHP_FUNCTIONS: &[&str] = &[\n{rows}];\n")
 }
 
 /// The test function of a case: `{stem}__{function}`, a Rust identifier, with the file's index
@@ -829,10 +1371,11 @@ pub(super) fn write_if_changed(path: &Path, content: &[u8]) -> Result<()> {
 }
 
 // The application crate's package name and its laravel-rust requirement.
-/// unit/backend.rs for the laravel-rust of the crate: before 0.5 it has no `lang`.
+/// unit/backend.rs for the laravel-rust of the crate: before 0.5 it has no `lang`, and before 0.7 it
+/// cannot fake what the application sleeps.
 pub(super) fn evaluator(suite: &Suite, krate: Option<&Path>) -> Result<Vec<u8>> {
-    let source = fs::read_to_string(suite.asset("unit/backend.rs"))?;
-    let old = krate
+    let mut source = fs::read_to_string(suite.asset("unit/backend.rs"))?;
+    let version = krate
         .and_then(|krate| app_package(krate).ok())
         .and_then(|(_, laravel)| {
             let version = laravel.strip_prefix("version = ")?;
@@ -842,15 +1385,23 @@ pub(super) fn evaluator(suite: &Suite, krate: Option<&Path>) -> Result<Vec<u8>> 
                 parts.next()?.parse::<u32>().ok()?,
                 parts.next()?.parse::<u32>().ok()?,
             ))
-        })
-        .is_some_and(|version| version < (0, 5));
-    Ok(if old {
-        source
-            .replace("Some(laravel::lang::locale())", "None")
-            .into_bytes()
-    } else {
-        source.into_bytes()
-    })
+        });
+    let is_before = |minor| version.is_some_and(|version| version < (0, minor));
+    if is_before(5) {
+        source = source.replace("Some(laravel::lang::locale())", "None");
+    }
+    if is_before(7) {
+        let start = source
+            .find("    mod sleep {")
+            .context("unit/backend.rs has no mod sleep")?;
+        let length = source[start..]
+            .find("\n    }\n")
+            .context("the mod sleep of unit/backend.rs does not end")?
+            + "\n    }\n".len();
+        let none = fs::read_to_string(suite.asset("unit/no-sleep.rs"))?;
+        source.replace_range(start..start + length, &none);
+    }
+    Ok(source.into_bytes())
 }
 
 pub(super) fn app_package(krate: &Path) -> Result<(String, String)> {
@@ -1110,6 +1661,25 @@ mod tests {
     }
 
     #[test]
+    fn factory_edits_leave_evaluator_declarations_unchanged() {
+        let split = |answer: i32| {
+            let code = format!(
+                "pub mod factories {{\npub static MODELS: &[fn() -> i32] = &[factory];\nfn factory() -> i32 {{ {answer} }}\n}}\n"
+            );
+            let mut facts = String::new();
+            let declarations = linked_factories(&code, &mut facts).unwrap();
+            (declarations, facts)
+        };
+        let (before, before_facts) = split(1);
+        let (after, after_facts) = split(2);
+        assert_eq!(before, after);
+        assert!(after.contains("pub safe static MODELS: &'static [fn() -> i32]"));
+        assert!(after_facts.contains("#[unsafe(export_name = \"laravel_test_factories_MODELS\")]"));
+        assert!(before_facts.contains("fn factory() -> i32 { 1 }"));
+        assert!(after_facts.contains("fn factory() -> i32 { 2 }"));
+    }
+
+    #[test]
     fn plan_keeps_names_whichever_files_run() {
         let row = serde_json::json!({"cases": [["it_saves", "it saves"], ["it_fails", "it fails with data set \"(1)\""]]});
         let paths = [
@@ -1123,13 +1693,10 @@ mod tests {
         let names = |plan: &[FileCases]| {
             plan.iter()
                 .map(|file| {
-                    (
-                        file.index,
-                        file.cases
-                            .iter()
-                            .map(|case| case.2.clone())
-                            .collect::<Vec<_>>(),
-                    )
+                    file.cases
+                        .iter()
+                        .map(|case| case.2.clone())
+                        .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>()
         };
@@ -1139,38 +1706,33 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let all = plan(&files, &excluded, &[], &[]).unwrap();
+        let all = plan(&files, &excluded, &[], &[], &[]).unwrap();
         assert_eq!(
             names(&all),
             vec![
-                (
-                    0,
-                    vec![
-                        "UserTest__it_saves".to_string(),
-                        "UserTest__it_fails".to_string()
-                    ]
-                ),
-                (
-                    1,
-                    vec![
-                        "UserTest_1__it_saves".to_string(),
-                        "UserTest_1__it_fails".to_string()
-                    ]
-                ),
-                (2, vec!["PostTest__it_saves".to_string()]),
+                vec!["UserTest__it_saves", "UserTest__it_fails"],
+                vec!["UserTest_1__it_saves", "UserTest_1__it_fails"],
+                vec!["PostTest__it_saves"],
             ]
         );
         assert!(all.iter().all(|file| file.chosen.len() == file.cases.len()));
 
         // By file and by [rust] cases: the second UserTest keeps its name without the first.
-        let one = plan(&files, &excluded, &paths[1..2], &["it_saves".to_string()]).unwrap();
+        let one = plan(
+            &files,
+            &excluded,
+            &[],
+            &paths[1..2],
+            &["it_saves".to_string()],
+        )
+        .unwrap();
         assert_eq!(names(&one), names(&all));
         assert_eq!(
             chosen(&one),
             vec![vec![], vec!["UserTest_1__it_saves".to_string()], vec![]]
         );
         assert!(
-            plan(&files, &excluded, &[], &["nothing".to_string()])
+            plan(&files, &excluded, &[], &[], &["nothing".to_string()])
                 .unwrap()
                 .iter()
                 .all(|file| file.chosen.is_empty())
@@ -1178,7 +1740,7 @@ mod tests {
     }
 
     #[test]
-    fn modules_leave_out_files_but_not_their_functions() {
+    fn crates_leave_out_files_but_not_their_functions() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("ATest.rs"), "use super::*;\nphp_items!(r#\"\n//functions\nfunction helper_of_a(int $x) { return $x; }\n\"#);\npub fn it_a() {}\n").unwrap();
         fs::write(
@@ -1192,42 +1754,205 @@ mod tests {
             serde_json::json!({"cases": [["it_b", "it b"]]}),
         ];
         let files: Vec<_> = paths.iter().zip(&rows).collect();
-        let plan = plan(&files, &BTreeMap::new(), &paths[1..], &[]).unwrap();
+        let plan = plan(&files, &BTreeMap::new(), &[], &paths[1..], &[]).unwrap();
 
-        let selected = modules(dir.path(), &plan, Compile::Selected, &BTreeMap::new()).unwrap();
+        let [a, b] = [0, 1].map(|file| module_name(&paths[file]));
+
+        let selected = test_crates(dir.path(), &plan, Compile::Selected, &BTreeMap::new()).unwrap();
+        // Alone: the group that it shares with ATest stays for the runs of both.
+        assert_eq!(selected.crates.keys().collect::<Vec<_>>(), [&b]);
+        let code = &selected.crates[&b];
+        assert!(code.contains(&format!("mod {b} {{")), "{code}");
         assert!(
-            !selected.contains("mod f0 {") && !selected.contains("fn ATest__it_a()"),
-            "{selected}"
+            !selected.cases.contains("fn ATest__it_a()")
+                && selected.cases.contains("fn BTest__it_b()"),
+            "{}",
+            selected.cases
         );
+        // The evaluator reads the classes a step names by the file's imports, and the hooks of its folder by its path.
         assert!(
-            selected.contains("mod f1 {") && selected.contains("fn BTest__it_b()"),
-            "{selected}"
-        );
-        // The evaluator reads the classes a step names by the file's imports.
-        assert!(
-            selected.contains(r#"pub const PHP_USES: &[&str] = &["App\\Jobs\\B"];"#)
-                && selected.contains(r#"run("it b", application, f1::PHP_USES, f1::it_b);"#),
-            "{selected}"
+            code.contains(r#"pub const PHP_USES: &[&str] = &["App\\Jobs\\B", "$file tests/BTest.php", "$tests B"];"#)
+                && selected.cases.contains(&format!(
+                    r#"run("it b", application, {b}::PHP_USES, {b}::it_b);"#
+                )),
+            "{code}{}",
+            selected.cases
         );
         // The case of BTest can call it.
         assert!(
             selected
+                .functions
                 .split_once("PHP_FUNCTIONS")
                 .unwrap()
                 .1
                 .contains("function helper_of_a(int $x)"),
-            "{selected}"
+            "{}",
+            selected.functions
         );
 
-        let all = modules(dir.path(), &plan, Compile::All, &BTreeMap::new()).unwrap();
-        for part in [
-            "mod f0 {",
-            "fn ATest__it_a()",
-            "mod f1 {",
-            "fn BTest__it_b()",
-        ] {
-            assert!(all.contains(part), "{part} is not in {all}");
+        let all = test_crates(dir.path(), &plan, Compile::All, &BTreeMap::new()).unwrap();
+        let code: String = all.crates.into_values().collect();
+        for part in [format!("mod {a} {{"), format!("mod {b} {{")] {
+            assert!(code.contains(&part), "{part} is not in {code}");
         }
+        for part in ["fn ATest__it_a()", "fn BTest__it_b()"] {
+            assert!(all.cases.contains(part), "{part} is not in {}", all.cases);
+        }
+    }
+
+    #[test]
+    fn a_changed_test_changes_its_crate_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<String> = (0..60).map(|n| format!("tests/T{n:02}Test.php")).collect();
+        for n in 0..60 {
+            fs::write(
+                dir.path().join(format!("T{n:02}Test.rs")),
+                "pub fn it_works() {}\n",
+            )
+            .unwrap();
+        }
+        let row = serde_json::json!({"cases": [["it_works", "it works"]]});
+        let crates = |paths: &[String]| {
+            let files: Vec<_> = paths.iter().map(|path| (path, &row)).collect();
+            let plan = plan(&files, &BTreeMap::new(), &[], &[], &[]).unwrap();
+            test_crates(dir.path(), &plan, Compile::Selected, &BTreeMap::new())
+                .unwrap()
+                .crates
+        };
+        let changed = |before: &BTreeMap<String, String>, now: &BTreeMap<String, String>| {
+            now.iter()
+                .filter(|(name, code)| before.get(*name) != Some(*code))
+                .count()
+        };
+        let before = crates(&paths);
+        assert!(before.len() > 2 && before.len() < 30, "{}", before.len());
+
+        fs::write(
+            dir.path().join("T30Test.rs"),
+            "pub fn it_works() { panic!() }\n",
+        )
+        .unwrap();
+        let now = crates(&paths);
+        assert_eq!(changed(&before, &now), 1);
+        // A file that goes, or comes, moves none of the other groups.
+        let without: Vec<String> = [&paths[..30], &paths[31..]].concat();
+        assert!(changed(&now, &crates(&without)) <= 2);
+    }
+
+    #[test]
+    fn the_facts_have_what_the_evaluator_declares() {
+        let code = "pub mod known {\n    pub static NAMES: &[(&str, &[&str])] = &[(\"a; b\", &[\"pub static X: &str = \"])];\n    pub static CALLS: &[(&str, fn())] = &[];\n}\n";
+        let mut facts = String::new();
+        let types = linked(code, "app", &mut facts).unwrap();
+        // One with functions stays: they are the evaluator's.
+        assert_eq!(
+            types,
+            "pub mod known {\n    unsafe extern \"Rust\" { #[link_name = \"laravel_test_app_NAMES\"] pub safe static NAMES: &'static [(&'static str, &'static [&'static str])]; }\n    pub static CALLS: &[(&str, fn())] = &[];\n}\n"
+        );
+        assert_eq!(
+            facts,
+            "#[export_name = \"laravel_test_app_NAMES\"]\npub static APP_NAMES: &[(&str, &[&str])] = &[(\"a; b\", &[\"pub static X: &str = \"])];\n"
+        );
+    }
+
+    #[test]
+    fn the_times_name_each_phase() {
+        let seconds = Duration::from_secs;
+        let mut times = Times {
+            prepared: seconds(2),
+            translated: seconds(1),
+            read: seconds(2),
+            written: seconds(1),
+            compiled: seconds(4),
+            ran: seconds(3),
+            ..Times::default()
+        };
+        assert_eq!(
+            times.to_string(),
+            "Times: 10.0 s, 2.0 s preparing (tests 1.0 s, models 2.0 s), 1.0 s writing the crates, 4.0 s compiling, 3.0 s running the cases"
+        );
+        times.waited = seconds(5);
+        assert!(
+            times
+                .to_string()
+                .starts_with("Times: 15.0 s, 5.0 s waiting for another run, 2.0 s preparing")
+        );
+    }
+
+    #[test]
+    fn cases_that_do_not_apply_are_counted_apart() {
+        let entries = |text: &str| {
+            toml::from_str::<Backend>(&format!("crate = \"app\"\ntests = []\n{text}"))
+                .map(|backend| backend.not_applicable)
+        };
+        let entry = |tests: &str, name: &str| {
+            entries(&format!(
+                "[[not_applicable]]\ntests = {tests:?}\n{name}reason = \"it reads the PHP\"\n"
+            ))
+            .unwrap()
+        };
+        assert!(entries("[[not_applicable]]\ntests = \"tests\"\n").is_err());
+
+        let paths = ["tests/Arch/LayersTest.php", "tests/ArchTest.php"].map(String::from);
+        let row = serde_json::json!({"cases": [["it_a", "it a"], ["it_a_b", "it a b"], ["it_c_1", "it c with data set \"(1)\""], ["it_c_2", "it c with data set \"(2)\""]]});
+        let files: Vec<_> = paths.iter().map(|path| (path, &row)).collect();
+        let none = BTreeMap::new();
+        let all = BTreeSet::from(paths.clone());
+        // The cases that run, and what is said of the others.
+        let run = |entries: &[NotApplicable], only: &[String], filters: &[String]| {
+            let apart = apart(entries, &all)?;
+            check_apart(&apart, &files, &none, only)?;
+            let plan = plan(&files, &none, &apart, only, filters)?;
+            let chosen = plan.iter().map(|file| file.chosen.len()).sum::<usize>();
+            // The harness runs all that the crate has, so it doesn't have them.
+            let compiled = plan.iter().map(|file| file.cases.len()).sum::<usize>();
+            anyhow::Ok((chosen, compiled, not_applicable(&apart, &plan).1))
+        };
+        let said = |count: usize, entry: &str| {
+            format!(
+                "{count} don't apply to the application in Rust:\n- {count} of {entry}: it reads the PHP\n"
+            )
+        };
+        assert_eq!(run(&[], &[], &[]).unwrap(), (8, 8, String::new()));
+        // A folder is not the start of a name.
+        assert_eq!(
+            run(&entry("tests/Arch", ""), &[], &[]).unwrap(),
+            (4, 4, said(4, "tests/Arch"))
+        );
+        assert_eq!(
+            run(&entry("tests/*Test.php", "name = \"it c\"\n"), &[], &[]).unwrap(),
+            (4, 4, said(4, "tests/*Test.php (\"it c\")"))
+        );
+        // One name is not the start of another.
+        assert_eq!(
+            run(&entry("tests/ArchTest.php", "name = \"it a\"\n"), &[], &[]).unwrap(),
+            (7, 7, said(1, "tests/ArchTest.php (\"it a\")"))
+        );
+        // Those that this run leaves out anyway are not told.
+        let folder = entry("tests/Arch", "");
+        assert_eq!(
+            run(&folder, &paths[1..], &[]).unwrap(),
+            (4, 4, String::new())
+        );
+        assert_eq!(
+            run(&folder, &[], &["it_c".to_string()]).unwrap(),
+            (2, 4, said(2, "tests/Arch"))
+        );
+
+        for (entry, error) in [
+            (entry("tests/Gone", ""), "matches no test file"),
+            (entry("tests/Arch", "name = \"it z\"\n"), "matches no case"),
+        ] {
+            let found = run(&entry, &[], &[]).unwrap_err().to_string();
+            assert!(found.contains(error), "{found}");
+        }
+        let mut silent = entry("tests", "");
+        silent[0].reason = " ".into();
+        assert!(run(&silent, &[], &[]).is_err());
+        // The file that this run doesn't translate may have the case now: the runs that choose it say.
+        let renamed = entry("tests/Arch", "name = \"it z\"\n");
+        let apart = apart(&renamed, &all).unwrap();
+        assert!(check_apart(&apart, &files, &none, &paths[1..]).is_ok());
     }
 
     #[test]

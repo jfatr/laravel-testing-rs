@@ -80,8 +80,8 @@ for driver in "${@:-pgsql}"; do
     cargo test --quiet --no-run --manifest-path "$work/crate/Cargo.toml"
     # shellcheck disable=SC2086
     IFS=, read -ra only <<< "${STEPS:-}"
-    # Twice, to know which values are random.
-    for run in 1 2; do
+    # Four times, to know which values are random: two runs now and then give a field the same word.
+    for run in 1 2 3 4; do
         fresh
         php "$work/app/steps.php" ${only[@]+"${only[@]}"} > "$out/php-$run.ended"
         php "$work/app/dump.php" > "$out/php-$run.json"
@@ -89,7 +89,7 @@ for driver in "${@:-pgsql}"; do
     fresh
     STEPS_OUT=$out/rust.ended cargo test --quiet --manifest-path "$work/crate/Cargo.toml" > "$out/rust.log" 2>&1 || { cat "$out/rust.log"; exit 1; }
     php "$work/app/dump.php" > "$out/rust.json"
-    php "$fixture/compare.php" "$out/rust.json" "$out/php-1.json" "$out/php-2.json" || { cat "$out/rust.log"; exit 1; }
+    php "$fixture/compare.php" "$out/rust.json" "$out"/php-[1-4].json || { cat "$out/rust.log"; exit 1; }
     diff <(tr -d ' ' < "$out/php-1.ended") <(tr -d ' ' < "$out/rust.ended"; echo)
     # What a test may count on, by name.
     php "$root/migration/models.php" --safe "$work/crate/src" User::factory TicketFactory OrderFactory BookingFactory::enlarged Ticket::close Ticket.urgent Order::sortedLines > "$out/safe.json" || { cat "$out/safe.json"; exit 1; }

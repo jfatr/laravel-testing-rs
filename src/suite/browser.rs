@@ -48,29 +48,47 @@ fn tests() -> Vec<String> {
     vec!["tests/Browser".into()]
 }
 
-/// What the runtime of both crates is made of.
-const RUNTIME: [(&str, &str); 16] = [
-    ("runtime.rs", "unit/runtime.rs"),
-    ("testing.rs", "unit/testing.rs"),
-    ("backend.rs", "unit/backend.rs"),
-    ("language.rs", "unit/language.rs"),
-    ("models.rs", "unit/models.rs"),
-    ("steps.rs", "unit/steps.rs"),
-    ("jobs.rs", "unit/jobs.rs"),
-    ("facades.rs", "unit/facades.rs"),
-    ("events.rs", "unit/events.rs"),
-    ("answers.rs", "unit/answers.rs"),
-    ("browser.rs", "unit/browser.rs"),
-    ("inputs.rs", "unit/inputs.rs"),
-    ("browser-runtime.rs", "browser-runtime.rs"),
-    ("browser-try.rs", "browser-try.rs"),
-    ("browser-ops.rs", "browser-ops.rs"),
-    ("browser-accessibility.rs", "browser-accessibility.rs"),
+/// The files of migration/unit that the evaluator (backend.rs) has as modules, in every crate.
+const EVALUATOR: &[&str] = &[
+    "laravel_data.rs",
+    "doubles.rs",
+    "doubled_disks.rs",
+    "models.rs",
+    "steps.rs",
+    "jobs.rs",
+    "facades.rs",
+    "forms.rs",
+    "logs.rs",
+    "environment.rs",
+    "media.rs",
+    "mailer.rs",
+    "disks.rs",
+    "connections.rs",
+    "bindings.rs",
+    "relay.rs",
+    "wire.rs",
+    "checkout.rs",
+    "fixtures.rs",
+    "spreadsheets.rs",
+    "word.rs",
+    "xml.rs",
+    "openssl.rs",
+    "processes.rs",
+    "events.rs",
+    "tenancy.rs",
+    "packages.rs",
+    "translations.rs",
+    "seeders.rs",
+    "shared.rs",
+    "answers.rs",
 ];
+
+/// What the crates that this file writes take of migration/unit besides.
+const RUNTIME: [&str; 4] = ["runtime.rs", "testing.rs", "backend.rs", "language.rs"];
 
 const BUILD: &str = r#"fn main() {
     println!("cargo::rerun-if-changed=build.rs");
-    for name in ["rust_backend", "rust_data", "php_application", "direct_engine", "rust_events", "unit_runtime"] {
+    for name in ["rust_backend", "rust_data", "php_application", "direct_engine", "relay_crate", "rust_events", "unit_runtime"] {
         println!("cargo::rustc-check-cfg=cfg({name})");
     }
     println!("cargo::rustc-cfg=rust_backend");
@@ -150,13 +168,31 @@ struct Outcome {
     seconds: f64,
 }
 
+struct RunFiles {
+    log: PathBuf,
+    results: PathBuf,
+}
+
+impl RunFiles {
+    fn new(home: &Path, side: Side) -> Self {
+        Self {
+            log: home.join(format!("run-{}.log", side.name())),
+            results: home.join(format!("results-{}.jsonl", side.name())),
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({"log": self.log.to_string_lossy(), "results": self.results.to_string_lossy()})
+    }
+}
+
 pub(super) fn run(
     suite: &Suite,
     given: &[String],
+    case_name: Option<&str>,
     threads: Option<usize>,
-    jobs: Option<PathBuf>,
+    report: Option<PathBuf>,
 ) -> Result<bool> {
-    let report = jobs;
     let (mode, only) = given.split_first().context(
         "Say against which application: suite browser php|rust|compare [TEST_FILE_OR_FOLDER]...",
     )?;
@@ -172,18 +208,13 @@ pub(super) fn run(
         .as_ref()
         .context("Add a [browser] section to run the browser tests with their data in Rust")?;
     let home = suite.base.join(".laravel-test/browser");
-    fs::create_dir_all(&home)?;
-    write_if_changed(&home.join(".gitignore"), b"*\n")?;
-    let lock = fs::File::create(home.join("run.lock"))?;
-    if lock.try_lock().is_err() {
-        println!("Waiting for another `suite browser` of this project to finish.");
-        lock.lock().context("Cannot lock .laravel-test/browser")?;
-    }
+    let _lock = rust::lock(suite, "browser")?;
     let project = Project::new(suite, browser.clone(), home.clone(), "browser")?;
     project.models()?;
-    let cases = project.translate(&suite.select(&browser.tests)?, &suite.select(only)?)?;
-    summary(&cases);
-    let files = project.translated(&cases)?;
+    let compiled = project.translate(&suite.select(&browser.tests)?, &suite.select(only)?)?;
+    let cases = select_case(&compiled, case_name)?;
+    summary(cases);
+    let files = project.translated(&compiled)?;
     let chosen: Vec<&Case> = cases
         .iter()
         .filter(|case| case.kind == Kind::Rust)
@@ -195,18 +226,23 @@ pub(super) fn run(
         .max(1);
     // Both are built before any runs: a build takes the processor that the times would need.
     for &side in sides {
-        project.write_crate(side, &cases)?;
+        // Keep the compiled suite for the selected files reusable when only the case name changes.
+        project.write_crate(side, &compiled)?;
         if !chosen.is_empty() {
             project.build(side)?;
         }
     }
     let mut outcomes = BTreeMap::new();
+    let mut runs = BTreeMap::new();
     for &side in sides {
         let started = Instant::now();
         let found = if chosen.is_empty() {
             BTreeMap::new()
         } else {
-            project.execute(side, &chosen, threads)?
+            let files = RunFiles::new(&home, side);
+            let found = project.execute(side, &chosen, threads, &files)?;
+            runs.insert(side.name(), files.json());
+            found
         };
         let count = |status: &str| found.values().filter(|one| one.status == status).count();
         println!(
@@ -243,9 +279,9 @@ pub(super) fn run(
     }
     if let Some(path) = report {
         let list: Vec<Value> = rows.iter().map(Row::json).collect();
-        fs::write(
+        super::write_report(
             &path,
-            serde_json::to_vec_pretty(&json!({"mode": mode, "engine": engine()?, "workers": threads, "totals": totals, "files": files, "cases": list}))?,
+            &json!({"mode": mode, "engine": engine()?, "workers": threads, "totals": totals, "files": files, "cases": list, "runs": runs}),
         )
         .with_context(|| format!("Cannot write {}", path.display()))?;
     }
@@ -257,7 +293,7 @@ pub(super) fn run(
         println!("{} cases: {}", rows.len(), line.join(", "));
     }
     ensure!(
-        project.translated(&cases)? == files,
+        project.translated(&compiled)? == files,
         "A translated file changed while it ran: the results are not of one test"
     );
     // Only a case that passed everywhere it had to is a pass; what can't be compared was said, and isn't one.
@@ -386,24 +422,18 @@ fn compared(php: Option<&Outcome>, rust: Option<&Outcome>) -> (&'static str, Str
         };
         return (LOST, lost.to_owned());
     };
-    let mut lost = Vec::new();
-    for (one, side) in [(php, Side::Php), (rust, Side::Rust)] {
-        if one.status == "not_run" {
-            lost.push(format!("against {}: {}", side.application(), one.message));
+    for (verdict, statuses) in [
+        (LOST, &["not_run"][..]),
+        (CANNOT, &["needs_php", "skipped"]),
+    ] {
+        let said: Vec<String> = [(php, Side::Php), (rust, Side::Rust)]
+            .iter()
+            .filter(|(one, _)| statuses.contains(&one.status.as_str()))
+            .map(|(one, side)| format!("against {}: {}", side.application(), one.message))
+            .collect();
+        if !said.is_empty() {
+            return (verdict, said.join("; "));
         }
-    }
-    if !lost.is_empty() {
-        return (LOST, lost.join("; "));
-    }
-    let apart = |one: &Outcome| matches!(one.status.as_str(), "needs_php" | "skipped");
-    if apart(php) || apart(rust) {
-        let mut said = Vec::new();
-        for (one, side) in [(php, Side::Php), (rust, Side::Rust)] {
-            if apart(one) {
-                said.push(format!("against {}: {}", side.application(), one.message));
-            }
-        }
-        return (CANNOT, said.join("; "));
     }
     match (php.status.as_str(), rust.status.as_str()) {
         ("passed", "passed") => (PASSES, String::new()),
@@ -458,6 +488,27 @@ fn table(rows: &[Row]) {
     }
 }
 
+fn select_case<'a>(cases: &'a [Case], name: Option<&str>) -> Result<&'a [Case]> {
+    let Some(name) = name else {
+        return Ok(cases);
+    };
+    let mut matching = cases
+        .iter()
+        .enumerate()
+        .filter(|(_, case)| case.name == name);
+    let (index, first) = matching
+        .next()
+        .with_context(|| format!("No browser case named {name:?} in the selected files"))?;
+    if let Some((_, other)) = matching.next() {
+        bail!(
+            "Browser case {name:?} is ambiguous in {} and {}",
+            first.file,
+            other.file
+        );
+    }
+    Ok(&cases[index..=index])
+}
+
 fn summary(cases: &[Case]) {
     let count = |kind: Kind| cases.iter().filter(|case| case.kind == kind).count();
     println!(
@@ -508,6 +559,8 @@ pub(super) struct Project<'a> {
     remote: bool,
     /// The tables of `[rust] schema`, for an application whose migrations don't run.
     schema: Option<PathBuf>,
+    /// The tables are those of the suite's database, which must have them: `suite rust` without `[rust] schema`.
+    suite_tables: bool,
 }
 
 impl<'a> Project<'a> {
@@ -537,6 +590,7 @@ impl<'a> Project<'a> {
             template,
             remote,
             schema: None,
+            suite_tables: false,
         })
     }
 
@@ -559,26 +613,14 @@ impl<'a> Project<'a> {
         write_if_changed(&home.join(".gitignore"), b"*\n")?;
         let mut project = Self::new(suite, browser, home, "models")?;
         project.schema = backend.schema.as_ref().map(|path| suite.resolve(path));
+        project.suite_tables = project.schema.is_none();
         project.models()?;
         Ok(project)
     }
 
     /// What the evaluator knows of the application, beside the tests of `suite rust`, and the names of its models.
     pub(super) fn write_facts(&self, home: &Path) -> Result<String> {
-        for name in [
-            "models.rs",
-            "steps.rs",
-            "jobs.rs",
-            "facades.rs",
-            "events.rs",
-            "answers.rs",
-            "cases.rs",
-        ] {
-            write_if_changed(
-                &home.join(name),
-                &fs::read(self.suite.asset(&format!("unit/{name}")))?,
-            )?;
-        }
+        self.write_unit(home, &["cases.rs"])?;
         let facts = self.home.join("facts");
         for name in ["app.rs", "factories.rs"] {
             write_if_changed(&home.join(name), &fs::read(facts.join(name))?)?;
@@ -586,6 +628,14 @@ impl<'a> Project<'a> {
         write_if_changed(&home.join("typed.rs"), self.typed(Side::Rust)?.as_bytes())?;
         let typed = fs::read_to_string(facts.join("typed.rs"))?;
         Ok(located(&typed, &app_models(&self.krate()?)?).1)
+    }
+
+    /// The evaluator's modules and these other files of migration/unit.
+    fn write_unit(&self, home: &Path, others: &[&str]) -> Result<()> {
+        for name in EVALUATOR.iter().chain(others) {
+            write_if_changed(&home.join(name), &self.asset(&format!("unit/{name}"))?)?;
+        }
+        Ok(())
     }
 
     /// A file of the runtime, for the laravel-rust of the application.
@@ -596,18 +646,33 @@ impl<'a> Project<'a> {
         Ok(fs::read(self.suite.asset(asset))?)
     }
 
-    /// PHP of the runner, in the application, on the template's database.
-    fn php(&self, script: &str) -> Command {
+    /// `[rust] data`, as JSON: the folders of the application that only make the data of the tests.
+    fn data_folders(&self) -> String {
+        let rust = self.suite.config.rust.as_ref();
+        serde_json::json!(rust.map_or(&[][..], |rust| &rust.data)).to_string()
+    }
+
+    /// PHP in the application, on the template's database.
+    fn template_php(&self) -> Command {
         let mut command = Command::new("php");
         command
             .current_dir(&self.suite.root)
-            .arg(self.suite.asset(script))
             .envs(&self.suite.config.env)
             .env("APP_ENV", "testing")
             .env("DB_CONNECTION", &self.driver)
             .env("DB_DATABASE", &self.template)
             .env("DB_URL", "")
             .env("DATABASE_URL", "");
+        command.env("LARAVEL_TEST_DATA_FOLDERS", self.data_folders());
+        command
+    }
+
+    /// PHP of the runner, in the application, on the template's database.
+    fn php(&self, script: &str) -> Command {
+        let mut command = self.template_php();
+        // As the translator: the trees of all the tests of a large project take more than PHP's own limit.
+        command.args(["-d", "memory_limit=4G"]);
+        command.arg(self.suite.asset(script));
         if let Some(boot) = &self.browser.boot {
             command.env("LARAVEL_TEST_BOOT", self.suite.resolve(boot));
         }
@@ -623,12 +688,16 @@ impl<'a> Project<'a> {
     /// The database, the models in Rust and what the evaluator knows of the application, written again
     /// when the PHP that they come from is other. A change is found by content, and never left alone.
     fn models(&self) -> Result<()> {
+        let template_exists = self.template_exists()?;
         let record = self.home.join("inputs.txt");
         let state = inputs::state(&self.suite.root);
+        let read = self.home.join("sources.txt");
+        let sources = sources(&self.suite.root)?;
         let version = format!(
-            "{} {} {} {} {} {}\n",
+            "{} {} {} {} {} {} {} {}\n",
             env!("CARGO_PKG_VERSION"),
             self.driver,
+            self.data_folders(),
             runner_digest(self.suite)?,
             self.browser.database.as_deref().unwrap_or_default(),
             match &self.browser.boot {
@@ -638,22 +707,64 @@ impl<'a> Project<'a> {
             match &self.schema {
                 Some(schema) => super::digest(schema)?,
                 None => String::new(),
-            }
+            },
+            // What the configuration gives to its PHP.
+            super::digest_text(&format!(
+                "{:?} {:?} {:?}",
+                self.suite.config.env,
+                self.browser.tests,
+                self.suite
+                    .config
+                    .template
+                    .as_ref()
+                    .map(|template| (&template.seeder, template.seed))
+            ))
         );
         let mark = self.home.join("inputs.version");
         let changed = inputs::changed(&self.suite.root, &record);
         let same = fs::read_to_string(&mark).is_ok_and(|known| known == version);
-        if changed.is_none() && same && self.template_exists() {
+        let known = fs::read_to_string(&read).unwrap_or_default();
+        let mut others = other_sources(&known, &sources);
+        if self.remote {
+            // Its cases run in PHP, and the rows that it makes for them ask nothing of the PHP of the tests.
+            others.retain(|path| !path.starts_with("tests/"));
+        }
+        let whole = changed.is_some()
+            || !same
+            || !template_exists
+            || others.iter().any(|path| !path.starts_with("tests/"));
+        if !whole && others.is_empty() {
             return Ok(());
         }
         println!(
             "Writing the models of the application in PHP again: {}",
             changed
+                .or_else(|| others.first().map(|path| (*path).to_owned()))
                 .filter(|_| same)
-                .unwrap_or_else(|| "its first time, or another version of this command".into())
+                .unwrap_or_else(|| if same {
+                    format!("its database {} is gone", self.template)
+                } else {
+                    "its first time, or another version of this command".into()
+                })
         );
         // Until everything is written nothing says that it is.
         let _ = fs::remove_file(&mark);
+        if whole {
+            self.make_template()?;
+        }
+        self.read_application()?;
+        ensure!(
+            inputs::state(&self.suite.root) == state && self::sources(&self.suite.root)? == sources,
+            "The application in PHP changed while its models were written: run the command again"
+        );
+        fs::write(&record, state)?;
+        fs::write(&read, sources)?;
+        fs::write(&mark, version)?;
+        Ok(())
+    }
+
+    /// The database of the application, and its schema.
+    fn make_template(&self) -> Result<()> {
         self.migrate()?;
         let schema = self.schema()?;
         // After its schema is read: what goes back between two cases is of the copies, and not of the application.
@@ -663,6 +774,36 @@ impl<'a> Project<'a> {
                 "prepare the database of the browser tests",
             )?;
         }
+        fs::create_dir_all(self.home.join("facts"))?;
+        write_if_changed(&self.home.join("facts/schema.sql"), &schema)
+    }
+
+    /// The models in Rust, and what the evaluator knows of the application and of its tests.
+    fn read_application(&self) -> Result<()> {
+        // It needs nothing of the others, and takes the longest.
+        std::thread::scope(|scope| {
+            let factories = scope.spawn(|| self.read_factories());
+            let models = self.read_models();
+            let factories = factories
+                .join()
+                .unwrap_or_else(|_| bail!("The thread of the factories panicked"));
+            models.and(factories)
+        })
+    }
+
+    fn read_factories(&self) -> Result<()> {
+        let facts = self.home.join("facts");
+        fs::create_dir_all(&facts)?;
+        self.done(
+            self.php("runner/factories.php")
+                .arg(&self.suite.root)
+                .arg(facts.join("factories.rs"))
+                .stdout(Stdio::null()),
+            "read the factories of the application in PHP",
+        )
+    }
+
+    fn read_models(&self) -> Result<()> {
         let models = self.home.join("models");
         fs::create_dir_all(models.join("src"))?;
         // What an older run wrote of a model that is gone.
@@ -699,23 +840,8 @@ impl<'a> Project<'a> {
                 .arg(&facts),
             "read the application in PHP",
         )?;
-        self.done(
-            self.php("runner/factories.php")
-                .arg(&self.suite.root)
-                .arg(facts.join("factories.rs"))
-                .stdout(Stdio::null()),
-            "read the factories of the application in PHP",
-        )?;
         copy_changed(&models.join("written"), &models.join("src"))?;
-        write_if_changed(&models.join("src/lib.rs"), format!("// Written by `cargo laravel-test suite browser`.\n#![recursion_limit = \"512\"] // a json! with a whole configuration\npub mod connections;\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n{}", if self.remote { "pub mod backend;\n" } else { "" }).as_bytes())?;
-        write_if_changed(&facts.join("schema.sql"), &schema)?;
-        ensure!(
-            inputs::state(&self.suite.root) == state,
-            "The application in PHP changed while its models were written: run the command again"
-        );
-        fs::write(&record, state)?;
-        fs::write(&mark, version)?;
-        Ok(())
+        write_if_changed(&models.join("src/lib.rs"), format!("// Written by `cargo laravel-test suite browser`.\n#![recursion_limit = \"512\"] // a json! with a whole configuration\npub mod connections;\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n{}", if self.remote { "pub mod backend;\n" } else { "" }).as_bytes())
     }
 
     fn done(&self, command: &mut Command, what: &str) -> Result<()> {
@@ -727,8 +853,46 @@ impl<'a> Project<'a> {
         Ok(())
     }
 
-    fn template_exists(&self) -> bool {
-        self.driver != "sqlite" || Path::new(&self.template).is_file()
+    /// Whether the database of the models is there: somebody may have dropped it, or made the server again. With
+    /// `suite_tables` it is an error that the suite's database has none.
+    fn template_exists(&self) -> Result<bool> {
+        if self.driver == "sqlite" {
+            return Ok(Path::new(&self.template).is_file());
+        }
+        let suite = &self.suite.config.database;
+        let mut command = Command::new("php");
+        command
+            .arg(self.suite.asset("runner/databases.php"))
+            .args([&self.driver, &self.template]);
+        if self.suite_tables {
+            command.arg(suite);
+        }
+        for name in ["DB_HOST", "DB_PORT", "DB_USERNAME", "DB_PASSWORD"] {
+            if let Some(value) = self.env.get(name) {
+                command.env(name, value);
+            }
+        }
+        let output = command
+            .stderr(Stdio::inherit())
+            .output()
+            .context("Cannot start php")?;
+        ensure!(
+            output.status.success(),
+            "Cannot ask the database server of the tests ({}) for its databases. See the error above",
+            self.driver
+        );
+        let answer = String::from_utf8_lossy(&output.stdout);
+        let mut lines = answer.lines();
+        let there = lines.next() == Some("there");
+        let lacks = match lines.next() {
+            Some("missing") => "does not exist",
+            Some("empty") => "has no table",
+            _ => return Ok(there),
+        };
+        bail!(
+            "The suite's database {suite} {lacks}, and `suite rust` takes the tables of the application from it. Fill it with the application's migrations (in {}: DB_DATABASE={suite} php artisan migrate --env=testing, with --seed if its tests start with rows), or give the tables in [rust] schema",
+            self.suite.root.display()
+        )
     }
 
     fn migrate(&self) -> Result<()> {
@@ -761,8 +925,8 @@ impl<'a> Project<'a> {
                 "load [rust] schema",
             );
         }
-        let output = Command::new("php")
-            .current_dir(&self.suite.root)
+        let output = self
+            .template_php()
             .args(["artisan", "migrate:fresh", "--force", "--no-interaction"])
             .args(match &self.suite.config.template {
                 Some(template) => match (&template.seeder, template.seed) {
@@ -772,12 +936,6 @@ impl<'a> Project<'a> {
                 },
                 None => Vec::new(),
             })
-            .envs(&self.suite.config.env)
-            .env("APP_ENV", "testing")
-            .env("DB_CONNECTION", &self.driver)
-            .env("DB_DATABASE", &self.template)
-            .env("DB_URL", "")
-            .env("DATABASE_URL", "")
             .output()
             .context("Cannot start php")?;
         // Laravel makes a database that is missing when it may ask, and --force doesn't.
@@ -982,33 +1140,10 @@ impl<'a> Project<'a> {
     }
 
     fn database_url(&self, database: &str) -> String {
-        let get = |key: &str, default: &str| {
-            self.env
-                .get(key)
-                .filter(|value| !value.is_empty())
-                .cloned()
-                .unwrap_or_else(|| default.to_owned())
-        };
         if self.driver == "sqlite" {
             return format!("sqlite://{database}?mode=rwc&busy_timeout=10000");
         }
-        let password = self
-            .env
-            .get("DB_PASSWORD")
-            .filter(|value| !value.is_empty())
-            .map(|value| format!(":{}", rust::userinfo(value)))
-            .unwrap_or_default();
-        let (scheme, user, port) = match self.driver.as_str() {
-            "pgsql" => ("postgres", "postgres", "5432"),
-            "mariadb" => ("mariadb", "root", "3306"),
-            _ => ("mysql", "root", "3306"),
-        };
-        format!(
-            "{scheme}://{}{password}@{}:{}/{database}",
-            rust::userinfo(&get("DB_USERNAME", user)),
-            get("DB_HOST", "127.0.0.1"),
-            get("DB_PORT", port)
-        )
+        rust::database_url(&self.env, &self.driver, database)
     }
 
     fn krate(&self) -> Result<PathBuf> {
@@ -1027,17 +1162,22 @@ impl<'a> Project<'a> {
     fn write_crate(&self, side: Side, cases: &[Case]) -> Result<()> {
         let home = self.home.join(side.name());
         fs::create_dir_all(home.join("tests"))?;
-        for (name, asset) in RUNTIME {
-            write_if_changed(&home.join(name), &self.asset(asset)?)?;
+        self.write_unit(&home, &RUNTIME)?;
+        self.write_unit(&home, &["browser.rs", "inputs.rs"])?;
+        for name in [
+            "browser-runtime.rs",
+            "browser-try.rs",
+            "browser-ops.rs",
+            "browser-accessibility.rs",
+        ] {
+            write_if_changed(&home.join(name), &self.asset(name)?)?;
         }
         let facts = self.home.join("facts");
         for name in ["app.rs", "factories.rs"] {
             write_if_changed(&home.join(name), &fs::read(facts.join(name))?)?;
         }
         write_if_changed(&home.join("typed.rs"), self.typed(side)?.as_bytes())?;
-        let mut signatures = rust::signatures(&self.suite.root.join("tests"))?;
-        signatures.push_str(&rust::php_test_env(self.suite));
-        write_if_changed(&home.join("signatures.rs"), signatures.as_bytes())?;
+        rust::write_signatures(self.suite, &home)?;
         let app_jobs = match side {
             Side::Rust => "pub use laravel_test_jobs::*;\n".to_owned(),
             Side::Php => super::jobs::table(self.suite, None)?,
@@ -1095,7 +1235,7 @@ impl<'a> Project<'a> {
             }
         };
         let cargo = format!(
-            "# Written by `cargo laravel-test suite browser`.\n[package]\nname = \"laravel-test-browser-{side}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[features]\ndefault = [{default}]\nphp = []\ndirect = []\n\n[dependencies]\n{jobs}{application}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false, features = [\"{feature}\"] }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nlaravel_queue = {{ package = \"laravel-rust-queue\", version = \"*\", default-features = false }}\nlaravel-testing-rs = {{ {testing} }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n\n[lib]\npath = \"src/lib.rs\"\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The browser takes nearly all the time of a case: more than this only makes the first build longer.\n[profile.dev.package.\"*\"]\nopt-level = 1\n\n# They are most of what is compiled, and wait for the database.\n{large}{jobs_profile}[workspace]\n",
+            "# Written by `cargo laravel-test suite browser`.\n[package]\nname = \"laravel-test-browser-{side}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[features]\ndefault = [{default}]\nphp = []\ndirect = []\n\n[dependencies]\n{jobs}{application}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false, features = [\"{feature}\"] }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nlaravel_queue = {{ package = \"laravel-rust-queue\", version = \"*\", default-features = false }}\nlaravel_core = {{ package = \"laravel-rust-core\", version = \"*\" }}\nlaravel-testing-rs = {{ {testing} }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n\n[lib]\npath = \"src/lib.rs\"\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The browser takes nearly all the time of a case: more than this only makes the first build longer.\n[profile.dev.package.\"*\"]\nopt-level = 1\n\n# They are most of what is compiled, and wait for the database.\n{large}{jobs_profile}[workspace]\n",
             large = large
                 .iter()
                 .map(|package| format!(
@@ -1133,7 +1273,7 @@ impl<'a> Project<'a> {
                     &home.join("migrations/2000_01_01_000000_load_schema.rs"),
                     b"//! The tables of the application in PHP, with the rows that it starts with (schema.sql).\n\npub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {\n    tx.query(laravel::db::AssertSqlSafe(include_str!(\"../schema.sql\"))).unprepared().await?;\n\n    Ok(())\n}\n",
                 )?;
-                write_if_changed(&home.join("src/lib.rs"), rust::LIB.as_bytes())?;
+                rust::write_library(&home, &self.krate()?)?;
             }
         }
         // The versions of the application in Rust, on both sides: with others it would compile twice.
@@ -1174,29 +1314,13 @@ impl<'a> Project<'a> {
     fn write_data(&self) -> Result<()> {
         let home = self.home.join("process");
         fs::create_dir_all(home.join("src"))?;
-        for name in [
-            "runtime.rs",
-            "testing.rs",
-            "backend.rs",
-            "language.rs",
-            "models.rs",
-            "steps.rs",
-            "jobs.rs",
-            "facades.rs",
-            "events.rs",
-            "answers.rs",
-            "data.rs",
-        ] {
-            let asset = format!("unit/{name}");
-            write_if_changed(&home.join(name), &self.asset(&asset)?)?;
-        }
+        self.write_unit(&home, &RUNTIME)?;
+        self.write_unit(&home, &["data.rs"])?;
         let facts = self.home.join("facts");
         for name in ["app.rs", "factories.rs", "typed.rs"] {
             write_if_changed(&home.join(name), &fs::read(facts.join(name))?)?;
         }
-        let mut signatures = rust::signatures(&self.suite.root.join("tests"))?;
-        signatures.push_str(&rust::php_test_env(self.suite));
-        write_if_changed(&home.join("signatures.rs"), signatures.as_bytes())?;
+        rust::write_signatures(self.suite, &home)?;
         write_if_changed(
             &home.join("app_jobs.rs"),
             super::jobs::table(self.suite, None)?.as_bytes(),
@@ -1204,14 +1328,18 @@ impl<'a> Project<'a> {
         write_if_changed(&home.join("build.rs"), BUILD.as_bytes())?;
         write_if_changed(
             &home.join("src/main.rs"),
-            b"// Written by `cargo laravel-test suite`: the models of the application, for the rows of its tests.\n#![allow(private_interfaces, dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, unused_must_use, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\ninclude!(\"../signatures.rs\");\n#[path = \"../app_jobs.rs\"]\npub mod app_jobs;\n#[path = \"../data.rs\"]\nmod data;\nuse data::browser_data;\nfn main() -> Result<()> {\n    data::main()\n}\n#[path = \"../app.rs\"]\nmod app_facts;\nuse app as php_models;\nuse app::models;\nmod helpers {\n    pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {\n        Vec::new()\n    }\n}\npub static PHP_FUNCTIONS: &[&str] = &[];\n",
+            &[
+                &b"// Written by `cargo laravel-test suite`: the models of the application, for the rows of its tests.\n#![allow(private_interfaces, dead_code, unused_variables, unused_assignments, unused_macros, unused_mut, unused_parens, unused_imports, unreachable_code, unused_must_use, non_snake_case, clippy::all)]\ninclude!(\"../runtime.rs\");\ninclude!(\"../testing.rs\");\ninclude!(\"../backend.rs\");\ninclude!(\"../factories.rs\");\ninclude!(\"../signatures.rs\");\n#[path = \"../app_jobs.rs\"]\npub mod app_jobs;\n#[path = \"../data.rs\"]\nmod data;\nuse data::browser_data;\nfn main() -> Result<()> {\n    data::main()\n}\n#[path = \"../app.rs\"]\nmod app_facts;\nuse app as php_models;\nuse app::models;\npub static PHP_FUNCTIONS: &[&str] = &[];\n"[..],
+                rust::helpers_module(None).as_bytes(),
+            ]
+            .concat(),
         )?;
         let feature = self.feature();
         let laravel = self.models_crate(feature)?;
         let models = self.home.join("models").display().to_string();
         write_if_changed(
             &home.join("Cargo.toml"),
-            format!("# Written by `cargo laravel-test suite`.\n[package]\nname = \"laravel-test-data\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[features]\ndefault = [\"php\", \"events\"]\nphp = []\ndirect = []\nevents = []\n\n[dependencies]\napp = {{ package = \"laravel-test-models\", path = {models:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false, features = [\"{feature}\"] }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nlaravel_queue = {{ package = \"laravel-rust-queue\", version = \"*\", default-features = false }}\nrustix = {{ version = \"1\", features = [\"net\"] }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n\n[profile.dev]\ndebug = \"line-tables-only\"\nopt-level = 1\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n\n# They are most of what is compiled, and wait for the database.\n[profile.dev.package.laravel-test-models]\nopt-level = 0\ndebug = false\n\n[workspace]\n").as_bytes(),
+            format!("# Written by `cargo laravel-test suite`.\n[package]\nname = \"laravel-test-data\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = \"build.rs\"\n\n[features]\ndefault = [\"php\", \"events\"]\nphp = []\ndirect = []\nevents = []\n\n[dependencies]\napp = {{ package = \"laravel-test-models\", path = {models:?} }}\nlaravel = {{ package = \"laravel-rust\", {laravel}, default-features = false, features = [\"{feature}\"] }}\nlaravel_http = {{ package = \"laravel-rust-http\", version = \"*\" }}\nlaravel_queue = {{ package = \"laravel-rust-queue\", version = \"*\", default-features = false }}\nlaravel_core = {{ package = \"laravel-rust-core\", version = \"*\" }}\nrustix = {{ version = \"1\", features = [\"net\"] }}\ntokio = {{ version = \"1\", features = [\"rt-multi-thread\", \"macros\", \"net\", \"io-util\", \"time\", \"sync\"] }}\nregex = \"1\"\nserde = \"1\"\nserde_json = \"1\"\n\n[profile.dev]\ndebug = \"line-tables-only\"\nopt-level = 1\n\n[profile.dev.package.\"*\"]\nopt-level = 2\n\n# They are most of what is compiled, and wait for the database.\n[profile.dev.package.laravel-test-models]\nopt-level = 0\ndebug = false\n\n[workspace]\n").as_bytes(),
         )
     }
 
@@ -1277,10 +1405,7 @@ impl<'a> Project<'a> {
         }
         hash.push_str(&super::digest(&self.home.join("facts/typed.rs"))?);
         use sha2::Digest;
-        Ok(sha2::Sha256::digest(hash.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect())
+        Ok(super::hex(&sha2::Sha256::digest(hash)))
     }
 
     fn suite_rs(&self, side: Side, cases: &[Case]) -> Result<String> {
@@ -1310,17 +1435,14 @@ impl<'a> Project<'a> {
             tests.join("enums.rs").display().to_string()
         )?;
         out.push_str("\n// What a function that several tests call takes of the test.\n#[cfg(direct_engine)]\ntype EnginePage = laravel_testing::direct::Page;\n#[cfg(direct_engine)]\ntype EngineApp = laravel_testing::direct::TestApp;\n\n// The steps of the data have no process: the evaluator answers them.\nfn services(_: &impl Sized) -> Result<Application> {\n    Application::for_case()\n}\n\n/// A text that the test computed, for a step that waits.\nfn late_text(value: Value) -> Result<&'static str> {\n    Ok(Box::leak(browser_string(value)?.into_boxed_str()))\n}\n\n/// A value inside a text, as PHP writes it there.\nfn late_part(value: Value) -> Result<String> {\n    rust_backend::string(&value)\n}\n\n/// A selector with a computed value, of the shapes that both engines read the same way.\n#[cfg(direct_engine)]\nuse laravel_testing::direct::checked;\n#[cfg(not(direct_engine))]\nfn checked<S: AsRef<str>>(selector: S, forms: &[&str]) -> S {\n    laravel_testing::direct::checked(selector, forms)\n}\n");
-        match self.helpers_file() {
-            Some(path) => {
-                let path = self.suite.resolve(path).canonicalize().context("The file of Rust helpers does not exist")?;
-                writeln!(out, "#[path = {:?}]\nmod helpers;", path.display().to_string())?;
-            }
-            None => out.push_str("mod helpers {\n    pub fn helpers() -> Vec<(&'static str, super::rust_backend::Helper)> {\n        Vec::new()\n    }\n}\n"),
-        }
-        let configures = match self.helpers_file() {
-            Some(path) => {
-                fs::read_to_string(self.suite.resolve(path))?.contains("pub fn configure(")
-            }
+        let helpers = self
+            .helpers_file()
+            .map(|path| self.suite.resolve(path).canonicalize())
+            .transpose()
+            .context("The file of Rust helpers does not exist")?;
+        out.push_str(&rust::helpers_module(helpers.as_deref()));
+        let configures = match &helpers {
+            Some(path) => fs::read_to_string(path)?.contains("pub fn configure("),
             None => false,
         };
         if side == Side::Php {
@@ -1391,7 +1513,8 @@ impl<'a> Project<'a> {
             if side == Side::Rust {
                 writeln!(
                     out,
-                    "pub fn application() -> laravel::foundation::ApplicationBuilder {{\n    {application}()\n        .with_migrations(laravel_test_browser_rust::schema())\n        .refresh_database()\n        .with_envs(rust_backend::relayed(&[{envs}]))\n}}\n"
+                    "pub fn application() -> laravel::foundation::ApplicationBuilder {{\n    {application}()\n        .with_migrations(laravel_test_browser_rust::schema()){dumps}\n        .refresh_database()\n        .with_envs(rust_backend::relayed(&[{envs}]))\n}}\n",
+                    dumps = rust::with_dumps(&self.krate()?, "laravel_test_browser_rust")
                 )?;
             } else {
                 // The database of the case is a copy that the server reads: nothing makes it again, as the tests of
@@ -1445,15 +1568,7 @@ impl<'a> Project<'a> {
                 )?;
             }
         }
-        out.push_str("pub static PHP_FUNCTIONS: &[&str] = &[\n");
-        for function in &functions {
-            let mut marks = "#".to_string();
-            while function.contains(&format!("\"{marks}")) {
-                marks.push('#');
-            }
-            writeln!(out, "    r{marks}\"{function}\"{marks},")?;
-        }
-        out.push_str("];\n");
+        out.push_str(&rust::functions_table(&functions));
         Ok(out)
     }
 
@@ -1601,42 +1716,34 @@ impl<'a> Project<'a> {
             for span in message["spans"].as_array().into_iter().flatten() {
                 spans(span, &mut all);
             }
-            let item = all
-                .iter()
-                .filter(|span| {
-                    span["file_name"]
-                        .as_str()
-                        .is_some_and(|name| name.ends_with("typed.rs"))
-                })
-                .find_map(|span| {
-                    lines
-                        .get(span["line_start"].as_u64()? as usize - 1)?
-                        .split_once("//@ ")
-                        .map(|(_, item)| item.to_owned())
-                });
+            all.retain(|span| {
+                span["file_name"]
+                    .as_str()
+                    .is_some_and(|name| name.ends_with("typed.rs"))
+            });
+            let item = all.iter().find_map(|span| {
+                lines
+                    .get(span["line_start"].as_u64()? as usize - 1)?
+                    .split_once("//@ ")
+                    .map(|(_, item)| item.to_owned())
+            });
             let said = message["message"].as_str().unwrap_or_default().to_owned();
             // The macro asks for the factory, or the type is no model there (a `join_row`): its line
             // is the first of the model.
             let factory = said.contains("named `factory` found");
             let item = item.or_else(|| {
-                all.iter()
-                    .filter(|span| {
-                        span["file_name"]
-                            .as_str()
-                            .is_some_and(|name| name.ends_with("typed.rs"))
-                    })
-                    .find_map(|span| {
-                        lines
-                            .get(span["line_start"].as_u64()? as usize)?
-                            .split_once("//@ the model ")
-                            .map(|(_, model)| {
-                                if factory {
-                                    format!("the factory of {model}")
-                                } else {
-                                    format!("the model {model}")
-                                }
-                            })
-                    })
+                all.iter().find_map(|span| {
+                    lines
+                        .get(span["line_start"].as_u64()? as usize)?
+                        .split_once("//@ the model ")
+                        .map(|(_, model)| {
+                            if factory {
+                                format!("the factory of {model}")
+                            } else {
+                                format!("the model {model}")
+                            }
+                        })
+                })
             });
             match item {
                 Some(item) => {
@@ -1655,27 +1762,26 @@ impl<'a> Project<'a> {
         side: Side,
         cases: &[&Case],
         threads: usize,
+        files: &RunFiles,
     ) -> Result<BTreeMap<String, Outcome>> {
-        let results = self.home.join(format!("results-{}.jsonl", side.name()));
-        let _ = fs::remove_file(&results);
-        fs::write(&results, b"")?;
+        let _ = fs::remove_file(&files.results);
+        fs::write(&files.results, b"")?;
         let mut command = self.cargo(side)?;
         command.args(["--", "--exact", &format!("--test-threads={threads}")]);
         command.args(cases.iter().filter_map(|case| case.test.as_ref()));
-        command.env("LARAVEL_TEST_RESULTS", &results);
+        command.env("LARAVEL_TEST_RESULTS", &files.results);
         if std::env::var_os("RUST_MIN_STACK").is_none() {
             command.env("RUST_MIN_STACK", (16 << 20).to_string());
         }
         // Its output is of the failures, which the results have too: kept whole for who looks for more.
-        let log = self.home.join(format!("run-{}.log", side.name()));
-        let output = fs::File::create(&log)?;
+        let output = fs::File::create(&files.log)?;
         let status = command
             .stdout(output.try_clone()?)
             .stderr(output)
             .status()
             .context("Cannot start cargo")?;
         let mut found = BTreeMap::new();
-        for line in fs::read_to_string(&results)?.lines() {
+        for line in fs::read_to_string(&files.results)?.lines() {
             // A line that the end of the process cut is no result.
             let Ok(row) = serde_json::from_str::<Value>(line) else {
                 continue;
@@ -1709,11 +1815,11 @@ impl<'a> Project<'a> {
         let failed = found
             .values()
             .any(|one| matches!(one.status.as_str(), "failed" | "needs_php" | "not_run"));
-        if status.success() == failed || found.len() < known.len() {
+        if !status.success() || failed || found.len() < known.len() {
             println!(
                 "The run against {} ended with {status}: its output is in {}",
                 side.application(),
-                log.display()
+                files.log.display()
             );
         }
         ensure!(
@@ -1724,7 +1830,7 @@ impl<'a> Project<'a> {
             status.success() || failed || found.len() < known.len(),
             "The tests against {} ended with {status} and no failed case: see {}",
             side.application(),
-            log.display()
+            files.log.display()
         );
         Ok(found)
     }
@@ -1767,7 +1873,7 @@ pub(super) fn models_module(krate: &Path, uses: &str) -> Result<String> {
     } else {
         ""
     };
-    Ok(format!("mod models {{\n{all}{uses}}}\n"))
+    Ok(format!("pub mod models {{\n{all}{uses}}}\n"))
 }
 
 /// The models of `src/models` that the crate shows, in its folders too: `models::shop::Order`.
@@ -2067,6 +2173,7 @@ fn runner_digest(suite: &Suite) -> Result<String> {
     for name in [
         "models.php",
         "tenant-tables.php",
+        "relation-type.php",
         "models/tables.php",
         "models/deeds.php",
         "models/dates.rs",
@@ -2079,10 +2186,95 @@ fn runner_digest(suite: &Suite) -> Result<String> {
         all.push_str(&super::digest(&suite.asset(name))?);
     }
     use sha2::Digest;
-    Ok(sha2::Sha256::digest(all.as_bytes())[..8]
+    Ok(super::hex(&sha2::Sha256::digest(all)[..8]))
+}
+
+/// What the models and the facts are read from besides `inputs`: the tests, the languages, and the code that Composer
+/// loads from other folders than `app` and `database`. Each file with the digest of its content, one per line.
+fn sources(root: &Path) -> Result<String> {
+    let json = |name: &str| -> Result<Value> {
+        let path = root.join(name);
+        if !path.is_file() {
+            return Ok(Value::Null);
+        }
+        super::read_json(&path)
+    };
+    let mut pending: Vec<PathBuf> = [
+        "tests",
+        "lang",
+        "resources/lang",
+        ".env",
+        "composer.json",
+        "phpunit.xml.dist",
+    ]
+    .map(PathBuf::from)
+    .into();
+    fn texts<'v>(value: &'v Value, all: &mut Vec<PathBuf>) {
+        let inner: Vec<&'v Value> = match value {
+            Value::String(text) => return all.push(PathBuf::from(text)),
+            Value::Array(items) => items.iter().collect(),
+            Value::Object(items) => items.values().collect(),
+            _ => return,
+        };
+        inner.into_iter().for_each(|value| texts(value, all));
+    }
+    let composer = json("composer.json")?;
+    for section in ["autoload", "autoload-dev"] {
+        for kind in ["psr-4", "psr-0", "classmap", "files"] {
+            texts(&composer[section][kind], &mut pending);
+        }
+    }
+    // Composer links a package of a folder, whose lock says nothing when its code changes.
+    let lock = json("composer.lock")?;
+    for section in ["packages", "packages-dev"] {
+        for package in lock[section].as_array().into_iter().flatten() {
+            if package["dist"]["type"] == "path" {
+                texts(&package["dist"]["url"], &mut pending);
+            }
+        }
+    }
+    let mut found = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        let full = root.join(&path);
+        if full.is_dir() {
+            // The whole project, when Composer loads all of it, has its packages and its caches too.
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let foreign = ["vendor", "node_modules", "storage"].contains(&name.as_ref())
+                || name.starts_with('.');
+            if foreign && !path.starts_with("tests") || !seen.insert(full.canonicalize()?) {
+                continue;
+            }
+            for entry in fs::read_dir(&full)? {
+                let inner = path.join(entry?.file_name());
+                if root.join(&inner).is_dir()
+                    || inner
+                        .extension()
+                        .is_some_and(|kind| kind == "php" || kind == "json")
+                {
+                    pending.push(inner);
+                }
+            }
+        } else if full.is_file() {
+            let name = super::lexical(&path).to_string_lossy().into_owned();
+            found.insert(name, super::digest(&full)?);
+        }
+    }
+    Ok(found
         .iter()
-        .map(|byte| format!("{byte:02x}"))
+        .map(|(path, digest)| format!("{digest} {path}\n"))
         .collect())
+}
+
+/// The files that two lists of [`sources`] don't have alike.
+fn other_sources<'a>(before: &'a str, now: &'a str) -> Vec<&'a str> {
+    let lines = |text: &'a str| text.lines().collect::<BTreeSet<_>>();
+    let paths: BTreeSet<&str> = lines(before)
+        .symmetric_difference(&lines(now))
+        .filter_map(|line| line.split_once(' '))
+        .map(|(_, path)| path)
+        .collect();
+    paths.into_iter().collect()
 }
 
 fn write_if_changed(path: &Path, content: &[u8]) -> Result<()> {
@@ -2169,6 +2361,29 @@ mod tests {
         assert_eq!(heard("Order", source), ["creating", "deleted"].into());
         assert_eq!(heard("OrderLine", source), ["updating"].into());
         assert_eq!(heard("Line", source), BTreeSet::new());
+    }
+
+    #[test]
+    fn a_browser_case_name_is_exact_and_unique() {
+        let case = |file: &str, name: &str| Case {
+            file: file.into(),
+            name: name.into(),
+            test: None,
+            reason: None,
+            kind: Kind::Review,
+            engine: String::new(),
+        };
+        let cases = [
+            case("OrdersTest.php", "it checks an order"),
+            case("OrdersTest.php", "it checks an order with (closed)"),
+            case("StockTest.php", "it checks an order"),
+        ];
+        assert_eq!(select_case(&cases, None).unwrap().len(), 3);
+        let selected = select_case(&cases, Some("it checks an order with (closed)")).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert!(std::ptr::eq(&selected[0], &cases[1]));
+        assert!(select_case(&cases, Some("checks an order")).is_err());
+        assert!(select_case(&cases, Some("it checks an order")).is_err());
     }
 
     #[test]

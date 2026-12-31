@@ -26,6 +26,11 @@ fn translate(root: &Path, index: Option<&Path>) -> Vec<(PathBuf, String)> {
     let text = String::from_utf8_lossy(&output.stdout).to_string()
         + &String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{text}");
+    // What the PHP of the machine says of the translator itself, such as a null as the offset of an array in 8.5.
+    assert!(
+        !text.contains("Deprecated: ") && !text.contains("Warning: "),
+        "{text}"
+    );
     std::fs::remove_file(config).unwrap();
     let mut files: Vec<(PathBuf, String)> = std::fs::read_dir(target.path())
         .unwrap()
@@ -304,6 +309,17 @@ fn the_saved_index_gives_the_translation_of_the_present_sources() {
         assert_ne!(after, before, "{file}");
         before = after;
     }
+
+    // A key alone says that the sources are read sooner: it stays until one of them changes.
+    let key = saved()[..64].to_vec();
+    std::fs::write(&index, &key).unwrap();
+    assert_eq!(translate(&root, Some(&index)), before);
+    assert_eq!(saved(), key);
+    write(&root.join("tests/Pest.php"), &helper("9"));
+    let after = translate(&root, Some(&index));
+    assert_eq!(after, translate(&root, None));
+    assert_ne!(after, before);
+    assert_ne!(saved()[..64], key[..]);
 }
 
 #[test]
@@ -788,6 +804,60 @@ it('missing nullable variable', function () { $s = collect([new NullableSvc])->f
 
 // Only PHP knows the class of an object: the adapter checks what it takes by reference, in the files that
 // call a class outside the translator's list and in no other of the same process.
+// The classes of the test file are of no namespace of Composer, and nothing else of the file asks for those.
+#[test]
+fn a_file_creates_with_arguments_the_classes_that_it_declares() {
+    let found = reasons(&[
+        (
+            "",
+            r#"<?php
+namespace Tests;
+final class HomeTest extends TestCase
+{
+    public function test_it_keeps_its_amount(): void { $price = new Price(3); $this->assertSame(3, $price->amount); }
+    public function test_it_is_made_with_an_amount(): void { $this->assertSame(4, Price::of(4)->amount); }
+}
+class Price
+{
+    public function __construct(public int $amount) {}
+    public static function of(int $amount): self { return new self($amount); }
+}
+"#,
+        ),
+        (
+            "tests/TestCase.php",
+            "<?php\nnamespace Tests;\nabstract class TestCase extends \\Illuminate\\Foundation\\Testing\\TestCase {}\n",
+        ),
+    ]);
+    for name in ["it keeps its amount", "it is made with an amount"] {
+        assert_eq!(found[name], "translated", "{found:?}");
+    }
+}
+
+#[test]
+fn a_callable_of_what_no_variable_has_and_an_empty_body_are_rust() {
+    let found = reasons(&[(
+        "",
+        r#"<?php
+it('takes a method of a new object', function () {
+    $count = (new ArrayObject([1]))->count(...);
+    expect($count())->toBe(1);
+});
+it('leaves a branch empty', function () {
+    $seen = 0;
+    foreach ([1, 2] as $one) {
+        if ($one === 1) { $seen++; } elseif ($one === 2) { }
+    }
+    expect($seen)->toBe(1);
+});
+"#,
+    )]);
+    assert!(
+        found.values().all(|reason| reason == "translated"),
+        "{found:?}"
+    );
+}
+
 #[test]
 fn factory_states_can_write_a_local_when_the_model_is_created() {
     let dir = application(
@@ -822,6 +892,72 @@ class InviteFactory extends \Illuminate\Database\Eloquent\Factories\Factory {
             && code.contains(r#"expect(token.attr("value"))"#),
         "{code}"
     );
+}
+
+#[test]
+fn the_container_and_the_class_of_a_variable_take_a_method_by_its_name() {
+    let found = reasons(&[
+        (
+            "",
+            r#"<?php
+use App\{Job, Other, Seeder};
+const SECRETS = ['one' => 1, 'two' => 2];
+it('container', function () { $job = new Job; app()->call($job->handle(...)); expect($job->done)->toBeTrue(); });
+it('container with a value', function () { $job = new Job; app()->call($job->handle(...), ['by' => 2]); expect($job->done)->toBeTrue(); });
+it('kept', function () { $job = new Job; $run = $job->handle(...); $n = 1; $run($n); expect($n)->toBe(1); });
+it('another call', function () { $job = new Job; $job->call($job->handle(...)); expect(true)->toBeTrue(); });
+it('static', function (string $seeder) { expect($seeder::rows('a'))->toBe([]); })->with([Seeder::class]);
+it('static that writes', function (string $seeder) { $n = 1; $seeder::handle($n); expect($n)->toBe(1); })->with([Seeder::class]);
+it('static check', function (string $seeder) { $seeder::assertRows(); })->with([Seeder::class]);
+it('keys', function () { expect(['one' => 1])->not->toHaveKeys(array_keys(SECRETS)); });
+it('a list', function () { expect([['id' => 1, 'at' => 2]])->toMatchArray([['id' => 1, 'at' => 2]]); });
+it('expected', function () { expect((new Job)->expectedTotal())->toBe(1); });
+it('asserted', function () { expect((new Job)->assertedLines())->toBe(1); });
+it('expects', function () { (new Job)->expectsTotal(); });
+it('no keys', function () { expect(['one' => 1])->toHaveKeys([]); });
+"#,
+        ),
+        (
+            "app/Other.php",
+            "<?php namespace App; class Other { public function handle(int &$n): void {} }",
+        ),
+        (
+            "app/Job.php",
+            "<?php namespace App; class Job { public bool $done = false; public function handle(int $by = 1): void { $this->done = true; } public function call($x): void {} public function expectedTotal(): int { return 1; } public function assertedLines(): int { return 1; } public function expectsTotal(): void {} }",
+        ),
+        (
+            "app/Seeder.php",
+            "<?php namespace App; class Seeder { public static function rows(string $of): array { return []; } public static function assertRows(): void {} public static function handle(int $n): void {} }",
+        ),
+    ]);
+    let of = |name: &str| {
+        found
+            .iter()
+            .find(|(case, _)| case.starts_with(name))
+            .map(|(_, reason)| reason.as_str())
+            .unwrap_or_else(|| panic!("{name}: {found:?}"))
+    };
+    for name in [
+        "it container",
+        "it container with a value",
+        "it static with",
+        "it keys",
+        "it a list",
+        "it expected",
+        "it asserted",
+    ] {
+        assert_eq!(of(name), "translated", "{found:?}");
+    }
+    for (name, reason) in [
+        ("it kept", "method callable"),
+        ("it another call", "method callable"),
+        ("it static that writes", "dynamic service"),
+        ("it static check", "dynamic service"),
+        ("it expects", "test operation"),
+        ("it no keys", "literal key list"),
+    ] {
+        assert!(of(name).contains(reason), "{found:?}");
+    }
 }
 
 #[test]

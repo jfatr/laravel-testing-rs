@@ -3,6 +3,8 @@
 use App\Events\AccountSynced;
 use App\Jobs\AuditAccount;
 use App\Jobs\CloseAccount;
+use App\Jobs\CloseCount;
+use App\Jobs\CountAccount;
 use App\Jobs\ExportAccount;
 use App\Jobs\SyncAccount;
 use App\Mail\Goodbye;
@@ -43,6 +45,13 @@ Route::prefix('api')->group(function () {
 
     Route::post('/accounts/sync', function () {
         Bus::batch(User::all()->map(fn (User $user) => new SyncAccount($user->id)))->dispatch();
+
+        return ['ok' => true];
+    });
+
+    Route::post('/accounts/count', function () {
+        $jobs = User::all()->map(fn (User $user) => new CountAccount($user->id));
+        Bus::batch($jobs)->then(fn () => CloseCount::dispatch())->dispatch();
 
         return ['ok' => true];
     });

@@ -12,6 +12,8 @@ cd "$(dirname "$0")/.."
 root=$PWD
 fixtures=$root/migration/fixtures/browser-data
 work=${WORK:-$(mktemp -d)}
+# As the command says it: the temporary folder of macOS is behind a link.
+work=$(cd "$work" && pwd -P)
 cleanup() { if [[ -n "${KEEP:-}${WORK:-}" ]]; then echo "Kept $work"; else rm -rf -- "$work"; fi; }
 trap cleanup EXIT
 driver=${DB_CONNECTION:-sqlite}
@@ -92,6 +94,20 @@ perl -ne 'print "passes: $1\n" if /^ *✓ (.*?\S)(?: +[\d.]+s)? *$/; print "fail
 echo '2. Both applications, on both engines, with one file'
 compare playwright
 LARAVEL_TEST_BROWSER_ENGINE=direct compare direct
+for side in php rust; do
+    grep -Fq "its output is in $home/run-$side.log" "$work/direct.log" || die "$(cat "$work/direct.log")"
+done
+php -r '
+    $report = json_decode(file_get_contents($argv[1]), true, flags: JSON_THROW_ON_ERROR);
+    foreach (["php", "rust"] as $side) {
+        $paths = $report["runs"][$side] ?? [];
+        $log = "$argv[2]/run-$side.log";
+        $results = "$argv[2]/results-$side.jsonl";
+        if ($paths !== ["log" => $log, "results" => $results] || !is_readable($log) || !is_readable($results)) {
+            throw new RuntimeException("Missing run evidence for $side");
+        }
+    }
+' "$work/direct.json" "$home"
 files() { php -r 'echo json_encode(json_decode(file_get_contents($argv[1]))->files, JSON_PRETTY_PRINT);' "$1"; }
 [[ $(files playwright.json) == "$(files direct.json)" ]] || die 'The engines ran different files'
 same playwright.txt direct.txt 'The engines differ'
@@ -100,6 +116,18 @@ grep -q "^didn't run\|^only " playwright.txt && die "$(cat playwright.log)"
 { grep "^passes" playwright.txt | sed 's/^passes on both/passes/'; grep '^fails' playwright.txt | sed 's/^fails on both/fails/'; } | sort > ours.txt
 [[ -z $(comm -13 pest.txt ours.txt) ]] || die "Pest says otherwise of: $(comm -13 pest.txt ours.txt)"
 [[ $(grep -c '^passes' ours.txt) == 19 && $(grep -c '^fails' ours.txt) == 14 && $(grep -c "^can't" playwright.txt) == 7 ]] || die "$(cat playwright.txt)"
+
+# The reported Pest name reruns the same failed case, alone on each side.
+compare one tests/Browser/MistakesTest.php --case 'it expects another text'
+grep -Fxq 'fails on both: it expects another text' "$work/one.txt"
+[[ $(wc -l < "$work/one.txt") -eq 1 ]] || die 'The exact case selected other tests'
+for side in php rust; do
+    [[ $(wc -l < "$home/results-$side.jsonl") -eq 1 ]] || die "Another case ran on $side"
+done
+if browser compare --case 'expects another text' > "$work/unknown-case.log" 2>&1; then
+    die 'A partial browser case name was accepted'
+fi
+grep -Fq 'No browser case named' "$work/unknown-case.log"
 
 echo '3. The rows that Rust writes for the application in PHP'
 case $driver in sqlite) lane=$home/1.sqlite ;; *) lane=desk_testing_browser_1 ;; esac

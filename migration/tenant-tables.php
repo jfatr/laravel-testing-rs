@@ -45,4 +45,11 @@ final class TenantTables
         $schema ??= isset(self::$connections[$connection]) ? self::path((array)config("database.connections.$connection"))[0] : null;
         return $schema!==null && isset(self::$schemas[$schema]) ? "$schema.$table" : $table;
     }
+
+    /** SQL without the schema of that tenant, whose tables the search path of any other gives. */
+    public static function sql(string $sql): string
+    {
+        if (!self::shared(null)) return $sql;
+        return preg_replace_callback('/"([^"]+)"\."(?=[^"]+")/', static fn (array $found) => self::name(null, $found[1].'.x') === 'x' ? '"' : $found[0], $sql);
+    }
 }

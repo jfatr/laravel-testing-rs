@@ -28,6 +28,7 @@ $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 set_exception_handler(static function (Throwable $error): never { fwrite(STDERR, $error."\n"); exit(1); });
 // What starts a tenant, whose tables its models have.
 require dirname(__DIR__).'/tenant-tables.php';
+require dirname(__DIR__).'/relation-type.php';
 if ($boot = (string) getenv('LARAVEL_TEST_BOOT')) {
     TenantTables::before();
     (static function () use ($boot, $app): void { require $boot; })();
@@ -105,6 +106,9 @@ foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/te
 function changes(ReflectionMethod $method): bool
 {
     $code = implode('', array_slice((array) file((string) $method->getFileName()), $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1));
+    // The users of a role of laravel-permission are of its guard, which says nothing when all the guards have one model.
+    if (str_contains($code, 'getModelForGuard(') && function_exists('getModelForGuard') && count(array_unique(array_filter(array_map(getModelForGuard(...), array_keys((array) config('auth.guards')))))) === 1)
+        $code = str_replace("\$this->attributes['guard_name'] ?? config('auth.defaults.guard')", '', $code);
     return (bool) preg_match('/\$this->\w+\b(?!\s*\()|\b(?:now|today|date|time|strtotime|auth|request|session)\(|\b(?:Carbon|DateTime)|\b(?:Auth|Date|Request|Session)::|where\w*\([^;]*?\b(?:app|config|resolve)\(|\bwhere\w*\([^;]*?\bConfig::/i', $code);
 }
 
@@ -116,13 +120,15 @@ function changes(ReflectionMethod $method): bool
  */
 function nestedRelation(string $class, ReflectionMethod $method): ?array
 {
-    if (changes($method)) return null;
+    // The users of a role or of a permission are of the model of its guard, which is one when all the guards have it.
+    $guards = str_contains((string) $method->getFileName(), '/spatie/laravel-permission/') ? array_unique(array_map(getModelForGuard(...), array_keys(config('auth.guards')))) : [];
+    if (count(array_filter($guards)) !== 1 && changes($method)) return null;
     $parent = 918273645;
     try {
         $relation = R\Relation::noConstraints(static fn () => (new $class)->{$method->name}());
         $key = match (true) {
             $relation instanceof R\BelongsToMany => $relation->getParentKeyName(),
-            $relation instanceof R\HasOneOrMany => $relation->getLocalKeyName(),
+            $relation instanceof R\HasOneOrMany, $relation instanceof R\HasManyThrough, $relation instanceof R\HasOneThrough => $relation->getLocalKeyName(),
             default => null,
         };
         if ($key === null) return null;
@@ -132,6 +138,9 @@ function nestedRelation(string $class, ReflectionMethod $method): ?array
         $relation = $model->{$method->name}();
         $related = $relation->getRelated();
         $query = clone $relation->getQuery()->getQuery();
+        // The rows in between that are deleted, which a scope of the relation leaves out.
+        if (($relation instanceof R\HasManyThrough || $relation instanceof R\HasOneThrough) && $relation->throughParentSoftDeletes() && !in_array('SoftDeletableHasManyThrough', $relation->getQuery()->removedScopes(), true))
+            $query->whereNull($relation->getParent()->getQualifiedDeletedAtColumn());
         $orders = [];
         foreach ($query->orders ?? [] as $order) {
             $name = is_string($order['column'] ?? null) && preg_match('/^(?:'.preg_quote($related->getTable(), '/').'\.)?(\w+)$/D', $order['column'], $found) ? $found[1] : null;
@@ -144,7 +153,7 @@ function nestedRelation(string $class, ReflectionMethod $method): ?array
         if (!$query->limit) $query->reorder();
         $query->grammar = new Illuminate\Database\Query\Grammars\PostgresGrammar($query->getConnection());
         $query->columns = [$related->getQualifiedKeyName()];
-        $sql = $query->toSql();
+        $sql = TenantTables::sql($query->toSql());
         $values = [];
         foreach ($query->getBindings() as $value) {
             if ($value instanceof BackedEnum) $value = $value->value;
@@ -159,7 +168,7 @@ function nestedRelation(string $class, ReflectionMethod $method): ?array
 
 $parser = (new PhpParser\ParserFactory)->createForHostVersion();
 $remote = getenv('LARAVEL_TEST_MODELS_EVENTS') === 'php';
-$defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $constrained = $shaped = $nested = $pivots = $serialized = $polymorph = $morphClasses = [];
+$castKinds = $castDates = $jsonKeys = $defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $constrained = $shaped = $nested = $pivots = $joined = $pivotKeys = $serialized = $polymorph = $morphClasses = $morphTos = $morphOwners = [];
 $typed = '';
 $hard = $unheard = [];
 foreach (array_unique($classes) as $class) {
@@ -243,8 +252,7 @@ foreach (array_unique($classes) as $class) {
         $returns = $method->getReturnType();
         $returns = $returns instanceof ReflectionNamedType ? $returns->getName() : '';
         // The methods of the framework's traits are the class's own for reflection.
-        // A trait of a package may say its relation in the comment alone.
-        if ($returns === '' && preg_match('/@return\s+\\\\?(Illuminate\\\\Database\\\\Eloquent\\\\Relations\\\\\w+)/', (string) $method->getDocComment(), $documented)) $returns = $documented[1];
+        if ($returns === '') $returns = relationType($method);
         $own = str_starts_with((string) $method->getFileName(), $root.'/') && !str_starts_with((string) $method->getFileName(), $root.'/vendor/');
         if (!$own && !is_a($returns, R\Relation::class, true) && $method->name !== 'notifications') continue;
         if (preg_match('/^get(\w+)Attribute$/', $method->name, $name)) $accessors[] = Str::snake($name[1]);
@@ -257,13 +265,40 @@ foreach (array_unique($classes) as $class) {
                 continue;
             }
             $relations[$method->name] = $relation->getRelated()::class;
+            if ($relation instanceof R\MorphTo) $morphTos[] = [$class, $method->name, $relation->getMorphType(), $relation->getForeignKeyName()];
             $related[] = '    ('.rust($class).', '.rust($method->name).', '.rust($relation->getRelated()::class).'),';
-            if ($relation instanceof R\BelongsTo || $relation instanceof R\HasOne) $one[] = '    ('.rust($class).', '.rust($method->name).'),';
+            // `belongsToJson('filters->users[]')` of staudenmeir/eloquent-json-relations: a list, by the keys in a column of JSON.
+            // One whose keys are in objects, `users[]->id`, gives a pivot with the rest of each object.
+            $json = is_a($relation, 'Staudenmeir\\EloquentJsonRelations\\Relations\\BelongsToJson');
+            if ($json && is_string($relation->getForeignKeyName()) && !str_contains($relation->getForeignKeyName(), '[]->') && !$relation->getQuery()->getQuery()->wheres && !$relation->getQuery()->getQuery()->orders)
+                $jsonKeys[] = '    ('.rust($class).', '.rust($method->name).', '.rust($relation->getForeignKeyName()).', '.rust($relation->getOwnerKeyName()).'),';
+            if ($relation instanceof R\BelongsTo && !$json || $relation instanceof R\HasOne || $relation instanceof R\MorphOne || $relation instanceof R\HasOneThrough) $one[] = '    ('.rust($class).', '.rust($method->name).'),';
             // `hasMany(...)->where(...)->latest()`: the evaluator knows its keys, and not the rest.
             $query = $relation->getQuery()->getQuery();
             if ($relation instanceof R\MorphOneOrMany) $polymorph[] = '    ('.implode(', ', array_map(rust(...), [$class, $method->name, $relation->getRelated()::class, $relation->getMorphType(), $relation->getMorphClass(), $relation->getForeignKeyName(), $relation->getLocalKeyName()])).'),';
             if ($relation instanceof R\BelongsToMany) $pivots[] = '    ('.rust($class).', '.rust($method->name).', '.rust($relation->getPivotAccessor()).', '.$names([$relation->getForeignPivotKeyName(), $relation->getRelatedPivotKeyName(), ...$relation->getPivotColumns()]).', '.rust($relation->getPivotClass() === R\Pivot::class ? '' : $relation->getPivotClass()).'),';
-            if (!$query->wheres && !$query->orders && !$query->limit && !$relation instanceof R\MorphToMany) continue;
+            // Eloquent writes the row of a pivot with a class of its own through that class, which gives it its key.
+            if ($relation instanceof R\BelongsToMany && in_array(Illuminate\Database\Eloquent\Concerns\HasUuids::class, class_uses_recursive($relation->getPivotClass()), true))
+                $pivotKeys[] = '    ('.rust($class).', '.rust($method->name).', '.rust((new ($relation->getPivotClass()))->getKeyName()).'),';
+            // The rows of its pivot, for attach() and sync(): also those of a trait or of a package, and the polymorphic ones.
+            if ($relation instanceof R\BelongsToMany) $joined[] = '    ('.rust($class).', ('.implode(', ', array_map(rust(...), [
+                $method->name, TenantTables::name($relation->getRelated()->getConnectionName(), $relation->getTable()), $relation->getForeignPivotKeyName(), $relation->getRelatedPivotKeyName(), $relation->getParentKeyName(), $relation->getRelatedKeyName(), $relation->createdAt() ?? '', $relation->updatedAt() ?? '',
+            ])).', '.(in_array($relation->createdAt(), $relation->getPivotColumns(), true) ? 'true' : 'false').'), '.($relation instanceof R\MorphToMany ? rust($relation->getMorphType()).', '.rust($relation->getMorphClass()) : '"", ""').'),';
+            // One of a package, as belongsToJson(), finds its rows in a way of its own. That of a morphTo() is only the column
+            // of the other row, which $morphOwners has by asking the relation.
+            if (!$relation instanceof R\MorphTo && !str_starts_with((new ReflectionMethod($relation, 'addConstraints'))->getDeclaringClass()->getName(), 'Illuminate\\')) {
+                $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
+                continue;
+            }
+            // By the keys of another table.
+            if ($relation instanceof R\HasManyThrough || $relation instanceof R\HasOneThrough) {
+                if ($sql = nestedRelation($class, $method)) $nested[] = '    ('.rust($class).', '.rust($method->name).', '.implode(', ', $sql).'),';
+                else $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
+                continue;
+            }
+            // `->latestOfMany()`: which of the rows it is, is in a join.
+            $ofMany = method_exists($relation, 'isOneOfMany') && $relation->isOneOfMany();
+            if (!$query->wheres && !$query->orders && !$query->limit && !$ofMany && !$relation instanceof R\MorphToMany) continue;
             // Columns compared with a value, and orders by them; anything else is of PHP.
             $table = $relation->getRelated()->getTable();
             $column = static fn (mixed $name) => is_string($name) && preg_match('/^(?:'.preg_quote($table, '/').'\.)?(\w+)$/D', $name, $found) ? $found[1] : null;
@@ -281,7 +316,7 @@ foreach (array_unique($classes) as $class) {
             }
             foreach ($query->orders ?? [] as $order) $orders[] = ($name = $column($order['column'] ?? null)) !== null ? '('.rust($name).', '.rust(strtolower($order['direction'])).')' : null;
             // The constraints of its parent's class, which every query of it has, are not the relation's.
-            if ($query->limit || $relation instanceof R\BelongsToMany || changes($method) || in_array(null, [...$wheres, ...$orders], true)) {
+            if ($query->limit || $ofMany || $relation instanceof R\BelongsToMany || changes($method) || in_array(null, [...$wheres, ...$orders], true)) {
                 if ($sql = nestedRelation($class, $method)) $nested[] = '    ('.rust($class).', '.rust($method->name).', '.implode(', ', $sql).'),';
                 else $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
             }
@@ -298,6 +333,10 @@ foreach (array_unique($classes) as $class) {
         'accessors' => array_values(array_diff($accessors, $columns)), 'columns' => $columns];
     foreach ($model->getCasts() as $column => $cast) {
         if (!is_string($cast)) continue;
+        if (class_exists($cast)) $castKinds[$cast] ??= '    ('.rust($cast).', '.$names([...array_values(class_parents($cast)), ...array_values(class_implements($cast))]).'),';
+        $caster = explode(':', $cast)[0];
+        $gives = method_exists($caster, 'get') ? (new ReflectionMethod($caster, 'get'))->getReturnType() : null;
+        if ($gives instanceof ReflectionNamedType && is_a($gives->getName(), DateTimeInterface::class, true)) $castDates[$caster] = '    '.rust($caster).',';
         $casts[] = '    ('.rust($class).', '.rust((string) $column).', '.rust(enum_exists($cast) ? "enum:$cast" : $cast).'),';
     }
 }
@@ -384,23 +423,59 @@ foreach (['tests/Pest.php', 'tests/TestCase.php', ...array_map(static fn ($file)
 }
 
 // The others leave their events to PHP: models.php asks the same.
+// The columns that `create()` takes: those that a model lists, or all but those that it guards. The rest is left out.
+$assignable = [];
+foreach (array_keys($facts) as $class) {
+    $model = new $class;
+    if ($model::isUnguarded() || !$model->getFillable() && !$model->getGuarded()) continue;
+    $columns = static fn (array $columns): string => '&['.implode(', ', array_map(rust(...), array_values(array_filter($columns, is_string(...))))).']';
+    $assignable[] = '    ('.rust($class).', '.$columns($model->getFillable()).', '.$columns($model->getGuarded()).', '.($model::preventsSilentlyDiscardingAttributes() ? 'true' : 'false').'),';
+}
 $silent = [];
 foreach (array_keys($facts) as $class) {
     $model = new $class;
     if (!$model->usesUniqueIds() && !array_intersect(array_keys((fn () => $this->dispatchesEvents)->call($model)), ['saving', 'creating', 'created', 'saved']) && !array_filter(['saving', 'creating', 'created', 'saved'], static fn ($event) => app('events')->hasListeners("eloquent.$event: $class"))) $silent[] = '    '.rust($class).',';
 }
 
-$routes = [];
+$routes = $paths = [];
 foreach (Illuminate\Support\Facades\Route::getRoutes() as $route) {
+    // As Symfony compiles it, without its delimiters and flags. A fallback is no route of its own.
+    if (!$route->isFallback) $paths[] = '    ('.rust(implode('|', $route->methods())).', '.rust(substr($regex = $route->toSymfonyRoute()->compile()->getRegex(), 1, (int) strrpos($regex, '}') - 1)).'),';
     if (!$route->getName()) continue;
     $fields = array_map(static fn ($name, $field) => '('.rust($name).', '.rust($field).')', array_keys($route->bindingFields()), $route->bindingFields());
     $routes[] = '    ('.rust($route->getName()).', '.rust(($route->getDomain() ? '//'.$route->getDomain() : '').'/'.ltrim($route->uri(), '/')).', &['.implode(', ', $fields).']),';
 }
 sort($routes);
+$paths = array_unique($paths);
+sort($paths);
 // The configuration that the tests name, and nothing else of it: a key may be a secret.
 $named = $configured = [];
 foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests", FilesystemIterator::SKIP_DOTS)) as $file)
     if ($file->getExtension() === 'php' && preg_match_all('/\'([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)\'/', (string) file_get_contents((string) $file), $found)) $named += array_flip($found[1]);
+// Those with a variable in their name: `config("queue.connections.{$connection}.retry_after")`, each one that there is.
+foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests", FilesystemIterator::SKIP_DOTS)) as $file)
+    if ($file->getExtension() === 'php' && preg_match_all('/\bconfig\((?:\)->\w+\()?"((?:[A-Za-z0-9_-]+\.)+(?:(?:[A-Za-z0-9_-]+|\{\$\w+\}|\$\w+)(?:\.(?=[\w{$-])|(?=")))+)"/', (string) file_get_contents((string) $file), $found))
+        foreach (array_filter($found[1], static fn (string $name): bool => str_contains($name, '$')) as $name) {
+            $known = [''];
+            foreach (explode('.', $name) as $part)
+                $known = array_merge([], ...array_map(static function (string $before) use ($part): array {
+                    $parts = !str_contains($part, '$') ? [$part] : array_keys((array) config(rtrim($before, '.')));
+                    return array_values(array_filter(array_map(static fn ($part): string => "$before$part.", $parts), static fn (string $key): bool => config()->has(rtrim($key, '.'))));
+                }, $known));
+            $named += array_fill_keys(array_map(static fn (string $key): string => rtrim($key, '.'), $known), true);
+        }
+// What Sanctum begins its tokens with.
+if (class_exists('Laravel\Sanctum\Sanctum')) $named['sanctum.token_prefix'] = true;
+// And what the observers and the classes that make data read of it with `config('...')` or `Config::string('...')`: the
+// evaluator runs them.
+foreach (["$root/app/Observers", "$root/database", ...array_map(static fn (string $folder): string => "$root/$folder", json_decode((string) getenv('LARAVEL_TEST_DATA_FOLDERS'), true) ?: [])] as $folder)
+    foreach (is_dir($folder) ? new RecursiveIteratorIterator(new RecursiveDirectoryIterator($folder, FilesystemIterator::SKIP_DOTS)) : array_filter([$folder], is_file(...)) as $file)
+        if (str_ends_with((string) $file, '.php') && preg_match_all('/\b(?:config|Config::\w+)\(\s*\'([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)\'/', (string) file_get_contents((string) $file), $found)) $named += array_flip($found[1]);
+// What the registrar of the permissions tells of their tables.
+if (class_exists('Spatie\\Permission\\PermissionRegistrar')) $named += ['permission.column_names.permission_pivot_key' => true, 'permission.column_names.role_pivot_key' => true];
+// And the language that a text falls back to.
+$translates = array_values(array_filter(array_keys($facts), static fn ($class) => in_array('Spatie\\Translatable\\HasTranslations', class_uses_recursive($class), true)));
+if ($translates) $named['app.fallback_locale'] = true;
 ksort($named);
 // The lines of the project in each language, all of them: a test may translate a key that it has in a variable, and one
 // without a line gives itself.
@@ -432,6 +507,140 @@ foreach (array_unique(array_filter(array_map(static fn (string $class): ?string 
     $path = $place['search_path'] ?? $place['schema'] ?? [];
     $places[] = '    ('.rust($name).', &['.implode(', ', array_map(rust(...), is_array($path) ? $path : preg_split('/[\s,"\']+/', $path, -1, PREG_SPLIT_NO_EMPTY))).']),';
 }
+// The package of tenants: how each one's tables and configuration are found.
+$tenancy = $virtual = [];
+$tenantModel = config('tenancy.models.tenant');
+if (is_string($tenantModel) && class_exists($tenantModel)) {
+    $manager = (string) config('tenancy.database.managers.pgsql');
+    $central = config('database.connections.'.config('tenancy.database.central_connection', config('database.default')));
+    $path = $central['search_path'] ?? $central['schema'] ?? 'public';
+    $settings = [];
+    // The names of the bootstrapper and of the feature that did it before.
+    foreach ([['Stancl\\Tenancy\\Bootstrappers\\TenantConfigBootstrapper', 'tenancy.bootstrappers'], ['Stancl\\Tenancy\\Features\\TenantConfig', 'tenancy.features']] as [$class, $listed])
+        if (in_array($class, (array) config($listed), true) && class_exists($class)) $settings += $class::$storageToConfigMap;
+    // Whether the database of a tenant is made with it: the job may be in a pipeline.
+    $creates = false;
+    foreach (app('events')->getRawListeners()['Stancl\\Tenancy\\Events\\TenantCreated'] ?? [] as $listener) {
+        $jobs = $listener instanceof Closure ? (new ReflectionFunction($listener))->getClosureThis() ?? (new ReflectionFunction($listener))->getStaticVariables() : $listener;
+        $creates = $creates || str_contains(print_r($jobs, true), 'Stancl\\Tenancy\\Jobs\\CreateDatabase');
+    }
+    // Whether the tenants share the tables, each row with its tenant: nothing changes the database for one.
+    $shared = !array_filter((array) config('tenancy.bootstrappers'), static fn ($class): bool => is_string($class) && preg_match('/Database|Postgres|RLS/', class_basename($class)) === 1);
+    $tenancy[] = '    Tenancy { model: '.rust($tenantModel).', prefix: '.rust((string) config('tenancy.database.prefix')).', suffix: '.rust((string) config('tenancy.database.suffix')).', schemas: '.(str_ends_with($manager, 'PostgreSQLSchemaManager') ? 'true' : 'false').', creates: '.($creates ? 'true' : 'false').', shared: '.($shared ? 'true' : 'false')
+        .', central: &['.implode(', ', array_map(rust(...), is_array($path) ? $path : preg_split('/[\s,"\']+/', $path, -1, PREG_SPLIT_NO_EMPTY))).'], config: &['.implode(', ', array_map(static fn ($column, $keys) => '('.rust($column).', &['.implode(', ', array_map(rust(...), (array) $keys)).'])', array_keys($settings), $settings)).'] },';
+}
+// The models that keep the columns that their table lacks in one of JSON.
+foreach (array_keys($facts) as $class)
+    if (in_array('Stancl\\VirtualColumn\\VirtualColumn', class_uses_recursive($class), true)) $virtual[] = '    ('.rust($class).', '.rust($class::getDataColumn()).', &['.implode(', ', array_map(rust(...), $class::getCustomColumns())).']),';
+// The models whose queries rennokki/laravel-eloquent-query-cache can keep.
+$cached = array_values(array_filter(array_keys($facts), static fn ($class) => in_array('Rennokki\\QueryCache\\Traits\\QueryCacheable', class_uses_recursive($class), true)));
+// The models that store their dates in a format of their own, such as one with microseconds.
+$dateFormats = [];
+foreach (array_keys($facts) as $class) {
+    try { $format = (new $class)->getDateFormat(); } catch (Throwable) { continue; }
+    if ($format !== 'Y-m-d H:i:s') $dateFormats[] = '    ('.rust($class).', '.rust($format).'),';
+}
+// The package of roles: its models, and the guards of each class with them.
+$guarded = $roles = [];
+if (class_exists('Spatie\\Permission\\Guard') && !config('permission.teams') && !config('permission.enable_wildcard_permission') && !config('permission.events_enabled')) {
+    $roles[] = '    ('.rust(config('permission.models.permission')).', '.rust(config('permission.models.role')).'),';
+    foreach (array_keys($facts) as $class)
+        if (method_exists($class, 'givePermissionTo') || method_exists($class, 'assignRole')) $guarded[] = '    ('.rust($class).', '.rust(Spatie\Permission\Guard::getDefaultName($class)).', &['.implode(', ', array_map(rust(...), Spatie\Permission\Guard::getNames($class)->all())).']),';
+}
+// The package of files: what each model with them says of its collections, and where a file goes.
+$media = $mediaSettings = [];
+if (interface_exists('Spatie\\MediaLibrary\\HasMedia') && ($generator = config('media-library.path_generator'))) {
+    $mediaSettings[] = '    ('.rust((string) config('media-library.disk_name')).', '.rust((string) config('media-library.conversions_disk_name')).', '.(int) config('media-library.max_file_size').', '.(is_a(config('media-library.url_generator'), 'Spatie\\MediaLibrary\\Support\\UrlGenerator\\DefaultUrlGenerator', true) && (new ReflectionClass(config('media-library.url_generator')))->getName() === 'Spatie\\MediaLibrary\\Support\\UrlGenerator\\DefaultUrlGenerator' && !config('media-library.version_urls') ? 'true' : 'false').'),';
+    foreach (array_keys($facts) as $class) {
+        if (!is_a($class, 'Spatie\\MediaLibrary\\HasMedia', true) || !method_exists($class, 'addMediaFromString')) continue;
+        $why = '';
+        $collections = $converted = $filePlaces = [];
+        $file = '';
+        try {
+            $model = new $class;
+            $relation = R\Relation::noConstraints(static fn () => $model->media());
+            $file = $relation->getRelated()::class;
+            $model->registerMediaCollections();
+            foreach ($model->mediaCollections as $collection) {
+                if ((new ReflectionFunction($collection->acceptsFile))->getFileName() !== (new ReflectionClass($collection))->getFileName()) $why = "its collection $collection->name says in PHP which files it takes";
+                $collections[] = '('.rust($collection->name).', '.rust($collection->diskName).', '.rust($collection->conversionsDiskName).', '.(int) $collection->collectionSizeLimit.', &['.implode(', ', array_map(rust(...), $collection->acceptsMimeTypes)).'])';
+                if ($collection->generateResponsiveImages) $converted[$collection->name] = true;
+            }
+            $model->registerAllMediaConversions();
+            foreach ($model->mediaConversions as $conversion)
+                foreach ([...array_map(static fn ($collection) => $collection->name, $model->mediaCollections), '*'] as $name) if ($conversion->shouldBePerformedOn($name === '*' ? "\0" : $name)) $converted[$name] = true;
+            if (config('media-library.file_namer') !== 'Spatie\\MediaLibrary\\Support\\FileNamer\\DefaultFileNamer') $why = 'its files are named by '.config('media-library.file_namer');
+            if (app('events')->hasListeners('Spatie\\MediaLibrary\\MediaCollections\\Events\\MediaHasBeenAddedEvent')) $why = 'the application hears of each new file';
+            // The place of a file is a text with what its row has: it is asked with two rows, and the same text says both.
+            $asked = static function (int $from, string $collection) use ($relation, $file): array {
+                $row = [];
+                foreach (['id', 'uuid', 'name', 'file_name', 'mime_type', 'disk'] as $index => $column) $row[$column] = $from + $index;
+                $row = ['collection_name' => $collection, $relation->getMorphType() => 't'.($from + 50), $relation->getForeignKeyName() => $from + 60] + $row;
+                $asked = (new $file)->setRawAttributes($row);
+                $text = Spatie\MediaLibrary\Support\PathGenerator\PathGeneratorFactory::create($asked)->getPath($asked);
+                foreach ($row as $column => $value) if ($column !== 'collection_name') $text = str_replace((string) $value, '{'.$column.'}', $text);
+                return [$collection === 'default' ? $text : str_replace($collection, '{collection_name}', $text), $asked];
+            };
+            foreach (['default', 'a-collection'] as $name) {
+                [$filePlaces[], $row] = $asked(710000, $name);
+                if (end($filePlaces) !== $asked(830000, $name)[0] || preg_match('/\d{4}|[0-9a-f]{12}/', end($filePlaces))) $why = 'the place of its files is not a text with the columns of their row';
+            }
+            // The order of a new file is after the last one of its model, which the application may say in another way.
+            // Its query is read on a database of nothing: the one of the application may not be there now.
+            $resolver = Model::getConnectionResolver();
+            Model::setConnectionResolver($nothing ??= new class(new Illuminate\Database\SQLiteConnection(new PDO('sqlite::memory:'))) implements Illuminate\Database\ConnectionResolverInterface {
+                public function __construct(private Illuminate\Database\Connection $only) {}
+                public function connection($name = null) { return $this->only; }
+                public function getDefaultConnection() { return 'nothing'; }
+                public function setDefaultConnection($name) {}
+            });
+            try {
+                $queries = $nothing->connection()->pretend(static fn () => $row->getHighestOrderNumber());
+            } finally {
+                Model::setConnectionResolver($resolver);
+            }
+            $wanted = [(string) $row->{$relation->getMorphType()}, (string) $row->{$relation->getForeignKeyName()}];
+            if (count($queries) !== 1 || array_map(strval(...), $queries[0]['bindings']) !== $wanted || !str_contains($queries[0]['query'], $relation->getForeignKeyName()) || !str_contains($queries[0]['query'], 'order_column')) $why = 'its files have an order of the application';
+        } catch (Throwable $error) {
+            $why = get_class($error).': '.$error->getMessage();
+        }
+        $media[] = '    ('.rust($class).', '.rust($file).', &['.implode(', ', $collections).'], &['.implode(', ', array_map(rust(...), array_map(strval(...), array_keys($converted)))).'], '.rust($filePlaces[0] ?? '').', '.rust($filePlaces[1] ?? '').', '.rust($why).'),';
+    }
+}
+// The package of translations. What the application writes over it, or a mutator of the column, is of its PHP.
+$translatable = [];
+if ($translates && !($texts = app('Spatie\\Translatable\\Translatable'))->missingKeyCallback && !$texts->allowNullForTranslation && !$texts->allowEmptyStringForTranslation) foreach ($translates as $class) {
+    $model = new $class;
+    $own = static fn (string $method): bool => !str_contains((string) (new ReflectionMethod($class, $method))->getFileName(), 'laravel-translatable');
+    if (method_exists($class, 'getFallbackLocale') || array_filter(['getAttributeValue', 'setAttribute', 'getTranslation', 'getTranslations', 'setTranslation', 'setTranslations', 'getLocale', 'normalizeLocale', 'filterTranslations'], $own)) continue;
+    $columns = array_values(array_filter($model->getTranslatableAttributes(), static fn ($column) => is_string($column) && !$model->hasGetMutator($column) && !$model->hasAttributeMutator($column) && !$model->hasSetMutator($column) && !$model->hasAttributeSetMutator($column)));
+    if ($columns) $translatable[] = '    ('.rust($class).', &['.implode(', ', array_map(rust(...), $columns)).'], '.($model->useFallbackLocale() ? 'true' : 'false').', '.(($texts->fallbackLocale ?? null) === null ? 'None' : 'Some('.rust($texts->fallbackLocale).')').', '.($texts->fallbackAny ? 'true' : 'false').'),';
+}
+// The package of features: its table, and the features that are classes.
+$pennant = $features = [];
+if (class_exists('Laravel\\Pennant\\Feature') && ($store = config('pennant.stores.'.config('pennant.default'))) && $store['driver'] === 'database') {
+    $morphs = (fn () => $this->useMorphMap)->call(app('Laravel\\Pennant\\FeatureManager'));
+    $pennant[] = '    ('.rust(TenantTables::name(null, $store['table'] ?? 'features')).', '.($morphs ? 'true' : 'false').'),';
+    if (is_dir("$root/app/Features")) foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/app/Features", FilesystemIterator::SKIP_DOTS)) as $file) {
+        $class = 'App\\'.str_replace('/', '\\', substr((string) $file, strlen($root.'/app/'), -4));
+        if ($file->getExtension() !== 'php' || !class_exists($class) || !(new ReflectionClass($class))->isInstantiable() || !method_exists($class, 'resolve') && !method_exists($class, '__invoke')) continue;
+        $features[] = '    ('.rust($class).', '.rust((new ReflectionClass($class))->getDefaultProperties()['name'] ?? $class).', '.(method_exists($class, 'before') ? 'true' : 'false').'),';
+    }
+}
+// A project may keep the uuid of a model in such a column, where the key of the model is another one: the relation says it.
+foreach ($morphTos as [$class, $relation, $type, $id]) {
+    foreach (array_keys($facts) as $target) {
+        try {
+            $probe = new $class;
+            $named = (new $target)->getMorphClass();
+            $probe->setRawAttributes([$type => $named, $id => '0']);
+            $found = $probe->{$relation}();
+            $owner = $found instanceof R\MorphTo ? $found->getOwnerKeyName() : null;
+            if ($owner !== null && $found->getRelated()::class === $target && $owner !== (new $target)->getKeyName()) $morphOwners[] = '    ('.implode(', ', array_map(rust(...), [$class, $relation, $target, $owner])).'),';
+        } catch (Throwable) {
+        }
+    }
+}
 file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`: the configuration of the application in PHP that its tests' data reads.\n".
     '/// Where its code is: its tests read files of it.
 '.'pub static ROOT: &str = '.rust($root).";\n".
@@ -445,16 +654,36 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// The columns that a mutator of PHP changes, and why it has no Rust form.\npub static MUTATORS: &[(&str, &str, &str)] = &[\n".implode("\n", $mutators)."\n];\n\n".
     "/// The models whose saves nothing of the application hears.\npub static SILENT: &[&str] = &[\n".implode("\n", $silent)."\n];\n\n".
     "/// The named routes: name, URI and the columns that bind its parameters.\npub static ROUTES: &[(&str, &str, &[(&str, &str)])] = &[\n".implode("\n", $routes)."\n];\n\n".
+    "/// Every route: its methods and the pattern of its path.\npub static PATHS: &[(&str, &str)] = &[\n".implode("\n", $paths)."\n];\n\n".
     "/// The relations: class, name, the class that they give.\npub static RELATED: &[(&str, &str, &str)] = &[\n".implode("\n", $related)."\n];\n\n".
     "/// Those that give one model.\npub static ONE: &[(&str, &str)] = &[\n".implode("\n", $one)."\n];\n\n".
     "/// Those with more than their keys: conditions or an order.\npub static CONSTRAINED: &[(&str, &str)] = &[\n".implode("\n", $constrained)."\n];\n\n".
+    "/// The casts that are a class: its name, its parents and its interfaces.\npub static CAST_KINDS: &[(&str, &[&str])] = &[\n".implode("\n", $castKinds)."\n];\n\n".
+    "/// The casts of a class whose get() says that it gives a date.\npub static CAST_DATES: &[&str] = &[\n".implode("\n", $castDates)."\n];\n\n".
+    "/// Those whose keys are in a column of JSON: class, name, the path of the keys, the column that has each one.\npub static JSON_KEYS: &[(&str, &str, &str, &str)] = &[\n".implode("\n", $jsonKeys)."\n];\n\n".
     "/// Those with conditions and orders on their columns: class, name, the conditions (column, operator, JSON), the orders.\n#[allow(clippy::type_complexity)]\npub static SHAPED: &[(&str, &str, &[(&str, &str, &str)], &[(&str, &str)])] = &[\n".implode("\n", $shaped)."\n];\n\n".
     "/// Those that SQL says: class, name, the column of the model that they compare, the query of their keys, its values as JSON (`parent`, that column) and the orders.\n#[allow(clippy::type_complexity)]\npub static NESTED: &[(&str, &str, &str, &str, &[&str], &[(&str, &str)])] = &[\n".implode("\n", $nested)."\n];\n\n".
+    "/// The rows of the pivot of each relation of many to many, as a model has its own, and the column and the name of the model's class in a polymorphic one.\n#[allow(clippy::type_complexity)]\npub static JOINED: &[(&str, (&str, &str, &str, &str, &str, &str, &str, &str, bool), &str, &str)] = &[\n".implode("\n", $joined)."\n];\n\n".
+    "/// The tenants of the application: their model, the names of their databases or schemas, those of the central application and the columns that change the configuration.\npub struct Tenancy {\n    pub model: &'static str,\n    pub prefix: &'static str,\n    pub suffix: &'static str,\n    pub schemas: bool,\n    pub creates: bool,\n    pub shared: bool,\n    pub central: &'static [&'static str],\n    pub config: &'static [(&'static str, &'static [&'static str])],\n}\npub static TENANCY: &[Tenancy] = &[\n".implode("\n", $tenancy)."\n];\n\n".
+    "/// The models that keep the columns that their table lacks in one of JSON: class, that column, the columns of the table.\npub static VIRTUAL: &[(&str, &str, &[&str])] = &[\n".implode("\n", $virtual)."\n];\n\n".
+    "/// The models whose queries a package keeps in the cache.\npub static CACHED: &[&str] = &[\n".implode("\n", array_map(static fn ($class) => '    '.rust($class).',', $cached))."\n];\n\n".
+    "/// The models whose dates have a format of their own in the table: class, that format.\npub static DATE_FORMATS: &[(&str, &str)] = &[\n".implode("\n", $dateFormats)."\n];\n\n".
+    "/// The models of the permissions and of the roles.\npub static ROLES: &[(&str, &str)] = &[\n".implode("\n", $roles)."\n];\n\n".
+    "/// The models whose columns have a text for each language: class, columns, whether one without a text takes another's, and the language and whether any will do.\npub static TRANSLATABLE: &[(&str, &[&str], bool, Option<&str>, bool)] = &[\n".implode("\n", $translatable)."\n];\n\n".
+    "/// The models that have them: class, the guard of its names, all its guards.\npub static GUARDED: &[(&str, &str, &[&str])] = &[\n".implode("\n", $guarded)."\n];\n\n".
+    "/// The files of the package that keeps them: their disk, that of what is made of them, the bytes that one may have, whether their address is the one of their disk.\npub static MEDIA_SETTINGS: &[(&str, &str, i64, bool)] = &[\n".implode("\n", $mediaSettings)."\n];\n\n".
+    "/// The models with files: class, the class of the files, the collections (name, disk, disk of what is made of them, how many it keeps, the types that it takes), those that something is made of (`*`, one without a name), where a file goes in the collection `default` and in another one, why it is only in PHP.\n#[allow(clippy::type_complexity)]\npub static MEDIA: &[(&str, &str, &[(&str, &str, &str, i64, &[&str])], &[&str], &str, &str, &str)] = &[\n".implode("\n", $media)."\n];\n\n".
+    "/// The table of the features, and whether it names a model by the morph map.\npub static PENNANT: &[(&str, bool)] = &[\n".implode("\n", $pennant)."\n];\n\n".
+    "/// The features that are classes: class, name, whether it has a before().\npub static FEATURES: &[(&str, &str, bool)] = &[\n".implode("\n", $features)."\n];\n\n".
     "/// What the pivot of a relation of many to many has: class, relation, the name of the pivot, its columns and its class when it has one.\npub static PIVOTS: &[(&str, &str, &str, &[&str], &str)] = &[\n".implode("\n", $pivots)."\n];\n\n".
+    "/// The key that the class of a pivot gives to its rows, an ordered uuid: class, relation, column.\npub static PIVOT_KEYS: &[(&str, &str, &str)] = &[\n".implode("\n", $pivotKeys)."\n];\n\n".
+    "/// What `create()` may give a model: class, the columns that it lists, those that it guards, whether another one is an error.\npub static ASSIGNABLE: &[(&str, &[&str], &[&str], bool)] = &[\n".implode("\n", $assignable)."\n];\n\n".
     "/// What the arrays of a model leave out, keep and add: class, hidden, visible, appended.\npub static SERIALIZED: &[(&str, &[&str], &[&str], &[&str])] = &[\n".implode("\n", $serialized)."\n];\n\n".
     "/// The polymorphic ones: class, name, the class that they give, the column of the type and its value, the column of the key, the own key.\npub static MORPHS: &[(&str, &str, &str, &str, &str, &str, &str)] = &[\n".implode("\n", $polymorph)."\n];\n\n".
+    "/// The columns of each `morphTo()`: class, relation, the column of the class, that of the key.\npub static MORPH_TO: &[(&str, &str, &str, &str)] = &[\n".implode('', array_map(static fn (array $one) => '    ('.implode(', ', array_map(rust(...), $one))."),\n", $morphTos))."];\n\n".
+    "/// The column that a `morphTo()` finds a model by, where that isn't its key: class, relation, the class that it gives, column.\npub static MORPH_OWNERS: &[(&str, &str, &str, &str)] = &[\n".implode("\n", $morphOwners)."\n];\n\n".
     "/// What a polymorphic column has for each model.\npub static MORPH_CLASSES: &[(&str, &str)] = &[\n".implode("\n", $morphClasses)."\n];\n\n".
-    "/// The states of the factories: class, method.\npub static STATES: &[(&str, &str)] = &[\n".implode('', array_map(static fn ($class, $fact) => implode('', array_map(static fn ($name) => '    ('.rust($class).', '.rust($name)."),\n", array_keys($fact['states']))), array_keys($facts), $facts))."];\n\n".
+    "/// The states of the factories: class, method.\npub static STATES: &[(&str, &str)] = &[\n".implode('', array_map(static fn ($class, $fact) => implode('', array_map(static fn ($name) => '    ('.rust($class).', '.rust($name)."),\n", array_filter(array_keys($fact['states']), static fn ($name) => !method_exists(Illuminate\Database\Eloquent\Factories\Factory::class, (string) $name)))), array_keys($facts), $facts))."];\n\n".
     "/// What Laravel guesses a relation to each model is called: class, of many, of one.\npub static NAMES: &[(&str, &str, &str)] = &[\n".implode('', array_map(static fn ($class) => '    ('.rust($class).', '.rust(Str::camel(Str::plural(class_basename($class)))).', '.rust(Str::camel(class_basename($class)))."),\n", array_keys($facts)))."];\n\n".
     "/// Accessors, which read what no column has: class, name.\npub static ACCESSORS: &[(&str, &str)] = &[\n".implode('', array_map(static fn ($class, $fact) => implode('', array_map(static fn ($name) => '    ('.rust($class).', '.rust($name)."),\n", $fact['accessors'])), array_keys($facts), $facts))."];\n");
 file_put_contents("$output/facts.json", json_encode(['models' => $facts, 'test_case' => $setup, 'around' => $around], JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)."\n");

@@ -1,0 +1,631 @@
+// What the tests ask of packages of PHP that keep their data in the database: the roles and permissions of
+// spatie/laravel-permission, the texts of spatie/laravel-translatable and the features of laravel/pennant. Compiled inside backend.rs, as models.rs.
+use super::answers::list_of;
+use super::data::{delete_rows, has_own, model_property, put_row, query_method};
+
+/// What `Feature::for(...)` gives.
+const SCOPED: &str = "Laravel\\Pennant\\PendingScopedFeatureInteraction";
+
+/// `collect($given)->flatten()`.
+fn flat(values: &[Value]) -> Result<Vec<Value>> {
+    let items: Vec<_> = values.iter().map(|value| (Null, value.clone())).collect();
+    Ok(super::answers::wrapped(&collected(&items, "flatten", &[])?.ok_or("a list")?))
+}
+
+/// An exception of a package, which says it in the language of the application.
+fn refused(class: &str, line: &str, values: &[(&str, &str)]) -> Result<Box<dyn std::error::Error>> {
+    let values = Array(values.iter().map(|(name, value)| (text(name), text(value))).collect());
+    let message = function("__", vec![text(line), values])?;
+    let classes = list![class, "InvalidArgumentException", "LogicException", "Exception", "Throwable"];
+    Ok(Box::new(ServiceException { binding: None, code: None, classes, message, exception: Null }))
+}
+
+// --- Texts in each language ---------------------------------------------------------
+
+type Translatable = (&'static str, &'static [&'static str], bool, Option<&'static str>, bool);
+
+/// The settings of a model whose column has a text for each language.
+pub fn translatable(info: &ModelInfo, column: &str) -> Option<&'static Translatable> {
+    crate::app_facts::TRANSLATABLE.iter().find(|(class, columns, ..)| *class == info.class && columns.contains(&column))
+}
+
+fn fallback(settings: &Translatable) -> Result<translations::Fallback> {
+    let locale = match settings.3 {
+        Some(locale) => Some(locale.to_owned()),
+        None => match function("config", vec![text("app.fallback_locale")])? {
+            Null => None,
+            locale => Some(string(&locale)?),
+        },
+    };
+    Ok(translations::Fallback { locale, any: settings.4 })
+}
+
+fn language() -> Result<String> {
+    string(&static_call("App", "getLocale", Vec::new())?)
+}
+
+/// What a column of those reads: the text of the language of the application.
+pub fn translation(info: &ModelInfo, column: &str, stored: &Value) -> Result<Option<Value>> {
+    let Some(settings) = translatable(info, column) else { return Ok(None) };
+    let fallback = if settings.2 { Some(fallback(settings)?) } else { None };
+    translations::one(stored, &language()?, fallback.as_ref()).map(Some)
+}
+
+/// What a column of those stores for a value, over what it had.
+pub fn translated(info: &ModelInfo, column: &str, before: Option<&Value>, value: &Value) -> Result<Option<Value>> {
+    if translatable(info, column).is_none() {
+        return Ok(None);
+    }
+    translations::set(before.unwrap_or(&Null), &language()?, value).map(Some)
+}
+
+fn texts(target: &Value, info: &ModelInfo, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let Some((_, columns, ..)) = crate::app_facts::TRANSLATABLE.iter().find(|(class, ..)| *class == info.class) else { return Ok(None) };
+    if has_own(info, name) {
+        return Ok(None);
+    }
+    let of = |column: &Value| -> Result<(String, Value, &'static Translatable)> {
+        let column = string(column)?;
+        let settings = translatable(info, &column).ok_or_else(|| format!("needs PHP (->{name}() of {column}, which {} doesn't translate)", short(info.class)))?;
+        let stored = attribute(target, &column)?;
+        Ok((column, stored, settings))
+    };
+    let read = |column: &Value, locale: &Value, falls: bool| -> Result<Value> {
+        let (_, stored, settings) = of(column)?;
+        let fallback = if falls { Some(fallback(settings)?) } else { None };
+        translations::one(&stored, &string(locale)?, fallback.as_ref())
+    };
+    Ok(Some(match (name, args) {
+        ("getTranslation" | "translate" | "getTranslationWithFallback", [column, locale]) => read(column, locale, true)?,
+        ("translate", [column]) => read(column, &text(""), true)?,
+        ("getTranslation" | "translate", [column, locale, falls]) => read(column, locale, falls.truthy())?,
+        ("getTranslationWithoutFallback", [column, locale]) => read(column, locale, false)?,
+        ("getTranslations", [column @ Text(_)]) => Array(translations::all(&of(column)?.1)?),
+        ("getTranslations", [] | [Null]) => Array(columns.iter().map(|column| Ok((text(column), Array(translations::all(&of(&text(column))?.1)?)))).collect::<Result<_>>()?),
+        ("getTranslatedLocales", [column]) => list_of(translations::all(&of(column)?.1)?.into_iter().map(|(locale, _)| locale)),
+        ("hasTranslation", [column, rest @ ..]) if rest.len() <= 1 => {
+            let locale = match rest.first().filter(|locale| locale.truthy()) {
+                Some(locale) => string(locale)?,
+                None => language()?,
+            };
+            Bool(translations::all(&of(column)?.1)?.iter().any(|(known, _)| *known == text(&locale)))
+        }
+        ("isTranslatableAttribute", [column]) => Bool(translatable(info, &string(column)?).is_some()),
+        ("getTranslatableAttributes", []) => list_of(columns.iter().map(|column| text(column))),
+        ("setTranslation", [column, locale, value]) => {
+            let (_, stored, _) = of(column)?;
+            // An array is the text of one language here, whatever its keys are.
+            let mut texts = Array(translations::all(&stored)?);
+            texts.put(locale.clone(), value.clone())?;
+            put_texts(target, column, texts)?
+        }
+        ("setTranslations", [column, Array(given)]) => {
+            of(column)?;
+            fill(target, &[(column.clone(), Array(given.clone()))])?;
+            target.clone()
+        }
+        ("replaceTranslations", [column, Array(given)]) => {
+            of(column)?;
+            put_texts(target, column, Array(given.clone()))?
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// Gives a column these texts and no other.
+fn put_texts(target: &Value, column: &Value, texts: Value) -> Result<Value> {
+    fill(target, &[(column.clone(), Array(Vec::new())), (column.clone(), texts)])?;
+    Ok(target.clone())
+}
+
+/// What `app(PermissionRegistrar::class)` gives.
+pub const REGISTRAR: &str = "Spatie\\Permission\\PermissionRegistrar";
+
+/// The registrar, with the names of the columns that its tables of many to many have for a permission and for a role.
+pub fn registrar() -> Value {
+    // A key that the configuration doesn't have is one without a name of its own.
+    let named = |key: &str, default: &str| super::read_config(&format!("permission.column_names.{key}"), Some(&Null)).ok().filter(Value::truthy).unwrap_or_else(|| text(default));
+    object(REGISTRAR, vec![("pivotPermission".into(), named("permission_pivot_key", "permission_id")), ("pivotRole".into(), named("role_pivot_key", "role_id"))])
+}
+
+pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if let Some((class, properties)) = plain_object(target) {
+        return match (class.as_str(), name) {
+            (SCOPED, _) => features(&properties, name, args).map(Some),
+            // It keeps the roles and the permissions of PHP; each question here reads the rows again.
+            (REGISTRAR, "forgetCachedPermissions") if args.is_empty() => Ok(Some(Bool(true))),
+            _ => Ok(None),
+        };
+    }
+    let Some(found) = model(target) else { return Ok(None) };
+    if of_cached_query(&found.class, name, args) {
+        let class = info(&found.class)?;
+        return Ok(Some(query_new(text(class.class), class.table)));
+    }
+    if let Some(value) = texts(target, info(&found.class)?, name, args)? {
+        return Ok(Some(value));
+    }
+    let Some(guards) = crate::app_facts::GUARDED.iter().find(|(class, ..)| *class == found.class) else { return Ok(None) };
+    // What the application writes over the package's is of its PHP.
+    if !NAMES.contains(&name) || has_own(info(&found.class)?, name) {
+        return Ok(None);
+    }
+    permissions(target, guards, name, args)
+}
+
+/// What the package that keeps queries in the cache adds to one. The evaluator reads the database each
+/// time, so nothing is kept to forget, and it gives the query again, as Laravel does with what its own
+/// builder doesn't answer.
+pub fn of_cached_query(class: &str, name: &str, args: &[Value]) -> bool {
+    let known = match (name, args) {
+        ("dontCache" | "doNotCache", [] | [Bool(true)]) | ("flushQueryCache", [] | [Array(_)]) | ("flushQueryCacheWithTag", [Text(_)]) => true,
+        _ => false,
+    };
+    known && crate::app_facts::CACHED.contains(&class) && info(class).is_ok_and(|info| !has_own(info, name))
+}
+
+pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let class = class.trim_start_matches('\\');
+    if matches!(class, "Feature" | "Laravel\\Pennant\\Feature") && !crate::app_facts::PENNANT.is_empty() {
+        // The project may say how the application in Rust has what the test defines.
+        if name == "define" && helper("Feature::define").is_some() {
+            return Ok(None);
+        }
+        return Ok(Some(match (name, args) {
+            ("for", scopes) => object(SCOPED, vec![("scope".into(), list_of(scopes.to_vec()))]),
+            ("flushCache", _) => forget_answers()?,
+            ("useMorphMap", _) => Null,
+            // The class answers for itself, as it does without this.
+            ("define", [feature]) if definition(&string(feature)?).is_none() => Null,
+            ("define", [feature, resolver]) => define(&string(feature)?, resolver)?,
+            ("activateForEveryone", [names]) => for_everyone(names, Bool(true))?,
+            ("activateForEveryone", [names, value]) => for_everyone(names, value.clone())?,
+            ("deactivateForEveryone", [names]) => for_everyone(names, Bool(false))?,
+            ("purge", []) => {
+                delete_rows(crate::app_facts::PENNANT[0].0, &[])?;
+                Null
+            }
+            ("purge", [names]) => {
+                let names: Vec<Value> = names_of(names)?.iter().map(|name| text(name)).collect();
+                delete_rows(crate::app_facts::PENNANT[0].0, &[list!["name", "in", list_of(names)]])?;
+                Null
+            }
+            // Without a scope, that of who is signed in.
+            _ => features(&[("scope".into(), list![steps_user()])], name, args)?,
+        }));
+    }
+    let Some(&(permission, role)) = crate::app_facts::ROLES.first() else { return Ok(None) };
+    let known = |known: &'static str| (class == known || !class.contains('\\') && class == short(known)).then_some(known);
+    // A test may name the class of the package, which that of the application extends.
+    let own = |package: &str, own: &'static str| (class == package).then_some(own);
+    let given = known(permission).or_else(|| known(role)).or_else(|| own("Spatie\\Permission\\Models\\Permission", permission)).or_else(|| own("Spatie\\Permission\\Models\\Role", role));
+    match given {
+        Some(class) if !crate::factories::MODEL_METHODS.iter().any(|(owner, method, _)| *owner == class && *method == name) => catalogue(class, class == permission, name, args),
+        _ => Ok(None),
+    }
+}
+
+fn steps_user() -> Value {
+    STATE.with_borrow(|state| state.actor.as_ref().map(|(user, _)| user.clone())).unwrap_or(Null)
+}
+
+// --- Roles and permissions -----------------------------------------------------------------
+
+const NAMES: &[&str] = &[
+    "givePermissionTo", "syncPermissions", "revokePermissionTo", "assignRole", "syncRoles", "removeRole", "hasPermissionTo", "checkPermissionTo", "hasAnyPermission",
+    "hasAllPermissions", "hasDirectPermission", "getPermissionNames", "getPermissionsViaRoles", "getDirectPermissions", "getAllPermissions",
+    "forgetCachedPermissions",
+];
+
+fn permissions(target: &Value, guards: &(&'static str, &'static str, &'static [&'static str]), name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let Some(&(permission, role)) = crate::app_facts::ROLES.first() else { return Ok(None) };
+    let of_role = guards.0 == role;
+    // A role has the guard of its row.
+    let own = attribute(target, "guard_name").ok().filter(|guard| *guard != Null).map(|guard| string(&guard)).transpose()?;
+    let all: Vec<String> = own.clone().map_or_else(|| guards.2.iter().map(|&guard| guard.to_owned()).collect(), |guard| vec![guard]);
+    let guard = own.unwrap_or_else(|| guards.1.to_owned());
+    let (class, relation) = if matches!(name, "assignRole" | "syncRoles" | "removeRole") { (role, "roles") } else { (permission, "permissions") };
+    // The keys of those that the call names, whose guard is one of the model's.
+    let collected = |values: &[Value]| -> Result<Vec<Value>> {
+        let mut keys = Vec::new();
+        for value in flat(values)? {
+            if value == Null || value == text("") {
+                continue;
+            }
+            let found = one_of(class, class == permission, &value, &guard)?;
+            let id = key(&found)?;
+            if keys.contains(&id) {
+                continue;
+            }
+            let has = string(&attribute(&found, "guard_name")?)?;
+            if !all.contains(&has) {
+                return Err(refused("Spatie\\Permission\\Exceptions\\GuardDoesNotMatch", "The given role or permission should use guard `:expected` instead of `:given`.", &[("expected", &all.join(", ")), ("given", &has)])?);
+            }
+            keys.push(id);
+        }
+        Ok(keys)
+    };
+    let saved = model(target).is_some_and(|found| found.exists);
+    let attach = |keys: Vec<Value>| -> Result<()> {
+        if !saved {
+            return Err(format!("needs PHP ({name}() of a model that is not saved)").into());
+        }
+        let mut has = Vec::new();
+        for (_, one) in array_items(model_property(target, relation)?) {
+            has.push(key(&one)?);
+        }
+        pivot(target, relation, "attach", &[list_of(keys.into_iter().filter(|key| !has.contains(key)))])?;
+        #[cfg(rust_events)]
+        events::forget(target, relation);
+        Ok(())
+    };
+    let detach = |keys: Option<Vec<Value>>| -> Result<()> {
+        pivot(target, relation, "detach", &keys.map(list_of).into_iter().collect::<Vec<_>>())?;
+        #[cfg(rust_events)]
+        events::forget(target, relation);
+        Ok(())
+    };
+    // Those that it has of its own, and through its roles.
+    let direct = || -> Result<Vec<Value>> { Ok(array_items(model_property(target, "permissions")?).into_iter().map(|(_, one)| one).collect()) };
+    let through_roles = || -> Result<Vec<Value>> {
+        let mut all = Vec::new();
+        if !of_role {
+            for (_, role) in array_items(model_property(target, "roles")?) {
+                all.extend(array_items(model_property(&role, "permissions")?).into_iter().map(|(_, one)| one));
+            }
+        }
+        Ok(all)
+    };
+    let holds = |value: &Value, guard: &str, roles: bool| -> Result<bool> {
+        let id = key(&one_of(permission, true, value, guard)?)?;
+        let mut has = direct()?;
+        if roles {
+            has.extend(through_roles()?);
+        }
+        for one in has {
+            if key(&one)? == id {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    // One that does not exist is one that it hasn't.
+    let checked = |value: &Value, guard: &str| match holds(value, guard, true) {
+        Err(error) if error.downcast_ref::<ServiceException>().is_some_and(|thrown| array_items(thrown.classes.clone()).first().is_some_and(|(_, class)| *class == text("Spatie\\Permission\\Exceptions\\PermissionDoesNotExist"))) => Ok(false),
+        answer => answer,
+    };
+    let guard_of = |given: Option<&Value>| match given {
+        None | Some(Null) => Ok(guard.clone()),
+        Some(given) => string(given),
+    };
+    Ok(Some(match (name, args) {
+        ("givePermissionTo" | "assignRole", values) => {
+            attach(collected(values)?)?;
+            target.clone()
+        }
+        ("syncPermissions" | "syncRoles", values) => {
+            let keys = collected(values)?;
+            if saved {
+                detach(None)?;
+            }
+            attach(keys)?;
+            target.clone()
+        }
+        ("revokePermissionTo", [_]) | ("removeRole", _) => {
+            detach(Some(collected(args)?))?;
+            target.clone()
+        }
+        ("hasPermissionTo", [value, given @ ..]) => Bool(holds(value, &guard_of(given.first())?, true)?),
+        ("checkPermissionTo", [value, given @ ..]) => Bool(checked(value, &guard_of(given.first())?)?),
+        ("hasDirectPermission", [value]) => Bool(holds(value, &guard, false)?),
+        ("hasAnyPermission" | "hasAllPermissions", values) => {
+            let wanted = flat(values)?;
+            let any = name == "hasAnyPermission";
+            for value in &wanted {
+                if checked(value, &guard)? == any {
+                    return Ok(Some(Bool(any)));
+                }
+            }
+            Bool(!any)
+        }
+        // Each question here reads the rows again.
+        ("forgetCachedPermissions", []) => Null,
+        ("getPermissionNames", []) => list_of(direct()?.iter().map(|one| attribute(one, "name")).collect::<Result<Vec<_>>>()?),
+        ("getDirectPermissions", []) => list_of(direct()?),
+        // PHP orders these by all that the models are; no test that says an order gets one that is not its own.
+        ("getPermissionsViaRoles", []) => sorted(through_roles()?)?,
+        ("getAllPermissions", []) => {
+            // merge() keeps one model of each key.
+            let mut found: Vec<(Value, Value)> = Vec::new();
+            for one in direct()?.into_iter().chain(through_roles()?) {
+                let id = key(&one)?;
+                match found.iter_mut().find(|(known, _)| *known == id) {
+                    Some(entry) => entry.1 = one,
+                    None => found.push((id, one)),
+                }
+            }
+            sorted(found.into_iter().map(|(_, one)| one).collect())?
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// Models in the order of their keys, which is what comparing two rows of the same columns begins with.
+fn sorted(models: Vec<Value>) -> Result<Value> {
+    let mut keyed = models.into_iter().map(|one| Ok((int_of(&key(&one)?)?, one))).collect::<Result<Vec<_>>>()?;
+    keyed.sort_by_key(|(key, _)| *key);
+    Ok(list_of(keyed.into_iter().map(|(_, one)| one)))
+}
+
+/// The role or the permission that a name, a key, an enum or the model itself is.
+fn one_of(class: &'static str, permission: bool, value: &Value, guard: &str) -> Result<Value> {
+    if let Some(found) = model(value) {
+        return if found.class == class { Ok(value.clone()) } else { Err(format!("needs PHP ({} in the place of {})", short(&found.class), short(class)).into()) };
+    }
+    let uid = |name: &str| name.len() == 36 && name.matches('-').count() == 4 || name.len() == 26 && name.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    let (column, given) = match value {
+        Int(id) => (info(class)?.key, id.to_string()),
+        Text(_) => {
+            let name = string(value)?;
+            (if uid(&name) { info(class)?.key } else { "name" }, name)
+        }
+        other => return Err(format!("needs PHP (a role or a permission that is {})", shown(other)).into()),
+    };
+    let found = named(class, column, value, guard)?;
+    if found != Null {
+        return Ok(found);
+    }
+    let (exception, line, place) = match (permission, column == "name") {
+        (true, true) => ("PermissionDoesNotExist", "There is no permission named `:permission` for guard `:guard`.", "permission"),
+        (true, false) => ("PermissionDoesNotExist", "There is no [permission] with ID `:id` for guard `:guard`.", "id"),
+        (false, true) => ("RoleDoesNotExist", "There is no role named `:role` for guard `:guard`.", "role"),
+        (false, false) => ("RoleDoesNotExist", "There is no role with ID `:id` for guard `:guard`.", "id"),
+    };
+    Err(refused(&format!("Spatie\\Permission\\Exceptions\\{exception}"), line, &[(place, &given), ("guard", guard)])?)
+}
+
+fn named(class: &'static str, column: &str, value: &Value, guard: &str) -> Result<Value> {
+    let query = static_call(class, "query", Vec::new())?;
+    let query = query_method(&query, "where", &[text(column), value.clone()])?;
+    query_method(&query_method(&query, "where", &[text("guard_name"), text(guard)])?, "first", &[])
+}
+
+/// `Permission::findOrCreate('x')` and the other ways that the package gives to have one.
+fn catalogue(class: &'static str, permission: bool, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let default = crate::app_facts::GUARDED.iter().find(|(known, ..)| *known == class).map_or("web", |(_, guard, _)| guard);
+    let guard = match args.get(1) {
+        None | Some(Null) => default.to_owned(),
+        Some(guard) => string(guard)?,
+    };
+    Ok(Some(match (name, args) {
+        ("findByName" | "findById", [value, ..]) => one_of(class, permission, value, &guard)?,
+        ("findOrCreate", [value, ..]) => match named(class, "name", value, &guard)? {
+            Null => static_call(class, "forceCreate", vec![array!["name" => value.clone(), "guard_name" => guard.as_str()]])?,
+            found => found,
+        },
+        ("create", [Array(attributes)]) => {
+            let mut attributes = attributes.clone();
+            if !attributes.iter().any(|(column, value)| *column == text("guard_name") && *value != Null) {
+                attributes.retain(|(column, _)| *column != text("guard_name"));
+                attributes.push((text("guard_name"), text(default)));
+            }
+            let value = |name: &str| attributes.iter().find(|(column, _)| *column == text(name)).map(|(_, value)| value.clone());
+            let (wanted, guard) = (value("name").ok_or("a role without its name")?, string(&value("guard_name").unwrap_or(Null))?);
+            if let Text(_) = wanted {
+                if named(class, "name", &wanted, &guard)? != Null {
+                    let (exception, line, place) = if permission { ("PermissionAlreadyExists", "A `:permission` permission already exists for guard `:guard`.", "permission") } else { ("RoleAlreadyExists", "A role `:role` already exists for guard `:guard`.", "role") };
+                    return Err(refused(&format!("Spatie\\Permission\\Exceptions\\{exception}"), line, &[(place, &string(&wanted)?), ("guard", &guard)])?);
+                }
+            }
+            return super::data::static_call(class, "create", &[Array(attributes)]);
+        }
+        _ => return Ok(None),
+    }))
+}
+
+// --- Features --------------------------------------------------------------------------------
+
+/// The names of the features that a call gives: their classes, or those that these say.
+fn names_of(value: &Value) -> Result<Vec<String>> {
+    flat(std::slice::from_ref(value))?.iter().map(|name| Ok(name_of(&string(name)?))).collect()
+}
+
+fn name_of(feature: &str) -> String {
+    crate::app_facts::FEATURES.iter().find(|(class, ..)| *class == feature).map_or(feature, |(_, name, _)| name).to_owned()
+}
+
+/// How the table names who a feature is for.
+fn scope_name(scope: &Value) -> Result<String> {
+    if let Some(found) = model(scope) {
+        let class = if crate::app_facts::PENNANT[0].1 { crate::app_facts::MORPH_CLASSES.iter().find(|(class, _)| *class == found.class).map_or(found.class.as_str(), |(_, name)| name) } else { &found.class };
+        return Ok(format!("{class}|{}", string(&key(scope)?)?));
+    }
+    match scope {
+        Null => Ok("__laravel_null".into()),
+        Text(_) | Int(_) | Float(_) => string(scope),
+        other => Err(format!("needs PHP (a feature for {})", shown(other)).into()),
+    }
+}
+
+fn json(value: &Value) -> Result<Value> {
+    json_text(value).map(|json| text(&json))
+}
+
+fn for_everyone(names: &Value, value: Value) -> Result<Value> {
+    let query = query_method(&static_call("DB", "table", vec![text(crate::app_facts::PENNANT[0].0)])?, "whereIn", &[text("name"), list_of(names_of(names)?.iter().map(|name| text(name)))])?;
+    query_method(&query, "update", &[array!["value" => json(&value)?, "updated_at" => now().as_str()]])?;
+    Ok(Null)
+}
+
+/// Whether a class is a feature whose values the application in Rust reads from the table.
+pub fn is_feature(class: &str) -> bool {
+    !crate::app_facts::PENNANT.is_empty() && crate::app_facts::FEATURES.iter().any(|(known, ..)| *known == class.trim_start_matches('\\'))
+}
+
+/// `Feature::define(Beta::class, fn (User $user) => ...)`: what answers for a scope that has no value yet.
+#[derive(Clone)]
+pub struct Defined {
+    name: String,
+    resolver: Value,
+    /// The scopes that it answered for, whose values Pennant keeps.
+    answered: Vec<String>,
+}
+
+fn definition(feature: &str) -> Option<Defined> {
+    let name = name_of(feature);
+    STATE.with_borrow(|state| state.features.iter().find(|defined| defined.name == name).cloned())
+}
+
+/// The application in Rust can't ask the closure of a test: who is signed in gets its answer before each request, as a
+/// value that is kept. A project whose application asks for others too says with `Feature::define` how it has it.
+fn define(feature: &str, resolver: &Value) -> Result<Value> {
+    // What was answered stays, and only the application knows for whom it asked.
+    if STATE.with_borrow(|state| state.asked_features) {
+        return Err(format!("needs PHP (Feature::define() of {} after a request, which may have its value already)", short(feature)).into());
+    }
+    let name = name_of(feature);
+    let answered = definition(feature).map(|defined| defined.answered).unwrap_or_default();
+    STATE.with_borrow_mut(|state| {
+        state.features.retain(|defined| defined.name != name);
+        state.features.push(Defined { name, resolver: resolver.clone(), answered });
+    });
+    Ok(Null)
+}
+
+/// The answer of a definition for a scope, kept as Pennant keeps it unless the scope has a value.
+fn defined_answer(defined: &Defined, scope: &Value) -> Result<Option<Value>> {
+    let answer = |scope: &Value| if matches!(defined.resolver, Callback(_)) { invoke(&defined.resolver, vec![scope.clone()]) } else { Ok(defined.resolver.clone()) };
+    let kept = keep(&defined.name, scope, &|| answer(scope))?;
+    if kept.is_some() {
+        let scope = scope_name(scope)?;
+        STATE.with_borrow_mut(|state| {
+            if let Some(defined) = state.features.iter_mut().find(|known| known.name == defined.name) {
+                defined.answered.push(scope);
+            }
+        });
+    }
+    Ok(kept)
+}
+
+/// `Feature::flushCache()` of a test: the definitions are asked again.
+fn forget_answers() -> Result<Value> {
+    let answered = STATE.with_borrow_mut(|state| {
+        state.asked_features = false;
+        state.features.iter_mut().map(|defined| (defined.name.clone(), std::mem::take(&mut defined.answered))).collect::<Vec<_>>()
+    });
+    for (name, scopes) in answered {
+        for scope in scopes {
+            delete_rows(crate::app_facts::PENNANT[0].0, &[list!["name", "=", text(&name)], list!["scope", "=", text(&scope)]])?;
+        }
+    }
+    Ok(Null)
+}
+
+/// `app()->instance(Beta::class, new BetaForEveryone)`: Pennant asks that object, the first time that the application
+/// wants the feature of who is signed in, and keeps the answer in the table.
+pub fn ask_bound() -> Result<()> {
+    if crate::app_facts::PENNANT.is_empty() {
+        return Ok(());
+    }
+    STATE.with_borrow_mut(|state| state.asked_features = true);
+    let user = steps_user();
+    if user == Null {
+        return Ok(());
+    }
+    for defined in STATE.with_borrow(|state| state.features.clone()) {
+        defined_answer(&defined, &user)?;
+    }
+    for class in STATE.with_borrow(|state| state.bound.iter().map(|(class, _)| class.clone()).collect::<Vec<_>>()) {
+        if is_feature(&class) {
+            answered(&class, &user)?;
+        }
+    }
+    Ok(())
+}
+
+/// What the object that the test bound as a feature answers for a scope, kept as Pennant keeps it.
+fn answered(feature: &str, scope: &Value) -> Result<Option<Value>> {
+    let Some(object) = super::doubles::resolved(feature) else { return Ok(None) };
+    keep(&name_of(feature), scope, &|| php("$object->resolve($scope)\0object\0scope", vec![object.clone(), scope.clone()]))
+}
+
+/// The answer for a scope that has no value, which is its value from then on.
+fn keep(name: &str, scope: &Value, answer: &dyn Fn() -> Result<Value>) -> Result<Option<Value>> {
+    let (table, _) = crate::app_facts::PENNANT[0];
+    let row = [(text("name"), text(name)), (text("scope"), text(&scope_name(scope)?))];
+    if super::data::one_row(table, &row)?.is_some() {
+        return Ok(None);
+    }
+    let answer = answer()?;
+    let now = text(&now());
+    put_row(table, &row, &[(text("value"), json(&answer)?), (text("updated_at"), now.clone())], &[(text("created_at"), now)])?;
+    Ok(Some(answer))
+}
+
+/// `Feature::for($user)->activate(...)`: the rows that the application in Rust reads too.
+fn features(properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
+    let scopes = flat(&properties.iter().map(|(_, scope)| scope.clone()).collect::<Vec<_>>())?;
+    let (table, _) = crate::app_facts::PENNANT[0];
+    let each = |names: &Value, work: &dyn Fn(&[(Value, Value)]) -> Result<()>| -> Result<Value> {
+        for name in names_of(names)? {
+            for scope in &scopes {
+                work(&[(text("name"), text(&name)), (text("scope"), text(&scope_name(scope)?))])?;
+            }
+        }
+        Ok(Null)
+    };
+    let set = |names: &Value, value: &Value| {
+        let value = json(value)?;
+        each(names, &|row| {
+            let now = text(&now());
+            put_row(table, row, &[(text("value"), value.clone()), (text("updated_at"), now.clone())], &[(text("created_at"), now)])
+        })
+    };
+    let value_of = |feature: &str| -> Result<Value> {
+        let [scope] = scopes.as_slice() else { return Err("needs PHP (the value of a feature for several scopes)".into()) };
+        let known = crate::app_facts::FEATURES.iter().find(|(class, name, _)| *class == feature || *name == feature);
+        // What a feature answers before the table does is of the application.
+        if !known.is_some_and(|(.., before)| *before) {
+            let row = [(text("name"), text(&name_of(feature))), (text("scope"), text(&scope_name(scope)?))];
+            if let Some(found) = super::data::one_row(table, &row)? {
+                let stored = found.iter().find(|(column, _)| column == "value").map(|(_, value)| string(value)).transpose()?.ok_or("a feature without its value")?;
+                return Ok(parse_json(stored.as_bytes()).ok_or("a feature whose value is no JSON")?);
+            }
+        }
+        if let Some(defined) = definition(feature).filter(|_| !known.is_some_and(|(.., before)| *before)) {
+            if let Some(answer) = defined_answer(&defined, scope)? {
+                return Ok(answer);
+            }
+        }
+        if let Some((class, _, false)) = known {
+            if let Some(answer) = answered(class, scope)? {
+                return Ok(answer);
+            }
+        }
+        match helper("Feature::value") {
+            Some(helper) => helper(vec![scope.clone(), text(known.map_or(feature, |(class, ..)| class))]),
+            None => Err(format!("needs PHP (what the feature {} answers)", short(feature)).into()),
+        }
+    };
+    let is_active = |feature: &Value| -> Result<bool> { Ok(value_of(&string(feature)?)? != Bool(false)) };
+    Ok(match (name, args) {
+        ("for", scope) => object(SCOPED, vec![("scope".into(), list_of(scopes.iter().chain(scope).cloned()))]),
+        ("activate", [names]) => set(names, &Bool(true))?,
+        ("activate", [names, value]) => set(names, value)?,
+        ("deactivate", [names]) => set(names, &Bool(false))?,
+        ("forget", [names]) => each(names, &|row| delete_rows(table, &row.iter().map(|(column, value)| list![column.clone(), "=", value.clone()]).collect::<Vec<_>>()).map(drop))?,
+        ("value", [feature]) => value_of(&string(feature)?)?,
+        ("active", [feature]) => Bool(is_active(feature)?),
+        ("inactive", [feature]) => Bool(!is_active(feature)?),
+        ("allAreActive" | "someAreActive" | "allAreInactive" | "someAreInactive", [features]) => {
+            let (all, wanted) = (name.starts_with("all"), name.ends_with("Active"));
+            for (_, feature) in array_items(features.clone()) {
+                if (is_active(&feature)? == wanted) != all {
+                    return Ok(Bool(!all));
+                }
+            }
+            Bool(all)
+        }
+        _ => return Err(format!("needs PHP (Feature::{name}())").into()),
+    })
+}

@@ -110,79 +110,6 @@ trait PestCasePlanning
         return implode(', ',$parts);
     }
 
-    // Keep one inventoried declaration per test in a group loop. Expand
-    // all tuple rows transactionally when the test itself is compiled.
-    private function registrationGroups(array $tree): array
-    {
-        $tables = $result = [];
-        foreach ($tree as $statement) {
-            if ($statement instanceof T\Expression && $statement->expr instanceof E\Assign &&
-                $statement->expr->var instanceof E\Variable && is_string($statement->expr->var->name)) {
-                $tables[$statement->expr->var->name] = $statement->expr->expr;
-            }
-            if (!$statement instanceof T\Foreach_ || $statement->byRef ||
-                !$statement->expr instanceof E\Variable || !is_string($statement->expr->name) ||
-                !(($table=$tables[$statement->expr->name] ?? null) instanceof E\Array_) ||
-                !$statement->keyVar instanceof E\Variable || !is_string($statement->keyVar->name) ||
-                !$statement->valueVar instanceof E\List_ || count($statement->stmts)!==1 ||
-                !$statement->stmts[0] instanceof T\Expression || !called($statement->stmts[0]->expr,['describe'])) {
-                $result[] = $statement;
-                continue;
-            }
-            [$title,$group] = argsOf($statement->stmts[0]->expr,2);
-            must($title instanceof S\InterpolatedString && $group instanceof E\Closure && !$group->params &&
-                !$group->byRef && !$group->attrGroups && pestVoid($group) && $table->items &&
-                $this->constantValue($table),$statement,'dynamic registration group');
-            $key = $statement->keyVar->name;
-            $names = [];
-            foreach ($statement->valueVar->items as $item) {
-                must($item && !$item->byRef && !$item->key && $item->value instanceof E\Variable &&
-                    is_string($item->value->name) && !in_array($item->value->name,[$key,'this',...$names],true),
-                    $statement,'registration tuple');
-                $names[] = $item->value->name;
-            }
-            $captures = [];
-            foreach ($group->uses as $use) {
-                must(!$use->byRef,$use,'shared group capture');
-                $captures[] = $use->var->name;
-            }
-            $rows = $labels = [];
-            foreach ($table->items as $item) {
-                must($item->key instanceof S\String_ && !is_numeric($item->key->value) &&
-                    $item->value instanceof E\Array_ && count($item->value->items)===count($names),
-                    $statement,'registration row');
-                $label = '';
-                foreach ($title->parts as $part) {
-                    if ($part instanceof PhpParser\Node\InterpolatedStringPart) $label .= $part->value;
-                    else {
-                        must($part instanceof E\Variable && $part->name===$key,$title,'registration group title');
-                        $label .= $item->key->value;
-                    }
-                }
-                must(!isset($labels[$label]),$title,'duplicate group');
-                $labels[$label] = true;
-                $values = [$key=>$item->key];
-                foreach ($item->value->items as $i=>$cell) {
-                    must(!$cell->key,$statement,'keyed registration tuple');
-                    $values[$names[$i]] = $cell->value;
-                }
-                $rows[] = [$label,$values];
-            }
-            foreach ($group->stmts as $child) {
-                if ($child instanceof T\Nop) continue;
-                must($child instanceof T\Expression && called($child->expr,['it','test']),$child,'registration group child');
-                [, $body] = argsOf($child->expr,2);
-                must($body instanceof E\Closure,$child,'registration group body');
-                foreach ($body->uses as $use) must(in_array($use->var->name,$captures,true),$use,'missing group capture');
-                $copy = clone $child;
-                $copy->expr = clone $child->expr;
-                $copy->expr->setAttribute('groupRows',$rows);
-                $result[] = $copy;
-            }
-        }
-        return $result;
-    }
-
     private function registeredRows(E\FuncCall $case, T\Foreach_ $loop): array
     {
         [$title,$body] = argsOf($case,2);
@@ -297,7 +224,9 @@ trait PestCasePlanning
         }
         if (!$tables) return [[$case,null,[],$exception]];
         // A table that PHP computes: Pest gave the names of its rows, and each case asks for its own.
-        if ($this instanceof UnitCompiler && ($known=$this->pestRows($case,$exception))) return $known;
+        // One that the test writes whole says its rows itself.
+        if ($this instanceof UnitCompiler && !array_all($tables,fn($table)=>$table instanceof E\Array_ && $this->literalValue($table)) &&
+            ($known=$this->pestRows($case,$exception))) return $known;
         $rows = [[$case,null,[],$exception]];
         foreach ($tables as $table) {
             $signature=[];
@@ -449,30 +378,6 @@ trait PestCasePlanning
                     [$text,$times] = argsOf($value,2);
                     if ($times->value <= 65536 && strlen($text->value)*$times->value <= 65536) {
                         $values[$index] = new S\String_(str_repeat($text->value,$times->value),$value->getAttributes());
-                    }
-                }
-                if (isset($this->enumSources) && !$item->key && $value instanceof E\ClassConstFetch && $value->class instanceof Name &&
-                    $value->name instanceof Identifier && (string)$value->name!=='class' &&
-                    isset($this->enumSources[ltrim($this->name($value->class,true),'\\')])) {
-                    $cases = $this->enumRows(new E\StaticCall($value->class,'cases'));
-                    foreach ($cases->items as $case) {
-                        if ((string)$case->value->name===(string)$value->name) $values[$index] = $case->value;
-                    }
-                }
-                if (isset($this->enumSources) && !$item->key && $value instanceof E\PropertyFetch && $value->var instanceof E\ClassConstFetch &&
-                    $value->var->class instanceof Name && $value->var->name instanceof Identifier &&
-                    $value->name instanceof Identifier && in_array((string)$value->name,['value','name'],true)) {
-                    $class = ltrim($this->name($value->var->class,true),'\\');
-                    if (isset($this->enumSources[$class])) {
-                        [$hash,$enum] = $this->enumSources[$class];
-                        foreach ($enum->stmts as $case) {
-                            if (!$case instanceof T\EnumCase || (string)$case->name!==(string)$value->var->name) continue;
-                            $scalar = (string)$value->name==='name' ? new S\String_((string)$case->name) : $case->expr;
-                            if ($scalar instanceof S\String_ || $scalar instanceof S\Int_) {
-                                $this->sourceHashes[$class] = $hash;
-                                $values[$index] = $scalar;
-                            }
-                        }
                     }
                 }
                 if (!$item->key && $value instanceof E\ClassConstFetch && $value->class instanceof Name &&

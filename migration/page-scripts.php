@@ -141,11 +141,8 @@ trait BrowserScriptProbes
         must(!$guard->else && !$guard->elseifs && count($guard->stmts)===1 &&
             $guard->stmts[0] instanceof T\Return_ && !$guard->stmts[0]->expr &&
             $guard->cond instanceof E\BooleanNot && $guard->cond->expr instanceof E\MethodCall &&
-            $init instanceof T\Expression && $set instanceof E\Assign && $set->var instanceof E\Variable &&
-            is_string($set->var->name) && !isset($params[$set->var->name]) &&
-            $set->expr instanceof E\BinaryOp\Plus && $this->clock($set->expr->left) &&
-            $loop->cond instanceof E\BinaryOp\BooleanAnd && $limit instanceof E\BinaryOp\Smaller &&
-            $this->clock($limit->left) && $limit->right instanceof E\Variable && $limit->right->name===$set->var->name &&
+            $init instanceof T\Expression && $loop->cond instanceof E\BinaryOp\BooleanAnd &&
+            $this->deadline($set,$limit,$params) &&
             count($loop->stmts)===2 && $loop->stmts[0] instanceof T\Expression && $this->onField($action,$field,'script') &&
             $loop->stmts[1] instanceof T\Expression && $this->onField($wait,$field,'wait') &&
             !$failure->else && !$failure->elseifs && count($failure->stmts)===2 &&
@@ -157,13 +154,10 @@ trait BrowserScriptProbes
         $during=$this->condition($failure->cond,$classes,$field,$class,$params,pending:'false');
         $timeout=$this->literal($set->expr->right,$class,$params);
         [$interval]=argsOf($wait,1);
-        foreach ([$timeout,$interval] as $duration) {
-            must(($duration instanceof S\Int_ || $duration instanceof S\Float_) &&
-                $duration->value>=0.001 && $duration->value<=3600,$loop,'unsupported dismissal duration');
-        }
+        [$timeout,$interval]=$this->milliseconds($timeout,$interval,$loop,'unsupported dismissal duration');
         $step=$this->boundCall($action,$class,$params);
-        $step->setAttribute('dismissLoop',[$condition,(int)round($timeout->value*1000),
-            (int)round($interval->value*1000),$this->boundCall($capture,$class,$params),$during]);
+        $step->setAttribute('dismissLoop',[$condition,$timeout,$interval,
+            $this->boundCall($capture,$class,$params),$during]);
         return $step;
     }
 
@@ -179,12 +173,8 @@ trait BrowserScriptProbes
             $params[$set->var->name]=$this->literal($set->expr,$class,$params);
         }
         $set=$init->expr ?? null;
-        must($init instanceof T\Expression && $set instanceof E\Assign && $set->var instanceof E\Variable &&
-            is_string($set->var->name) && !isset($params[$set->var->name]) &&
-            $set->expr instanceof E\BinaryOp\Plus && $this->clock($set->expr->left) &&
-            ($loop instanceof T\Do_ || $loop instanceof T\While_) && $loop->cond instanceof E\BinaryOp\Smaller &&
-            $this->clock($loop->cond->left) && $loop->cond->right instanceof E\Variable &&
-            $loop->cond->right->name===$set->var->name && count($loop->stmts)===3,$init,'invalid script deadline');
+        must($init instanceof T\Expression && ($loop instanceof T\Do_ || $loop instanceof T\While_) &&
+            $this->deadline($set,$loop->cond,$params) && count($loop->stmts)===3,$init,'invalid script deadline');
         [$observe,$guard,$wait]=$loop->stmts;
         $read=$observe->expr ?? null;
         $return=$guard->stmts[0] ?? null;
@@ -207,10 +197,7 @@ trait BrowserScriptProbes
         [$source]=argsOf($read->expr->expr,1);
         [$interval]=argsOf($wait->expr,1);
         $timeout=$this->literal($set->expr->right,$class,$params);
-        foreach ([$timeout,$interval] as $duration) {
-            must(($duration instanceof S\Int_ || $duration instanceof S\Float_) &&
-                $duration->value>=0.001 && $duration->value<=3600,$loop,'unsupported script poll duration');
-        }
+        [$timeout,$interval]=$this->milliseconds($timeout,$interval,$loop,'unsupported script poll duration');
         if ($untilZero) {
             // Falling off the end of a void helper is a normal timeout.
             must($loop instanceof T\Do_,$loop,'expected immediate counter probe');
@@ -222,8 +209,7 @@ trait BrowserScriptProbes
             must($return->expr instanceof E\Variable && $return->expr->name==='this',$loop,'expected fluent script result');
             $this->scriptTimeout($fallback,$params,$class);
         }
-        return [$this->literal($source,$class,$params),(int)round($timeout->value*1000),
-            (int)round($interval->value*1000),$loop instanceof T\Do_,$negative];
+        return [$this->literal($source,$class,$params),$timeout,$interval,$loop instanceof T\Do_,$negative];
     }
 
     private function timeoutMessage(T $stmt): E
