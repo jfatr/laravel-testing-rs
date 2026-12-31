@@ -632,8 +632,9 @@ if (realpath($argv[0])===__FILE__) {
     $tests = $early ? pestTests("$target/rows-early.json") : [];
     $left = array_keys(array_filter($manifest,static fn($row)=>isset($row['review'])));
     if ($asks) {
+        // Boot Pest once for the files that only the first translation identified. Discovery still forks for each file.
         // In whole mode the early discovery already includes every file.
-        $rest = array_values(array_diff(array_filter($left,static fn($path)=>pestHelps($manifest[$path],"$root/$path",$config) && !isset($manifest[$path]['asked'])),$early));
+        $rest = array_values(array_diff(array_filter($left,static fn($path)=>pestHelps($manifest[$path],"$root/$path",$config)),$early));
         if ($rest) {
             proc_close(askPest($config,$rest,"$target/rows.json"));
             $tests += $more = pestTests("$target/rows.json");
@@ -659,8 +660,6 @@ if (realpath($argv[0])===__FILE__) {
             runWhole($manifest[$path],$tests[$path],$path,"$target/".rustFile($path));
         }
     }
-    foreach ($manifest as &$row) unset($row['asked']);
-    unset($row);
     foreach (glob("$target/rows*.json*") as $file) unlink($file);
     if (is_dir("$target/own")) {
         foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$target/own",FilesystemIterator::SKIP_DOTS),RecursiveIteratorIterator::CHILD_FIRST) as $file)
@@ -836,35 +835,18 @@ function translateAll(UnitCompiler $compiler, array $files, array $config, array
             gc_disable();
             $kept = memory_get_usage();
             $save = static fn(string $path, array $row)=>fwrite($out,json_encode([$path,$row],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n");
-            // Files that turn out to need Pest: this process asks for them, and goes on with others meanwhile.
-            $later = [];
-            $answered = static function (bool $wait) use (&$later,&$enums,$compiler,$config,$root,$target,$save): void {
-                foreach ($later as $path=>[$asking,$answer,$row]) {
-                    if (!$wait && !is_file("$answer.done")) continue;
-                    if ($tests = pestTests($answer)[$path] ?? null) $row = translateAgain($compiler,$path,$tests,$row,$config,$root,$target,$enums);
-                    $save($path,['asked'=>true]+$row);
-                    proc_close($asking);
-                    unset($later[$path]);
-                }
-            };
+            $save = static fn(string $path, array $row)=>fwrite($out,json_encode([$path,$row],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n");
             while (strlen($next=(string)fread($queue,4))===4) {
                 $path = $order[unpack('N',$next)[1]];
                 $row = $manifest[$path] ?? translate($compiler,$path,$root,$target,$enums);
                 if (isset($early[$path]) && pestHelps($row,"$root/$path",$config)) $known ??= pestTests("$target/rows-early.json");
                 if (isset($known[$path]) && pestHelps($row,"$root/$path",$config)) $row = translateAgain($compiler,$path,$known[$path],$row,$config,$root,$target,$enums);
-                elseif (!$manifest && !isset($early[$path]) && isset($config['datasets']) && !($config['whole'] ?? false) && count($later)<2 && pestHelps($row,"$root/$path",$config)) {
-                    $answer = "$target/rows-".getmypid().'-'.unpack('N',$next)[1].'.json';
-                    $later[$path] = [askPest($config,[$path],$answer),$answer,$row];
-                    continue;
-                }
                 $save($path,$row);
-                $answered(false);
                 if (memory_get_usage()-$kept>256<<20) {
                     gc_collect_cycles();
                     $kept = memory_get_usage();
                 }
             }
-            $answered(true);
             fwrite($out,json_encode([null,array_keys($enums)],JSON_THROW_ON_ERROR)."\n");
             exit(0);
         } catch (Throwable $error) {
