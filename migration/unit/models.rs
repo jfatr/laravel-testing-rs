@@ -163,13 +163,21 @@ pub fn key_value<M: Typed>(model: &M) -> Result<Value> {
     parse_json(json.as_bytes()).ok_or_else(|| "a model without a key".into())
 }
 
+/// Waits for a future of a model. What the runtime does around it compiles once, and not again for each model.
+fn wait_for<T>(work: impl Future<Output = T>) -> T {
+    let mut done = None;
+    let work: std::pin::Pin<Box<dyn Future<Output = ()> + '_>> = Box::pin(async { done = Some(work.await) });
+    wait(work);
+    done.expect("the work of a model ended")
+}
+
 /// The model of a key, on the columns that laravel-rust reads.
 pub fn find<M: Typed>(key: &Value) -> Result<M> {
     let table = M::META.table;
     let mut binds = Vec::new();
     let condition = condition(table, M::META.key.name(), "=", key, &mut binds)?;
     let sql = format!("SELECT * FROM {} AS t WHERE {condition}", quoted(table)?);
-    let found = wait(query(&sql, binds)?.select_one_as::<M>()).map_err(database_error)?;
+    let found = wait_for(query(&sql, binds)?.select_one_as::<M>()).map_err(database_error)?;
     found.ok_or_else(|| Box::new(Failed(format!("No query results for model [{}] {}", M::META.name, shown(key)))) as Box<dyn std::error::Error>)
 }
 
@@ -181,7 +189,7 @@ pub fn update<M: Typed>(setters: &'static [Setter<M>], class: &'static str, key:
     for setter in chosen {
         update = (setter.update)(update, &decoded).map_err(|error| written(class, setter.name, &error))?;
     }
-    wait(std::future::IntoFuture::into_future(update)).map_err(database_error)
+    wait_for(std::future::IntoFuture::into_future(update)).map_err(database_error)
 }
 
 macro_rules! typed_model {
@@ -213,11 +221,11 @@ macro_rules! typed_model {
             fn create(layers: Vec<Layer>, factory: bool, given: &Array_) -> Result<Value> {
                 let create = if factory {
                     // create([...]) is one more state.
-                    wait(made([layers, vec![Layer::Columns(given.to_vec())]].concat()))?
+                    wait_for(made([layers, vec![Layer::Columns(given.to_vec())]].concat()))?
                 } else {
                     state_of(setters(), $class, given)?(CreateBuilder::<$name>::new())
                 };
-                let model: $name = wait(std::future::IntoFuture::into_future(create)).map_err(database_error)?;
+                let model: $name = wait_for(std::future::IntoFuture::into_future(create)).map_err(database_error)?;
                 key_value(&model)
             }
 
@@ -226,7 +234,7 @@ macro_rules! typed_model {
             }
 
             fn delete(key: &Value) -> Result<()> {
-                wait(find::<$name>(key)?.delete()).map_err(database_error)
+                wait_for(find::<$name>(key)?.delete()).map_err(database_error)
             }
 
             typed_model!(@sign_in $signs_in $name);
