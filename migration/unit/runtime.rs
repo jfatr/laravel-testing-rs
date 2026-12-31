@@ -2465,8 +2465,7 @@ impl Application {
             "needs PHP: step {id} runs PHP that the application in Rust doesn't answer"
         )
         .into());
-        let marker = if CATCH_PHP_ASSERTIONS.get() { "+" } else { "" };
-        let mut input = format!("{marker}{id} ");
+        let mut input = format!("{id} ");
         for v in args {
             v.encode(&mut input);
         }
@@ -2563,7 +2562,11 @@ impl Application {
     }
 
     pub fn request(&mut self, binding: Option<usize>, input: &str) -> Result<Value> {
-        self.write(input)?;
+        if binding.is_some() && CATCH_PHP_ASSERTIONS.get() {
+            self.write(&format!("+{input}"))?;
+        } else {
+            self.write(input)?;
+        }
         let line = self.serve()?;
         if line.is_empty() {
             // PHP wrote why to its error output, just before this case's result.

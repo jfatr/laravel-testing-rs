@@ -42,11 +42,25 @@ use function Pest\Laravel\actingAs;
 pest()->extend(Tests\TestCase::class)->use(RefreshDatabase::class)->in('Feature', '../modules/*/tests');
 function signIn(): User { $user = User::factory()->create(); actingAs($user); return $user; }
 PHP
+cat > app/Rule.php <<'PHP'
+<?php
+namespace App;
+final class Rule
+{
+    public static function check(): void
+    {
+        \PHPUnit\Framework\Assert::fail('application denied the request');
+    }
+}
+PHP
 cat > tests/Feature/RowsTest.php <<'PHP'
 <?php
 use App\Models\User;
 it('counts from nothing', function () { User::factory()->create(); expect(User::count())->toBe(1); });
 it('has the user of a helper', function () { signIn(); $this->assertAuthenticated(); });
+it('observes an assertion from the application as an expected exception', function () {
+    \App\Rule::check();
+})->throws(\PHPUnit\Framework\AssertionFailedError::class, 'application denied the request');
 it('reads a file of the application', function (string $file) {
     expect(is_file(base_path($file)))->toBeTrue();
 })->with(fn () => collect(glob(dirname(__DIR__, 2).'/config/a*.php'))->mapWithKeys(fn ($file) => [basename($file) => 'config/'.basename($file)])->all());
@@ -173,7 +187,7 @@ foreach (simplexml_load_file($argv[1])->xpath('//testcase') as $case) {
     $name = preg_quote((string) $case['name'], '~');
     if (!preg_match("~^$result +[\d.]+ s  ".preg_quote(str_replace(getcwd().'/', '', $file), '~').": .*$name\$~mi", $log)) { echo "$result $file: $case[name]\n"; exit(1); }
 }
-if (!preg_match('~^\*\*Rust suite\*\* (\d+) passed, 0 skipped, (\d+) failed~m', $log, $found) || $found[1] + $found[2] !== $cases || $cases !== 30) { echo "$cases cases in Pest\n"; exit(1); }
+if (!preg_match('~^\*\*Rust suite\*\* (\d+) passed, 0 skipped, (\d+) failed~m', $log, $found) || $found[1] + $found[2] !== $cases || $cases !== 31) { echo "$cases cases in Pest\n"; exit(1); }
 if (!str_contains($log, 'scheduled to run whole in PHP')) { echo "Nothing ran whole\n"; exit(1); }
 PHP
 compare PostgreSQL
