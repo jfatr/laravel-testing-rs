@@ -863,3 +863,40 @@ fn environment_changes_refresh_the_same_cache_and_retire_only_the_recorded_templ
         "{repeat}"
     );
 }
+
+#[test]
+fn two_rust_data_runs_can_use_the_application_at_the_same_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let config_file = base.join("laravel-testing.toml");
+    let config =
+        std::fs::read_to_string(&config_file).unwrap() + "\n[env]\nDB_CONNECTION = \"pgsql\"\n";
+    write(&config_file, &config);
+    let dump = base.join("bin/pg_dump");
+    write(&dump, "#!/bin/sh\nprintf 'SELECT 1;\\n'\n");
+    std::fs::set_permissions(&dump, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let first = suite(
+        base,
+        &[
+            "data", "sh", "-c",
+            "touch first; for i in $(seq 100); do [ ! -f second ] || exit 0; sleep 0.05; done; exit 1",
+        ],
+    )
+    .env("DATABASES", "there\n")
+    .spawn()
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !base.join("first").is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let second = suite(base, &["data", "touch", "second"])
+        .env("DATABASES", "there\n")
+        .output()
+        .unwrap();
+    let first = first.wait_with_output().unwrap();
+    assert!(
+        first.status.success() && second.status.success(),
+        "{first:?}\n{second:?}"
+    );
+}

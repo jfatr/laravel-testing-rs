@@ -245,6 +245,10 @@ pub(super) fn application() -> String {
 /// whose tests depend on the files chosen, and the binary that cargo builds from it. Take it before
 /// reading what to translate or run, and keep it until the tests end.
 pub(super) fn lock(suite: &Suite, phase: &str) -> Result<File> {
+    lock_mode(suite, phase, false)
+}
+
+pub(super) fn lock_mode(suite: &Suite, phase: &str, shared: bool) -> Result<File> {
     ensure!(
         std::env::var_os(super::data::parent_lock(suite)).is_none(),
         "Cannot start another suite command here: its parent `suite data` holds this application's lock"
@@ -253,8 +257,18 @@ pub(super) fn lock(suite: &Suite, phase: &str) -> Result<File> {
     fs::create_dir_all(&home)?;
     // All of it is written again, and some has values of the application's configuration.
     write_if_changed(&home.join(".gitignore"), b"*\n")?;
-    let lock = File::create(home.join("run.lock"))?;
-    if let Err(error) = lock.try_lock() {
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join("run.lock"))?;
+    let tried = if shared {
+        lock.try_lock_shared()
+    } else {
+        lock.try_lock()
+    };
+    if let Err(error) = tried {
         if let TryLockError::WouldBlock = error {
             if phase == "application" {
                 println!("Waiting for another suite command using this application's Rust data.");
@@ -262,8 +276,12 @@ pub(super) fn lock(suite: &Suite, phase: &str) -> Result<File> {
                 println!("Waiting for another `suite {phase}` of this project to finish.");
             }
         }
-        lock.lock()
-            .with_context(|| format!("Cannot lock .laravel-test/{phase}"))?;
+        if shared {
+            lock.lock_shared()
+        } else {
+            lock.lock()
+        }
+        .with_context(|| format!("Cannot lock .laravel-test/{phase}"))?;
     }
     Ok(lock)
 }

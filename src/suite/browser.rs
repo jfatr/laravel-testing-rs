@@ -210,8 +210,8 @@ pub(super) fn run(
         .context("Add a [browser] section to run the browser tests with their data in Rust")?;
     let home = suite.base.join(".laravel-test/browser");
     let _lock = rust::lock(suite, "browser")?;
-    let project = Project::new(suite, browser.clone(), home.clone(), false, None)?;
-    project.models()?;
+    let project = Project::new(suite, browser.clone(), home.clone(), false, None, false)?;
+    project.models(true)?;
     let compiled = project.translate(&suite.select(&browser.tests)?, &suite.select(only)?)?;
     let cases = select_case(&compiled, case_name)?;
     summary(cases);
@@ -315,31 +315,51 @@ pub(super) fn run(
 
 /// `rust_data`: the process that makes the rows of the factories in Rust, compiled for the application as it
 /// is now. It only reads the application, so a run with nothing new asks cargo and goes on.
-pub(super) fn data(suite: &Suite) -> Result<(PathBuf, fs::File)> {
+pub(super) fn data(suite: &Suite) -> Result<(PathBuf, fs::File, fs::File)> {
     let home = suite.base.join(".laravel-test/data");
-    let _lock = rust::lock(suite, "data")?;
+    // Only one build can rewrite and start the data executable. Existing processes
+    // use their already opened executable and hold a shared application lock.
+    let build_lock = rust::lock(suite, "data")?;
     let browser = suite.config.browser.clone().unwrap_or_default();
-    let project = Project::new(suite, browser, home.clone(), true, None)?;
+    let project = Project::new(suite, browser, home.clone(), true, None, true)?;
     ensure!(
         project.driver == "pgsql",
         "needs PHP (rust_data supports PostgreSQL and SQLite, and DB_CONNECTION is {})",
         project.driver
     );
-    project.models()?;
-    project.write_data()?;
-    let status = Command::new("cargo")
-        .current_dir(home.join("process"))
-        .args(["build", "--quiet"])
-        .env("CARGO_TARGET_DIR", home.join("target"))
-        .status()
-        .context("Cannot start cargo")?;
-    ensure!(
-        status.success(),
-        "The models of the application in Rust do not compile: see the errors above"
-    );
+    let build = || -> Result<()> {
+        project.write_data()?;
+        let status = Command::new("cargo")
+            .current_dir(home.join("process"))
+            .args(["build", "--quiet"])
+            .env("CARGO_TARGET_DIR", home.join("target"))
+            .status()
+            .context("Cannot start cargo")?;
+        ensure!(
+            status.success(),
+            "The models of the application in Rust do not compile: see the errors above"
+        );
+        Ok(())
+    };
+    if project.models(false)? {
+        build()?;
+    } else {
+        project.application_lock.unlock()?;
+        project.application_lock.lock()?;
+        project.models(true)?;
+        build()?;
+        let before = project.stamps()?;
+        project.application_lock.unlock()?;
+        project.application_lock.lock_shared()?;
+        ensure!(
+            project.stamps()? == before && project.models(false)?,
+            "The application changed while starting the Rust data process: run the command again"
+        );
+    }
     Ok((
         home.join("target/debug/laravel-test-data"),
         project.application_lock,
+        build_lock,
     ))
 }
 
@@ -591,6 +611,7 @@ impl<'a> Project<'a> {
         home: PathBuf,
         remote: bool,
         schema: Option<PathBuf>,
+        shared: bool,
     ) -> Result<Self> {
         let env = rust::php_env(suite);
         let driver = env
@@ -680,7 +701,7 @@ impl<'a> Project<'a> {
         } else {
             (rust, php, native)
         };
-        let application_lock = rust::lock(suite, "application")?;
+        let application_lock = rust::lock_mode(suite, "application", shared)?;
         Ok(Self {
             suite,
             browser,
@@ -715,9 +736,9 @@ impl<'a> Project<'a> {
         }
         let schema = backend.schema.as_ref().map(|path| suite.resolve(path));
         let suite_tables = schema.is_none();
-        let mut project = Self::new(suite, browser, home.to_owned(), false, schema)?;
+        let mut project = Self::new(suite, browser, home.to_owned(), false, schema, false)?;
         project.suite_tables = suite_tables;
-        project.models()?;
+        project.models(true)?;
         Ok(project)
     }
 
@@ -823,22 +844,25 @@ impl<'a> Project<'a> {
 
     /// Read the application once for these inputs. The template and factories have their own
     /// stamps because the PHP events variant and the Rust events variant use them both.
-    fn models(&self) -> Result<()> {
-        fs::create_dir_all(&self.generated)?;
-        // A killed writer can leave its tempfile staging directory behind. The application
-        // lock excludes any other writer here, including one extracting facts only.
-        for entry in fs::read_dir(&self.generated)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if entry.file_type()?.is_dir()
-                && name
-                    .to_str()
-                    .and_then(|name| name.strip_prefix(".tmp"))
-                    .is_some_and(|suffix| {
-                        suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                    })
-            {
-                remove_dir(&entry.path())?;
+    fn models(&self, write: bool) -> Result<bool> {
+        if write {
+            fs::create_dir_all(&self.generated)?;
+            // A killed writer can leave its tempfile staging directory behind. The application
+            // lock excludes any other writer here, including one extracting facts only.
+            for entry in fs::read_dir(&self.generated)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if entry.file_type()?.is_dir()
+                    && name
+                        .to_str()
+                        .and_then(|name| name.strip_prefix(".tmp"))
+                        .is_some_and(|suffix| {
+                            suffix.len() == 6
+                                && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                        })
+                {
+                    remove_dir(&entry.path())?;
+                }
             }
         }
         let state = inputs::state(&self.suite.root);
@@ -862,6 +886,9 @@ impl<'a> Project<'a> {
             || known_template
                 .split_once(' ')
                 .is_none_or(|(known, _)| known != non_tests);
+        if make_template && !write {
+            return Ok(false);
+        }
         let template = if make_template {
             remove_file(&template_mark)?;
             self.make_template()?;
@@ -898,8 +925,12 @@ impl<'a> Project<'a> {
                 })
             });
 
+        if !write {
+            return Ok(!read_models && !read_factories);
+        }
         if !read_models && !read_factories && !make_template {
-            return self.clean_legacy();
+            self.clean_legacy()?;
+            return Ok(true);
         }
         if read_models {
             let known = fs::read_to_string(&read).unwrap_or_default();
@@ -954,7 +985,16 @@ impl<'a> Project<'a> {
         if make_template {
             fs::write(&template_mark, template)?;
         }
-        self.clean_legacy()
+        self.clean_legacy()?;
+        Ok(true)
+    }
+
+    fn stamps(&self) -> Result<[String; 3]> {
+        Ok([
+            fs::read_to_string(self.application.join("template.version"))?,
+            fs::read_to_string(self.application.join("factories.version"))?,
+            fs::read_to_string(self.generated.join("inputs.version"))?,
+        ])
     }
 
     fn application_settings(&self) -> Result<String> {

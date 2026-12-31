@@ -13,7 +13,7 @@ use std::process::{Child, Command, Stdio};
 
 pub(super) struct Data {
     process: Child,
-    _application_lock: Option<std::fs::File>,
+    application_lock: Option<std::fs::File>,
     folder: tempfile::TempDir,
     driver: &'static str,
     /// Where the steps of the last run stay, one per line: who made the rows, the step and why PHP made them.
@@ -24,10 +24,10 @@ impl Data {
     pub(super) fn start(suite: &Suite) -> Result<Self> {
         let env = super::rust::php_env(suite);
         let configured = env.get("DB_CONNECTION").map(String::as_str);
-        let (mut command, driver, application_lock) = match configured {
+        let (mut command, driver, application_lock, _build_lock) = match configured {
             Some("pgsql" | "mysql" | "mariadb") => {
-                let (binary, lock) = browser::data(suite)?;
-                (Command::new(binary), "pgsql", Some(lock))
+                let (binary, lock, build) = browser::data(suite)?;
+                (Command::new(binary), "pgsql", Some(lock), Some(build))
             }
             // Laravel connection names are configurable. The PHP worker checks the actual driver.
             _ => {
@@ -38,7 +38,7 @@ impl Data {
                 let executable = std::env::current_exe()?;
                 let mut command = Command::new(executable);
                 command.args(["suite", "__data-sqlite"]);
-                (command, "sqlite", None)
+                (command, "sqlite", None, None)
             }
         };
         let home = suite.base.join(".laravel-test/data");
@@ -68,7 +68,7 @@ impl Data {
         let kept = home.join("steps.jsonl");
         let data = Self {
             process,
-            _application_lock: application_lock,
+            application_lock: application_lock,
             folder,
             driver,
             kept,
@@ -99,7 +99,13 @@ impl Data {
     pub(super) fn report(&self) -> String {
         let steps = std::fs::read_to_string(self.log()).unwrap_or_default();
         let mut text = summary(&steps);
-        if !steps.is_empty() && std::fs::write(&self.kept, &steps).is_ok() {
+        let publish = || -> Result<()> {
+            let file = super::temporary_output(self.kept.parent().context("Data report folder")?)?;
+            std::fs::write(file.path(), &steps)?;
+            file.persist(&self.kept)?;
+            Ok(())
+        };
+        if !steps.is_empty() && publish().is_ok() {
             text.push_str(&format!("\n  All of them: {}", self.kept.display()));
         }
         text
@@ -126,7 +132,7 @@ pub(super) fn wrap(args: &[String]) -> Result<()> {
     let suite = Suite::load(&PathBuf::from(config))?;
     let data = Data::start(&suite)?;
     let mut command = Command::new(program);
-    if data._application_lock.is_some() {
+    if data.application_lock.is_some() {
         command.env(parent_lock(&suite), "1");
     }
     let status = command
