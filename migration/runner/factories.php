@@ -1437,13 +1437,22 @@ function said(string $file, PhpParser\Parser $parser, Kept $kept): ?array
             return null;
         }
         $finder = new PhpParser\NodeFinder;
-        $names = $reads = [];
-        foreach ($finder->findInstanceOf($tree, Node\Name::class) as $name) {
-            // Of two classes with one short name, calledOnNamed() takes the last.
-            unset($names[$name->toString()]);
-            $names[$name->toString()] = true;
-        }
-        foreach ($finder->find($tree, static fn (Node $node) => $node instanceof E\ConstFetch || $node instanceof E\ClassConstFetch || $node instanceof E\PropertyFetch && $node->var instanceof E\FuncCall || $node instanceof E\CallLike || $node instanceof T\Catch_) as $node) {
+        $dumper = new PhpParser\NodeDumper;
+        $names = $constants = $reads = [];
+        foreach ($finder->find($tree, static fn (Node $node) => $node instanceof Node\Name || $node instanceof T\Const_ ||
+            $node instanceof E\ConstFetch || $node instanceof E\ClassConstFetch || $node instanceof E\PropertyFetch && $node->var instanceof E\FuncCall ||
+            $node instanceof E\CallLike || $node instanceof T\Catch_) as $node) {
+            if ($node instanceof Node\Name) {
+                // Of two classes with one short name, calledOnNamed() takes the last.
+                $name = $node->toString();
+                unset($names[$name]);
+                $names[$name] = true;
+                continue;
+            }
+            if ($node instanceof T\Const_) {
+                $constants[] = $node;
+                continue;
+            }
             $node = match (true) {
                 $node instanceof T\Catch_ => new T\Catch_($node->types),
                 !$node instanceof E\CallLike || namedArguments($node) => $node,
@@ -1451,9 +1460,9 @@ function said(string $file, PhpParser\Parser $parser, Kept $kept): ?array
                 $node instanceof E\New_ && $node->class instanceof Node\Name => new E\New_($node->class),
                 default => null,
             };
-            if ($node) $reads[(new PhpParser\NodeDumper)->dump($node)] ??= $node;
+            if ($node) $reads[$dumper->dump($node)] ??= $node;
         }
-        return ['names' => array_map(strval(...), array_keys($names)), 'constants' => $finder->findInstanceOf($tree, T\Const_::class), 'reads' => array_values($reads)];
+        return ['names' => array_map(strval(...), array_keys($names)), 'constants' => $constants, 'reads' => array_values($reads)];
     });
 }
 
