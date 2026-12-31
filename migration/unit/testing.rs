@@ -488,6 +488,24 @@ impl Php {
         Php::scoped(&format!("\\{class}"), name, args)
     }
 
+    // Keep name conversion and its temporary strings out of each generated generic method.
+    #[doc(hidden)]
+    pub fn declared_method(self, name: &str, php: Option<&str>, args: Vec<(&str, Php)>) -> Php {
+        match php {
+            Some(php) => self._method(php, args),
+            None => self._method(&camel(name), args),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn declared_static(class: &str, name: &str, php: Option<&str>, args: Vec<(&str, Php)>) -> Php {
+        let class = class_path(class);
+        match php {
+            Some(php) => Self::of_class(&class, php, args),
+            None => Self::of_class(&class, &camel(name), args),
+        }
+    }
+
     // The usual Rust callback has zero or one parameter and no default to evaluate.
     #[doc(hidden)]
     pub fn callback_closure(start: &str, callback: Value, parameter: Option<(&str, String)>) -> Php {
@@ -1685,6 +1703,8 @@ pub fn camel(name: &str) -> String {
 macro_rules! php_name {
     ($name:ident) => { &camel(stringify!($name)) };
     ($name:ident $php:literal) => { $php };
+    (@ $name:ident) => { None };
+    (@ $name:ident $php:literal) => { Some($php) };
 }
 #[cfg_attr(unit_runtime, macro_export)]
 macro_rules! php_arguments {
@@ -1700,7 +1720,7 @@ macro_rules! methods {
     ($($name:ident($($value:ident $(: $named:literal)?),* $(,)?) $(= $php:literal)?;)*) => {
         trait Methods: Subject {
             $(fn $name(&self $(, $value: impl Into<Php>)*) -> Php {
-                self.as_php()._method(php_name!($name $($php)?), php_arguments!(@ $($value $($named)?),*))
+                self.as_php().declared_method(stringify!($name), php_name!(@ $name $($php)?), php_arguments!(@ $($value $($named)?),*))
             })*
         }
         impl<T: Subject> Methods for T {}
@@ -1751,7 +1771,7 @@ macro_rules! classes {
         #[allow(clippy::new_ret_no_self)]
         impl $class {
             $(fn $name($($value: impl Into<Php>),*) -> Php {
-                Php::of_class(&class_path($path), php_name!($name $($php)?), php_arguments!(@ $($value $($named)?),*))
+                Php::declared_static($path, stringify!($name), php_name!(@ $name $($php)?), php_arguments!(@ $($value $($named)?),*))
             })*
             fn class() -> String {
                 class_path($path)
