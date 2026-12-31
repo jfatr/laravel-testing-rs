@@ -1576,6 +1576,11 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("array_unique([1, [1]])", None),
     // isset() of what the evaluator can't tell.
     ("isset(collect([1])->unknown()['a'])", None),
+    // The text goes after the pattern, and the result of pipe() is another Stringable.
+    (
+        "[str('abc')->pipe(fn ($text) => $text->length())->append('!')]",
+        Some(r#"["3!"]"#),
+    ),
     // A method that changes the collection of a variable. Another that has the same one needs PHP.
     (
         "(function () { $c = collect([1]); $c->push(2); $c->push(3)->push(4); return $c; })()",

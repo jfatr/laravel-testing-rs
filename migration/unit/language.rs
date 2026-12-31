@@ -3066,7 +3066,17 @@ fn stringable_of(value: Value) -> Value {
 }
 
 fn of_stringable(value: &Value, name: &str, args: &[Value]) -> Result<Value> {
-    let whole = |given: Vec<Value>| -> Vec<Value> { given.into_iter().chain(args.iter().cloned()).collect() };
+    // Where the function of Str has the text: after what it looks for, and what takes its place.
+    let whole = |name: &str| {
+        let at = match name {
+            "is" | "isMatch" | "match" | "matchAll" | "remove" => 1,
+            name if name.starts_with("replace") => 2,
+            _ => 0,
+        };
+        let mut given = args.to_vec();
+        given.insert(at.min(args.len()), value.clone());
+        given
+    };
     Ok(match (name, args) {
         ("toString" | "value" | "__toString" | "jsonSerialize", []) => value.clone(),
         ("toHtmlString", []) => object(HTML, vec![("html".into(), value.clone())]),
@@ -3078,11 +3088,9 @@ fn of_stringable(value: &Value, name: &str, args: &[Value]) -> Result<Value> {
         ("exactly", [other @ (Text(_) | Object(_))]) => Bool(string(value)? == string(other)?),
         ("exactly", [_]) => Bool(false),
         ("toInteger", []) => super::function("intval", vec![value.clone()])?,
-        // The text goes last in these.
-        ("replace", [search, replace]) => stringable_of(super::static_call("Illuminate\\Support\\Str", "replace", vec![search.clone(), replace.clone(), value.clone()])?),
-        ("pipe", [function @ Callback(_)]) => super::invoke(function, vec![stringable_of(value.clone())])?,
-        _ => match super::static_call("Illuminate\\Support\\Str", name, whole(vec![value.clone()]))? {
-            made @ Text(_) => stringable_of(made),
+        ("pipe", [function @ Callback(_)]) => stringable_of(text(&string(&super::invoke(function, vec![stringable_of(value.clone())])?)?)),
+        _ => match super::static_call("Illuminate\\Support\\Str", name, whole(name))? {
+            made @ Text(_) if !matches!(name, "charAt" | "excerpt") => stringable_of(made),
             other => other,
         },
     })
