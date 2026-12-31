@@ -170,15 +170,20 @@ trait Found
         return isset($this->makers[$class]) ? $this->methods($this->makers[$class]) : [];
     }
 
+    private array $classMethods = [];
+
     // The methods of a class that the application wrote: its own, then those of its traits and parents.
     private function methods(string $class, bool $packages = false): array
     {
+        // Accessors, relations and factory generation all look at the same declared methods.
+        $key = (int)$packages;
+        if (isset($this->classMethods[$class][$key])) return $this->classMethods[$class][$key];
         $type = new ReflectionClass($class);
         $found = $type->getFileName() ? $this->parse($type->getFileName(), $type->getShortName()) : [];
         foreach ($type->getMethods() as $method) {
             if (isset($found[$method->name]) || !$method->getFileName() || !($packages ? $this->open($method->getFileName()) : $this->own($method->getFileName()))) continue;
             foreach ($this->parse($method->getFileName()) as $name=>$node) if ($node->getStartLine()<=$method->getStartLine() && $node->getEndLine()===$method->getEndLine()) { $found[$method->name] = $node; break; }
         }
-        return $found;
+        return $this->classMethods[$class][$key] = $found;
     }
 }
