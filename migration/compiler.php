@@ -4317,7 +4317,7 @@ final class PestCompiler
                     $validator = $negated ? 'check_no_exception' : 'check_exception';
                 }
                 $negated = false;
-                $this->lines[] = $validator.'((|| -> Result<()> {';
+                $this->lines[] = $validator.'(catching(|| -> Result<()> {';
                 if ($subject instanceof E\Closure) {
                     $saved = $this->variables;
                     $savedRefs = $this->references;
@@ -4355,7 +4355,7 @@ final class PestCompiler
                     $this->variables = $outer;
                     $this->references = $outerRefs;
                 }
-                $this->lines[] = 'Ok(()) })(), '.$class.', '.$message.')?;';
+                $this->lines[] = 'Ok(()) }), '.$class.', '.$message.')?;';
                 $this->recordCheck($checks);
                 if ($inspect !== null) $this->invoke('$args[0]($args[1])',[$inspect,$caught]);
                 $actual = 'exception';
@@ -5840,7 +5840,7 @@ final class PestCompiler
                     must($exception===null,$op,'multiple exception expectations');
                     $exception = (string)$op->name==='expectException' ? $this->exceptionSpec($op)
                         : ['text("Throwable")','Some('.$this->value($expected).')',1];
-                    $this->lines[] = 'check_exception((|| -> Result<()> {';
+                    $this->lines[] = 'check_exception(catching(|| -> Result<()> {';
                     $expecting = [(string)$op->name,count($this->lines)];
                     continue;
                 }
@@ -5871,7 +5871,7 @@ final class PestCompiler
         }
         if ($exception) {
             [$class,$message,$checks] = $exception;
-            $this->lines[] = 'Ok(()) }'.($throws ? '' : ')()').', '.$class.', '.$message.')?;';
+            $this->lines[] = 'Ok(()) }'.($throws ? '' : ')').', '.$class.', '.$message.')?;';
             $this->recordCheck($checks);
         }
         if (!$cleanup) array_splice($this->lines,$projectChecks,0,$this->projectCheck());

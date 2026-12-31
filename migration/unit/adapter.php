@@ -2655,19 +2655,22 @@ function dispatch(#[\SensitiveParameter] string $line): void
 {
     $words = explode(' ',trim($line));
     // A cast would run binding 0 for a frame that is out of step.
-    if (!ctype_digit($words[0])) throw new \Error('Unexpected frame: '.substr($line,0,80));
+    $catchesAssertion = str_starts_with($words[0],'+');
+    $binding = $catchesAssertion ? substr($words[0],1) : $words[0];
+    if (!ctype_digit($binding)) throw new \Error('Unexpected frame: '.substr($line,0,80));
     $args = [];
     $index = 1;
     while ($index < count($words)) $args[] = token($words,$index);
     try {
         if (function_exists(__NAMESPACE__.'\collectWhenFull')) collectWhenFull();
         Registry::$browserSync?->beforeService();
-        $id = (int)$words[0];
+        $id = (int)$binding;
         $result = $id>=1<<62 ? testingStep($id-(1<<62),$args) : invokeService($id,$args);
         Registry::$browserSync?->afterService($result);
     } catch (\Throwable $e) {
-        // A PHP test can expect an assertion failure from the application just like another exception.
-        if ($e!==Registry::$failure && ($e->getFile() === __FILE__ || $e instanceof Stopped)) throw $e;
+        // A caller expecting an exception needs the assertion object. Keep the usual diagnostic for uncaught assertions.
+        if ($e!==Registry::$failure && ($e->getFile() === __FILE__ || $e instanceof Stopped ||
+            (!$catchesAssertion && $e instanceof \PHPUnit\Framework\AssertionFailedError))) throw $e;
         reply("! ".encode([$e::class,...array_values(class_parents($e)),...array_values(class_implements($e))]).encode($e->getMessage()).encode($e));
         return;
     }

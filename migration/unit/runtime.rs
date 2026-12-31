@@ -1276,12 +1276,28 @@ fn catch_raised(body: &mut dyn FnMut()) -> Result<()> {
     }
 }
 
+thread_local! {
+    static CATCH_PHP_ASSERTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with_php_exceptions<T>(body: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CATCH_PHP_ASSERTIONS.set(self.0);
+        }
+    }
+
+    let _restore = Restore(CATCH_PHP_ASSERTIONS.replace(true));
+    body()
+}
+
 /// Run a body whose error someone inspects, returning a raised error as before. Rust
 /// assertion failures keep unwinding.
 pub fn catching<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
     let mut body = Some(body);
     let mut result = None;
-    catch_raised(&mut || result = body.take().map(|body| body()))?;
+    with_php_exceptions(|| catch_raised(&mut || result = body.take().map(|body| body())))?;
     result.unwrap_or_else(|| Err("a caught body did not run".into()))
 }
 
@@ -1378,7 +1394,9 @@ pub fn check_exception_body(
     class: Value,
     message: Option<Value>,
 ) -> Result<()> {
-    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+    let result = match with_php_exceptions(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
+    }) {
         Ok(result) => return check_exception(result, class, message),
         Err(payload) => match raised(payload) {
             Ok(error) => Err(error),
@@ -2447,7 +2465,8 @@ impl Application {
             "needs PHP: step {id} runs PHP that the application in Rust doesn't answer"
         )
         .into());
-        let mut input = format!("{id} ");
+        let marker = if CATCH_PHP_ASSERTIONS.get() { "+" } else { "" };
+        let mut input = format!("{marker}{id} ");
         for v in args {
             v.encode(&mut input);
         }
