@@ -2,7 +2,7 @@
 //!
 //! PostgreSQL lends its socket to the data process. SQLite has no server socket, so Rust
 //! prepares the supported queries and PHP executes them on the PDO that owns the transaction.
-use super::{Suite, browser};
+use super::{Suite, browser, digest_text};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -106,6 +106,13 @@ impl Data {
     }
 }
 
+pub(super) fn parent_lock(suite: &Suite) -> String {
+    format!(
+        "LARAVEL_TESTING_RS_APPLICATION_LOCK_{}",
+        digest_text(&format!("{:?}", suite.base))
+    )
+}
+
 /// `suite data [--config FILE] COMMAND [ARGUMENT]...`: runs a command, such as the browser tests of `migrate`,
 /// whose cases have a PHP process each, with the process of the data.
 pub(super) fn wrap(args: &[String]) -> Result<()> {
@@ -118,7 +125,11 @@ pub(super) fn wrap(args: &[String]) -> Result<()> {
     };
     let suite = Suite::load(&PathBuf::from(config))?;
     let data = Data::start(&suite)?;
-    let status = Command::new(program)
+    let mut command = Command::new(program);
+    if data._application_lock.is_some() {
+        command.env(parent_lock(&suite), "1");
+    }
+    let status = command
         .args(arguments)
         .envs(data.variables())
         // The PHP of the suite reads this file itself, and the one of a case does it for this variable.

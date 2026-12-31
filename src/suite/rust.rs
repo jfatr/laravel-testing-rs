@@ -245,6 +245,10 @@ pub(super) fn application() -> String {
 /// whose tests depend on the files chosen, and the binary that cargo builds from it. Take it before
 /// reading what to translate or run, and keep it until the tests end.
 pub(super) fn lock(suite: &Suite, phase: &str) -> Result<File> {
+    ensure!(
+        std::env::var_os(super::data::parent_lock(suite)).is_none(),
+        "Cannot start another suite command here: its parent `suite data` holds this application's lock"
+    );
     let home = suite.base.join(".laravel-test").join(phase);
     fs::create_dir_all(&home)?;
     // All of it is written again, and some has values of the application's configuration.

@@ -711,3 +711,45 @@ fn a_controller_edit_updates_the_browser_record_without_a_compile_dependency() {
     assert_ne!(before, std::fs::read_to_string(record).unwrap());
     assert_eq!(code, std::fs::read_to_string(source).unwrap());
 }
+
+#[test]
+fn suite_data_rejects_a_child_waiting_for_its_application_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let config_file = base.join("laravel-testing.toml");
+    let config =
+        std::fs::read_to_string(&config_file).unwrap() + "\n[env]\nDB_CONNECTION = \"pgsql\"\n";
+    write(&config_file, &config);
+    let dump = base.join("bin/pg_dump");
+    write(&dump, "#!/bin/sh\nprintf 'SELECT 1;\\n'\n");
+    std::fs::set_permissions(&dump, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = suite(
+        base,
+        &[
+            "data",
+            env!("CARGO_BIN_EXE_cargo-laravel-test"),
+            "suite",
+            "rust",
+            "tests/Alpha.php",
+        ],
+    )
+    .spawn()
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            let _ = child.wait();
+            panic!("nested suite command waited for the parent lock");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr)
+                .contains("its parent `suite data` holds this application's lock"),
+        "{output:?}"
+    );
+}
