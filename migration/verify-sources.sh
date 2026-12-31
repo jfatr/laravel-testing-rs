@@ -335,7 +335,9 @@ test('protected disk', function () {
 test('independent', function () { expect(true)->toBeTrue(); });
 PHP
 compile_suite disk
-test "$(grep -c '= fake_disk_guard()' "$dest/disk/tests.rs")" -eq 1
+# The runtime defines the guard, and only the case with the disk takes it.
+test "$(grep -c '= fake_disk_guard();$' "$dest/disk/tests.rs")" -eq 1
+grep -A1 '^fn case_0()' "$dest/disk/tests.rs" | grep -q '= fake_disk_guard();$'
 cat > "$dest/forward.php" <<'PHP'
 <?php
 function visitNumber(int $n,Closure $verify): void {
