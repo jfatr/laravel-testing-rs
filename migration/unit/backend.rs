@@ -8532,7 +8532,7 @@ pub mod rust_backend {
                     let args: Vec<Value> = self.eval_named(args, &format!("{}::__construct", short(class)))?;
                     let class = class.trim_start_matches('\\');
                     if let Some(exception) = language::exception(class, &args) {
-                        return Err(language::thrown(&exception)?);
+                        return Err(language::thrown(&exception?)?);
                     }
                     return Err(Box::new(ServiceException {
                         binding: None,
@@ -8637,7 +8637,7 @@ pub mod rust_backend {
                         return Ok(value);
                     }
                     if let Some(exception) = language::exception(class, &args) {
-                        return Ok(exception);
+                        return exception;
                     }
                     if let Some(reflection) = language::reflection(class, &args) {
                         return Ok(reflection);
@@ -9528,7 +9528,7 @@ pub mod rust_backend {
                     [Text(message), ..] => ("RuntimeException".to_owned(), Text(message.clone())),
                     [thrown, ..] => return Err(language::thrown(thrown)?),
                 };
-                let exception = language::exception(&class, &[message]).ok_or_else(|| format!("needs PHP ({name}() with {class})"))?;
+                let exception = language::exception(&class, &[message]).ok_or_else(|| format!("needs PHP ({name}() with {class})"))??;
                 return Err(language::thrown(&exception)?);
             }
             ("tap", [value, function @ Callback(_)]) => {

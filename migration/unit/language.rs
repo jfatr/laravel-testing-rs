@@ -223,17 +223,22 @@ pub(super) fn parents_of(class: &str) -> Value {
 }
 
 /// `new RuntimeException('...', 5, $previous)`: an exception whose constructor is PHP's.
-pub(super) fn exception(class: &str, args: &[Value]) -> Option<Value> {
+pub(super) fn exception(class: &str, args: &[Value]) -> Option<Result<Value>> {
     let class = class.trim_start_matches('\\');
     if class == "Illuminate\\Database\\QueryException" {
         return failed_query(class, args);
     }
     let plain = EXCEPTIONS.iter().any(|(name, _)| *name == class && *name != "ErrorException") || crate::factories::EXCEPTIONS.iter().any(|(name, _, plain)| *name == class && *plain);
+    // PHP makes a text and a number of others, or throws, as the file declares strict types or not.
+    let typed = matches!(args.first(), None | Some(Text(_))) && matches!(args.get(1), None | Some(Int(_)));
     if !plain || args.len() > 3 {
         return None;
     }
+    if !typed {
+        return Some(Err(format!("new {}() of a message or a code of another type", short(class)).into()));
+    }
     let given = |at: usize, other: Value| args.get(at).cloned().unwrap_or(other);
-    Some(object(class, vec![("message".into(), given(0, text(""))), ("code".into(), given(1, Int(0))), ("previous".into(), given(2, Null))]))
+    Some(Ok(object(class, vec![("message".into(), given(0, text(""))), ("code".into(), given(1, Int(0))), ("previous".into(), given(2, Null))])))
 }
 
 /// `new QueryException($connection, $sql, $bindings, $previous)`, whose message is the previous one with the query.
@@ -2745,7 +2750,7 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
             };
             let article = if matches!(name, "array" | "integer") { "an" } else { "a" };
             let message = format!("Array value for key [{}] must be {article} {name}, {is} found.", string(key)?);
-            return Err(thrown(&exception("InvalidArgumentException", &[text(&message)]).ok_or("an exception")?)?);
+            return Err(thrown(&exception("InvalidArgumentException", &[text(&message)]).ok_or("an exception")??)?);
         }
         ("Arr", "wrap", [value]) => match value {
             Null => list![],
