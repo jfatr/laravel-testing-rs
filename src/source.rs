@@ -1453,6 +1453,55 @@ fn arguments(code: &str) -> Result<Vec<&str>> {
     bail!("Unclosed macro")
 }
 
+/// A `pub static` of generated code whose type is plain data: texts, numbers, and lists of them.
+pub struct Table<'a> {
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub value: &'a str,
+    pub range: std::ops::Range<usize>,
+}
+
+/// The tables of generated code. One with a type of its own, or with functions, is not among them.
+pub fn tables(code: &str) -> Result<Vec<Table<'_>>> {
+    const START: &str = "pub static ";
+    let plain = |kind: &str| {
+        kind.split(|c: char| "&[](), ".contains(c))
+            .all(|word| ["", "str", "bool", "i64", "u64", "usize", "f64"].contains(&word))
+    };
+    let (mut found, mut at) = (Vec::new(), 0);
+    while at < code.len() {
+        if let Some(end) = skip(code, at)? {
+            at = end;
+            continue;
+        }
+        if !code[at..].starts_with(START) {
+            at += code[at..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let head = &code[at + START.len()..];
+        let (declared, _) = head.split_once(" = ").context("A static without a value")?;
+        let (name, kind) = declared
+            .split_once(": ")
+            .context("A static without a type")?;
+        let value = at + START.len() + declared.len() + " = ".len();
+        let mut end = value;
+        while !code[end..].starts_with(';') {
+            let next = code[end..].chars().next().context("Unclosed static")?;
+            end = skip(code, end)?.unwrap_or(end + next.len_utf8());
+        }
+        if plain(kind) {
+            found.push(Table {
+                name,
+                kind,
+                value: &code[value..end],
+                range: at..end + 1,
+            });
+        }
+        at = end + 1;
+    }
+    Ok(found)
+}
+
 /// rustfmt does not know where the body of `php_class!` and `php_fn!` goes, nor formats a line that it
 /// cannot make shorter. This gives each line the depth of its brackets.
 pub fn indented(code: &str) -> Option<String> {
@@ -1905,5 +1954,27 @@ check_exception(catching(move || -> Result<()> { g('?').or_raise(); Ok(()) }), t
 'outer: loop { break 'outer; }
 "##
         );
+    }
+
+    #[test]
+    fn tables_are_the_statics_of_plain_data() {
+        let code = "// pub static A: &str = \"\";\npub static NAMES: &[(&str, bool)] = &[(\"it's; \\\"b\\\"\", true)];\npub static RUN: fn() = go;\npub static RAW: &str = r#\"a\"; b\"#;\npub const C: u8 = 1;\n";
+        let found = tables(code).unwrap();
+        let read: Vec<_> = found
+            .iter()
+            .map(|table| (table.name, table.kind, table.value))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("NAMES", "&[(&str, bool)]", "&[(\"it's; \\\"b\\\"\", true)]"),
+                ("RAW", "&str", "r#\"a\"; b\"#"),
+            ]
+        );
+        assert!(
+            code[found[0].range.clone()].starts_with("pub static NAMES")
+                && code[found[1].range.clone()].ends_with("b\"#;")
+        );
+        assert!(tables("pub static A: &str = \"\"").is_err());
     }
 }

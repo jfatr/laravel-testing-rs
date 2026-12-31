@@ -58,6 +58,16 @@ grep -q '22 passed, 0 skipped, 0 failed of 22 cases' php.log
 rust() { env -u CARGO_BUILD_BUILD_DIR "$bin" laravel-test suite rust "$@"; }
 rust | tee rust.log
 grep -q 'test result: ok. 22 passed; 0 failed; 0 ignored' rust.log
+# A case declared as one that doesn't apply is told apart there, and runs in PHP. A name without a case is an error.
+apart() { { cat laravel-testing.toml; printf '\n[[rust.not_applicable]]\ntests = "tests/Feature/FactoryTest.php"\nname = "%s"\nreason = "its events are of PHP"\n' "$1"; } > apart.toml; }
+apart 'goes through the create() of the factory'
+if rust --config apart.toml > apart.log 2>&1; then cat apart.log; exit 1; fi
+grep -q 'matches no case' apart.log
+apart 'it goes through the create() of the factory'
+suite pipeline --config apart.toml --output apart-out | grep '22 passed, 0 skipped, 0 failed of 22 cases'
+rust --config apart.toml | tee apart.log
+grep -q 'test result: ok. 21 passed; 0 failed; 0 ignored' apart.log
+grep -q '^- 1 of tests/Feature/FactoryTest.php ("it goes through the create() of the factory"): its events are of PHP' apart.log
 rm app/tests/Feature/FactoryTest.php
 
 # The application in PHP and the rows of its tests in Rust, but for the ones that the factory goes on with after it
@@ -108,4 +118,4 @@ found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
 found 2 "^it .*: needs PHP \(.* doesn't tell the PHP class of"
 found 2 '^it .*: needs PHP \(.*Bus::fake\(\).* after the application dispatched'
 found 4 "^it .*: needs PHP \(.*(which have one short name|their names don't tell)"
-echo 'Verified 22 cases on PHP and on laravel-rust with PostgreSQL, 37 on PHP with their rows in Rust, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP'
+echo 'Verified 22 cases on PHP and on laravel-rust with PostgreSQL, one that does not apply to Rust, 37 on PHP with their rows in Rust, that wrong counts of a fake and a lost connection fail their cases, and that what a fake does not tell needs PHP'

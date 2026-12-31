@@ -1042,17 +1042,37 @@ cargo laravel-test suite rust
 ```
 
 `suite rust tests/Feature/UserTest.php` runs the cases of those files, and `--workers 1` runs
-them one after another. The crate holds only the files with a case to run, so another choice of
-files builds its tests again (not the application or the other dependencies). With
-`compile = "all"` it always holds every file of `[rust] tests`: another choice builds nothing, and
+them one after another. Only the files with a case to run are compiled. With
+`compile = "all"` every file of `[rust] tests` always is: another choice builds nothing, and
 a run with a case to run compiles every translated file, but a large suite takes minutes and
 gigabytes. Two `suite rust` of a project run one after the other. `--tia` chooses the files as it does for PHP, with the map or the
 source graph, among those of `[rust] tests`. The map knows the PHP application only: a change to
 the `[rust]` crate, its `helpers` or `schema`, or `laravel-testing.toml` runs every case. With
 `--changed`, give their paths relative to the application (`../backend-rust/src/lib.rs`).
 
+The last line has the time of each phase:
+
+```text
+Times: 27.3 s, 1.9 s preparing (tests 0.3 s, models 1.9 s), 1.1 s writing the crates, 4.7 s compiling, 19.6 s running the cases
+```
+
+`tests` is their translation, and `models` what PHP says of the application; both go on at once.
+The workspace in `.laravel-test/rust/` has a crate for the evaluator and others for the tests, so that a change compiles
+little:
+
+| Change | What compiles |
+| --- | --- |
+| A test file | Its crate, which it shares with some 8 files of its folder, and the program |
+| A helper, trait or support class of the tests, a language, a value of the configuration | The files translated with it, and the tables of the program (`facts.rs`) |
+| A model or an enum of the application in PHP | The evaluator and every test |
+| The application in Rust or `[rust] helpers` | The same, with the application |
+
+The tests are translated again when they or their sources change. PHP reads the application again when something
+changes in the tests, `app`, `database`, `config`, `routes`, `bootstrap`, `lang`, the environment files,
+the other folders that Composer loads for the project, its packages or `[env]`.
+
 Nothing in a translated file says which backend it runs on. The suite build compiles it against
-PHP; `rust` compiles it again, with `cfg(rust_backend)`, into a cargo crate in
+PHP; `rust` compiles it again, with `cfg(rust_backend)`, into the cargo workspace in
 `.laravel-test/rust/` that depends on the application's crate. Each case runs inside the Rust
 test application (`laravel::Application::scope`): a request step goes through
 `MakesHttpRequests`, and the steps that PHP answered are answered in Rust:
@@ -1295,6 +1315,25 @@ that 404 passes without testing anything, so leave it out of `cases` until the r
 `cases` to run the cases that pass. The PHP of a step is evaluated recursively in a debug build,
 so tests run with a 16 MiB stack (`RUST_MIN_STACK`) unless the environment sets one.
 
+A test that reads the PHP source, a route file or a migration has nothing to say of the application in Rust. Declare
+it with its reason, and it neither runs there nor counts as passed:
+
+```toml
+[[rust.not_applicable]]
+tests = "tests/Architecture"            # a test file, a folder or a glob
+reason = "the rules are about the PHP classes"
+
+[[rust.not_applicable]]
+tests = "tests/Feature/RoutesTest.php"
+name = "it caches the routes"           # only this test, with all its data sets
+reason = "laravel-rust has no route cache"
+```
+
+The run says how many there are in its first line (`812 of 812 cases, 14 don't apply`) and why in its last ones. In
+PHP they run as always. An entry without a reason, whose `tests` matches no file of `[rust] tests` or that matches no
+case is an error, so one that got old doesn't stay; a run of some files checks the cases of the entries whose files it
+has. Don't declare here a case that fails or `needs PHP`: it would hide what the application in Rust lacks.
+
 ```toml
 [rust]
 crate = "../api-rust"
@@ -1313,7 +1352,8 @@ APP_KEY = "base64:..."
 | `helpers` | none | The Rust helpers file. |
 | `tests` | required | The test files and folders that run against it. |
 | `cases` | all | Only the cases whose Rust test name contains one of these. |
-| `compile` | `"selected"` | The test files in the crate: those with a case to run, or `"all"` of `tests`. |
+| `not_applicable` | none | The tests that don't apply to it, each entry with its `reason`. See above. |
+| `compile` | `"selected"` | The test files that are compiled: those with a case to run, or `"all"` of `tests`. |
 | `schema` | `pg_dump --schema-only` of `database`, without `migrations` | SQL that creates the tables of its test database. See below. |
 
 The default schema leaves out Laravel's `migrations` table with its sequence and constraints:

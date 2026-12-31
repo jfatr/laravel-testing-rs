@@ -4,9 +4,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Writes nothing in each file and folder that the runner's PHP writes of the application, its last argument.
+/// Writes nothing in each file and folder that the runner's PHP writes of the application, its last argument, and
+/// the name of its script in $CALLS.
 const PHP: &str = r#"#!/bin/sh
 for last; do :; done
+while [ "$1" = -d ]; do shift 2; done
+[ -n "$CALLS" ] && echo "${1##*/}" >> "$CALLS"
 case "$1" in
     *factories.php) : > "$last" ;;
     *browser-app.php) mkdir -p "$last" && : > "$last/app.rs" && : > "$last/typed.rs" ;;
@@ -78,6 +81,7 @@ fn suite_rust(base: &Path, file: &str) -> Command {
         // The stub cargo writes to $STARTED: never to a path of the caller's.
         .env_remove("STARTED")
         .env_remove("WAIT_FOR")
+        .env_remove("CALLS")
         .args(["suite", "rust", file])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -147,10 +151,158 @@ fn the_crate_has_the_rows_and_the_dependencies_of_the_configuration() {
         made("schema.sql"),
         "create table roles (name text);\ninsert into roles values ('admin');"
     );
-    let manifest: toml::Table = made("Cargo.toml").parse().unwrap();
+    let workspace: toml::Table = made("Cargo.toml").parse().unwrap();
     assert_eq!(
-        manifest["dependencies"]["hex"]["version"].as_str(),
+        workspace["workspace"]["dependencies"]["hex"]["version"].as_str(),
         Some("0.4")
     );
+    // The helpers are compiled in this one.
+    let manifest: toml::Table = made("evaluator/Cargo.toml").parse().unwrap();
+    assert_eq!(
+        manifest["dependencies"]["hex"]["workspace"].as_bool(),
+        Some(true)
+    );
     assert_eq!(manifest["dependencies"]["serde_json"].as_str(), Some("1"));
+}
+
+/// The facts of the application come from its tests and languages too, so a change of one reads them again.
+#[test]
+fn a_change_of_what_the_facts_come_from_reads_them_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    write(
+        &base.join("app/composer.json"),
+        r#"{"autoload": {"psr-4": {"App\\": "app/", "Shop\\": "modules/shop"}}}"#,
+    );
+    let calls = base.join("calls");
+    let scripts = |change: &str| {
+        let _ = std::fs::remove_file(&calls);
+        let output = suite_rust(base, "tests/Alpha.php")
+            .env("CALLS", &calls)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{change}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read_to_string(&calls).unwrap_or_default()
+    };
+    let read = |calls: &str| {
+        ["factories.php", "models.php", "browser-app.php"]
+            .iter()
+            .all(|script| calls.contains(script))
+    };
+
+    assert!(read(&scripts("the first run")));
+    let same = scripts("no change");
+    assert!(!same.contains("factories.php"), "{same}");
+    for (path, text) in [
+        ("tests/Concerns/Totals.php", "<?php trait Totals {}"),
+        ("tests/Concerns/Totals.php", "<?php trait Totals { }"),
+        ("lang/es/validation.php", "<?php return [];"),
+        ("modules/shop/Price.php", "<?php class Price {}"),
+    ] {
+        write(&base.join("app").join(path), text);
+        let calls = scripts(path);
+        assert!(read(&calls), "{path}: {calls}");
+        let same = scripts(path);
+        assert!(!same.contains("factories.php"), "{path}: {same}");
+    }
+    std::fs::remove_file(base.join("app/tests/Concerns/Totals.php")).unwrap();
+    assert!(read(&scripts("a file that goes")));
+    // What the configuration gives to that PHP.
+    let config = base.join("laravel-testing.toml");
+    let text = std::fs::read_to_string(&config).unwrap() + "\n[env]\nAPP_LOCALE = \"es\"\n";
+    write(&config, &text);
+    assert!(read(&scripts("[env]")));
+}
+
+/// A change of a helper reaches the program, and not the code that every test is compiled against.
+#[test]
+fn a_change_of_a_helper_writes_the_tables_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let home = base.join(".laravel-test/rust");
+    let made = |name: &str| std::fs::read_to_string(home.join(name)).unwrap();
+    let run = |text: &str| {
+        write(&base.join("app/tests/Helpers.php"), text);
+        let output = suite_rust(base, "tests/Alpha.php").output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let evaluator = ["lib", "signatures", "app", "factories"].map(|name| {
+            let folder = if name == "lib" { "src/" } else { "" };
+            made(&format!("evaluator/{folder}{name}.rs"))
+        });
+        (evaluator, made("facts.rs"))
+    };
+
+    let (evaluator, facts) = run("<?php function total($tax = 1) {}\n");
+    assert!(facts.contains(r#"("total", &[("tax", "1")])"#), "{facts}");
+    let (same, facts) = run("<?php function total($tax = 2) {}\n");
+    assert!(facts.contains(r#"("total", &[("tax", "2")])"#), "{facts}");
+    assert_eq!(evaluator, same);
+}
+
+/// The cases of `[[rust.not_applicable]]` are not in the crate, and the run says how many and why.
+#[test]
+fn cases_that_do_not_apply_to_rust_are_told_and_do_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let config = base.join("laravel-testing.toml");
+    let before = std::fs::read_to_string(&config).unwrap();
+    let run = |entry: &str| {
+        write(
+            &config,
+            &format!("{before}\n[[rust.not_applicable]]\n{entry}\n"),
+        );
+        let output = suite_rust(base, "tests").output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    let (passed, stdout, stderr) =
+        run("tests = \"tests/Alpha.php\"\nreason = \"it reads the PHP\"");
+    assert!(passed, "{stdout}{stderr}");
+    assert!(
+        stdout.contains("Rust backend: 1 of 1 cases, 1 don't apply, compiling 1 of 2 files"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("- 1 of tests/Alpha.php: it reads the PHP\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("ran Beta__it_works") && !stdout.contains("Alpha__it_works"),
+        "{stdout}"
+    );
+    let suite = std::fs::read_to_string(base.join(".laravel-test/rust/tests/suite.rs")).unwrap();
+    assert!(!suite.contains("Alpha__it_works"), "{suite}");
+
+    for (entry, error) in [
+        ("tests = \"tests/Alpha.php\"", "missing field `reason`"),
+        (
+            "tests = \"tests/Gamma.php\"\nreason = \"it is gone\"",
+            "matches no test file",
+        ),
+        (
+            "tests = \"tests/Alpha.php\"\nname = \"it worked\"\nreason = \"it has another name\"",
+            "matches no case",
+        ),
+    ] {
+        let (passed, stdout, stderr) = run(entry);
+        assert!(
+            !passed && stderr.contains(error) && !stdout.contains("ran "),
+            "{stdout}{stderr}"
+        );
+    }
 }

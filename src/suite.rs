@@ -4601,15 +4601,8 @@ pub fn main(args: &[String]) -> Result<()> {
             return translate(&suite, o.jobs.unwrap_or_else(workers), &o.only);
         }
         "rust" => {
-            // The tests of [rust] tests that changed are translated again, as `test` does.
-            let targets = suite.select(&suite.backend()?.tests)?;
-            let _lock = rust::lock(&suite, "rust")?;
-            let mut files = suite.test_files(&o.only)?;
-            files.retain(|path| source::selected(&targets, path));
-            prepare(&suite, o.jobs.unwrap_or_else(workers), &files)?;
-            suite.check_enums()?;
             ensure!(
-                rust::run(&suite, &o.only, o.workers, &[])?,
+                rust::run(&suite, &o.only, o.workers, o.jobs.unwrap_or_else(workers))?,
                 "Tests failed against the application in Rust"
             );
             return Ok(());
