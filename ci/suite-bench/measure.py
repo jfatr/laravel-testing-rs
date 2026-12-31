@@ -53,7 +53,7 @@ def modify(path, content, new):
         raise ValueError(f"no change to {path}")
     path.write_text(new)
 
-with (args.logs / "samples.csv").open("w") as output:
+with (args.logs / "samples.csv").open("x") as output:
     csv.writer(output).writerow(["variant", "phase", "turn", "wall_s", "user_s", "sys_s", "max_rss_kib"])
 
 for turn in range(args.repeats):
@@ -85,7 +85,7 @@ for turn in range(args.repeats):
                 finally:
                     path.write_text(content)
             elif phase in ("models", "factories"):
-                cold = directory / f"{phase}-first-{turn}"
+                cold = args.logs / f"{directory.name}-{phase}-first-{turn}"
                 cold.mkdir(exist_ok=False)
                 output = cold / "factories.rs" if phase == "factories" else cold
                 command = ["php", repo / ("migration/runner/factories.php" if phase == "factories" else "migration/models.php"),
@@ -109,6 +109,9 @@ for turn in range(args.repeats):
                                "--seed", "5120", "--output", f"output-{phase}",
                                "--timings", f"timings-{phase}.json", "--report", f"report-{phase}.json"]
                     expected = rf"{args.cases} passed, 0 skipped, 0 failed of {args.cases} cases"
+                if phase == "data":
+                    # The normal result line comes after the Rust-data counters.
+                    expected = r"Factories: [1-9][0-9]* in Rust, [0-9]+ in PHP\. Questions about the rows: [1-9][0-9]* in Rust,[\s\S]*" + expected
                 if turn == 0:
                     measure(phase, directory, command, expected, timed=False)
                 measure(phase, directory, command, expected)
