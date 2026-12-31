@@ -1564,6 +1564,76 @@ fn laravel_answers_as_recorded() {
 }
 
 const RECORDED: &[(&str, Option<&str>)] = &[
+    // What Laravel does in a few words of PHP, which the evaluator reads.
+    (
+        "[str('fooBar baz')->snake(), str('foo_bar')->studly(), str('foo-bar')->camel(), str('HelloWorld')->kebab(), str('emailVerifiedAt')->headline(), str(\"o'neil mc-gee\")->title()]",
+        Some(
+            r#"["foo_bar_baz","FooBar","fooBar","hello-world","Email Verified At","O'neil Mc-Gee"]"#,
+        ),
+    ),
+    (
+        "[\\Illuminate\\Support\\Str::mask('4242424242424242', '*', 0, -4), \\Illuminate\\Support\\Str::mask('ana@example.com', '*', -8, 3), \\Illuminate\\Support\\Str::initials('Ana Bo')]",
+        Some(r#"["************4242","ana@exa***e.com","AB"]"#),
+    ),
+    (
+        "[\\Illuminate\\Support\\Str::plural('category'), \\Illuminate\\Support\\Str::plural('Child'), \\Illuminate\\Support\\Str::plural('item', 1), \\Illuminate\\Support\\Str::singular('POLICIES')]",
+        Some(r#"["categories","Children","item","POLICY"]"#),
+    ),
+    ("\\Illuminate\\Support\\Str::plural('children')", None),
+    (
+        "[str('a-b-c')->replaceFirst('-', '+'), str('a-b-c')->replaceLast('-', '+'), str('a1b22')->replaceMatches('/\\d+/', fn ($found) => \"[$found[0]]\"), str('a?b?')->replaceArray('?', [1, 2])]",
+        Some(r#"["a+b-c","a-b+c","a[1]b[22]","a1b2"]"#),
+    ),
+    (
+        "[str('[a] b')->between('[', ']'), str('a, b, c')->matchAll('/\\w/'), str('id: 5')->match('/\\d/'), str('a b c')->words(2), str('ab')->charAt(5)]",
+        Some(r#"["a",["a","b","c"],"5","a b...",false]"#),
+    ),
+    (
+        "\\Illuminate\\Support\\Str::doesntContain('abc', 'b', false, 'more than the function takes')",
+        None,
+    ),
+    (
+        "[\\Illuminate\\Support\\Arr::add(['a' => 1], 'b.c', 2), \\Illuminate\\Support\\Arr::prepend([1], 0), \\Illuminate\\Support\\Arr::join(['a', 'b', 'c'], ', ', ' and '), \\Illuminate\\Support\\Arr::partition([1, 2], fn ($n) => $n > 1)]",
+        Some(r#"[{"a":1,"b":{"c":2}},[0,1],"a, b and c",[{"1":2},[1]]]"#),
+    ),
+    (
+        "[collect([1, 2, 3])->sliding(2), collect(['a', 'b'])->zip([1]), collect([1, 2, 3])->split(2), collect([1, 1, 2])->duplicates(), collect([3, 1, 2])->median(), collect(['a', 'b', 'c'])->join(', ', ' and ')]",
+        Some(r#"[[[1,2],{"1":2,"2":3}],[["a",1],["b",null]],[[1,2],[3]],{"1":1},2,"a, b and c"]"#),
+    ),
+    (
+        "[\\Carbon\\Carbon::parse('2026-01-31')->month(2), \\Carbon\\Carbon::parse('2026-01-30')->addWeekdays(3), \\Carbon\\Carbon::parse('2026-01-31')->next('friday'), \\Carbon\\Carbon::parse('2026-01-31 10:00')->modify('last day of next month')]",
+        Some(
+            r#"["2026-03-03T00:00:00.000000Z","2026-02-04T00:00:00.000000Z","2026-02-06T00:00:00.000000Z","2026-02-28T10:00:00.000000Z"]"#,
+        ),
+    ),
+    (
+        "(function () { $d = \\Carbon\\Carbon::parse('2026-01-31 10:20:30'); $d->day(1); return $d; })()",
+        None,
+    ),
+    (
+        "[\\Carbon\\Carbon::createFromFormat('!d/m/Y H:i', '03/02/2026 10:05'), \\Carbon\\Carbon::createFromFormat('!Y-m-d', '2026-02-03'), \\Carbon\\Carbon::create(2026, 2, 3, 4)]",
+        Some(
+            r#"["2026-02-03T10:05:00.000000Z","2026-02-03T00:00:00.000000Z","2026-02-03T04:00:00.000000Z"]"#,
+        ),
+    ),
+    (
+        "\\Carbon\\Carbon::createFromFormat('!Y-m-d', '2026-02-31')",
+        None,
+    ),
+    (
+        "[\\Carbon\\Carbon::parse('2026-01-31')->diffInMonths('2026-03-15'), \\Carbon\\Carbon::parse('2024-02-29')->diffInYears('2026-03-01'), \\Carbon\\Carbon::parse('2026-01-02')->dayName]",
+        Some(r#"[1.4285714285714286,2,"Friday"]"#),
+    ),
+    (
+        "[\\Carbon\\Carbon::parse('2026-01-02')->diffForHumans('2026-01-01'), \\Carbon\\Carbon::parse('2025-01-02')->diffForHumans('2026-02-01'), \\Carbon\\Carbon::parse('2026-01-02')->diffForHumans('2026-01-20')]",
+        Some(r#"["1 day after","1 year before","2 weeks before"]"#),
+    ),
+    (
+        "json_encode(['at' => \\Carbon\\Carbon::parse('2026-07-12'), 'in' => [\\Carbon\\Carbon::parse('2026-07-12')->endOfDay()]])",
+        Some(
+            r#""{\"at\":\"2026-07-12T00:00:00.000000Z\",\"in\":[\"2026-07-12T23:59:59.999999Z\"]}""#,
+        ),
+    ),
     // An operator reads the number of a text, and what is none throws.
     (
         "['5' + '1.5', '10' * 2, '10' > 9, null + 1, '7' % 4]",
@@ -2013,7 +2083,7 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ),
     (
         "json_encode(['at' => \\Carbon\\Carbon::parse('2026-07-12')])",
-        None,
+        Some(r#""{\"at\":\"2026-07-12T00:00:00.000000Z\"}""#),
     ),
     (
         "\\Carbon\\Carbon::parse('2026-07-12') === \\Carbon\\Carbon::parse('2026-07-12')",

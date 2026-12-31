@@ -4521,7 +4521,7 @@ pub mod objects {
     fn kind_of(expression: &super::super::Expr, value: &Value) -> Option<Kind> {
         use super::super::Expr;
         let last = || LAST.with_borrow(Clone::clone);
-        let date = |name: &str| ["add", "sub", "startOf", "endOf", "set"].iter().any(|start| name.strip_prefix(start).is_some_and(|rest| rest.starts_with(|letter: char| letter.is_ascii_uppercase()))) || matches!(name, "copy" | "clone" | "toImmutable" | "toMutable" | "utc");
+        let date = |name: &str| ["add", "sub", "startOf", "endOf", "set"].iter().any(|start| name.strip_prefix(start).is_some_and(|rest| rest.starts_with(|letter: char| letter.is_ascii_uppercase()))) || matches!(name, "copy" | "clone" | "toImmutable" | "toMutable" | "utc" | "modify" | "next" | "previous");
         let is_array = matches!(value, Array(_));
         // An array or a collection is a list here, and a date or a case a text or a number.
         let fits = |kind: Option<Kind>| kind.is_some_and(|kind| *value != Null && is_array == matches!(kind, Kind::Plain | Kind::Collection));
@@ -4563,7 +4563,7 @@ pub mod objects {
             Expr::Method(_, name, ..) if fits(of_service(None, name)) => of_service(None, name)?,
             Expr::Method(_, name, ..) if TEXTS.contains(&name.as_str()) => Kind::Plain,
             Expr::Method(_, name, ..) if date(name) => Kind::Date,
-            Expr::Static(class, name, _) if matches!(short(class), "Carbon" | "CarbonImmutable" | "Date") && matches!(name.as_str(), "parse" | "now" | "today" | "createFromTimestamp") => Kind::Date,
+            Expr::Static(class, name, _) if matches!(short(class), "Carbon" | "CarbonImmutable" | "Date") && matches!(name.as_str(), "parse" | "now" | "today" | "create" | "createFromFormat" | "createFromTimestamp") => Kind::Date,
             Expr::Static(class, name, _) if short(class) == "Collection" && matches!(name.as_str(), "times" | "make" | "range" | "wrap" | "empty") => Kind::Collection,
             // What a fake recorded.
             Expr::Static(class, name, _) if is_array && matches!(short(class), "Notification" | "Mail" | "Queue" | "Bus" | "Event") && matches!(name.as_str(), "sent" | "queued" | "pushed" | "dispatched" | "dispatchedSync" | "dispatchedAfterResponse") => Kind::Collection,

@@ -929,28 +929,6 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             queries()?;
             list_of(STATE.with_borrow(|state| state.query_log.clone().unwrap_or_default()))
         }
-        ("Str", "kebab", [value @ Text(_)]) => {
-            let value = string(value)?;
-            if !value.is_empty() && value.bytes().all(|letter| letter.is_ascii_lowercase()) {
-                return Ok(Some(text(&value)));
-            }
-            // ucwords() without its spaces; then a hyphen before each capital of ASCII.
-            let mut out = String::new();
-            let mut starts = true;
-            for letter in value.chars() {
-                if letter.is_whitespace() {
-                    starts = true;
-                    continue;
-                }
-                let letter = if starts { letter.to_ascii_uppercase() } else { letter };
-                starts = false;
-                if letter.is_ascii_uppercase() && !out.is_empty() {
-                    out.push('-');
-                }
-                out.extend(letter.to_lowercase());
-            }
-            text(&out)
-        }
         ("Assert", name, args) => return assertion(name, args),
         _ => return Ok(None),
     }))

@@ -4485,6 +4485,33 @@ pub mod rust_backend {
     fn time_from(mut time: laravel::time::Timestamp, value: &str) -> Option<laravel::time::Timestamp> {
         use laravel::time::ToSpan;
         let value = value.trim().to_ascii_lowercase();
+        let words: Vec<&str> = value.split_whitespace().collect();
+        let which = |word: &str| match word {
+            "next" => Some(1),
+            "last" | "previous" => Some(-1),
+            "this" => Some(0),
+            _ => None,
+        };
+        match words.as_slice() {
+            ["midnight"] => return time_from(time, "today"),
+            ["noon"] => return Some(clock(time_from(time, "today")?).checked_add(12.hours()).ok()?.timestamp()),
+            // "next friday" is never today, and starts the day.
+            [to, day] if which(to).is_some_and(|to| to != 0) => {
+                if let Some(wanted) = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"].iter().position(|short| day.starts_with(short) && day.ends_with("day") || day == short) {
+                    let today = i64::from(clock(time).weekday().to_monday_zero_offset());
+                    let ahead = (wanted as i64 - today).rem_euclid(7);
+                    let days = if which(to) == Some(1) { if ahead == 0 { 7 } else { ahead } } else { ahead - 7 };
+                    return Some(clock(time).checked_add(days.days()).ok()?.start_of_day().ok()?.timestamp());
+                }
+                return time_from(time, &format!("{} {day}", which(to)?));
+            }
+            [end @ ("first" | "last"), "day", "of", month @ .., "month"] if month.len() == 1 => {
+                let first = clock(time).with().day(1).build().ok()?.checked_add(which(month[0])?.months()).ok()?;
+                let day = if *end == "first" { 1 } else { first.days_in_month() };
+                return Some(first.with().day(day).build().ok()?.timestamp());
+            }
+            _ => {}
+        }
         if value.is_empty() {
             return None;
         }
@@ -5561,6 +5588,47 @@ pub mod rust_backend {
             }
         }
         plain
+    }
+
+    /// A function of Laravel or Carbon that the evaluator has in the words of PHP.
+    fn call_in_php(class: &str, name: &str, args: Vec<Value>) -> Result<Option<Value>> {
+        thread_local!(static READ: RefCell<HashMap<&'static str, Closure>> = RefCell::default());
+        let Some(source) = language::in_php(class, name) else { return Ok(None) };
+        if class == "Date" && matches!(name, "dayName" | "shortDayName" | "monthName" | "shortMonthName" | "diffForHumans" | "translatedFormat") && current_locale() != "en" {
+            return Err(format!("->{name} in another language than English").into());
+        }
+        // Any other number takes out what a date has past the second.
+        if class == "Date" && name.ends_with("Weekdays") && args.last() == Some(&Int(0)) {
+            return Err(format!("->{name}(0)").into());
+        }
+        let closure = READ.with_borrow_mut(|read| -> Result<Closure> {
+            if let Some(closure) = read.get(source) {
+                return Ok(closure.clone());
+            }
+            let Expr::Lambda(params, body) = (Parser { tokens: tokens(source)?, at: 0, depth: 0 }).statement()? else { return Err("a function in PHP".into()) };
+            let closure = Closure { params, body: *body, captured: Vec::new() };
+            read.insert(source, closure.clone());
+            Ok(closure)
+        })?;
+        // It has no more parameters than these, and Laravel's has.
+        if args.len() > closure.params.len() && !closure.params.last().is_some_and(|param| param.variadic) {
+            return Ok(None);
+        }
+        run_function(name, closure, args).map(Some)
+    }
+
+    fn run_function(name: &str, closure: Closure, args: Vec<Value>) -> Result<Value> {
+        let id = STATE.with_borrow_mut(|state| {
+            state.closures.push(closure);
+            CLOSURES + state.closures.len() - 1
+        });
+        invoke(&Callback(id), args).map_err(|error| -> Box<dyn std::error::Error> {
+            if error.is::<ServiceException>() || error.is::<Failed>() || error.is::<Restart>() || error.to_string().contains("needs PHP") {
+                error
+            } else {
+                format!("needs PHP ({}(): {error})", short(name)).into()
+            }
+        })
     }
 
     /// An arrow function made a value: its code and the variables it closed over.
@@ -7165,18 +7233,23 @@ pub mod rust_backend {
                     "collect" => Made::Collection,
                     _ => return None,
                 },
-                Expr::Static(class, name, _) if is_date(class) && matches!(name.as_str(), "parse" | "now" | "today" | "tomorrow" | "yesterday" | "createFromDate" | "createFromTimestamp") => Made::Date,
+                Expr::Static(class, name, _) if is_date(class) && matches!(name.as_str(), "parse" | "now" | "today" | "tomorrow" | "yesterday" | "create" | "createFromDate" | "createFromFormat" | "createFromTimestamp") => Made::Date,
                 Expr::Static(class, name, _) if short(class) == "Collection" && matches!(name.as_str(), "make" | "times" | "range" | "wrap" | "empty") => Made::Collection,
                 Expr::Array(items) if items.iter().any(|(_, item, _)| matches!(self.made(item), Some(Made::Date | Made::End | Made::Dates))) => Made::Dates,
                 Expr::Method(object, name, args, _) => match self.made(object)? {
                     Made::Collection if !ANOTHER.contains(&name.as_str()) && !MORE.contains(&name.as_str()) => Made::Collection,
                     Made::Date | Made::End if name.starts_with("endOf") => Made::End,
-                    Made::Date | Made::End if name.starts_with("startOf") || name.starts_with("setTime") && name != "setTimezone" => Made::Date,
-                    // `modify('+1 day')`: other words set the time too.
-                    date @ (Made::Date | Made::End) if name == "modify" && matches!(args.as_slice(), [Expr::Literal(Text(change))] if change.starts_with(b"+") || change.starts_with(b"-")) => date,
+                    Made::Date | Made::End if ["startOf", "firstOf", "lastOf", "next", "previous"].iter().any(|start| name.starts_with(start)) || name.starts_with("setTime") && name != "setTimezone" => Made::Date,
+                    Made::Date | Made::End if name.ends_with("Weekday") || name.ends_with("Weekdays") => Made::Date,
+                    date @ (Made::Date | Made::End) if name == "modify" => match args.as_slice() {
+                        // The day of a week starts it, and the others keep the time.
+                        [Expr::Literal(Text(change))] if change.ends_with(b"day") && !change.ends_with(b" day") || change.ends_with(b"noon") || change.ends_with(b"midnight") || change.ends_with(b"tomorrow") => Made::Date,
+                        [Expr::Literal(Text(_))] => date,
+                        _ => return None,
+                    },
                     // The one of the two has its microseconds.
                     Made::Date | Made::End if matches!(name.as_str(), "min" | "max" | "minimum" | "maximum") => Made::Date,
-                    date @ (Made::Date | Made::End) if ["add", "sub", "set"].iter().any(|start| name.starts_with(start)) || matches!(name.as_str(), "copy" | "clone" | "toImmutable" | "toMutable" | "utc") => date,
+                    date @ (Made::Date | Made::End) if ["add", "sub", "set"].iter().any(|start| name.starts_with(start)) || matches!(name.as_str(), "copy" | "clone" | "toImmutable" | "toMutable" | "utc") || matches!(name.as_str(), "year" | "month" | "day" | "hour" | "minute" | "second") && !args.is_empty() => date,
                     _ => return None,
                 },
                 _ => return None,
@@ -7308,7 +7381,7 @@ pub mod rust_backend {
                 "sortByDesc", "sortDesc", "sortKeys", "sortKeysDesc", "take", "union", "values", "where",
             ];
             let Expr::Method(object, name, ..) = expression else { return false };
-            matches!(name.as_str(), "chunk" | "chunkWhile" | "groupBy" | "mapToGroups" | "partition" | "sliding" | "split" | "splitIn") && self.made(object) == Some(Made::Collection)
+            matches!(name.as_str(), "chunk" | "chunkWhile" | "groupBy" | "mapToGroups" | "partition" | "sliding" | "split" | "splitIn" | "zip") && self.made(object) == Some(Made::Collection)
                 || KEEPS.contains(&name.as_str()) && self.holds_collections(object)
         }
 
@@ -8185,6 +8258,7 @@ pub mod rust_backend {
                             None => language::static_property(name)?.ok_or_else(|| format!("$this->{name} is not set").into()),
                         };
                     }
+                    let of = &**object;
                     let object = self.eval(object)?;
                     if object == Object(u64::MAX) {
                         // `$this` of a method that a trait gives to the test.
@@ -8245,6 +8319,9 @@ pub mod rust_backend {
                         if let Some((_, value)) = row.iter().find(|(column, _)| is_row && *column == text(name)) {
                             return Ok(value.clone());
                         }
+                    }
+                    if let ("micro" | "microsecond", Text(_)) = (name.as_str(), &object) {
+                        return time_property(&string(&self.to_the_end(of, object))?, name);
                     }
                     if let Text(time) = &object {
                         return time_property(&String::from_utf8_lossy(time), name);
@@ -8314,10 +8391,16 @@ pub mod rust_backend {
                         }
                         if let Array(items) = &target {
                             let of_collections = self.holds_collections(object);
+                            if of_collections && matches!(name.as_str(), "chunkWhile" | "duplicates" | "transform" | "uniqueStrict") {
+                                return Err(format!("->{name}(fn) of a collection of collections").into());
+                            }
                             STATE.with_borrow_mut(|state| state.of_collections = of_collections);
-                            let value = collected(items, name, &[function]);
+                            let value = collected(items, name, std::slice::from_ref(&function));
                             STATE.with_borrow_mut(|state| state.of_collections = false);
-                            return value?.ok_or_else(|| format!("->{name}(fn) of an array").into());
+                            return match value? {
+                                Some(value) => Ok(value),
+                                None => call_in_php("Collection", name, vec![target.clone(), function])?.ok_or_else(|| format!("->{name}(fn) of an array").into()),
+                            };
                         }
                         if plain_object(&target).is_some() {
                             return method(&target, object, name, vec![function]);
@@ -8358,7 +8441,7 @@ pub mod rust_backend {
                         return method(&target, object, name, Vec::new());
                     }
                     // PHP warns when it compares a collection with a number, and a text is no collection.
-                    if matches!(name.as_str(), "contains" | "containsStrict" | "doesntContain" | "max" | "min" | "reject" | "search" | "some" | "sum")
+                    if matches!(name.as_str(), "contains" | "containsStrict" | "doesntContain" | "duplicates" | "max" | "min" | "reject" | "search" | "some" | "sum" | "unique" | "uniqueStrict")
                         && !args.iter().any(|arg| matches!(arg, Expr::Lambda(..)))
                         && self.holds_collections(object)
                     {
@@ -8688,19 +8771,7 @@ pub mod rust_backend {
                         }
                     }
                     match written {
-                        Some(closure) => {
-                            let id = STATE.with_borrow_mut(|state| {
-                                state.closures.push(closure);
-                                CLOSURES + state.closures.len() - 1
-                            });
-                            invoke(&Callback(id), args).map_err(|error| -> Box<dyn std::error::Error> {
-                                if error.is::<ServiceException>() || error.is::<Failed>() || error.is::<Restart>() || error.to_string().contains("needs PHP") {
-                                    error
-                                } else {
-                                    format!("needs PHP ({}(): {error})", short(name)).into()
-                                }
-                            })?
-                        }
+                        Some(closure) => run_function(name, closure, args)?,
                         _ => function(name, args)?,
                     }
                 }
@@ -9243,7 +9314,7 @@ pub mod rust_backend {
         let mut scope = Scope { locals };
         // This function's own calls get other things.
         let of_collections = STATE.with_borrow_mut(|state| std::mem::take(&mut state.of_collections));
-        if let (true, Some(param)) = (of_collections, closure.params.first()) {
+        if let (true, Some(param), Some((_, Array(_)))) = (of_collections, closure.params.first(), given.first()) {
             scope.locals.push((format!("{}{MADE}", param.name), Int(Made::Collection as i64)));
         }
         let value = scope.signed(&closure.body);
@@ -10033,7 +10104,7 @@ pub mod rust_backend {
             ("ltrim" | "rtrim" | "trim", [value]) => Text(crate::trim_bytes(name, &bytes_of(value)?, b" \n\r\t\x0b\0").to_vec()),
             _ => match language::function(name, &args)? {
                 Some(value) => value,
-                None => return Err(format!("{name}()").into()),
+                None => return call_in_php("", name, args)?.ok_or_else(|| format!("{name}()").into()),
             },
         })
     }
@@ -10656,6 +10727,7 @@ pub mod rust_backend {
                 // The fraction that the test writes: travelTo() and format('u') read it.
                 text(&if string(value)?.contains('.') && time.subsec_nanosecond() != 0 { clock(time).strftime("%Y-%m-%d %H:%M:%S.%6f").to_string() } else { format_time(time) })
             }
+            ("Date" | "Carbon" | "CarbonImmutable", "createFromFormat", [format @ Text(_), value @ Text(_)]) => language::from_format(&string(format)?, &string(value)?)?,
             ("Date" | "Carbon" | "CarbonImmutable", "now", []) => text(&now()),
             // In the timezone of the steps' dates; the text of another one has no place for it.
             ("Date" | "Carbon" | "CarbonImmutable", "now", [name @ Text(_)]) if zone().iana_name() == Some(string(name)?.as_str()) => text(&now()),
@@ -10704,6 +10776,10 @@ pub mod rust_backend {
                     return Ok(value);
                 }
                 if let Some(value) = language::static_call(facade(class), name, &args)? {
+                    return Ok(value);
+                }
+                let class = facade(class);
+                if let Some(value) = call_in_php(if matches!(class, "Carbon" | "CarbonImmutable") { "Date" } else { class }, name, args)? {
                     return Ok(value);
                 }
                 return Err(format!("{class}::{name}()").into());
@@ -12394,6 +12470,10 @@ pub mod rust_backend {
             ("startOfMinute", []) => return Ok(text(&format!("{}:00", &format_time(parsed)[..16]))),
             ("startOfHour", []) => return Ok(text(&format!("{}:00:00", &format_time(parsed)[..13]))),
             ("endOfDay", []) => return Ok(text(&format!("{} 23:59:59", &format_time(parsed)[..10]))),
+            ("setTime", [_, _, _, Int(micros @ 1..=999_999)]) => {
+                let whole = string(&time_method(time, name, &args[..3])?)?;
+                return Ok(text(&format!("{whole}.{micros:06}")));
+            }
             ("setTime", [hour, minute, rest @ ..]) if matches!(rest, [] | [_] | [_, Int(0)]) => {
                 let second = rest.first().map_or(Ok(0), int_of)?;
                 let (hour, minute) = (int_of(hour)?, int_of(minute)?);
@@ -12434,6 +12514,9 @@ pub mod rust_backend {
             let span = if unit == "Month" { amount.months() } else { amount.years() };
             return Ok(text(&format_time(on_the_calendar(parsed, span)?)));
         }
+        if let Some(value) = call_in_php("Date", name, std::iter::once(text(time)).chain(args.iter().cloned()).collect())? {
+            return Ok(value);
+        }
         let amount = match args.first() {
             Some(Int(n)) => *n,
             None => 1,
@@ -12461,10 +12544,13 @@ pub mod rust_backend {
     }
 
     fn time_property(time: &str, name: &str) -> Result<Value> {
-        let time = parse_time(time)?;
+        let parsed = parse_time(time)?;
         Ok(match name {
-            "timestamp" => Int(time.as_second()),
-            _ => language::part_of_time(time, name).ok_or_else(|| format!("->{name} of a date"))?,
+            "timestamp" => Int(parsed.as_second()),
+            _ => match language::part_of_time(parsed, name) {
+                Some(part) => part,
+                None => call_in_php("Date", name, vec![text(time)])?.ok_or_else(|| format!("->{name} of a date"))?,
+            },
         })
     }
 
@@ -13283,7 +13369,13 @@ pub mod rust_backend {
                 ("first", []) => items.first().map_or(Null, |(_, item)| item.clone()),
                 ("last", []) => items.last().map_or(Null, |(_, item)| item.clone()),
                 ("get", [key]) => entry(target, key)?.cloned().unwrap_or(Null),
-                _ => return collected(items, name, &args)?.ok_or_else(|| format!("->{name}() of an array").into()),
+                _ => {
+                    if let Some(value) = collected(items, name, &args)? {
+                        return Ok(value);
+                    }
+                    let given = std::iter::once(target.clone()).chain(args).collect();
+                    return call_in_php("Collection", name, given)?.ok_or_else(|| format!("->{name}() of an array").into());
+                }
             });
         }
         // Closure::call($newThis, ...$args): the case's `$this` is the test's already.
