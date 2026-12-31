@@ -217,6 +217,10 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             items.iter().find(|(_, item)| if strict { item == needle } else { loosely(item, needle) }).map_or(Bool(false), |(key, _)| key.clone())
         }
         ("array_diff" | "array_intersect", [Array(items), others @ ..]) if others.iter().all(|other| matches!(other, Array(_))) => {
+            // PHP warns, which Laravel throws.
+            if others.iter().chain([&args[0]]).any(|array| matches!(array, Array(items) if items.iter().any(|(_, item)| matches!(item, Array(_))))) {
+                return Err(format!("{name}(): Array to string conversion").into());
+            }
             let has = |item: &Value| -> Result<bool> {
                 let item = string(item)?;
                 let mut found = others.iter().map(|other| array_items(other.clone()).iter().any(|(_, one)| string(one).is_ok_and(|one| one == item)));

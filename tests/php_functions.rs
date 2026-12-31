@@ -1564,6 +1564,18 @@ fn laravel_answers_as_recorded() {
 }
 
 const RECORDED: &[(&str, Option<&str>)] = &[
+    // What PHP warns of, Laravel throws.
+    ("['a' => 1]['b']", None),
+    ("is_null(collect(['a' => 1])['b'])", None),
+    (
+        "[['a' => 1]['b'] ?? 5, isset(['a' => 1]['b']), empty(['a' => 1]['b'])]",
+        Some(r#"[5,false,true]"#),
+    ),
+    ("collect([1, 2])->diff([[1], [2]])", None),
+    ("collect([1, 2])->intersect([[1], [2]])", None),
+    ("array_unique([1, [1]])", None),
+    // isset() of what the evaluator can't tell.
+    ("isset(collect([1])->unknown()['a'])", None),
     // A method that changes the collection of a variable. Another that has the same one needs PHP.
     (
         "(function () { $c = collect([1]); $c->push(2); $c->push(3)->push(4); return $c; })()",

@@ -1656,6 +1656,13 @@ pub mod rust_backend {
 
     /// What PHP says of `$text[$n]` past its end.
     const NO_CHARACTER: &str = "Uninitialized string offset";
+    const NO_KEY: &str = "Undefined array key";
+
+    /// What `??` and isset() take for null.
+    fn is_unset(error: &dyn std::error::Error) -> bool {
+        let error = error.to_string();
+        error.starts_with(NO_CHARACTER) || error.starts_with(NO_KEY) || error.ends_with(" of stdClass is not set")
+    }
 
     thread_local! {
         static APP: RefCell<Option<laravel::Application>> = const { RefCell::new(None) };
@@ -7212,6 +7219,10 @@ pub mod rust_backend {
             })
         }
 
+        fn is_noted(&self, name: &str, note: &str) -> bool {
+            self.locals.iter().any(|(local, _)| local.strip_suffix(note) == Some(name))
+        }
+
         /// Whether an expression makes a collection that no variable has.
         fn makes_collection(&self, expression: &Expr) -> bool {
             const NEW: [&str; 32] = [
@@ -7840,8 +7851,8 @@ pub mod rust_backend {
                 return match (self.eval(expression), expression) {
                     // A property that the test hasn't set yet.
                     (Err(error), Expr::Property(_, name, _)) if whole == Object(u64::MAX) && error.to_string() == format!("$this->{name} is not set") => Ok(Null),
-                    // Past the end of a text is not set either.
-                    (Err(error), _) if error.to_string().starts_with(NO_CHARACTER) => Ok(Null),
+                    // Past the end of a text is not set either, nor is a key that the array lacks.
+                    (Err(error), _) if is_unset(&*error) => Ok(Null),
                     (value, _) => value,
                 };
             }
@@ -7856,7 +7867,7 @@ pub mod rust_backend {
             });
             self.locals.retain(|(name, _)| name != HELD);
             match value {
-                Err(error) if error.to_string().starts_with(NO_CHARACTER) => Ok(Null),
+                Err(error) if is_unset(&*error) => Ok(Null),
                 value => value,
             }
         }
@@ -8373,7 +8384,7 @@ pub mod rust_backend {
                 // isset(...): each value set and not null; reading what is missing is not set.
                 Expr::Call(name, args) if name == "isset" => {
                     for arg in args {
-                        if !matches!(self.eval(arg), Ok(value) if value != Null) {
+                        if self.set_or_null(arg)? == Null {
                             return Ok(Bool(false));
                         }
                     }
@@ -8840,8 +8851,8 @@ pub mod rust_backend {
                             return Ok(entry(&http_request_data(&parts)?, &index)?.cloned().unwrap_or(Null));
                         }
                     }
-                    // PHP warns and reads null.
-                    entry(&array, &index)?.cloned().unwrap_or(Null)
+                    // PHP warns, and Laravel throws it.
+                    entry(&array, &index)?.cloned().ok_or_else(|| format!("{NO_KEY} {}", shown(&index)))?
                 }
             })
         }
@@ -9748,6 +9759,9 @@ pub mod rust_backend {
                 let mut kept: Vec<(Value, Value)> = Vec::new();
                 for (key, item) in items {
                     // PHP compares them as strings.
+                    if items.len() > 1 && matches!(item, Array(_)) {
+                        return Err("Array to string conversion".into());
+                    }
                     let seen = kept.iter().any(|(_, other)| match (string(other), string(item)) {
                         (Ok(a), Ok(b)) => a == b,
                         _ => other == item,
@@ -13208,6 +13222,11 @@ pub mod rust_backend {
         };
         let listed = |values: Vec<Value>| Array(values.into_iter().enumerate().map(|(index, value)| (Int(index as i64), value)).collect());
         let same = |a: &Value, b: &Value| loosely_equal(a, b).unwrap_or(a == b);
+        let no_array = |others: &[Value]| {
+            // PHP warns, which Laravel throws.
+            let is_array = |item: &Value| matches!(item, Array(_)) && model(item).is_none();
+            if items.iter().map(|(_, item)| item).chain(others).any(is_array) { Err(Box::<dyn std::error::Error>::from("Array to string conversion")) } else { Ok(()) }
+        };
         // array_diff() and array_intersect() compare what each is as text.
         let written = |a: &Value, b: &Value| match (string(a), string(b)) {
             (Ok(a), Ok(b)) => a == b,
@@ -13430,10 +13449,12 @@ pub mod rust_backend {
             }
             ("diff", [others]) => {
                 let others = whole(others);
+                no_array(&others)?;
                 Array(kept(&|(_, item)| Ok(!others.iter().any(|one| written(one, item))))?)
             }
             ("intersect", [others]) => {
                 let others = whole(others);
+                no_array(&others)?;
                 Array(kept(&|(_, item)| Ok(others.iter().any(|one| written(one, item))))?)
             }
             ("merge" | "concat", [Array(others)]) => {
