@@ -1214,7 +1214,7 @@ fn workspace_manifest(
         .map(|(name, version)| format!("{name} = {version}\n"))
         .collect();
     format!(
-        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = false\n\n[dependencies]\nlaravel = {laravel}\n\n[dev-dependencies]\napp = {app}\nlaravel-test-evaluator = {{ path = \"evaluator\" }}\n{files}\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# The dependencies, the application included, optimized: a case runs several times faster, and\n# only the evaluator and the tests, which change, build unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n{}{RELAY_PROFILE}\n[workspace]\n\n[workspace.dependencies]\n{given}",
+        "# Written by `cargo laravel-test suite rust`.\n[package]\nname = \"laravel-test-rust-backend\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\nbuild = false\n\n[dependencies]\nlaravel = {laravel}\n\n[dev-dependencies]\napp = {app}\nlaravel-test-evaluator = {{ path = \"evaluator\" }}\n{files}\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\nharness = true\n\n[profile.dev]\ndebug = \"line-tables-only\"\n\n# Optimize the dependencies, including the application. Test crates still compile unoptimized.\n[profile.dev.package.\"*\"]\nopt-level = 3\n\n# The evaluator is shared by the test crates and runs the PHP of their steps.\n[profile.dev.package.laravel-test-evaluator]\nopt-level = 1\n{}{RELAY_PROFILE}\n[workspace]\n\n[workspace.dependencies]\n{given}",
         super::jobs::PROFILE,
     )
 }
