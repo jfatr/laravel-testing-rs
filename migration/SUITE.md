@@ -1490,6 +1490,41 @@ For each side that ran, `runs.php` or `runs.rust` gives the paths to its complet
 `log` and case `results` JSONL. The command prints the log path if tests fail or
 results are missing. The next run of that side replaces these files.
 
+### Write a first browser case
+
+In a Laravel project with Pest configured, install Pest Browser and its driver:
+
+```bash
+composer require --dev pestphp/pest-plugin-browser:^5 nikic/php-parser:^5
+npm install --save-dev playwright
+npx playwright install chromium
+```
+
+Include the browser folder in the Laravel test case in `tests/Pest.php` with
+`pest()->extend(Tests\TestCase::class)->in('Browser');`. Write this in
+`tests/Browser/HomeTest.php`. Use a path and heading your application serves.
+
+```php
+<?php
+
+it('renders the home page', function () {
+    visit('/')->assertPath('/')->assertSee('Welcome');
+});
+```
+
+Run it with Pest, then [install the Rust runner and its browser](../README.md#install-from-a-trusted-checkout).
+Run `cargo laravel-test suite init` if you need a suite configuration. Add `[browser]` to `laravel-testing.toml` and check its testing
+database settings before running the browser suite.
+
+```bash
+vendor/bin/pest tests/Browser/HomeTest.php
+cargo laravel-test suite browser php tests/Browser/HomeTest.php
+```
+
+Once the Rust application serves the same path, set `[browser] crate` and run
+the same file in `compare`. Use a visible result as the wait after an action
+before checking a change to the database.
+
 ### What ties a browser test to PHP
 
 `migration/fixtures/browser-data` has a small application twice, in PHP and in Rust, with 40 cases, 14 of
