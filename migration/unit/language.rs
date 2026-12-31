@@ -303,6 +303,13 @@ pub(super) struct Class {
     pub(super) methods: Vec<(String, bool, Closure)>,
 }
 
+impl Class {
+    /// A method that the class writes itself, with whether it is static.
+    fn method(&self, name: &str) -> Option<(bool, &Closure)> {
+        self.methods.iter().find(|(method, ..)| method.eq_ignore_ascii_case(name)).map(|(_, shared, function)| (*shared, function))
+    }
+}
+
 thread_local! {
     static CLASSES: RefCell<Vec<Rc<Class>>> = const { RefCell::new(Vec::new()) };
 }
@@ -348,7 +355,7 @@ fn class_of(name: &str) -> Result<Option<Rc<Class>>> {
 }
 
 pub(super) fn constructor(class: &Class) -> Option<Closure> {
-    class.methods.iter().find(|(name, ..)| name.eq_ignore_ascii_case("__construct")).map(|(.., method)| method.clone())
+    class.method("__construct").map(|(_, function)| function.clone())
 }
 
 /// The class and those that it extends, up to one that is not of the tests.
@@ -410,7 +417,7 @@ pub(super) fn instance(class: &Rc<Class>, args: Vec<Value>, _outside: &[(String,
         }
     }
     let this = object(&class.name, property_values(class)?);
-    if let Some(class) = lineage.iter().find(|class| constructor(class).is_some()) {
+    if let Some(class) = lineage.iter().find(|class| class.method("__construct").is_some()) {
         construct(class, &this, args)?;
     }
     Ok(this)
@@ -438,8 +445,8 @@ pub(super) fn of_parent(this: &Value, class: &str, name: &str, args: &[Value]) -
     }
     let Some(class) = class_of(class)? else { return Ok(None) };
     for class in lineage(&class)? {
-        if let Some((_, shared, function)) = class.methods.iter().find(|(method, ..)| method.eq_ignore_ascii_case(name)) {
-            return match (*shared, name.eq_ignore_ascii_case("__construct")) {
+        if let Some((shared, function)) = class.method(name) {
+            return match (shared, name.eq_ignore_ascii_case("__construct")) {
                 (true, _) => Ok(None),
                 (_, true) => construct(&class, this, args.to_vec()).map(Some),
                 _ => bound(function.clone(), this, args.to_vec()).map(Some),
@@ -591,8 +598,8 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
     let name_of = class;
     let Some(class) = class_of(&name_of)? else { return super::seeders::method(target, &name_of, name, args) };
     for class in lineage(&class)? {
-        if let Some((_, shared, function)) = class.methods.iter().find(|(method, ..)| method.eq_ignore_ascii_case(name)) {
-            return if *shared { static_method(&class.name, name, args) } else { bound(function.clone(), target, args.to_vec()).map(Some) };
+        if let Some((shared, function)) = class.method(name) {
+            return if shared { static_method(&class.name, name, args) } else { bound(function.clone(), target, args.to_vec()).map(Some) };
         }
         if let Some(helper) = class.traits.iter().find_map(|used| helper(&format!("{}->{name}", short(used)))) {
             return helper(std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some);
@@ -615,13 +622,8 @@ pub(super) fn static_method(class: &str, name: &str, args: &[Value]) -> Result<O
             _ => Ok(None),
         };
     };
-    let lineage = lineage(&found)?;
-    if let Some((.., function)) = lineage.iter().flat_map(|class| &class.methods).find(|(method, shared, _)| *shared && method.eq_ignore_ascii_case(name)) {
-        let id = STATE.with_borrow_mut(|state| {
-            state.closures.push(function.clone());
-            CLOSURES + state.closures.len() - 1
-        });
-        return invoke(&Callback(id), args.to_vec()).map(Some);
+    if let Some((_, function)) = lineage(&found)?.iter().find_map(|class| class.method(name).filter(|(shared, _)| *shared)) {
+        return invoke(&kept(function.clone()), args.to_vec()).map(Some);
     }
     if name == "new" && makes_requests(&found) && args.len() <= 1 {
         let made = instance(&found, Vec::new(), &[])?;
@@ -769,7 +771,7 @@ pub(super) fn forgotten(value: &Value, path: &str) -> Result<Value> {
 /// The parameters of a method of a class of the tests, for its named arguments.
 pub(super) fn parameters(class: &str, method: &str) -> Option<Closure> {
     let class = class_of(class).ok()??;
-    lineage(&class).ok()?.iter().flat_map(|class| &class.methods).find(|(name, ..)| name.eq_ignore_ascii_case(method)).map(|(.., function)| function.clone())
+    lineage(&class).ok()?.iter().find_map(|class| class.method(method)).map(|(_, function)| function.clone())
 }
 
 /// `Class::NAME` and the first value of `Class::$name`.
