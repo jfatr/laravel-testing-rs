@@ -92,6 +92,20 @@ perl -ne 'print "passes: $1\n" if /^ *✓ (.*?\S)(?: +[\d.]+s)? *$/; print "fail
 echo '2. Both applications, on both engines, with one file'
 compare playwright
 LARAVEL_TEST_BROWSER_ENGINE=direct compare direct
+for side in php rust; do
+    grep -Fq "its output is in $home/run-$side.log" "$work/direct.log"
+done
+php -r '
+    $report = json_decode(file_get_contents($argv[1]), true, flags: JSON_THROW_ON_ERROR);
+    foreach (["php", "rust"] as $side) {
+        $paths = $report["runs"][$side] ?? [];
+        $log = "$argv[2]/run-$side.log";
+        $results = "$argv[2]/results-$side.jsonl";
+        if ($paths !== ["log" => $log, "results" => $results] || !is_readable($log) || !is_readable($results)) {
+            throw new RuntimeException("Missing run evidence for $side");
+        }
+    }
+' "$work/direct.json" "$home"
 files() { php -r 'echo json_encode(json_decode(file_get_contents($argv[1]))->files, JSON_PRETTY_PRINT);' "$1"; }
 [[ $(files playwright.json) == "$(files direct.json)" ]] || die 'The engines ran different files'
 same playwright.txt direct.txt 'The engines differ'

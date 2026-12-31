@@ -166,6 +166,24 @@ struct Outcome {
     seconds: f64,
 }
 
+struct RunFiles {
+    log: PathBuf,
+    results: PathBuf,
+}
+
+impl RunFiles {
+    fn new(home: &Path, side: Side) -> Self {
+        Self {
+            log: home.join(format!("run-{}.log", side.name())),
+            results: home.join(format!("results-{}.jsonl", side.name())),
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({"log": self.log.to_string_lossy(), "results": self.results.to_string_lossy()})
+    }
+}
+
 pub(super) fn run(
     suite: &Suite,
     given: &[String],
@@ -210,12 +228,16 @@ pub(super) fn run(
         }
     }
     let mut outcomes = BTreeMap::new();
+    let mut runs = BTreeMap::new();
     for &side in sides {
         let started = Instant::now();
         let found = if chosen.is_empty() {
             BTreeMap::new()
         } else {
-            project.execute(side, &chosen, threads)?
+            let files = RunFiles::new(&home, side);
+            let found = project.execute(side, &chosen, threads, &files)?;
+            runs.insert(side.name(), files.json());
+            found
         };
         let count = |status: &str| found.values().filter(|one| one.status == status).count();
         println!(
@@ -252,9 +274,9 @@ pub(super) fn run(
     }
     if let Some(path) = report {
         let list: Vec<Value> = rows.iter().map(Row::json).collect();
-        fs::write(
+        super::write_report(
             &path,
-            serde_json::to_vec_pretty(&json!({"mode": mode, "engine": engine()?, "workers": threads, "totals": totals, "files": files, "cases": list}))?,
+            &json!({"mode": mode, "engine": engine()?, "workers": threads, "totals": totals, "files": files, "cases": list, "runs": runs}),
         )
         .with_context(|| format!("Cannot write {}", path.display()))?;
     }
@@ -1663,27 +1685,26 @@ impl<'a> Project<'a> {
         side: Side,
         cases: &[&Case],
         threads: usize,
+        files: &RunFiles,
     ) -> Result<BTreeMap<String, Outcome>> {
-        let results = self.home.join(format!("results-{}.jsonl", side.name()));
-        let _ = fs::remove_file(&results);
-        fs::write(&results, b"")?;
+        let _ = fs::remove_file(&files.results);
+        fs::write(&files.results, b"")?;
         let mut command = self.cargo(side)?;
         command.args(["--", "--exact", &format!("--test-threads={threads}")]);
         command.args(cases.iter().filter_map(|case| case.test.as_ref()));
-        command.env("LARAVEL_TEST_RESULTS", &results);
+        command.env("LARAVEL_TEST_RESULTS", &files.results);
         if std::env::var_os("RUST_MIN_STACK").is_none() {
             command.env("RUST_MIN_STACK", (16 << 20).to_string());
         }
         // Its output is of the failures, which the results have too: kept whole for who looks for more.
-        let log = self.home.join(format!("run-{}.log", side.name()));
-        let output = fs::File::create(&log)?;
+        let output = fs::File::create(&files.log)?;
         let status = command
             .stdout(output.try_clone()?)
             .stderr(output)
             .status()
             .context("Cannot start cargo")?;
         let mut found = BTreeMap::new();
-        for line in fs::read_to_string(&results)?.lines() {
+        for line in fs::read_to_string(&files.results)?.lines() {
             // A line that the end of the process cut is no result.
             let Ok(row) = serde_json::from_str::<Value>(line) else {
                 continue;
@@ -1717,11 +1738,11 @@ impl<'a> Project<'a> {
         let failed = found
             .values()
             .any(|one| matches!(one.status.as_str(), "failed" | "needs_php" | "not_run"));
-        if status.success() == failed || found.len() < known.len() {
+        if !status.success() || failed || found.len() < known.len() {
             println!(
                 "The run against {} ended with {status}: its output is in {}",
                 side.application(),
-                log.display()
+                files.log.display()
             );
         }
         ensure!(
@@ -1732,7 +1753,7 @@ impl<'a> Project<'a> {
             status.success() || failed || found.len() < known.len(),
             "The tests against {} ended with {status} and no failed case: see {}",
             side.application(),
-            log.display()
+            files.log.display()
         );
         Ok(found)
     }

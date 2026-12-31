@@ -1478,6 +1478,9 @@ LARAVEL_TEST_BROWSER_ENGINE=direct cargo laravel-test suite browser compare
 
 The command ends with an error unless some case passed and every other one passed or can't be compared, so
 read the count of those too. `--report` also has the SHA-256 of each file in Rust, checked before and after.
+For each side that ran, `runs.php` or `runs.rust` gives the paths to its complete Cargo
+`log` and case `results` JSONL. The command prints the log path if tests fail or
+results are missing. The next run of that side replaces these files.
 
 ### What ties a browser test to PHP
 
