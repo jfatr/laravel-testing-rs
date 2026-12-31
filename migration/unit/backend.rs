@@ -52,6 +52,13 @@ pub mod rust_backend {
         include!("connections.rs");
     }
 
+    /// The bindings of the queries that a test listens to.
+    #[cfg(rust_data)]
+    pub mod bindings {
+        use super::*;
+        include!("bindings.rs");
+    }
+
     /// The links that a fake disk signs.
     #[cfg(all(rust_data, not(php_application)))]
     pub mod disks {
@@ -562,6 +569,8 @@ pub mod rust_backend {
                     RESPONSES.with_borrow_mut(HashMap::clear);
                     #[cfg(rust_data)]
                     let embeds = !applied.is_empty() && facades::embeds();
+                    #[cfg(rust_data)]
+                    bindings::begin();
                     STATE.with_borrow_mut(|state| *state = State { uses, config: applied, skipped: std::mem::take(&mut state.skipped), ..State::default() });
                     // The helper `TestCase::setUp` does what the PHP test case's setUp does
                     // (`$this->user`...), before each case.
@@ -1446,6 +1455,27 @@ pub mod rust_backend {
         static FAKES: RefCell<Fakes> = RefCell::new(Fakes::default());
     }
 
+    /// Where the dates of a value are: the keys down to each, none for the value itself, and its number.
+    pub type Places = Vec<(Vec<Value>, usize)>;
+
+    /// A date of Carbon, which is an object: all that hold it see what a method changes in it. Here the value of a
+    /// date is its text, and this is what the text can't say.
+    #[derive(Clone)]
+    pub struct Dated {
+        text: Vec<u8>,
+        /// Whether it stops at the last moment of its second, where a method changed it.
+        end: Option<bool>,
+        /// Whether addDay() changes it, as Carbon, or makes another, as CarbonImmutable. None: nothing says.
+        changes: Option<bool>,
+        /// Whether something that has no number for it may hold it too: an object, a collection.
+        shared: bool,
+        /// A method was called that changes it only if it is a Carbon, which nothing says.
+        lost: bool,
+        /// The object that the steps of the test have for it.
+        #[allow(dead_code)]
+        handle: Option<u64>,
+    }
+
     /// What PHP's test case would hold: its models, `$this->...` and who it acts as.
     #[derive(Default)]
     pub struct State {
@@ -1477,6 +1507,10 @@ pub mod rust_backend {
         /// The texts of the dates that a method changed where no variable of the step tells of it: in a closure, or in
         /// an array or an object. With true, `$this` has it, for the rest of the case.
         pub moved: Vec<(Value, bool)>,
+        /// The dates of the case that a variable, a property or an item has, by the number that their places keep.
+        pub dates: Vec<Dated>,
+        /// The dates of the arguments of the closure that is called next, each by its place in the argument.
+        pub passed: Option<Vec<Places>>,
         /// The variables that a closure takes by reference.
         pub cells: Vec<Value>,
         /// The `static` variables that ran: the place of each, and its variable.
@@ -1750,6 +1784,36 @@ pub mod rust_backend {
 
     // --- Steps of testing.rs --------------------------------------------------
 
+    /// An expression that a step writes in letters, with a mark for each of its values.
+    fn expression_step(args: Vec<Value>) -> Result<Value> {
+        let [Text(code), Array(args)] = <[Value; 2]>::try_from(args).map_err(|_| "invalid expression step")? else {
+            return Err("invalid expression step".into());
+        };
+        // The evaluator reads an expression as the PHP that it is.
+        let mut php = String::new();
+        // One value given twice is one variable, as in Bus::dispatched($job)->count() + Bus::dispatchedSync($job)->count().
+        let mut values: Vec<Value> = Vec::new();
+        let mut args = args.into_iter().map(|(_, value)| value);
+        for letter in String::from_utf8(code)?.chars() {
+            match letter {
+                THIS => php.push_str("$this"),
+                VALUE => {
+                    let value = args.next().ok_or("invalid expression step")?;
+                    let index = values.iter().position(|known| *known == value).unwrap_or(values.len());
+                    if index == values.len() {
+                        values.push(value);
+                    }
+                    php.push_str(&format!("$value{index}"));
+                }
+                letter => php.push(letter),
+            }
+        }
+        for index in 0..values.len() {
+            php.push_str(&format!("\0value{index}"));
+        }
+        evaluated(&php, values)
+    }
+
     pub fn step(step: usize, args: Vec<Value>) -> Result<Value> {
         #[cfg(rust_data)]
         data::objects::unchanged(&args)?;
@@ -1761,6 +1825,11 @@ pub mod rust_backend {
         }
         #[cfg(rust_data)]
         data::objects::given(&args);
+        // The code of an expression with its values, whose dates stay the objects of the test.
+        #[cfg(rust_data)]
+        if step == 20 {
+            return expression_step(args);
+        }
         #[cfg(rust_data)]
         let json = step == 0 && args.get(2).is_some_and(|kind| string(kind).is_ok_and(|kind| kind.starts_with("json")));
         #[cfg(rust_data)]
@@ -1804,34 +1873,7 @@ pub mod rust_backend {
                 let [response, method, values] = <[Value; 3]>::try_from(args).map_err(|_| "invalid JSON:API step")?;
                 self::method(&response, &Expr::Literal(Null), &string(&method)?, array_items(values).into_iter().map(|(_, value)| value).collect())
             }
-            20 => {
-                let [Text(code), Array(args)] = <[Value; 2]>::try_from(args).map_err(|_| "invalid expression step")? else {
-                    return Err("invalid expression step".into());
-                };
-                // The evaluator reads an expression as the PHP that it is.
-                let mut php = String::new();
-                // One value given twice is one variable, as in Bus::dispatched($job)->count() + Bus::dispatchedSync($job)->count().
-                let mut values: Vec<Value> = Vec::new();
-                let mut args = args.into_iter().map(|(_, value)| value);
-                for letter in String::from_utf8(code)?.chars() {
-                    match letter {
-                        THIS => php.push_str("$this"),
-                        VALUE => {
-                            let value = args.next().ok_or("invalid expression step")?;
-                            let index = values.iter().position(|known| *known == value).unwrap_or(values.len());
-                            if index == values.len() {
-                                values.push(value);
-                            }
-                            php.push_str(&format!("$value{index}"));
-                        }
-                        letter => php.push(letter),
-                    }
-                }
-                for index in 0..values.len() {
-                    php.push_str(&format!("\0value{index}"));
-                }
-                evaluated(&php, values)
-            }
+            20 => expression_step(args),
             21 => {
                 let [mut subject, mut matcher, mut want] = <[Value; 3]>::try_from(args).map_err(|_| "invalid expectation step")?;
                 // `toHaveKey('a.b', $value)`: the entry, and then whether it equals the value.
@@ -3778,6 +3820,12 @@ pub mod rust_backend {
     /// ask. None when PHP has to compare: an operand has a handle, or too many digits.
     fn loosely_equal(a: &Value, b: &Value) -> Option<bool> {
         Some(match (a, b) {
+            (Object(_), Object(_)) => {
+                // Two objects made by the test: of one class and with the same properties.
+                let (Some((class, own)), Some((other, others))) = (plain_object(a), plain_object(b)) else { return None };
+                let properties = |all: Vec<(String, Value)>| Array(all.into_iter().map(|(name, value)| (text(&name), value)).collect());
+                a == b || class == other && loosely_equal(&properties(own), &properties(others))?
+            }
             (Callback(_) | Object(_) | Stream(_), _) | (_, Callback(_) | Object(_) | Stream(_)) => {
                 return None;
             }
@@ -3833,6 +3881,8 @@ pub mod rust_backend {
 
     /// The key PHP gives an array for a value: "7" is 7, null is "".
     fn array_key(value: &Value) -> Result<Value> {
+        #[cfg(rust_data)]
+        bindings::unread("a key", &[value])?;
         Ok(match value {
             Int(_) => value.clone(),
             Text(bytes) => std::str::from_utf8(bytes).map(key_of).unwrap_or_else(|_| value.clone()),
@@ -4763,9 +4813,9 @@ pub mod rust_backend {
     pub fn php(code: &str, args: Vec<Value>) -> Result<Value> {
         let moved = STATE.with_borrow_mut(|state| std::mem::take(&mut state.moved));
         #[cfg(rust_data)]
-        let value = data::objects::aside(|| expression(code, args).map(|(_, value)| value));
+        let value = data::objects::aside(|| expression(code, args).map(|(_, value, _)| value));
         #[cfg(not(rust_data))]
-        let value = expression(code, args).map(|(_, value)| value);
+        let value = expression(code, args).map(|(_, value, _)| value);
         STATE.with_borrow_mut(|state| state.moved = moved);
         value
     }
@@ -4777,14 +4827,36 @@ pub mod rust_backend {
         #[cfg(rust_data)]
         data::objects::begin();
         STATE.with_borrow_mut(|state| state.moved.retain(|(_, of_case)| *of_case));
-        let (expression, value) = expression(code, args)?;
+        let (expression, value, mut scope) = expression(code, args)?;
         #[cfg(rust_data)]
-        let value = data::objects::sealed(&expression, value)
-            .map(|value| if (Scope { locals: Vec::new() }).made(&expression) == Some(Made::End) { data::objects::ended(value) } else { value })
-            .inspect(|value| data::objects::fixed(value, !Scope { locals: Vec::new() }.changes(&expression)))
-            .map_err(|error| format!("{error}: {}", code.split('\0').next().unwrap_or_default()))?;
+        {
+            bindings::ended()?;
+            bindings::unread("the test", &[&value])?;
+        }
+        #[cfg(rust_data)]
+        let value = {
+            // What PHP has for a value that the evaluator gives: the same date that a place of the step has, or a new one.
+            let same = match &value {
+                Text(_) => scope.date_of(&expression),
+                _ => None,
+            };
+            let changes = scope.changes(&expression);
+            let places = if let Array(_) = &value { scope.dates_in(&expression, &value) } else { Vec::new() };
+            let is_end = scope.made(&expression) == Some(Made::End);
+            let sealed = data::objects::sealed(&expression, value).map_err(|error| format!("{error}: {}", code.split('\0').next().unwrap_or_default()))?;
+            let sealed = if is_end { data::objects::ended(sealed) } else { sealed };
+            let places = match (&sealed, same) {
+                (Array(_), _) => places,
+                (_, Some(id)) => vec![(Vec::new(), id)],
+                _ => {
+                    data::objects::noted(&sealed, changes);
+                    Vec::new()
+                }
+            };
+            Scope::hand(sealed, places)
+        };
         #[cfg(not(rust_data))]
-        let _ = expression;
+        let _ = (expression, &mut scope);
         Ok(value)
     }
 
@@ -4792,7 +4864,7 @@ pub mod rust_backend {
         if error.is::<Restart>() || error.is::<ServiceException>() || error.is::<Failed>() || error.to_string().contains("needs PHP") { error } else { needs_php(code, &error.to_string()).into() }
     }
 
-    fn expression(code: &str, args: Vec<Value>) -> Result<(Expr, Value)> {
+    fn expression(code: &str, args: Vec<Value>) -> Result<(Expr, Value, Scope)> {
         // php!(app, "code", a, b = 1) passes "code\0a\0b": the names of its arguments.
         let mut parts = code.split('\0');
         let code = parts.next().unwrap_or_default();
@@ -4809,10 +4881,14 @@ pub mod rust_backend {
         } else {
             collect_variables(&expression, &mut names);
         }
+        #[cfg(rust_data)]
+        let (args, dates): (Vec<Value>, Vec<Places>) = args.iter().map(|arg| (data::objects::opened(arg), Scope::taken(arg))).unzip();
         let all = Array(args.iter().cloned().enumerate().map(|(index, value)| (Int(index as i64), value)).collect());
         let mut locals: Vec<(String, Value)> = names.into_iter().zip(args).collect();
         #[cfg(rust_data)]
         {
+            let noted: Vec<(String, Value)> = locals.iter().zip(&dates).filter(|(_, places)| !places.is_empty()).map(|((name, _), places)| (format!("{name}{DATED}"), Scope::note(places))).collect();
+            locals.extend(noted);
             let made: Vec<(String, Value)> = locals.iter().filter_map(|(name, value)| Some((format!("{name}{MADE}"), Int(data::objects::made(value)? as i64)))).collect();
             locals.extend(made);
         }
@@ -4822,7 +4898,7 @@ pub mod rust_backend {
         }
         let mut scope = Scope { locals };
         let value = scope.eval(&expression).map_err(|error| told(code, error))?;
-        Ok((expression, value))
+        Ok((expression, value, scope))
     }
 
     fn needs_php(code: &str, why: &str) -> String {
@@ -6351,11 +6427,8 @@ pub mod rust_backend {
     }
 
     const NEXT_KEY: &str = " next key";
-    /// Kept in the same way, of a variable with a date: a method changed the date, it is the date of another variable,
-    /// and no method changes it.
-    const CHANGED: &str = " changed";
-    const SAME_DATE: &str = " same date";
-    const FIXED: &str = " fixed";
+    /// Kept in the same way, of a variable or of a property of the test: the dates that it has, by their numbers.
+    const DATED: &str = " dated";
     /// What a variable has: an object that is a text or an array here.
     const MADE: &str = " made";
 
@@ -6473,8 +6546,14 @@ pub mod rust_backend {
                             values.push(item);
                         }
                     }
-                    arg => values.push(self.eval(arg)?),
+                    arg => {
+                        values.push(self.eval(arg)?);
+                        self.share(arg);
+                    }
                 }
+            }
+            if values.len() == args.len() {
+                values.iter_mut().zip(args).for_each(|(value, arg)| self.is_now(arg, value));
             }
             Ok(values)
         }
@@ -6498,7 +6577,9 @@ pub mod rust_backend {
                     }
                     Stmt::Return(value) => return Ok(Flow::Return(value.as_ref().map(|value| self.eval(value)).transpose()?.unwrap_or(Null))),
                     Stmt::Foreach(items, key, target, body) => {
+                        let listed = items;
                         let items = self.eval(items)?;
+                        let dates = self.dates_in(listed, &items);
                         // The public properties of a plain object.
                         let items = match plain_object(&items) {
                             Some((class, properties)) if class == "stdClass" => Array(properties.into_iter().map(|(name, value)| (text(&name), value)).collect()),
@@ -6506,6 +6587,7 @@ pub mod rust_backend {
                         };
                         let Array(items) = items else { return Err(format!("foreach over {}", shown(&items)).into()) };
                         for (index, item) in items {
+                            let of_item = Self::below(&dates, &index);
                             if let Some(key) = key {
                                 self.assign(&Expr::Variable(key.clone()), index)?;
                             }
@@ -6519,9 +6601,13 @@ pub mod rust_backend {
                                         };
                                         let value = entry(&item, &part_key)?.cloned().unwrap_or(Null);
                                         self.assign(part, value)?;
+                                        self.hold_dates(part, Self::below(&of_item, &part_key), Vec::new());
                                     }
                                 }
-                                target => self.assign(target, item)?,
+                                target => {
+                                    self.assign(target, item)?;
+                                    self.hold_dates(target, of_item, Vec::new());
+                                }
                             }
                             // `break 2` leaves this loop and one more.
                             match self.run(body)? {
@@ -6697,7 +6783,15 @@ pub mod rust_backend {
         /// The array of a place, with something else in it: the next keys of the others stay.
         fn assign_within(&mut self, array: &Expr, value: Value, changed: Option<&Expr>) -> Result<()> {
             let mut kept: Vec<(String, Value)> = self.locals.iter().filter(|(local, _)| local.ends_with(NEXT_KEY)).cloned().collect();
+            let mut base = array;
+            while let Expr::Index(array, _) = base {
+                base = array;
+            }
+            let dates = self.rooted(base).map(|(name, of_test, _)| (self.numbered(&name, of_test), name, of_test));
             self.assign(array, value)?;
+            if let Some((dates, name, of_test)) = dates {
+                self.keep_numbers(&name, of_test, &dates);
+            }
             if let Some(changed) = changed.and_then(Self::place) {
                 kept.retain(|(local, _)| !local.starts_with(&changed));
             }
@@ -6715,6 +6809,7 @@ pub mod rust_backend {
             ];
             let is_date = |class: &str| matches!(short(class), "Carbon" | "CarbonImmutable" | "Date");
             Some(match expression {
+                Expr::Variable(_) | Expr::Property(..) | Expr::Index(..) if self.ends(expression).is_some() => if self.ends(expression) == Some(true) { Made::End } else { Made::Date },
                 Expr::Variable(name) => match self.locals.iter().find(|(local, _)| local.strip_suffix(MADE) == Some(name))?.1 {
                     Int(0) => Made::Date,
                     Int(1) => Made::End,
@@ -6722,7 +6817,8 @@ pub mod rust_backend {
                     _ => Made::Dates,
                 },
                 Expr::Assign(_, given) => self.made(given)?,
-                Expr::Call(name, _) => match name.trim_start_matches('\\') {
+                Expr::Call(name, args) => match name.trim_start_matches('\\') {
+                    "__clone" => self.made(args.first()?)?,
                     "now" | "today" => Made::Date,
                     "collect" => Made::Collection,
                     _ => return None,
@@ -6743,6 +6839,8 @@ pub mod rust_backend {
 
         /// Whether PHP takes a value for true: a collection is one also when it is empty.
         fn holds(&self, expression: &Expr, value: &Value) -> bool {
+            #[cfg(rust_data)]
+            bindings::looked(value);
             value.truthy() || self.made(expression) == Some(Made::Collection)
         }
 
@@ -6784,83 +6882,458 @@ pub mod rust_backend {
             })
         }
 
-        /// Whether a method like addDay() changes the date that an expression gives, or makes another one.
-        fn changes(&self, date: &Expr) -> bool {
+        /// Whether a method like addDay() changes the date that an expression gives, or makes another one. None: nothing says.
+        fn changes(&self, date: &Expr) -> Option<bool> {
             let of_laravel = || !language::constant("now() is immutable").is_some_and(|fixed| fixed.truthy());
             match date {
-                Expr::Static(class, ..) => match short(class) {
-                    "CarbonImmutable" => false,
-                    "Date" => of_laravel(),
-                    _ => true,
+                Expr::Static(class, ..) | Expr::New(class, _) => match short(class) {
+                    "CarbonImmutable" => Some(false),
+                    "Date" => Some(of_laravel()),
+                    "Carbon" => Some(true),
+                    _ => None,
                 },
-                Expr::Call(name, _) if matches!(name.trim_start_matches('\\'), "now" | "today") => of_laravel(),
-                Expr::Method(_, name, ..) if name == "toImmutable" => false,
-                Expr::Method(_, name, ..) if name == "toMutable" => true,
-                Expr::Method(date, ..) => self.changes(date),
-                Expr::Variable(name) => !self.is_noted(name, FIXED),
+                Expr::Call(name, _) if matches!(name.trim_start_matches('\\'), "now" | "today") => Some(of_laravel()),
+                Expr::Method(_, name, ..) if name == "toImmutable" => Some(false),
+                Expr::Method(_, name, ..) if name == "toMutable" => Some(true),
+                Expr::Call(name, date) if name == "__clone" => self.changes(date.first()?),
+                Expr::Method(date, name, ..) if name == "copy" || name == "clone" || Self::is_change(name) => self.changes(date),
                 Expr::Assign(_, date) => self.changes(date),
-                _ => true,
+                place => {
+                    let id = self.number(place)?;
+                    STATE.with_borrow(|state| state.dates.get(id).and_then(|date| date.changes))
+                }
             }
         }
 
-        fn is_noted(&self, name: &str, note: &str) -> bool {
-            self.locals.iter().any(|(local, _)| local.strip_suffix(note) == Some(name))
+        /// The methods that change a date of Carbon, and give it back.
+        fn is_change(method: &str) -> bool {
+            const STARTS: [&str; 16] = ["add", "sub", "set", "startOf", "endOf", "firstOf", "lastOf", "nthOf", "next", "previous", "ceil", "floor", "round", "modify", "shiftTimezone", "utc"];
+            const UNITS: [&str; 9] = ["year", "month", "day", "hour", "minute", "second", "millisecond", "microsecond", "timezone"];
+            STARTS.iter().any(|start| method.starts_with(start)) || UNITS.contains(&method)
         }
 
-        /// What an assignment tells of the date that a variable gets.
-        fn note_date(&mut self, name: &str, given: &Expr) {
-            if !self.changes(given) {
-                self.locals.push((format!("{name}{FIXED}"), Null));
-            } else if let Expr::Variable(other) = given {
-                self.locals.push((format!("{name}{SAME_DATE}"), text(other)));
-                self.locals.push((format!("{other}{SAME_DATE}"), text(name)));
+        fn is_dated(value: &Value) -> bool {
+            matches!(value, Text(date) if date.len() >= 19 && date[..4].iter().all(u8::is_ascii_digit) && date[4] == b'-' && date[7] == b'-' && date[13] == b':')
+        }
+
+        /// The variable or the property of the test whose value has the place, and the keys down to it.
+        fn rooted(&self, place: &Expr) -> Option<(String, bool, Vec<Value>)> {
+            match place {
+                Expr::Variable(name) if name != "this" => Some((name.clone(), false, Vec::new())),
+                Expr::Property(object, name, _) if matches!(&**object, Expr::Variable(this) if this == "this") && !self.locals.iter().any(|(local, bound)| local == "this" && *bound != Object(u64::MAX)) => Some((name.clone(), true, Vec::new())),
+                Expr::Index(array, key) => {
+                    let (name, of_test, mut keys) = self.rooted(array)?;
+                    keys.push(match &**key {
+                        Expr::Literal(key @ (Text(_) | Int(_))) => key.clone(),
+                        Expr::Variable(key) => self.locals.iter().find(|(local, _)| local == key).map(|(_, key)| in_cell(key)).filter(|key| matches!(key, Text(_) | Int(_)))?,
+                        _ => return None,
+                    });
+                    Some((name, of_test, keys))
+                }
+                _ => None,
             }
         }
 
-        /// `$date->addDay()` changes the date that `$date` has, and here a date is a text: who reads it later needs PHP.
+        fn note(places: &[(Vec<Value>, usize)]) -> Value {
+            let list = |items: Vec<Value>| Array(items.into_iter().enumerate().map(|(at, item)| (Int(at as i64), item)).collect());
+            list(places.iter().map(|(keys, id)| list(vec![list(keys.clone()), Int(*id as i64)])).collect())
+        }
+
+        /// The dates that a variable or a property of the test has.
+        fn numbered(&self, name: &str, of_test: bool) -> Places {
+            let (name, of_test) = &self.kept_as(name, of_test);
+            let find = |all: &[(String, Value)]| all.iter().find(|(local, _)| local.strip_suffix(DATED) == Some(name)).map(|(_, note)| note.clone());
+            let note = if *of_test { STATE.with_borrow(|state| find(&state.this)) } else { find(&self.locals) };
+            let read = |(_, place): (Value, Value)| {
+                let parts = array_items(place);
+                let [(_, keys), (_, Int(id))] = parts.as_slice() else { return None };
+                Some((array_items(keys.clone()).into_iter().map(|(_, key)| key).collect(), usize::try_from(*id).ok()?))
+            };
+            note.map(array_items).unwrap_or_default().into_iter().filter_map(read).collect()
+        }
+
+        /// The dates of a variable that a closure takes by reference are where its value is, for both.
+        fn kept_as(&self, name: &str, of_test: bool) -> (String, bool) {
+            let cell = if of_test { None } else { self.locals.iter().find(|(local, _)| local == name).and_then(|(_, held)| cell_of(held)) };
+            cell.map_or_else(|| (name.to_owned(), of_test), |at| (format!("{CELL} {at}"), true))
+        }
+
+        fn keep_numbers(&mut self, name: &str, of_test: bool, places: &[(Vec<Value>, usize)]) {
+            let (name, of_test) = &self.kept_as(name, of_test);
+            let put = |all: &mut Vec<(String, Value)>| {
+                all.retain(|(local, _)| local.strip_suffix(DATED) != Some(name));
+                if !places.is_empty() {
+                    all.push((format!("{name}{DATED}"), Self::note(places)));
+                }
+            };
+            if *of_test { STATE.with_borrow_mut(|state| put(&mut state.this)) } else { put(&mut self.locals) }
+        }
+
+        fn number(&self, place: &Expr) -> Option<usize> {
+            let (name, of_test, keys) = self.rooted(place)?;
+            self.numbered(&name, of_test).into_iter().find(|(own, _)| *own == keys).map(|(_, id)| id)
+        }
+
+        /// Whether the date of a place that a method changed stops at the last moment of its second.
+        fn ends(&self, place: &Expr) -> Option<bool> {
+            let id = self.number(place)?;
+            STATE.with_borrow(|state| state.dates.get(id).and_then(|date| date.end))
+        }
+
+        fn new_date(date: &[u8], changes: Option<bool>, shared: bool) -> usize {
+            STATE.with_borrow_mut(|state| {
+                state.dates.push(Dated { text: date.to_vec(), end: None, changes, shared, lost: false, handle: None });
+                state.dates.len() - 1
+            })
+        }
+
+        /// What an expression gave that doesn't say which date it is: it may be any of those with the same text.
+        fn may_be(text: &[u8]) {
+            STATE.with_borrow_mut(|state| state.dates.iter_mut().filter(|date| date.text == text).for_each(|date| date.shared = true));
+        }
+
+        /// What an expression gave, after others that come later in the same call or array: they may have changed it.
+        fn is_now(&self, expression: &Expr, value: &mut Value) {
+            if let (Text(_), Some(id)) = (&*value, self.date_of(expression)) {
+                *value = Text(STATE.with_borrow(|state| state.dates[id].text.clone()));
+            }
+        }
+
+        /// The dates of a value under these keys.
+        fn below(places: &[(Vec<Value>, usize)], key: &Value) -> Places {
+            places.iter().filter(|(keys, _)| keys.first() == Some(key)).map(|(keys, id)| (keys[1..].to_vec(), *id)).collect()
+        }
+
+        /// Gives a number to each date of a value that has none, whose origin nothing says.
+        fn number_all(value: &Value, keys: &mut Vec<Value>, changes: Option<bool>, places: &mut Places) {
+            match value {
+                value @ Text(date) if Self::is_dated(value) && !places.iter().any(|(own, _)| own == keys) => {
+                    Self::may_be(date);
+                    let id = Self::new_date(date, changes, true);
+                    places.push((keys.clone(), id));
+                }
+                // The evaluator's own are no arrays of the test.
+                Array(items) if !matches!(items.as_slice(), [(Text(key), _)] if key.starts_with(b"__")) => {
+                    for (key, item) in items {
+                        keys.push(key.clone());
+                        Self::number_all(item, keys, changes, places);
+                        keys.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        /// The dates of an argument that comes from a function of the framework: only its type says what they are.
+        fn unknown(value: &Value, param: &Param) -> Places {
+            let changes = match short(param.kind.trim_start_matches('?')) {
+                "CarbonImmutable" | "DateTimeImmutable" => Some(false),
+                "Carbon" => Some(true),
+                _ => None,
+            };
+            let mut places = Vec::new();
+            Self::number_all(value, &mut Vec::new(), changes, &mut places);
+            places
+        }
+
+        /// Whether an expression makes a date that nothing else has.
+        fn is_fresh(&self, date: &Expr) -> bool {
+            match date {
+                Expr::Static(..) => self.changes(date).is_some(),
+                Expr::New(..) | Expr::Literal(_) => true,
+                Expr::Call(name, _) => matches!(name.trim_start_matches('\\'), "now" | "today" | "__clone"),
+                Expr::Method(_, name, ..) if matches!(name.as_str(), "copy" | "clone" | "toImmutable" | "toMutable") => true,
+                Expr::Method(date, name, ..) if Self::is_change(name) => self.changes(date) == Some(false) || self.is_fresh(date),
+                _ => false,
+            }
+        }
+
+        /// The number of the date that an expression gave, when it is the one of a place.
+        fn date_of(&self, expression: &Expr) -> Option<usize> {
+            match expression {
+                Expr::Assign(target, _) => self.number(target),
+                Expr::Method(date, name, ..) if Self::is_change(name) && self.changes(date) == Some(true) => self.date_of(date),
+                place => self.number(place),
+            }
+        }
+
+        /// The dates of the value that an expression gave: those of its places, and a number for each that has none.
+        fn dates_in(&mut self, expression: &Expr, value: &Value) -> Places {
+            if !matches!(value, Text(_) | Array(_)) {
+                return Vec::new();
+            }
+            if let (Expr::Array(written), Array(items)) = (expression, value) {
+                if written.len() == items.len() && !written.iter().any(|(_, _, spread)| *spread) {
+                    let mut places = Vec::new();
+                    for ((_, item, _), (key, value)) in written.iter().zip(items) {
+                        places.extend(self.dates_in(item, value).into_iter().map(|(mut keys, id)| {
+                            keys.insert(0, key.clone());
+                            (keys, id)
+                        }));
+                    }
+                    return places;
+                }
+            }
+            let place = if let Expr::Assign(target, _) = expression { target } else { expression };
+            if let Some((name, of_test, keys)) = self.rooted(place) {
+                let mut all = self.numbered(&name, of_test);
+                let before = all.len();
+                let mut at = keys.clone();
+                Self::number_all(value, &mut at, None, &mut all);
+                if all.len() != before {
+                    self.keep_numbers(&name, of_test, &all);
+                }
+                return all.into_iter().filter(|(own, _)| own.starts_with(&keys)).map(|(own, id)| (own[keys.len()..].to_vec(), id)).collect();
+            }
+            match value {
+                Text(_) if !Self::is_dated(value) => Vec::new(),
+                Text(date) => {
+                    let id = self.date_of(expression).unwrap_or_else(|| {
+                        let fresh = self.is_fresh(expression);
+                        if !fresh {
+                            Self::may_be(date);
+                        }
+                        Self::new_date(date, self.changes(expression), !fresh)
+                    });
+                    vec![(Vec::new(), id)]
+                }
+                _ => {
+                    let mut places = Vec::new();
+                    Self::number_all(value, &mut Vec::new(), None, &mut places);
+                    places
+                }
+            }
+        }
+
+        /// The dates of the variable that an assignment changes only in part.
+        fn kept_dates(&self, target: &Expr) -> Places {
+            let array = if let Expr::Append(array) = target { array } else { target };
+            let Some((name, of_test, keys)) = self.rooted(array) else { return Vec::new() };
+            let whole = !matches!(target, Expr::Append(_));
+            self.numbered(&name, of_test).into_iter().filter(|(own, _)| !whole || !own.starts_with(&keys)).collect()
+        }
+
+        /// The dates of what an assignment gave to its target, beside those that its variable had in other places.
+        fn hold_dates(&mut self, target: &Expr, dates: Places, mut kept: Places) {
+            if let Expr::Array(parts) = target {
+                for (position, (key, part, _)) in parts.iter().enumerate() {
+                    let key = match key {
+                        Some(Expr::Literal(key)) => key.clone(),
+                        Some(_) => continue,
+                        None => Int(position as i64),
+                    };
+                    self.hold_dates(part, Self::below(&dates, &key), Vec::new());
+                }
+                return;
+            }
+            let (array, appended) = if let Expr::Append(array) = target { (&**array, true) } else { (target, false) };
+            let Some((name, of_test, mut keys)) = self.rooted(array) else {
+                // A property of an object, or a place whose key takes work: whoever reads it there has the date too.
+                STATE.with_borrow_mut(|state| dates.iter().for_each(|(_, id)| state.dates[*id].shared = true));
+                return;
+            };
+            if appended {
+                let Ok(Array(items)) = self.value_of(array) else { return };
+                let Some((last, _)) = items.last() else { return };
+                keys.push(last.clone());
+            }
+            kept.extend(dates.into_iter().map(|(own, id)| ([keys.clone(), own].concat(), id)));
+            self.keep_numbers(&name, of_test, &kept);
+        }
+
+        /// An argument that something else may keep: what its dates are is no longer only of their places.
+        fn share(&self, arg: &Expr) {
+            if let Expr::Array(items) = arg {
+                return items.iter().for_each(|(_, item, _)| self.share(item));
+            }
+            let place = if let Expr::Named(_, arg) = arg { arg } else { arg };
+            let ids: Vec<usize> = match self.rooted(place) {
+                Some((name, of_test, keys)) => self.numbered(&name, of_test).into_iter().filter(|(own, _)| own.starts_with(&keys)).map(|(_, id)| id).collect(),
+                None => self.date_of(place).into_iter().collect(),
+            };
+            STATE.with_borrow_mut(|state| ids.into_iter().for_each(|id| state.dates[id].shared = true));
+        }
+
+        /// What a place has now: a method may have changed its dates through another that has them.
+        fn as_it_is(&self, place: &Expr, value: &mut Value) -> Result<()> {
+            fn at<'a>(value: &'a mut Value, keys: &[Value]) -> Option<&'a mut Value> {
+                let Some((key, keys)) = keys.split_first() else { return Some(value) };
+                let Array(items) = value else { return None };
+                at(&mut items.iter_mut().find(|(own, _)| own == key)?.1, keys)
+            }
+            if !matches!(value, Text(_) | Array(_)) {
+                return Ok(());
+            }
+            /// Whether the value has a date whose text a method changed elsewhere, but where the places say which one it is.
+            fn has(value: &Value, moved: &[(Value, bool)], sure: &[Vec<Value>], keys: &mut Vec<Value>) -> bool {
+                match value {
+                    Text(_) => !sure.contains(keys) && moved.iter().any(|(date, _)| date == value),
+                    Array(items) => items.iter().any(|(key, item)| {
+                        keys.push(key.clone());
+                        let found = has(item, moved, sure, keys);
+                        keys.pop();
+                        found
+                    }),
+                    _ => false,
+                }
+            }
+            let mut sure = Vec::new();
+            if let Some((name, of_test, keys)) = self.rooted(place) {
+                for (own, id) in self.numbered(&name, of_test).into_iter().filter(|(own, _)| own.starts_with(&keys)) {
+                    let Some(date) = STATE.with_borrow(|state| state.dates.get(id).cloned()) else { continue };
+                    if date.lost {
+                        return Err(format!("needs PHP (whether a method changed the date of ${name})").into());
+                    }
+                    let own = own[keys.len()..].to_vec();
+                    if let Some(slot @ Text(_)) = at(value, &own) {
+                        *slot = Text(date.text);
+                    }
+                    if !date.shared {
+                        sure.push(own);
+                    }
+                }
+            }
+            // A model makes its dates again each time.
+            let of_model = matches!(place, Expr::Property(owner, ..) if !matches!(&**owner, Expr::Variable(this) if this == "this") && {
+                let owner = match &**owner {
+                    Expr::Variable(name) => self.locals.iter().find(|(local, _)| local == name).map(|(_, owner)| in_cell(owner)),
+                    Expr::Property(of, name, _) if matches!(&**of, Expr::Variable(this) if this == "this") => STATE.with_borrow(|state| state.this.iter().find(|(key, _)| key == name).map(|(_, owner)| owner.clone())),
+                    _ => None,
+                };
+                owner.is_some_and(|owner| model(&owner).is_some())
+            });
+            if !of_model && STATE.with_borrow(|state| !state.moved.is_empty() && has(value, &state.moved, &sure, &mut Vec::new())) {
+                return Err("needs PHP (a method changed a date that this may be)".into());
+            }
+            Ok(())
+        }
+
+        /// `$date->addDay()` changes the date that `$date` has, for all that have the same one.
         fn note_change(&mut self, object: &Expr, method: &str, before: &Value, after: &Value) {
-            let (Text(old), Text(_)) = (before, after) else { return };
-            let changes = ["add", "sub", "set", "startOf", "endOf", "firstOf", "lastOf", "nthOf", "next", "previous", "ceil", "floor", "round", "modify", "shiftTimezone"];
-            if before == after || !old.first().is_some_and(u8::is_ascii_digit) || !changes.iter().any(|start| method.starts_with(start)) || !self.changes(object) {
+            let (Text(old), Text(new)) = (before, after) else { return };
+            if !old.first().is_some_and(u8::is_ascii_digit) || !Self::is_dated(after) || !Self::is_change(method) {
+                return;
+            }
+            let ends = method.starts_with("endOf");
+            if before == after && !ends && !method.starts_with("startOf") {
                 return;
             }
             let object = if let Expr::Assign(target, _) = object { target } else { object };
-            let name = match object {
-                Expr::Variable(name) => name,
-                // A model makes its dates again each time.
-                Expr::Property(owner, ..) if !matches!(&**owner, Expr::Variable(name) if name == "this") => return,
-                Expr::Property(..) | Expr::Index(..) => {
-                    STATE.with_borrow_mut(|state| state.moved.push((before.clone(), matches!(object, Expr::Property(..)))));
-                    #[cfg(rust_data)]
-                    data::objects::changed(before);
+            if self.changes(object) == Some(false) {
+                return;
+            }
+            let id = match self.date_of(object) {
+                Some(id) => id,
+                None if self.rooted(object).is_some() => match self.dates_in(object, before).into_iter().find(|(keys, _)| keys.is_empty()) {
+                    Some((_, id)) => id,
+                    None => return,
+                },
+                // An item whose key takes work, or what a call gave: nothing says who else has it. A model makes its
+                // dates again each time.
+                None => {
+                    if before != after && !matches!(object, Expr::Property(..)) && !self.is_fresh(object) {
+                        Self::may_be(old);
+                        self.may_have_changed(before, false);
+                    }
                     return;
                 }
-                _ => return,
             };
-            let mut names = vec![name.clone()];
-            let mut at = 0;
-            while let Some(name) = names.get(at).cloned() {
-                for (local, other) in &self.locals {
-                    if let (Some(local), Ok(other)) = (local.strip_suffix(SAME_DATE), string(other)) {
-                        if local == name && !names.contains(&other) {
-                            names.push(other);
-                        }
-                    }
+            let Some(date) = STATE.with_borrow(|state| state.dates.get(id).cloned()) else { return };
+            if date.changes != Some(true) {
+                if before != after {
+                    STATE.with_borrow_mut(|state| state.dates[id].lost = true);
+                    self.may_have_changed(before, matches!(object, Expr::Property(..)));
                 }
-                at += 1;
+                return;
             }
-            self.locals.extend(names.iter().map(|name| (format!("{name}{CHANGED}"), Null)));
+            if date.shared && before != after {
+                self.may_have_changed(before, matches!(object, Expr::Property(..)));
+            }
+            let end = if ends { true } else if method.starts_with("startOf") || method == "setTime" { false } else { self.made(object) == Some(Made::End) };
+            STATE.with_borrow_mut(|state| {
+                state.dates[id].text = new.clone();
+                state.dates[id].end = Some(end);
+            });
+            #[cfg(rust_data)]
+            if let Some(handle) = date.handle {
+                data::objects::moved(handle, new, end);
+            }
+        }
+
+        /// Something that has no number for a date may have it: who reads this text later needs PHP.
+        fn may_have_changed(&self, before: &Value, of_case: bool) {
+            STATE.with_borrow_mut(|state| state.moved.push((before.clone(), of_case)));
             #[cfg(rust_data)]
             data::objects::changed(before);
         }
 
+        /// The dates of a value that a step gets, by the objects that the test has for them.
+        #[cfg(rust_data)]
+        fn taken(value: &Value) -> Places {
+            fn within(value: &Value, keys: &mut Vec<Value>, places: &mut Places) {
+                match value {
+                    Object(handle) => {
+                        if let Some(date) = data::objects::date(value) {
+                            let id = STATE.with_borrow_mut(|state| {
+                                state.dates.iter().position(|one| one.handle == Some(*handle)).unwrap_or_else(|| {
+                                    let end = Some(data::objects::is_end(value));
+                                    state.dates.push(Dated { text: date.into_bytes(), end, changes: data::objects::changes(value), shared: false, lost: false, handle: Some(*handle) });
+                                    state.dates.len() - 1
+                                })
+                            });
+                            places.push((keys.clone(), id));
+                        }
+                    }
+                    Array(items) => {
+                        for (key, item) in items {
+                            keys.push(key.clone());
+                            within(item, keys, places);
+                            keys.pop();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut places = Vec::new();
+            within(value, &mut Vec::new(), &mut places);
+            places
+        }
+
+        /// What a step gives, where a date that a place of it has stays the same object for the test.
+        #[cfg(rust_data)]
+        fn hand(value: Value, places: Places) -> Value {
+            fn at(value: Value, keys: &[Value], id: usize) -> Value {
+                match (keys.split_first(), value) {
+                    (None, new @ Object(_)) if data::objects::date(&new).is_some() => STATE.with_borrow_mut(|state| {
+                        let date = &mut state.dates[id];
+                        match date.handle {
+                            Some(handle) => Object(handle),
+                            None => {
+                                data::objects::noted(&new, date.changes);
+                                if let Object(handle) = new {
+                                    date.handle = Some(handle);
+                                }
+                                new
+                            }
+                        }
+                    }),
+                    (Some((key, keys)), Array(items)) => Array(items.into_iter().map(|(own, item)| if own == *key { (own, at(item, keys, id)) } else { (own, item) }).collect()),
+                    (_, value) => value,
+                }
+            }
+            places.into_iter().fold(value, |value, (keys, id)| at(value, &keys, id))
+        }
+
         fn assign(&mut self, target: &Expr, value: Value) -> Result<()> {
+            // Another array may have its dates at other places.
+            if let (Array(_), Some((name, of_test, keys))) = (&value, self.rooted(target)) {
+                let dates = self.numbered(&name, of_test);
+                STATE.with_borrow_mut(|state| dates.iter().filter(|(own, _)| keys.is_empty() && !own.is_empty()).for_each(|(_, id)| state.dates[*id].shared = true));
+            }
             match target {
                 Expr::Variable(name) if name != "this" => {
-                    self.locals.retain(|(local, other)| match local.strip_suffix(SAME_DATE) {
-                        Some(local) => local != name && *other != text(name),
-                        None => ![CHANGED, FIXED, MADE].iter().any(|note| local.strip_suffix(note) == Some(name)),
-                    });
+                    self.keep_numbers(name, false, &[]);
+                    self.locals.retain(|(local, _)| local.strip_suffix(MADE) != Some(name));
                     self.locals.retain(|(local, _)| !(local.ends_with(NEXT_KEY) && local.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('['))));
                     match self.locals.iter_mut().find(|(local, _)| local == name) {
                         Some((_, held)) if cell_of(held).is_some() => write_cell(held, value),
@@ -6870,9 +7343,12 @@ pub mod rust_backend {
                     Ok(())
                 }
                 Expr::Property(object, name, _) if name.contains("::$") || self.eval(object)? == Object(u64::MAX) => {
-                    STATE.with_borrow_mut(|state| match state.this.iter_mut().find(|(key, _)| key == name) {
-                        Some(entry) => entry.1 = value,
-                        None => state.this.push((name.clone(), value)),
+                    STATE.with_borrow_mut(|state| {
+                        state.this.retain(|(key, _)| key.strip_suffix(DATED) != Some(name));
+                        match state.this.iter_mut().find(|(key, _)| key == name) {
+                            Some(entry) => entry.1 = value,
+                            None => state.this.push((name.clone(), value)),
+                        }
                     });
                     Ok(())
                 }
@@ -6990,11 +7466,9 @@ pub mod rust_backend {
         }
 
         fn eval(&mut self, expression: &Expr) -> Result<Value> {
-            let value = self.value_of(expression)?;
-            if let (Expr::Variable(_) | Expr::Property(..) | Expr::Index(..), Text(_)) = (expression, &value) {
-                if STATE.with_borrow(|state| state.moved.iter().any(|(date, _)| *date == value)) {
-                    return Err("needs PHP (a method changed a date that this may be)".into());
-                }
+            let mut value = self.value_of(expression)?;
+            if matches!(expression, Expr::Variable(_) | Expr::Property(..) | Expr::Index(..)) {
+                self.as_it_is(expression, &mut value)?;
             }
             Ok(value)
         }
@@ -7008,12 +7482,7 @@ pub mod rust_backend {
                 Expr::Literal(value) => value.clone(),
                 // The object that `->call($object)` binds, or the test.
                 Expr::Variable(name) if name == "this" => self.locals.iter().find(|(local, _)| local == "this").map_or(Object(u64::MAX), |(_, value)| value.clone()),
-                Expr::Variable(name) => {
-                    if self.is_noted(name, CHANGED) {
-                        return Err(format!("needs PHP (a method changed the date of ${name})").into());
-                    }
-                    self.locals.iter().find(|(local, _)| local == name).map(|(_, value)| in_cell(value)).ok_or_else(|| format!("${name} is not given to the step"))?
-                }
+                Expr::Variable(name) => self.locals.iter().find(|(local, _)| local == name).map(|(_, value)| in_cell(value)).ok_or_else(|| format!("${name} is not given to the step"))?,
                 Expr::Array(items) => {
                     let mut array = Array(Vec::new());
                     for (key, value, spread) in items {
@@ -7028,20 +7497,23 @@ pub mod rust_backend {
                             (None, false) => append(&mut array, value)?,
                         }
                     }
+                    if let (Array(values), false) = (&mut array, items.iter().any(|(_, _, spread)| *spread)) {
+                        if values.len() == items.len() {
+                            values.iter_mut().zip(items).for_each(|((_, value), (_, item, _))| self.is_now(item, value));
+                        }
+                    }
                     array
                 }
                 Expr::Assign(target, value) => {
                     let given = value;
                     let value = self.eval(given)?;
                     let made = self.made(given);
+                    let dates = self.dates_in(given, &value);
+                    let kept = self.kept_dates(target);
                     self.assign(target, value.clone())?;
+                    self.hold_dates(target, dates, kept);
                     if let (Expr::Variable(name), Some(made), true) = (&**target, made, value != Null) {
                         self.locals.push((format!("{name}{MADE}"), Int(made as i64)));
-                    }
-                    if let (Expr::Variable(name), Text(date)) = (&**target, &value) {
-                        if date.first().is_some_and(u8::is_ascii_digit) {
-                            self.note_date(name, given);
-                        }
                     }
                     value
                 }
@@ -7071,6 +7543,8 @@ pub mod rust_backend {
                 // match compares with ===.
                 Expr::Match(subject, arms) => {
                     let subject = self.eval(subject)?;
+                    #[cfg(rust_data)]
+                    bindings::unread("match", &[&subject])?;
                     for (conditions, value) in arms {
                         let Some(conditions) = conditions else { continue };
                         for condition in conditions {
@@ -7324,6 +7798,10 @@ pub mod rust_backend {
                     if (name == "json" || name.ends_with("Json")) && target == Object(u64::MAX) && sources.iter().any(|arg| matches!(self.made(arg), Some(Made::Date | Made::End | Made::Dates))) {
                         return Err("needs PHP (a date in the JSON of a request that a closure sends)".into());
                     }
+                    let mut target = target;
+                    if !args.is_empty() {
+                        self.is_now(object, &mut target);
+                    }
                     // The microseconds of the last moment of a day, for the methods that read them.
                     let reads = ["diff", "eq", "ne", "is", "gt", "lt", "greater", "less", "between", "to", "format", "rawFormat", "getPrecise", "getTimestampMs", "min", "max", "travelTo"];
                     let (read, args) = if reads.iter().any(|start| name.starts_with(start)) && !matches!(name.as_str(), "toImmutable" | "toMutable") {
@@ -7427,6 +7905,11 @@ pub mod rust_backend {
                     let value = self.eval(&Expr::Binary("??", Box::new(args[0].clone()), Box::new(Expr::Literal(Null))))?;
                     Bool(!self.holds(&args[0], &value))
                 }
+                // A copy leaves the date that it is of as it was: nothing else has it.
+                Expr::Call(name, args) if name == "__clone" && args.len() == 1 => match self.eval(&args[0])? {
+                    date @ Text(_) => date,
+                    value => function(name, vec![value])?,
+                },
                 Expr::Call(name, args) if name == "__unset" => {
                     for target in args {
                         match target {
@@ -7502,8 +7985,9 @@ pub mod rust_backend {
                             (None, Some(Made::Collection)) => matches!(short(&class), "Collection" | "Enumerable" | "Arrayable" | "Jsonable" | "Countable" | "ArrayAccess" | "Traversable" | "IteratorAggregate" | "JsonSerializable"),
                             (None, Some(Made::Date | Made::End)) => match (short(&class), self.changes(&args[0])) {
                                 ("DateTimeInterface" | "CarbonInterface" | "JsonSerializable" | "Stringable", _) => true,
-                                ("CarbonImmutable" | "DateTimeImmutable", fixed) => !fixed,
-                                ("Carbon" | "DateTime", changes) => changes,
+                                ("CarbonImmutable" | "DateTimeImmutable", Some(changes)) => !changes,
+                                ("Carbon" | "DateTime", Some(changes)) => changes,
+                                ("CarbonImmutable" | "DateTimeImmutable" | "Carbon" | "DateTime", None) => return Err(format!("needs PHP (whether a date is a {})", short(&class)).into()),
                                 _ => false,
                             },
                             (None, _) => plain_object(&value).is_some_and(|(actual, _)| named(&actual) || language::is_kind(&actual, &class)),
@@ -7677,6 +8161,10 @@ pub mod rust_backend {
                     let (left_of, right_of) = (&**left, &**right);
                     let left = if *op == "??" { self.set_or_null(left_of)? } else { self.eval(left_of)? };
                     if *op == "??" {
+                        #[cfg(rust_data)]
+                        if let Some(value) = bindings::or_else(&left, || self.eval(right))? {
+                            return Ok(value);
+                        }
                         return if left == Null { self.eval(right) } else { Ok(left) };
                     }
                     // && and || stop at the left operand, as PHP does.
@@ -7690,6 +8178,8 @@ pub mod rust_backend {
                     if matches!(*op, "&&" | "||") {
                         return Ok(Bool(self.holds(right_of, &right)));
                     }
+                    #[cfg(rust_data)]
+                    bindings::unread(op, &[&left, &right])?;
                     let object = |made: Option<Made>| made.is_some_and(|made| made != Made::Dates);
                     let (made, other) = (object(self.made(left_of)), object(self.made(right_of)));
                     if matches!(*op, "===" | "!==") && (made || other) && left == right {
@@ -7778,14 +8268,20 @@ pub mod rust_backend {
                     // `use (&$name)`: the variable is the same one inside and outside, also when nothing has set it yet.
                     let kept: &[String] = if let Expr::Keeping(kept, _) = &**body { kept } else { &[] };
                     for name in kept {
+                        let dates = self.numbered(name, false);
+                        self.keep_numbers(name, false, &[]);
                         match self.locals.iter_mut().find(|(local, _)| local == name) {
                             Some((_, held)) if cell_of(held).is_some() => {}
                             Some((_, held)) => *held = new_cell(std::mem::replace(held, Null)),
                             None => self.locals.insert(0, (name.clone(), new_cell(Null))),
                         }
+                        self.keep_numbers(name, false, &dates);
                     }
+                    // One that another closure took by reference, and this one by its value.
+                    let shared = self.locals.iter().filter(|(name, value)| cell_of(value).is_some() && !kept.contains(name)).map(|(name, _)| (name, self.numbered(name, false)));
+                    let dates: Vec<(String, Value)> = shared.filter(|(_, dates)| !dates.is_empty()).map(|(name, dates)| (format!("{name}{DATED}"), Self::note(&dates))).collect();
                     let captured = self.locals.iter().map(|(name, value)| (name.clone(), if kept.contains(name) { value.clone() } else { in_cell(value) }));
-                    let closure = Closure { params: params.clone(), body: (**body).clone(), captured: captured.collect() };
+                    let closure = Closure { params: params.clone(), body: (**body).clone(), captured: captured.chain(dates).collect() };
                     STATE.with_borrow_mut(|state| {
                         state.closures.push(closure);
                         Callback(CLOSURES + state.closures.len() - 1)
@@ -7798,7 +8294,13 @@ pub mod rust_backend {
                         _ => None,
                     };
                     let values = self.eval_for(args, closure.as_ref(), "a closure")?;
-                    let value = language::call(&function, values)?;
+                    if args.len() == values.len() && !args.iter().any(|arg| matches!(arg, Expr::Named(..)) || matches!(arg, Expr::Call(name, _) if name == "...")) {
+                        let passed = args.iter().zip(&values).map(|(arg, value)| self.dates_in(arg, value)).collect();
+                        STATE.with_borrow_mut(|state| state.passed = Some(passed));
+                    }
+                    let value = language::call(&function, values);
+                    STATE.with_borrow_mut(|state| state.passed = None);
+                    let value = value?;
                     #[cfg(rust_data)]
                     data::objects::answered(closure.as_ref().map(|closure| &closure.body), &value);
                     value
@@ -8028,6 +8530,7 @@ pub mod rust_backend {
 
     /// What a function gives, and what its first parameter is when it ends.
     fn invoke_seen(function: &Value, args: Vec<Value>) -> Result<(Value, Option<Value>)> {
+        let passed = STATE.with_borrow_mut(|state| state.passed.take()).unwrap_or_default();
         let Callback(id) = function else { return Err(format!("a call of {}", shown(function)).into()) };
         // Below the closures' range: a callback of the case's Rust (`app.register(...)`).
         let Some(index) = id.checked_sub(CLOSURES) else {
@@ -8064,17 +8567,20 @@ pub mod rust_backend {
             locals.push((param.name.clone(), value));
         }
         let given = locals.clone();
+        for (at, param) in closure.params.iter().enumerate().filter(|(_, param)| !param.variadic) {
+            let places = match passed.get(at) {
+                Some(places) => places.clone(),
+                None => Scope::unknown(&locals[at].1, param),
+            };
+            if !places.is_empty() {
+                locals.push((format!("{}{DATED}", param.name), Scope::note(&places)));
+            }
+        }
         // What is known of a variable outside says nothing of a parameter with its name.
-        let of_parameter = |local: &str| closure.params.iter().any(|param| [CHANGED, SAME_DATE, FIXED, MADE].iter().any(|note| local.strip_suffix(note) == Some(&param.name)));
+        let of_parameter = |local: &str| closure.params.iter().any(|param| [DATED, MADE].iter().any(|note| local.strip_suffix(note) == Some(&param.name)));
         locals.extend(closure.captured.iter().filter(|(local, _)| !of_parameter(local)).cloned());
         let mut scope = Scope { locals };
         let value = scope.eval(&closure.body);
-        // A date that came from outside and that the function changed, which who called it has too.
-        for (name, before) in given.iter().chain(&closure.captured) {
-            if scope.is_noted(name, CHANGED) && matches!(in_cell(before), Text(_)) {
-                STATE.with_borrow_mut(|state| state.moved.push((in_cell(before), false)));
-            }
-        }
         for param in closure.params.iter().filter(|param| param.by_reference) {
             let after = scope.locals.iter().find(|(name, _)| *name == param.name).map(|(_, value)| in_cell(value));
             if value.is_ok() && after != given.iter().find(|(name, _)| *name == param.name).map(|(_, value)| value.clone()) {
@@ -8335,6 +8841,10 @@ pub mod rust_backend {
     }
 
     pub fn function(name: &str, args: Vec<Value>) -> Result<Value> {
+        #[cfg(rust_data)]
+        if let Some(value) = bindings::function(name, &args)? {
+            return Ok(value);
+        }
         #[cfg(rust_data)]
         if matches!(name, "__" | "trans") && !args.is_empty() && args.len() <= 3 {
             if let Some(line) = line(&args)? {
@@ -9034,6 +9544,10 @@ pub mod rust_backend {
     }
 
     pub fn static_call(class: &str, name: &str, args: Vec<Value>) -> Result<Value> {
+        #[cfg(rust_data)]
+        if let Some(value) = bindings::narrowed(&format!("{}::{name}()", short(class)), &args, &|args| static_call(class, name, args))? {
+            return Ok(value);
+        }
         if let Some(value) = events::static_call(class, name, &args)? {
             return Ok(value);
         }
@@ -9315,6 +9829,24 @@ pub mod rust_backend {
                 let sql = "SELECT to_json(EXISTS (SELECT 1 FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid JOIN pg_class c ON c.oid = i.indexrelid \
                     WHERE t.relname = $1 AND c.relname = $2))::text";
                 query_json(sql, vec![string(table)?, string(name)?])?.into_iter().next().unwrap_or(Bool(false))
+            }
+            // As Laravel reads them, of the schema that a table without one is in.
+            #[cfg(rust_data)]
+            ("Schema", "getForeignKeys", [table]) => {
+                let rule = |column: &str| format!("CASE c.{column} WHEN 'a' THEN 'no action' WHEN 'r' THEN 'restrict' WHEN 'c' THEN 'cascade' WHEN 'n' THEN 'set null' WHEN 'd' THEN 'set default' END");
+                let sql = format!(
+                    "SELECT json_build_object('name', c.conname, 'columns', json_agg(la.attname ORDER BY k.o), 'foreign_schema', fn.nspname, 'foreign_table', fc.relname, \
+                     'foreign_columns', json_agg(fa.attname ORDER BY k.o), 'on_update', {}, 'on_delete', {})::text \
+                     FROM pg_constraint c JOIN pg_class tc ON c.conrelid = tc.oid JOIN pg_namespace tn ON tn.oid = tc.relnamespace \
+                     JOIN pg_class fc ON c.confrelid = fc.oid JOIN pg_namespace fn ON fn.oid = fc.relnamespace \
+                     JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(n, o) ON true \
+                     JOIN pg_attribute la ON la.attrelid = c.conrelid AND la.attnum = k.n JOIN pg_attribute fa ON fa.attrelid = c.confrelid AND fa.attnum = c.confkey[k.o] \
+                     WHERE c.contype = 'f' AND tc.relname = $1 AND tn.nspname = current_schema() \
+                     GROUP BY c.conname, fn.nspname, fc.relname, c.confupdtype, c.confdeltype",
+                    rule("confupdtype"),
+                    rule("confdeltype")
+                );
+                steps::list_of(query_json(&sql, vec![string(table)?])?)
             }
             // The application in Rust loads nothing lazily: nothing to prevent.
             ("Model", "preventLazyLoading" | "preventSilentlyDiscardingAttributes" | "shouldBeStrict", _) => Null,
@@ -9777,7 +10309,9 @@ pub mod rust_backend {
             let recorded = recorded.into_iter().filter(|job| !self.carries(job));
             #[cfg(not(rust_data))]
             let recorded = recorded.into_iter();
-            let mut caught = recorded.map(in_php).map(|job| self.catch(job, false)).collect::<Result<Vec<Caught>>>()?;
+            #[cfg(rust_data)]
+            let recorded = jobs::php_classes(queue, recorded.collect())?.into_iter();
+            let mut caught = recorded.map(|job| self.catch(job, false)).collect::<Result<Vec<Caught>>>()?;
             for batch in queue.batches() {
                 if format!("{batch:?}").contains("continuation: Some(") {
                     // A chain that starts with a batch, which PHP dispatches as a job, ChainedBatch.
@@ -11294,6 +11828,8 @@ pub mod rust_backend {
     }
 
     fn method(target: &Value, source: &Expr, name: &str, args: Vec<Value>) -> Result<Value> {
+        #[cfg(rust_data)]
+        bindings::method(target, name, &args)?;
         // Str::uuid()->toString(), a Stringable.
         if args.is_empty() && matches!(name, "toString" | "value") && matches!(target, Text(_)) && matches!(source, Expr::Method(_, from, ..) if matches!(from.as_str(), "string" | "str"))
             || args.is_empty() && name == "toString" && matches!(target, Text(value) if value.len() == 36 && value.iter().filter(|byte| **byte == b'-').count() == 4) {

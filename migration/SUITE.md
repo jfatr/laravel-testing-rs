@@ -1106,8 +1106,10 @@ test application (`laravel::Application::scope`): a request step goes through
   row the model of the application in Rust writes runs its hooks and its listeners of `Created`,
   `Updated` and `Deleted`, and those of PHP only for the events that it doesn't hear. What the
   application itself writes has only its own. A listener that the test adds
-  (`Task::creating(fn ...)`) hears the writes of the steps; a step that enters the application needs
-  PHP from then on.
+  (`Task::creating(fn ...)`) hears the writes of the steps, and those of the application for
+  `creating`, `created`, `updating` and `retrieved`: what it throws before a write stops the write.
+  laravel-rust tells the SQL of a query and not its values, so a listener that reads a value that is
+  being written needs PHP, and so does one of another event once the application is entered.
 - **Named arguments.** `makeUser(role: 'admin')`, `new Request(uri: ...)`, `->postJson(data: ...)`
   reorder by the PHP signature: `suite rust` reads the functions and methods of the application's
   `tests/` into `signatures.rs` (names and PHP defaults), and the request methods of the test case
@@ -1153,9 +1155,17 @@ test application (`laravel::Application::scope`): a request step goes through
   `freeze_time`...). `Sleep::fake()` changes nothing, since nothing a test waits on sleeps in the
   application in Rust; asserting what slept needs PHP. `Storage::fake('disk')` fakes that disk of
   the application in Rust, which must define it.
-- **Doubles.** The test doubles of a file (classes it declares) exist only in PHP: declaring them
-  changes nothing here, and a step that uses one needs PHP. So do `resolve(Service::class)` of a
-  PHP service and an MCP server (`Server::actingAs()`), which the application in Rust may not have.
+- **Doubles.** `Mockery::mock()` and `spy()` make a double that answers and counts its calls as Mockery
+  does: `shouldReceive()`, `expects()`, `with()`, `andReturn()`, `andThrow()`, `once()`, `never()`,
+  `byDefault()`, and the checks of `Mockery::close()`. It takes part when the project says where the
+  application in Rust has a place for it: `Mailer::double` gets each double that a test binds as a
+  `Mailer` (`mock()`, `instance()`, `swap()`), puts it there and calls it with `doubles::answer`;
+  `Mailer::instance` is for a project that only tells the application to answer as the object does.
+  `doubles::for_application` runs a closure of the test inside the application, which gets what the
+  closure throws as its own error. The application doesn't take any other double: a case that checks
+  that it gets no call needs PHP, and so does one that fails with it. The classes that a file declares exist
+  only in PHP, and so does an MCP server (`Server::actingAs()`), which the application in Rust may
+  not have; `resolve(Service::class)` needs a helper for the service.
 - **Configuration.** The application in Rust reads its configuration once, when it is created.
   When a case's `config([...])` sets values that its application was not created with, the case
   runs again, from the start, in an application created with them (`with_config`); its rows roll
@@ -1220,7 +1230,8 @@ test application (`laravel::Application::scope`): a request step goes through
   `$job->timeout` work, and the closures of `assertPushed()` read the parameters, the `queue` and the `delay` of the
   jobs that the fake recorded. What the names don't tell, two helpers do: `SendInvoiceJob::fields` gets what the job
   in PHP has and gives the fields of the one in Rust, and `SendInvoiceJob::params` the other way round, or null when a
-  job in Rust that stands for two in PHP is of the other. `SendInvoiceJob::method` and `SendInvoiceJob->method` are
+  job in Rust that stands for two in PHP is of the other. With `params`, `Queue` and `Bus` also know
+  which of the two was dispatched. `SendInvoiceJob::method` and `SendInvoiceJob->method` are
   its own methods. Services given to `handle()` are ignored when they are the container's; a double needs PHP. The
   job runs without the middleware of the queue, as in PHP, and `Attempt::connection()` is empty.
 - **Session, users and facades.** `assertAuthenticatedAs()`, `Auth::user()`, `session()`, `assertRedirect()`,

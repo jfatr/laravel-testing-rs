@@ -2,6 +2,7 @@
 // the job of the application in Rust that does its work, built from the arguments. Compiled inside backend.rs, as steps.rs.
 
 use crate::app_jobs::{AppJob, Ended, Json};
+use std::collections::HashMap;
 use laravel::queue::QueueFake;
 
 /// A job of the application in PHP: the parameters of its constructor, with their defaults and types.
@@ -51,12 +52,51 @@ pub fn app_job(class: &str) -> Option<&'static AppJob> {
 /// The class in PHP of a job that the queue names, when it is one.
 pub fn php_class(queued: &str) -> Option<&'static str> {
     let job = crate::app_jobs::JOBS.iter().find(|job| (job.queued_as)() == queued)?;
-    let classes: Vec<_> = crate::factories::JOBS.iter().map(|(class, _)| *class).filter(|class| app_job(class).is_some_and(|found| found.name == job.name)).collect();
+    let classes = classes_in_php(job);
     match classes.as_slice() {
         [class] => Some(class),
         // One job in Rust for two of PHP: the helper `X::params` of each one tells which are its own.
         several => several.iter().copied().find(|class| plain(class.trim_start_matches('\\').rsplit('\\').next().unwrap_or(class)) == plain(job.name)),
     }
+}
+
+/// The classes in PHP of the jobs that a fake recorded, by the names it has of them. Of a job that stands for several
+/// classes, the name doesn't tell which one was dispatched: the helper `X::params` of each class does, by the fields.
+pub fn php_classes(fake: &QueueFake, queued: Vec<String>) -> Result<Vec<String>> {
+    let mut told: HashMap<&'static str, std::vec::IntoIter<Option<&'static str>>> = HashMap::new();
+    let mut classes = Vec::new();
+    for name in queued {
+        let job = crate::app_jobs::JOBS.iter().find(|job| (job.queued_as)() == name);
+        let several = job.map(classes_in_php).filter(|classes| classes.len() > 1);
+        let class = match (job, several) {
+            (Some(job), Some(several)) => {
+                if !told.contains_key(job.name) {
+                    let stored = (job.recorded)(fake).map_err(|error| error.to_string())?;
+                    let which = stored.iter().map(|(stored, ..)| told_by_fields(&several, stored)).collect::<Result<Vec<_>>>()?;
+                    told.insert(job.name, which.into_iter());
+                }
+                told.get_mut(job.name).and_then(Iterator::next).flatten()
+            }
+            _ => None,
+        };
+        classes.push(class.or_else(|| php_class(&name)).map_or(name, str::to_owned));
+    }
+    Ok(classes)
+}
+
+/// Whose fields these are, of the classes that a job stands for.
+fn told_by_fields(classes: &[&'static str], stored: &serde_json::Value) -> Result<Option<&'static str>> {
+    for class in classes {
+        let Some(params) = helper(&format!("{}::params", short(class))) else { continue };
+        if params(vec![parse_json(stored.to_string().as_bytes()).ok_or("a job")?])? != Null {
+            return Ok(Some(class));
+        }
+    }
+    Ok(None)
+}
+
+fn classes_in_php(job: &AppJob) -> Vec<&'static str> {
+    crate::factories::JOBS.iter().map(|(class, _)| *class).filter(|class| app_job(class).is_some_and(|found| found.name == job.name)).collect()
 }
 
 fn in_rust(class: &str) -> Result<&'static AppJob> {

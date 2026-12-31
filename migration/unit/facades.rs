@@ -8,6 +8,7 @@ use super::answers::*;
 
 const SESSION: &str = "Illuminate\\Session\\Store";
 const BROKER: &str = "Illuminate\\Auth\\Passwords\\PasswordBroker";
+const DISPATCHER: &str = "Illuminate\\Events\\Dispatcher";
 pub const CONNECTION: &str = "Illuminate\\Database\\Connection";
 const QUEUE_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\QueueFake";
 const COOKIE: &str = "Symfony\\Component\\HttpFoundation\\Cookie";
@@ -900,12 +901,11 @@ fn before_executing(function: &Value) -> Result<()> {
         if steps::own_query(query.location) {
             return Ok(());
         }
-        let (sql, connection) = (query.sql.clone(), query.connection.clone());
+        let (sql, bindings, connection) = (query.sql.clone(), query.bindings.clone(), query.connection.clone());
         let work = move || -> std::result::Result<(), String> {
             let connection = object(CONNECTION, vec![("getName()".into(), text(&connection))]);
-            // Its bindings are of Rust: a function that reads them needs PHP.
             let sql = text(&as_built(&sql));
-            data::objects::aside(|| catching(|| invoke(&Callback(id), vec![sql, object("the bindings of a query", Vec::new()), connection]))).map(|_| ()).map_err(|error| match error.downcast_ref::<ServiceException>() {
+            data::objects::aside(|| catching(|| invoke(&Callback(id), vec![sql, super::bindings::list(&bindings), connection]).and_then(|_| super::bindings::ended()))).map(|_| ()).map_err(|error| match error.downcast_ref::<ServiceException>() {
                 Some(thrown) => {
                     super::remember_thrown(thrown);
                     format!("\0{}", string(&thrown.message).unwrap_or_default())
@@ -1130,6 +1130,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         // The fake itself, whose methods are those of the facade.
         ("Queue", "getFacadeRoot", []) if FAKES.with_borrow(|fakes| fakes.queue.is_some()) => object(QUEUE_FAKE, Vec::new()),
         ("DB", "transactionLevel", []) => transaction_level()?,
+        ("DB", "getEventDispatcher", []) => object(DISPATCHER, Vec::new()),
         ("Event", "listen", [Text(event), listener @ Callback(_)]) if hear_transactions(&String::from_utf8_lossy(event), listener)? => Null,
         ("DB", "beforeExecuting", [function]) => {
             before_executing(function)?;
@@ -1209,6 +1210,8 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         (QUEUE_FAKE, ..) => fake_call("Queue", name, args)?,
         (CONNECTION, "getDriverName", []) => text("pgsql"),
         (CONNECTION, "transactionLevel", []) => transaction_level()?,
+        // The one of the facade, as each connection has it.
+        (DISPATCHER, "listen", args) => super::static_call("Illuminate\\Support\\Facades\\Event", "listen", args.to_vec())?,
         (CONNECTION, "beforeExecuting", [function]) => {
             before_executing(function)?;
             Null

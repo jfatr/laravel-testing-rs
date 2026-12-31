@@ -3712,8 +3712,8 @@ pub mod objects {
 
     thread_local! {
         static HELD: std::cell::RefCell<Vec<Held>> = const { std::cell::RefCell::new(Vec::new()) };
-        /// The dates among them that no method changes, and those that one did, by their place.
-        static FIXED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Whether a method changes a date among them, and those that one may have, by their place.
+        static KNOWN: std::cell::RefCell<Vec<(u64, Option<bool>)>> = const { std::cell::RefCell::new(Vec::new()) };
         static CHANGED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
         static LAST: std::cell::RefCell<Kind> = const { std::cell::RefCell::new(Kind::Plain) };
         /// The dates and the cases that the step read, as the evaluator has them.
@@ -3957,20 +3957,44 @@ pub mod objects {
         })
     }
 
-    /// Notes a date of the test that CarbonImmutable is the class of.
-    pub fn fixed(value: &Value, is: bool) {
-        if let (true, Object(id), Some(_)) = (is, value, date(value)) {
-            FIXED.with_borrow_mut(|fixed| fixed.push(*id));
+    /// Notes whether a method changes a date of the test, as one of Carbon, or makes another one. None: nothing says.
+    pub fn noted(value: &Value, changes: Option<bool>) {
+        if let (Object(id), Some(_)) = (value, date(value)) {
+            KNOWN.with_borrow_mut(|known| known.push((*id, changes)));
         }
     }
 
-    /// Notes that a method of the step changed the date that the test holds: its text here is the one before.
+    pub fn changes(value: &Value) -> Option<bool> {
+        let Object(id) = value else { return None };
+        KNOWN.with_borrow(|known| known.iter().rev().find(|(one, _)| one == id).and_then(|(_, changes)| *changes))
+    }
+
+    /// Whether the date of the test stops at the last moment of its second.
+    pub fn is_end(value: &Value) -> bool {
+        matches!(held(value), Some(Held::Date(date)) if date.ends_with(LAST_MOMENT))
+    }
+
+    /// A method of a step changed the date that the test holds.
+    pub fn moved(handle: u64, date: &[u8], end: bool) {
+        let mut date = String::from_utf8_lossy(date).into_owned();
+        if end && date.len() == 19 {
+            date.push_str(LAST_MOMENT);
+        }
+        HELD.with_borrow_mut(|held| {
+            if let Some(one) = held.get_mut(handle.wrapping_sub(HANDLES) as usize) {
+                *one = Held::Date(date.clone());
+            }
+        });
+        GIVEN.with_borrow_mut(|given| given.push((opened(&Object(handle)), Held::Date(date))));
+    }
+
+    /// Notes that a method may have changed a date that the test holds with this text.
     pub fn changed(before: &Value) {
         let of_test = HELD.with_borrow(|held| {
             let same = |one: &Held| matches!(one, Held::Date(date) if text(date.strip_suffix(LAST_MOMENT).unwrap_or(date)) == *before);
             held.iter().enumerate().filter(|(_, one)| same(one)).map(|(index, _)| HANDLES + index as u64).collect::<Vec<_>>()
         });
-        FIXED.with_borrow(|fixed| CHANGED.with_borrow_mut(|changed| changed.extend(of_test.into_iter().filter(|id| !fixed.contains(id)))));
+        CHANGED.with_borrow_mut(|changed| changed.extend(of_test.into_iter().filter(|id| super::objects::changes(&Object(*id)) != Some(false))));
     }
 
     /// A date that a step before changed needs PHP.
@@ -3983,7 +4007,7 @@ pub mod objects {
             }
         }
         let found = CHANGED.with_borrow(|changed| !changed.is_empty() && args.iter().any(|arg| is_changed(arg, changed)));
-        if found { Err("needs PHP (a step before changed this date)".into()) } else { Ok(()) }
+        if found { Err("needs PHP (a step before may have changed this date)".into()) } else { Ok(()) }
     }
 
     pub fn date(value: &Value) -> Option<String> {

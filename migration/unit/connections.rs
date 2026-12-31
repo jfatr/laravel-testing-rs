@@ -5,6 +5,7 @@
 use super::facades::CONNECTION;
 
 const BUILDER: &str = "Illuminate\\Database\\Schema\\Builder";
+const PDO: &str = "PDO";
 const SETTING: &str = "database.connections.";
 
 thread_local! {
@@ -127,8 +128,31 @@ fn scalar(sql: &str, bindings: &[(Value, Value)]) -> Result<Value> {
     Ok(rows.into_iter().next().and_then(|row| array_items(row).into_iter().next()).map_or(Null, |(_, value)| value))
 }
 
+/// The PDO of a connection, for a statement that a test runs under Laravel: it goes where the queries of the
+/// connection go, in the transaction that is open there.
+fn pdo(class: &str, properties: Vec<(String, Value)>, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if class == CONNECTION {
+        // One that a function of `DB::beforeExecuting()` got tells its name in another way.
+        let named = properties.into_iter().find(|(name, _)| matches!(name.as_str(), "name" | "getName()"));
+        return Ok(Some(object(PDO, named.map(|(_, name)| ("name".into(), name)).into_iter().collect())));
+    }
+    let ("exec", [sql @ Text(_)]) = (name, args) else { return Err(format!("needs PHP ({class}->{name}())").into()) };
+    let run = || {
+        let done = wait(current()?.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(|error| format!("needs PHP (PDO->exec(): {error:#})"))?;
+        Ok(Int(i64::try_from(done.rows_affected())?))
+    };
+    match properties.first().map(|(_, name)| string(name)).transpose()?.filter(|name| !is_default(name)) {
+        Some(name) => on(&name, run),
+        None => run(),
+    }
+    .map(Some)
+}
+
 pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let Some((class, properties)) = plain_object(target) else { return Ok(None) };
+    if cfg!(not(php_application)) && (class == PDO || class == CONNECTION && matches!((name, args), ("getPdo", []))) {
+        return pdo(&class, properties, name, args);
+    }
     let owner = match class.as_str() {
         CONNECTION => "DB",
         BUILDER => "Schema",

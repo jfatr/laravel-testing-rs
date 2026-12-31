@@ -181,6 +181,8 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("UnhandledMatchError", "Error"),
     ("JsonException", "Exception"),
     ("LogicException", "Exception"),
+    ("PDOException", "RuntimeException"),
+    ("Illuminate\\Database\\QueryException", "PDOException"),
     ("BadFunctionCallException", "LogicException"),
     ("BadMethodCallException", "BadFunctionCallException"),
     ("DomainException", "LogicException"),
@@ -221,12 +223,32 @@ pub(super) fn parents_of(class: &str) -> Value {
 /// `new RuntimeException('...', 5, $previous)`: an exception whose constructor is PHP's.
 pub(super) fn exception(class: &str, args: &[Value]) -> Option<Value> {
     let class = class.trim_start_matches('\\');
+    if class == "Illuminate\\Database\\QueryException" {
+        return failed_query(class, args);
+    }
     let plain = EXCEPTIONS.iter().any(|(name, _)| *name == class && *name != "ErrorException") || crate::factories::EXCEPTIONS.iter().any(|(name, _, plain)| *name == class && *plain);
     if !plain || args.len() > 3 {
         return None;
     }
     let given = |at: usize, other: Value| args.get(at).cloned().unwrap_or(other);
     Some(object(class, vec![("message".into(), given(0, text(""))), ("code".into(), given(1, Int(0))), ("previous".into(), given(2, Null))]))
+}
+
+/// `new QueryException($connection, $sql, $bindings, $previous)`, whose message is the previous one with the query.
+fn failed_query(class: &str, args: &[Value]) -> Option<Value> {
+    let [connection, sql, bindings, previous] = args else { return None };
+    let (_, properties) = plain_object(previous)?;
+    let property = |wanted: &str| properties.iter().find(|(name, _)| name == wanted).map(|(_, value)| value.clone());
+    let sql = string(sql).ok()?;
+    let mut parts = sql.split('?');
+    let mut query = parts.next()?.to_owned();
+    let mut given = super::answers::wrapped(bindings).into_iter();
+    for part in parts {
+        query += &given.next().map_or(Some("?".to_owned()), |value| string(&value).ok())?;
+        query += part;
+    }
+    let message = format!("{} (Connection: {}, SQL: {query})", string(&property("message")?).ok()?, string(connection).ok()?);
+    Some(object(class, vec![("message".into(), text(&message)), ("code".into(), property("code").unwrap_or(Int(0))), ("previous".into(), previous.clone())]))
 }
 
 pub(super) fn thrown(value: &Value) -> Result<Box<dyn std::error::Error>> {
@@ -2076,6 +2098,10 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("hash", [algorithm, value]) => match string(algorithm)?.as_str() {
             "md5" => text(&md5_hex(&bytes_of(value)?)),
             "sha1" => text(&sha1_hex(&bytes_of(value)?)),
+            "xxh128" => match xxh128(&bytes_of(value)?) {
+                Some(hash) => text(&format!("{hash:032x}")),
+                None => return Err("needs PHP (hash('xxh128') of more than 240 bytes)".into()),
+            },
             "crc32b" => text(&format!("{:08x}", crc32(&bytes_of(value)?))),
             other => return Err(format!("hash() with {other}").into()),
         },
@@ -3145,4 +3171,97 @@ pub fn reflected(target: &Value, name: &str, args: &[Value]) -> Result<Option<Va
         (REFLECTED_OBJECT | REFLECTED_PROPERTY, ..) => return Err(format!("needs PHP ({class}->{name}())").into()),
         _ => None,
     })
+}
+
+// --- hash('xxh128') ---------------------------------------------------------------------------------
+
+/// The secret of XXH3, in words of eight bytes.
+const XXH3_SECRET: [u64; 24] = [
+    0xbe4b_a423_396c_feb8, 0x1cad_21f7_2c81_017c, 0xdb97_9083_e96d_d4de, 0x1f67_b3b7_a4a4_4072,
+    0x78e5_c0cc_4ee6_79cb, 0x2172_ffcc_7dd0_5a82, 0x8e24_43f7_7446_08b8, 0x4c26_3a81_e690_35e0,
+    0xcb00_c391_bb52_283c, 0xa32e_531b_8b65_d088, 0x4ef9_0da2_9748_6471, 0xd8ac_dea9_46ef_1938,
+    0x3f34_9ce3_3f76_faa8, 0x1d4f_0bc7_c7bb_dcf9, 0x3159_b4cd_4be0_518a, 0x6473_78d9_c97e_9fc8,
+    0xc3eb_d334_83ac_c5ea, 0xeb63_13fa_ffa0_81c5, 0x49da_f0b7_51dd_0d17, 0x9e68_d429_2655_16d3,
+    0xfca1_477d_58be_162b, 0xce31_d07a_d1b8_f88f, 0x2804_1695_8f3a_cb45, 0x7e40_4bbb_cafb_d7af,
+];
+const XXH_PRIME32_2: u64 = 0x85EB_CA77;
+const XXH_PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87;
+const XXH_PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const XXH_PRIME64_3: u64 = 0x1656_67B1_9E37_79F9;
+const XXH_PRIME64_4: u64 = 0x85EB_CA77_C2B2_AE63;
+
+/// XXH3 of 128 bits without a seed, of up to 240 bytes: longer texts take another way.
+fn xxh128(data: &[u8]) -> Option<u128> {
+    let secret: Vec<u8> = XXH3_SECRET.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let word = |bytes: &[u8], at: usize| (0..8).fold(0, |word, i| word | u64::from(bytes[at + i]) << (8 * i));
+    let half = |bytes: &[u8], at: usize| (0..4).fold(0, |half, i| half | u64::from(bytes[at + i]) << (8 * i));
+    let keys = |at: usize| word(&secret, at) ^ word(&secret, at + 8);
+    let product = |a: u64, b: u64| {
+        let product = u128::from(a) * u128::from(b);
+        (product as u64, (product >> 64) as u64)
+    };
+    let stir = |mut hash: u64| {
+        hash = (hash ^ hash >> 37).wrapping_mul(0x1656_6791_9E37_79F9);
+        hash ^ hash >> 32
+    };
+    let stir_as_64 = |mut hash: u64| {
+        hash = (hash ^ hash >> 33).wrapping_mul(XXH_PRIME64_2);
+        hash = (hash ^ hash >> 29).wrapping_mul(XXH_PRIME64_3);
+        hash ^ hash >> 32
+    };
+    let size = data.len();
+    let length = size as u64;
+    let (low, high) = match size {
+        0 => (stir_as_64(keys(64)), stir_as_64(keys(80))),
+        1..=3 => {
+            let low = u32::from(data[0]) << 16 | u32::from(data[size / 2]) << 24 | u32::from(data[size - 1]) | (size as u32) << 8;
+            let high = low.swap_bytes().rotate_left(13);
+            (stir_as_64(u64::from(low) ^ half(&secret, 0) ^ half(&secret, 4)), stir_as_64(u64::from(high) ^ half(&secret, 8) ^ half(&secret, 12)))
+        }
+        4..=8 => {
+            let keyed = (half(data, 0) | half(data, size - 4) << 32) ^ keys(16);
+            let (mut low, mut high) = product(keyed, XXH_PRIME64_1.wrapping_add(length << 2));
+            high = high.wrapping_add(low << 1);
+            low ^= high >> 3;
+            low = (low ^ low >> 35).wrapping_mul(0x9FB2_1C65_1E98_DF25);
+            (low ^ low >> 28, stir(high))
+        }
+        9..=16 => {
+            let (first, last) = (word(data, 0), word(data, size - 8));
+            let (mut low, mut high) = product(first ^ last ^ keys(32), XXH_PRIME64_1);
+            low = low.wrapping_add((length - 1) << 54);
+            let last = last ^ keys(48);
+            high = high.wrapping_add(last).wrapping_add((last & 0xFFFF_FFFF) * (XXH_PRIME32_2 - 1));
+            low ^= high.swap_bytes();
+            let (mixed, over) = product(low, XXH_PRIME64_2);
+            (stir(mixed), stir(over.wrapping_add(high.wrapping_mul(XXH_PRIME64_2))))
+        }
+        17..=240 => {
+            let folded = |at: usize, key: usize| {
+                let (low, high) = product(word(data, at) ^ word(&secret, key), word(data, at + 8) ^ word(&secret, key + 8));
+                low ^ high
+            };
+            let sum = |at: usize| word(data, at).wrapping_add(word(data, at + 8));
+            let mix = |(low, high): (u64, u64), one: usize, other: usize, key: usize| (low.wrapping_add(folded(one, key)) ^ sum(other), high.wrapping_add(folded(other, key + 16)) ^ sum(one));
+            let mut state = (length.wrapping_mul(XXH_PRIME64_1), 0);
+            if size <= 128 {
+                for part in (0..(size - 1) / 32 + 1).rev() {
+                    state = mix(state, 16 * part, size - 16 * (part + 1), 32 * part);
+                }
+            } else {
+                for part in 0..4 {
+                    state = mix(state, 32 * part, 32 * part + 16, 32 * part);
+                }
+                state = (stir(state.0), stir(state.1));
+                for part in 4..size / 32 {
+                    state = mix(state, 32 * part, 32 * part + 16, 32 * (part - 4) + 3);
+                }
+                state = mix(state, size - 16, size - 32, 103);
+            }
+            let high = state.0.wrapping_mul(XXH_PRIME64_1).wrapping_add(state.1.wrapping_mul(XXH_PRIME64_4)).wrapping_add(length.wrapping_mul(XXH_PRIME64_2));
+            (stir(state.0.wrapping_add(state.1)), stir(high).wrapping_neg())
+        }
+        _ => return None,
+    };
+    Some(u128::from(high) << 64 | u128::from(low))
 }

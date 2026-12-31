@@ -1199,7 +1199,7 @@ pub type Heard = std::sync::Arc<std::sync::Mutex<Vec<(String, f64)>>>;
 
 /// Whether the evaluator made this query, or a helper of the project.
 pub fn own_query(location: &std::panic::Location) -> bool {
-    ["backend.rs", "language.rs", "models.rs", "steps.rs", "events.rs", "jobs.rs", "facades.rs", "forms.rs", "mailer.rs", "disks.rs", "doubles.rs", "connections.rs", "fixtures.rs", "cases.rs", "helpers.rs"].iter().any(|own| location.file().ends_with(own))
+    ["backend.rs", "language.rs", "models.rs", "steps.rs", "events.rs", "jobs.rs", "facades.rs", "forms.rs", "mailer.rs", "disks.rs", "doubles.rs", "connections.rs", "bindings.rs", "fixtures.rs", "cases.rs", "helpers.rs"].iter().any(|own| location.file().ends_with(own))
 }
 
 fn listen() -> Result<()> {
@@ -1224,12 +1224,13 @@ fn listen() -> Result<()> {
             return;
         }
         let (sql, time, connection) = (query.sql.clone(), query.elapsed.as_secs_f64() * 1000.0, query.connection.clone());
+        let bindings = query.bindings.clone();
         heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((sql.clone(), time));
         if !listened.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         // They run now, in the transaction of the query: what they write is there for the next one.
-        let work = move || super::data::objects::aside(|| tell_listeners(&sql, time, &connection));
+        let work = move || super::data::objects::aside(|| tell_listeners(&sql, &bindings, time, &connection));
         let told = if std::thread::current().id() == case { work() } else { super::asks::on_case(&asked, "DB::listen()", work) };
         if let Err(why) = told {
             throws.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(why);
@@ -1281,16 +1282,15 @@ fn as_eloquent(sql: &str) -> String {
 }
 
 /// Runs the listeners of the test for a query. What one throws starts with a zero byte, the reasons don't.
-fn tell_listeners(sql: &str, time: f64, connection: &str) -> std::result::Result<(), String> {
+fn tell_listeners(sql: &str, bindings: &[laravel::db::Binding], time: f64, connection: &str) -> std::result::Result<(), String> {
     if of_sign_in(sql) {
         return Ok(());
     }
     let sql = as_eloquent(sql);
     for listener in STATE.with_borrow(|state| state.query_listeners.clone()) {
-        // Its bindings are of Rust: a listener that reads them needs PHP.
-        let event = vec![("sql".into(), text(&sql)), ("bindings".into(), object("the bindings of a query", Vec::new())), ("time".into(), Float(time)), ("connectionName".into(), text(connection))];
+        let event = vec![("sql".into(), text(&sql)), ("bindings".into(), super::bindings::list(bindings)), ("time".into(), Float(time)), ("connectionName".into(), text(connection))];
         let event = object("Illuminate\\Database\\Events\\QueryExecuted", event);
-        catching(|| invoke(&listener, vec![event])).map_err(|error| match error.downcast_ref::<ServiceException>() {
+        catching(|| invoke(&listener, vec![event]).and_then(|_| super::bindings::ended())).map_err(|error| match error.downcast_ref::<ServiceException>() {
             Some(thrown) => format!("\0{}", string(&thrown.message).unwrap_or_default()),
             None => error.to_string(),
         })?;

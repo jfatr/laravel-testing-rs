@@ -873,6 +873,7 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ("sha1(str_repeat($a, 40))", "b"),
     ("hash('md5', $a)", "b"),
     ("hash('crc32b', $a)", "b"),
+    ("hash('xxh128', $a)", "b"),
     ("bin2hex($a)", "b"),
     ("hex2bin(bin2hex($a))", "b"),
     ("dechex($a)", "i"),
@@ -1667,15 +1668,15 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ),
     (
         "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a->addDay(); return $a->toDateString(); })()",
-        None,
+        Some(r#""2026-02-01""#),
     ),
     (
         "(function () { $a = \\Illuminate\\Support\\Facades\\Date::parse('2026-01-31'); $a->subDays(2); return $a->toDateString(); })()",
-        None,
+        Some(r#""2026-01-29""#),
     ),
     (
         "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a; $b->addDay(); return $a->toDateString(); })()",
-        None,
+        Some(r#""2026-02-01""#),
     ),
     // A collection is an object: true also when it is empty, and no array.
     ("is_array(collect([]))", Some("false")),
@@ -1886,21 +1887,247 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     // A date that a closure, or an array that has it, changes.
     (
         "(function () { $d = \\Carbon\\Carbon::parse('2026-01-01'); collect([1, 2])->each(fn ($n) => $d->addDays($n)); return $d->toDateString(); })()",
-        None,
+        Some(r#""2026-01-04""#),
     ),
     (
         "(function () { $d = \\Carbon\\Carbon::parse('2026-01-01'); return collect([1, 2])->map(fn ($n) => $d->addDays($n)->toDateString())->all(); })()",
-        None,
+        Some(r#"["2026-01-02","2026-01-04"]"#),
     ),
     (
         "(function () { $d = \\Carbon\\Carbon::parse('2026-01-01'); (function ($to) { $to->addDay(); })($d); return $d->toDateString(); })()",
-        None,
+        Some(r#""2026-01-02""#),
     ),
     (
         "(function () { $a = ['d' => \\Carbon\\Carbon::parse('2026-01-01')]; $a['d']->addDay(); return $a['d']->toDateString(); })()",
+        Some(r#""2026-01-02""#),
+    ),
+    // All that hold a date see what a method changes in it, and nothing says it of one that a call gave.
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = ['x' => $a, 'y' => $a->copy()]; $a->addDay(); return $b['x']->toDateString() . $b['y']->toDateString(); })()",
+        Some(r#""2026-02-012026-01-31""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = ['x' => $a]; $c = $b; $c['x']->addDay(); return $a->toDateString() . $b['x']->toDateString(); })()",
+        Some(r#""2026-02-012026-02-01""#),
+    ),
+    (
+        "(function () { $l = [\\Carbon\\Carbon::parse('2026-01-01'), \\Carbon\\Carbon::parse('2026-02-01')]; foreach ($l as $d) { $d->addDay(); } return $l[0]->toDateString() . $l[1]->toDateString(); })()",
+        Some(r#""2026-01-022026-02-02""#),
+    ),
+    (
+        "(function () { $l = [\\Carbon\\Carbon::parse('2026-01-01')]; $d = $l[0]; $d = $d->copy()->addDay(); return $l[0]->toDateString() . $d->toDateString(); })()",
+        Some(r#""2026-01-012026-01-02""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $f = fn () => $a->addDay(); $f(); $f(); return $a->toDateString(); })()",
+        Some(r#""2026-02-02""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $f = function (\\Carbon\\Carbon $d) { $d->addDay(); return $d; }; $b = $f($a); $b->addDay(); return $a->toDateString(); })()",
         None,
     ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $a->endOfDay(); return $a->format('Y-m-d H:i:s.u'); })()",
+        Some(r#""2026-01-31 23:59:59.999999""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $a->endOfDay(); $a->startOfDay(); return $a->format('Y-m-d H:i:s.u'); })()",
+        Some(r#""2026-01-31 00:00:00.000000""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a; $a = \\Carbon\\Carbon::parse('2026-05-05'); $a->addDay(); return $b->toDateString(); })()",
+        Some(r#""2026-01-31""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a; $a = $a->copy(); $a->addDay(); return $a->toDateString() . $b->toDateString(); })()",
+        Some(r#""2026-02-012026-01-31""#),
+    ),
+    (
+        "(function () { [$a, $b] = [\\Carbon\\Carbon::parse('2026-01-31'), \\Carbon\\Carbon::parse('2026-03-31')]; $c = $a; $c->addDay(); return $a->toDateString() . $b->toDateString(); })()",
+        Some(r#""2026-02-012026-03-31""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $l = []; $l[] = $a; $l[] = $a; $l[1]->addDay(); return $l[0]->toDateString() . $a->toDateString(); })()",
+        Some(r#""2026-02-012026-02-01""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $c = collect([$a]); $c->first()->addDay(); return $a->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $c = collect([$a]); $c->each(fn ($d) => $d->addDay()); return $a->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $c = collect([$a]); $a->addDay(); return $c->first()->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = true ? $a : null; $b->addDay(); return $a->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a ?? null; $b->addDay(); return $a->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $a = \\Carbon\\CarbonImmutable::parse('2026-01-31'); $l = ['x' => $a]; $l['x']->addDay(); $b = $a; $b->addDay(); return $a->toDateString() . $l['x']->toDateString(); })()",
+        Some(r#""2026-01-312026-01-31""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\CarbonImmutable::parse('2026-01-31'); $m = $a->toMutable(); $m->addDay(); return $a->toDateString() . $m->toDateString(); })()",
+        Some(r#""2026-01-312026-02-01""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $i = $a->toImmutable(); $a->addDay(); return $i->toDateString() . $a->toDateString(); })()",
+        Some(r#""2026-01-312026-02-01""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); return [$a->addDay()->toDateString(), $a->addDay()->toDateString(), $a->toDateString()]; })()",
+        Some(r#"["2026-02-01","2026-02-02","2026-02-02"]"#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $a->addDay()->addDay(); return $a->toDateString(); })()",
+        Some(r#""2026-02-02""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); ($b = $a)->addDay(); return $a->toDateString() . $b->toDateString(); })()",
+        Some(r#""2026-02-012026-02-01""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $d = $a->diffInDays($a->addDays(3)); return [$d, $a->toDateString()]; })()",
+        Some(r#"[0,"2026-02-03"]"#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31 10:00:00'); $a->setTime(8, 30); return $a->toDateTimeString(); })()",
+        Some(r#""2026-01-31 08:30:00""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31 10:00:00'); $k = 'x'; $l = [$k => $a]; $l[$k]->addHour(); return $l['x']->toDateTimeString() . $a->toDateTimeString(); })()",
+        Some(r#""2026-01-31 11:00:002026-01-31 11:00:00""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $l = ['a' => ['b' => $a]]; $l['a']['b']->addDay(); return json_encode([$l['a']['b']->toDateString(), $a->toDateString()]); })()",
+        Some(r#""[\"2026-02-01\",\"2026-02-01\"]""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = max($a, \\Carbon\\Carbon::parse('2025-01-01')); $b->addDay(); return $a->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $s = '2026-01-31 00:00:00'; $a = \\Carbon\\Carbon::parse($s); $a->addDay(); return $s . $a->toDateString(); })()",
+        Some(r#""2026-01-31 00:00:002026-02-01""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = \\Carbon\\Carbon::parse('2026-01-31'); $a->addDay(); return $a->toDateString() . $b->toDateString(); })()",
+        Some(r#""2026-02-012026-01-31""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $l = [$a]; [$x] = $l; $x->addDay(); return $a->toDateString(); })()",
+        Some(r#""2026-02-01""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $l = [...[$a]]; $l[0]->addDay(); return $a->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $f = fn (...$d) => $d[0]->addDay(); $f($a); return $a->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); return $a->copy()->addDay()->isSameDay($a->addDay()); })()",
+        Some(r#"true"#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $f = function () use ($a) { return $a; }; $f()->addDay(); return $a->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $l = ['x' => \\Carbon\\Carbon::parse('2026-01-31')]; $d = array_values($l)[0]; $d->addDay(); return $l['x']->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $c = collect(['d' => $a]); $a->addDay(); return json_encode($c->map(fn ($d) => $d->toDateString())); })()",
+        None,
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $l = [$a]; $m = array_map(fn ($d) => $d->addDay()->toDateString(), $l); return $m[0] . $l[0]->toDateString(); })()",
+        None,
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a->copy(); $b->addDay(); $a->addDays(5); return $b->toDateString() . $a->toDateString(); })()",
+        Some(r#""2026-02-012026-02-05""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $f = fn ($d = null) => ($d ?? $a)->copy()->addDay()->toDateString(); return $f() . $f($a) . $a->toDateString(); })()",
+        Some(r#""2026-02-012026-02-012026-01-31""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $l = [$a]; $l[0] = $a->copy()->addDay(); $l[0]->addDay(); return $l[0]->toDateString() . $a->toDateString(); })()",
+        Some(r#""2026-02-022026-01-31""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $l = ['p' => 1, 'q' => $a]; $l['p'] = 2; $a->addDay(); return $l['p'] . $l['q']->toDateString(); })()",
+        Some(r#""22026-02-01""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $l = [$a, 1]; unset($l[1]); $a->addDay(); return $l[0]->toDateString(); })()",
+        Some(r#""2026-02-01""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); foreach ([1, 2] as $n) { $a->addDays($n); $s[] = $a->toDateString(); $t[] = $a; } return [$s, $t[0]->toDateString()]; })()",
+        Some(r#"[["2026-02-01","2026-02-03"],"2026-02-03"]"#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); return [$a->toDateString(), [$a, $a->addDay()][0]->toDateString()]; })()",
+        Some(r#"["2026-01-31","2026-02-01"]"#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $f = fn ($x, $y) => $x->toDateString() . $y->toDateString(); return $f($a, $a->addDay()); })()",
+        Some(r#""2026-02-012026-02-01""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $l = [\\Carbon\\Carbon::parse('2027-01-01'), $a]; sort($l); $a->addDay(); return $l[0]->toDateString(); })()",
+        None,
+    ),
+    // Each length takes a way of its own.
+    (
+        "hash('sha256', implode('', array_map(fn ($size) => hash('xxh128', substr(str_repeat('aB3é-ñ z@acme.test,', 20), 0, $size)), range(0, 240))))",
+        Some(r#""f88e2822fdac4398c06d5d66bbb4215ff76eab8c8f0d21c381a87120b0021dad""#),
+    ),
     // Another one that it makes leaves the first as it was.
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $n = 0; $f = function () use (&$n, $a) { $n++; $a->addDay(); }; $f(); $f(); return $n . $a->toDateString(); })()",
+        Some(r#""22026-02-02""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $f = function () use (&$a) { $a->addDay(); }; $f(); $f(); return $a->toDateString(); })()",
+        Some(r#""2026-02-02""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = $a; $f = function () use (&$a) { $a = \\Carbon\\Carbon::parse('2027-05-05'); $a->addDay(); }; $f(); return $a->toDateString() . $b->toDateString(); })()",
+        Some(r#""2027-05-062026-01-31""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $f = function () use (&$a) { $a->addDay(); }; $g = function () use ($a) { $a->addDay(); return $a->toDateString(); }; $f(); $x = $g(); $a = \\Carbon\\Carbon::parse('2030-01-01'); return $x . $g() . $a->toDateString(); })()",
+        Some(r#""2026-02-022026-02-032030-01-01""#),
+    ),
+    (
+        "(function () { $l = []; $d = \\Carbon\\Carbon::parse('2026-01-31'); $f = function () use (&$l, $d) { $l[] = $d; $l[] = $d->copy(); }; $f(); $d->addDay(); return $l[0]->toDateString() . $l[1]->toDateString(); })()",
+        Some(r#""2026-02-012026-01-31""#),
+    ),
+    (
+        "(function () { $last = null; $f = function ($d) use (&$last) { $last = $d; }; $a = \\Carbon\\Carbon::parse('2026-01-31'); $f($a); $a->addDay(); return $last->toDateString(); })()",
+        Some(r#""2026-02-01""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $b = (clone $a)->addDay(); $c = clone $a; $c->addDays(3); return $a->toDateString() . $b->toDateString() . $c->toDateString(); })()",
+        Some(r#""2026-01-312026-02-012026-02-03""#),
+    ),
+    (
+        "(function () { $a = \\Carbon\\Carbon::parse('2026-01-31'); $f = fn ($n) => (clone $a)->addDays($n); $x = $f(1); $a->addDay(); return $a->toDateString() . $x->toDateString(); })()",
+        Some(r#""2026-02-012026-02-01""#),
+    ),
     (
         "(function () { $d = \\Carbon\\Carbon::parse('2026-01-01'); return collect([1, 2])->map(fn ($n) => $d->copy()->addDays($n)->toDateString())->all(); })()",
         Some(r#"["2026-01-02","2026-01-03"]"#),
@@ -3242,6 +3469,28 @@ fn a_double_answers_what_the_test_says_and_counts_its_calls() {
 }
 
 #[test]
+fn two_objects_are_equal_with_one_class_and_the_same_properties() {
+    let php = |code: &str| rust_backend::php(code, vec![]).map_err(|error| error.to_string());
+    for (code, expected) in [
+        ("(object) ['a' => 1] == (object) ['a' => '1']", true),
+        ("(object) ['a' => 1] === (object) ['a' => 1]", false),
+        ("(object) ['a' => 1] == (object) ['a' => 2]", false),
+        ("[(object) ['a' => 1]] == [(object) ['a' => 1]]", true),
+        ("(object) ['a' => 1] != (object) ['a' => 1, 'b' => 2]", true),
+        (
+            "new \\App\\Services\\Parcel(2) == (object) ['weight' => 2]",
+            false,
+        ),
+        (
+            "new \\App\\Services\\Parcel(2) == new \\App\\Services\\Parcel(2)",
+            true,
+        ),
+    ] {
+        assert_eq!(php(code), Ok(Bool(expected)), "{code}");
+    }
+}
+
+#[test]
 fn the_container_gives_the_services_that_have_a_helper() {
     let run =
         |code: &str| rust_backend::evaluated(code, Vec::new()).map_err(|error| error.to_string());
@@ -3366,6 +3615,11 @@ fn a_class_that_the_step_names_as_it_runs_is_made_and_thrown() {
         let thrown = error.downcast_ref::<ServiceException>().expect(code);
         assert_eq!(thrown.message, text("too late"), "{code}");
     }
+    assert_eq!(
+        php("(function () { try { throw new \\Illuminate\\Database\\QueryException('pgsql', 'select * from t where a = ? and b = ?', ['x', 5], new \\RuntimeException('gone')); } catch (\\PDOException $error) { return $error->getMessage(); } })()")
+            .unwrap(),
+        text("gone (Connection: pgsql, SQL: select * from t where a = x and b = 5)")
+    );
 }
 
 #[test]
