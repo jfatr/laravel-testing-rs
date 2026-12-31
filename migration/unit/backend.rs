@@ -6740,6 +6740,8 @@ pub mod rust_backend {
     const DATED: &str = " dated";
     /// What a variable has: an object that is a text or an array here.
     const MADE: &str = " made";
+    /// Of a variable with a collection that nothing else has.
+    const OWN: &str = " own";
 
     /// An object of PHP that the evaluator has as its text or its array, as far as the expression says so.
     #[derive(Clone, Copy, PartialEq)]
@@ -7210,6 +7212,72 @@ pub mod rust_backend {
             })
         }
 
+        /// Whether an expression makes a collection that no variable has.
+        fn makes_collection(&self, expression: &Expr) -> bool {
+            const NEW: [&str; 32] = [
+                "chunk", "collapse", "combine", "concat", "countBy", "diff", "except", "filter", "flatMap", "flatten", "flip", "groupBy", "intersect", "keyBy", "keys", "map", "mapWithKeys", "merge", "only", "pluck", "reject", "reverse",
+                "skip", "slice", "sort", "sortBy", "sortByDesc", "take", "unique", "values", "where", "whereIn",
+            ];
+            match expression {
+                Expr::Call(..) | Expr::Static(..) => self.made(expression) == Some(Made::Collection),
+                Expr::Method(object, name, ..) => self.made(object) == Some(Made::Collection) && (NEW.contains(&name.as_str()) || language::changes_collection(name) && self.makes_collection(object)),
+                _ => false,
+            }
+        }
+
+        /// `$items->push(1)`: PHP changes the collection, which is the same one for each variable that has it.
+        fn change_collection(&mut self, object: &Expr, name: &str, args: &[Expr]) -> Result<Option<Value>> {
+            // `$items->push(1)->push(2)` changes the one of `$items`.
+            let mut place = object;
+            while let Expr::Method(inner, method, ..) = place {
+                if !language::changes_collection(method) && !matches!(method.as_str(), "each" | "tap" | "ensure") {
+                    return Ok(None);
+                }
+                place = inner;
+            }
+            let of_model = matches!(place, Expr::Property(owner, ..) if !matches!(&**owner, Expr::Variable(this) if this == "this"));
+            if !matches!(place, Expr::Variable(this) if this != "this") && !matches!(place, Expr::Property(..) | Expr::Index(..)) {
+                return Ok(None);
+            }
+            // The evaluator's own, as a query, are arrays too.
+            let is_collection = |value: &Value| matches!(value, Array(items) if !matches!(items.as_slice(), [(Text(key), _)] if key.starts_with(b"__")));
+            let own = matches!(place, Expr::Variable(name) if self.is_noted(name, OWN));
+            if !is_collection(&self.eval(place)?) {
+                return Ok(None);
+            }
+            let Array(items) = self.eval(object)? else { return Ok(None) };
+            let given = self.eval_named(args, &format!("Collection::{name}"))?;
+            let next = self.next_key(place);
+            let before = Array(items);
+            let Array(items) = &before else { unreachable!() };
+            if matches!(name, "push" | "add" | "put") && next > integer(&append_key(&before)?) {
+                return Err(format!("->{name}() after the last item of the collection went").into());
+            }
+            let Some((answer, after)) = language::changing_collection(items, name, &given)? else { return Ok(None) };
+            if after != before {
+                if !own {
+                    STATE.with_borrow_mut(|state| state.moved.push((before.clone(), false)));
+                }
+                if !of_model {
+                    self.assign(place, after.clone())?;
+                }
+                // PHP counts on from the last key that there was.
+                if matches!(name, "forget" | "pull" | "push" | "add" | "put") {
+                    if let Some(next) = next.max(integer(&append_key(&before)?)).filter(|next| Some(*next) > append_key(&after).ok().as_ref().and_then(integer)) {
+                        self.keep_next_key(place, next)?;
+                    }
+                }
+            }
+            if let Expr::Variable(name) = place {
+                self.locals.retain(|(local, _)| ![MADE, OWN].iter().any(|note| local.strip_suffix(note) == Some(name)));
+                self.locals.push((format!("{name}{MADE}"), Int(Made::Collection as i64)));
+                if own {
+                    self.locals.push((format!("{name}{OWN}"), Null));
+                }
+            }
+            Ok(Some(answer.unwrap_or(after)))
+        }
+
         /// Whether a method like addDay() changes the date that an expression gives, or makes another one. None: nothing says.
         fn changes(&self, date: &Expr) -> Option<bool> {
             let of_laravel = || !language::constant("now() is immutable").is_some_and(|fixed| fixed.truthy());
@@ -7661,7 +7729,7 @@ pub mod rust_backend {
             match target {
                 Expr::Variable(name) if name != "this" => {
                     self.keep_numbers(name, false, &[]);
-                    self.locals.retain(|(local, _)| local.strip_suffix(MADE) != Some(name));
+                    self.locals.retain(|(local, _)| ![MADE, OWN].iter().any(|note| local.strip_suffix(note) == Some(name)));
                     self.locals.retain(|(local, _)| !(local.ends_with(NEXT_KEY) && local.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('['))));
                     match self.locals.iter_mut().find(|(local, _)| local == name) {
                         Some((_, held)) if cell_of(held).is_some() => write_cell(held, value),
@@ -7801,7 +7869,24 @@ pub mod rust_backend {
 
         /// The same for what reads only the sign of strcmp(), or gives on what it gets: the error is an OnlySign then.
         fn signed(&mut self, expression: &Expr) -> Result<Value> {
+            let changes = || STATE.with_borrow(|state| state.moved.len());
+            let before = changes();
+            // A method that only reads the collection leaves it to its variable.
+            let own = match expression {
+                Expr::Method(object, name, args, _) => match &**object {
+                    Expr::Variable(variable) if self.is_noted(variable, OWN) && !matches!(name.as_str(), "each" | "tap" | "pipe" | "ensure") && !name.starts_with("when") && !name.starts_with("unless") => {
+                        let mut read = Vec::new();
+                        args.iter().for_each(|arg| collect_variables(arg, &mut read));
+                        (!read.contains(variable)).then_some(variable)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
             let value = self.value_of(expression);
+            if let Some(name) = own.filter(|name| !self.is_noted(name, OWN)) {
+                self.locals.push((format!("{name}{OWN}"), Null));
+            }
             if let Some(only) = language::only_sign(&value) {
                 // Any other function got it from a callback of its own.
                 let gives = match expression {
@@ -7817,8 +7902,15 @@ pub mod rust_backend {
             if let Some(only) = language::read_unsized(&value) {
                 return Err(only.into());
             }
-            if matches!(expression, Expr::Variable(_) | Expr::Property(..) | Expr::Index(..)) {
+            let is_place = matches!(expression, Expr::Variable(_) | Expr::Property(..) | Expr::Index(..));
+            if is_place {
                 self.as_it_is(expression, &mut value)?;
+            }
+            // A collection that a function changed as it ran may be what it gives.
+            if matches!(value, Array(_)) {
+                if STATE.with_borrow(|state| state.moved.iter().skip(if is_place { 0 } else { before }).any(|(changed, _)| *changed == value)) {
+                    return Err("needs PHP (a method changed a collection that this may be)".into());
+                }
             }
             Ok(value)
         }
@@ -7832,7 +7924,13 @@ pub mod rust_backend {
                 Expr::Literal(value) => value.clone(),
                 // The object that `->call($object)` binds, or the test.
                 Expr::Variable(name) if name == "this" => self.locals.iter().find(|(local, _)| local == "this").map_or(Object(u64::MAX), |(_, value)| value.clone()),
-                Expr::Variable(name) => self.locals.iter().find(|(local, _)| local == name).map(|(_, value)| in_cell(value)).ok_or_else(|| format!("${name} is not given to the step"))?,
+                Expr::Variable(name) => {
+                    let value = self.locals.iter().find(|(local, _)| local == name).map(|(_, value)| in_cell(value)).ok_or_else(|| format!("${name} is not given to the step"))?;
+                    if let Array(_) = value {
+                        self.locals.retain(|(local, _)| local.strip_suffix(OWN) != Some(name));
+                    }
+                    value
+                }
                 Expr::Array(items) => {
                     let mut array = Array(Vec::new());
                     for (key, value, spread) in items {
@@ -7864,8 +7962,12 @@ pub mod rust_backend {
                     let made = self.made(given);
                     let dates = self.dates_in(given, &value);
                     let kept = self.kept_dates(target);
+                    let own = matches!(value, Array(_)) && self.makes_collection(given);
                     self.assign(target, value.clone())?;
                     self.hold_dates(target, dates, kept);
+                    if let (Expr::Variable(name), true) = (&**target, own) {
+                        self.locals.push((format!("{name}{OWN}"), Null));
+                    }
                     if let (Expr::Variable(name), Some(made), true) = (&**target, made, value != Null) {
                         self.locals.push((format!("{name}{MADE}"), Int(made as i64)));
                     }
@@ -8087,6 +8189,11 @@ pub mod rust_backend {
                             let target = self.eval(tapped)?;
                             self.eval(&Expr::Method(Box::new(Expr::Literal(target.clone())), name.clone(), args.clone(), false))?;
                             return Ok(target);
+                        }
+                    }
+                    if language::changes_collection(name) {
+                        if let Some(value) = self.change_collection(object, name, args)? {
+                            return Ok(value);
                         }
                     }
                     // A query, a factory or an object takes the function itself; what else has one is a collection.
@@ -8657,6 +8764,10 @@ pub mod rust_backend {
                 }
                 Expr::Not(value) => Bool(!self.truth(value)?),
                 Expr::Lambda(params, body) => {
+                    // The function has the collections of the variables that it reads.
+                    let mut read = Vec::new();
+                    collect_variables(body, &mut read);
+                    self.locals.retain(|(local, _)| !local.strip_suffix(OWN).is_some_and(|name| read.iter().any(|one| one == name)));
                     // `use (&$name)`: the variable is the same one inside and outside, also when nothing has set it yet.
                     let kept: &[String] = if let Expr::Keeping(kept, _) = &**body { kept } else { &[] };
                     for name in kept {
@@ -13336,11 +13447,6 @@ pub mod rust_backend {
                     found
                 }
             }
-            ("push" | "add", [item]) => {
-                let mut found = Array(items.to_vec());
-                append(&mut found, item.clone())?;
-                found
-            }
             // array_merge() of the items that are arrays.
             ("collapse", []) => merged(items.iter().filter_map(|(_, item)| if let Array(inside) = item { Some(inside) } else { None }).flatten())?,
             // As many levels as it is told, or all of them.
@@ -13356,7 +13462,10 @@ pub mod rust_backend {
                 items.iter().for_each(|(_, item)| flat(item, levels, &mut found));
                 listed(found)
             }
-            _ => return language::of_collection(items, name, args),
+            _ => match language::changing_collection(items, name, args)? {
+                Some((answer, after)) => answer.unwrap_or(after),
+                None => return language::of_collection(items, name, args),
+            },
         }))
     }
 

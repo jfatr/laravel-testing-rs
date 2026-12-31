@@ -948,6 +948,74 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
     })
 }
 
+/// The methods that change the collection they are called on.
+pub(super) fn changes_collection(name: &str) -> bool {
+    matches!(name, "push" | "add" | "unshift" | "prepend" | "put" | "forget" | "pull" | "pop" | "shift" | "splice" | "transform")
+}
+
+/// What such a method gives, none for the collection itself, and the items after it.
+pub(super) fn changing_collection(items: &[(Value, Value)], name: &str, args: &[Value]) -> Result<Option<(Option<Value>, Value)>> {
+    let before = || Array(items.to_vec());
+    let itself = |after: Value| Ok(Some((None, after)));
+    match (name, args) {
+        ("push", added) => {
+            let mut after = before();
+            for item in added {
+                append(&mut after, item.clone())?;
+            }
+            itself(after)
+        }
+        ("add", [_]) => changing_collection(items, "push", args),
+        ("unshift", added) => itself(changing("array_unshift", &before(), added)?.1),
+        ("prepend", [item]) => itself(changing("array_unshift", &before(), std::slice::from_ref(item))?.1),
+        ("prepend", [item, key]) => {
+            let mut after = Array(Vec::new());
+            put_key(&mut after, key.clone(), item.clone())?;
+            for (key, item) in items {
+                if after.plain_entry(key).is_none() {
+                    after.put(key.clone(), item.clone())?;
+                }
+            }
+            itself(after)
+        }
+        ("put", [Null, _]) => changing_collection(items, "push", &args[1..]),
+        ("put", [key, item]) => {
+            let mut after = before();
+            put_key(&mut after, key.clone(), item.clone())?;
+            itself(after)
+        }
+        ("forget", [keys]) => {
+            let gone = if let Array(keys) = keys { keys.iter().map(|(_, key)| array_key(key)).collect::<Result<_>>()? } else { vec![array_key(keys)?] };
+            itself(Array(items.iter().filter(|(key, _)| !gone.contains(key)).cloned().collect()))
+        }
+        // Arr::pull(): a key with dots leads to an entry within.
+        ("pull", [key, rest @ ..]) if rest.len() <= 1 => {
+            let key = array_key(key)?;
+            match items.iter().find(|(own, _)| *own == key) {
+                Some((_, item)) => Ok(Some((Some(item.clone()), Array(items.iter().filter(|(own, _)| *own != key).cloned().collect())))),
+                None if matches!(&key, Text(path) if path.contains(&b'.')) => Err("->pull() of a key with dots".into()),
+                None => match rest.first() {
+                    Some(default @ Callback(_)) => Ok(Some((Some(call(default, Vec::new())?), before()))),
+                    default => Ok(Some((Some(default.cloned().unwrap_or(Null)), before()))),
+                },
+            }
+        }
+        ("pop" | "shift", []) => changing(if name == "pop" { "array_pop" } else { "array_shift" }, &before(), &[]).map(|(item, after)| Some((Some(item), after))),
+        ("pop" | "shift", [Int(1)]) => changing_collection(items, name, &[]),
+        ("pop", [Int(count)]) => {
+            let kept = items.len() - (*count).clamp(0, items.len() as i64) as usize;
+            Ok(Some((Some(listed(items[kept..].iter().rev().map(|(_, item)| item.clone()))), Array(items[..kept].to_vec()))))
+        }
+        ("shift", [Int(count @ 0..)]) => {
+            let (gone, rest) = items.split_at((*count as usize).min(items.len()));
+            Ok(Some((Some(listed(gone.iter().map(|(_, item)| item.clone()))), if gone.is_empty() { before() } else { renumbered(rest.iter().cloned()) })))
+        }
+        ("splice", [_, ..]) if args.len() <= 3 => changing("array_splice", &before(), args).map(|(gone, after)| Some((Some(gone), after))),
+        ("transform", [function @ Callback(_)]) => itself(super::collected(items, "map", std::slice::from_ref(function))?.ok_or("->transform()")?),
+        _ => Ok(None),
+    }
+}
+
 /// The items of an array without the gaps of its numbers; the names stay.
 fn renumbered(items: impl IntoIterator<Item = (Value, Value)>) -> Value {
     let mut numbers = 0..;
@@ -3383,7 +3451,6 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
             Array(found.into_iter().map(|(key, group)| (key, listed(group))).collect())
         }
         ("toJson", []) => php("json_encode", vec![whole()])?,
-        ("prepend", [item]) => php("array_merge", vec![list![item.clone()], whole()])?,
         ("collect" | "toBase" | "lazy", []) => whole(),
         _ => return Ok(None),
     }))

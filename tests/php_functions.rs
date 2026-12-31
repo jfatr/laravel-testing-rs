@@ -1564,6 +1564,60 @@ fn laravel_answers_as_recorded() {
 }
 
 const RECORDED: &[(&str, Option<&str>)] = &[
+    // A method that changes the collection of a variable. Another that has the same one needs PHP.
+    (
+        "(function () { $c = collect([1]); $c->push(2); $c->push(3)->push(4); return $c; })()",
+        Some(r#"[1,2,3,4]"#),
+    ),
+    (
+        "(function () { $c = collect(['a' => 1]); $c->put('b', 2); $c['c'] = 3; $c->forget('a'); return [$c, $c->count()]; })()",
+        Some(r#"[{"b":2,"c":3},2]"#),
+    ),
+    (
+        "(function () { $c = collect([1, 2, 3]); return [$c->pop(), $c->shift(), $c]; })()",
+        Some(r#"[3,1,[2]]"#),
+    ),
+    (
+        "(function () { $c = collect([1, 2, 3, 4]); $d = $c->splice(1, 2); $c->transform(fn ($n) => $n * 2); return [$c, $d]; })()",
+        Some(r#"[[2,8],[2,3]]"#),
+    ),
+    (
+        "(function () { $c = collect([1, 2]); $c->prepend(0); $c->prepend('z', 'k'); $c->unshift(5); return $c; })()",
+        Some(r#"{"0":5,"k":"z","1":0,"2":1,"3":2}"#),
+    ),
+    (
+        "(function () { $c = collect(); foreach ([1, 2] as $n) { $c->push($n); } $d = $c->map(fn ($n) => $n); $d->push(3); return [$c, $d]; })()",
+        Some(r#"[[1,2],[1,2,3]]"#),
+    ),
+    (
+        "(function () { $a = ['x' => collect([1])]; $a['x']->push(2); return $a; })()",
+        Some(r#"{"x":[1,2]}"#),
+    ),
+    (
+        "(function () { $c = collect([1, 2]); $c->forget(1); $c->push(3); return $c; })()",
+        None,
+    ),
+    (
+        "(function () { $c = collect([1]); $d = $c; $c->push(2); return $d; })()",
+        None,
+    ),
+    (
+        "(function () { $c = collect(); collect([1, 2])->each(fn ($n) => $c->push($n)); return $c; })()",
+        None,
+    ),
+    (
+        "(function () { $c = collect([1]); $count = fn () => $c->count(); $c->push(2); return $count(); })()",
+        None,
+    ),
+    ("tap(collect([1]), fn ($c) => $c->push(2))", None),
+    (
+        "[collect([1, 2, 3])->pop(2), collect([1, 2, 3])->shift(2), collect(['a' => 1])->pull('b', fn () => 7)]",
+        Some(r#"[[3,2],[1,2],7]"#),
+    ),
+    (
+        "[collect(['a' => 1])->prepend(3, 'a'), collect([1])->put(null, 3)]",
+        Some(r#"[{"a":3},[1,3]]"#),
+    ),
     // An HtmlString is an object, whose text is not in its JSON.
     ("str('<b>')->toHtmlString()", Some("{}")),
     ("new \\Illuminate\\Support\\HtmlString('<b>')", Some("{}")),
