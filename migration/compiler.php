@@ -2296,13 +2296,7 @@ final class PestCompiler
             // Callers that only want some slots of a result keep the Rust version.
             if (!$x->getAttribute('discardRows') && !$x->getAttribute('discardSlots') && !$x->isFirstClassCallable() &&
                 !array_filter($this->helpers[$name][0]->params,static fn($p)=>$p->byRef) &&
-                ($native=$this->nativeHelper($name))!==null) {
-                // fn ($n) => expect($n)->toBe(4), given to a helper that reads nothing of what its callback returns.
-                foreach ($x->args as $i=>$arg) if (!$arg->name && !$arg->unpack && $arg->value instanceof E\ArrowFunction && !$arg->value->returnType &&
-                    isset($this->helpers[$name][0]->params[$i]) && $this->discardedCallback($this->helpers[$name][0],$this->helpers[$name][0]->params[$i]->var->name))
-                    $arg->value->setAttribute('discardExpectation',true);
-                return $this->call('\\PestRustUnit\\'.$native,$x);
-            }
+                ($native=$this->nativeHelper($name))!==null) return $this->call('\\PestRustUnit\\'.$native,$this->discardingChecks($this->helpers[$name][0],$x));
             return $x->isFirstClassCallable() ? $this->helperClosure($x,$name) : $this->helper($x,$name);
         }
         if (called($x,['end','reset'])) {
