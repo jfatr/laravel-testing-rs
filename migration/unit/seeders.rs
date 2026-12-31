@@ -61,15 +61,8 @@ fn invoked(seeder: &Value, class: &str, parameters: &[(Value, Value)]) -> Result
     let Some(function) = language::parameters(class, "run") else {
         return Err(format!("Method [run] missing from {class}").into());
     };
-    let mut args = Vec::new();
-    for (index, param) in function.params.iter().enumerate() {
-        let named = parameters.iter().find(|(name, _)| *name == text(&param.name) || *name == Int(index as i64));
-        match named {
-            Some((_, value)) => args.push(value.clone()),
-            None if param.default.is_some() => args.push(param.default.as_ref().map_or(Ok(Null), |default| Scope { locals: Vec::new() }.eval(default))?),
-            None => args.push(language::of_container(&param.kind)?.ok_or_else(|| format!("{}::run() needs ${}", short(class), param.name))?),
-        }
-    }
+    let given = |index, name: &str| parameters.iter().find(|(known, _)| *known == text(name) || *known == Int(index as i64)).map(|(_, value)| value.clone());
+    let args = language::container_args(&function.params, &given, &format!("{}::run()", short(class)))?;
     let work = || language::method(seeder, "run", &args)?.ok_or_else(|| "a seeder without run()".into());
     #[cfg(rust_data)]
     if language::is_kind(class, WITHOUT_EVENTS) {

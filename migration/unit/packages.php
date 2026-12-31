@@ -181,7 +181,7 @@ trait UnitPackages
     {
         if (!$args || !isset($this->calledNames[$name=$this->name($class)])) return;
         $class = substr($name,1);
-        [$own,$packages] = $this->composer[$this->applicationRoot];
+        [$own,$packages] = $this->composer[$this->applicationRoot] ??= self::composerNamespaces($this->applicationRoot);
         for ($pending=[$class]; $pending;) {
             $entry = $this->packageClass($next=array_pop($pending),$own) ?? $this->packageClass($next,$packages);
             if (!$entry) continue;

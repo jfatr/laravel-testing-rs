@@ -257,6 +257,11 @@ mod factories {
          protected function kind(): string { return $this->kind; } \
          protected function described(): string { return '<' . \\Database\\Seeders\\OwnerMaker::described() . '>'; } }",
         ),
+        (
+            "Tests\\Support\\Marker",
+            "{ public function marked(string $text): string { return (new class($text) { public function __construct(private string $text) {} \
+         public function read(): string { return '[' . $this->text . ']'; } })->read(); } }",
+        ),
         // The container gives it what `make()` doesn't say.
         (
             "Database\\Seeders\\StockMaker",
@@ -1304,6 +1309,34 @@ fn a_class_of_the_tests_runs() {
     assert!(other.to_string().contains("needs PHP"), "{other}");
     // A step that the evaluator can't answer is no exception of PHP: catch doesn't take it.
     assert!(run("(function () { try { unknown_function(); } catch (Throwable $e) { return 1; } return 2; })()").is_err());
+}
+
+/// The cases of a run share the classes that they read, each in a thread of its own. A `new class` inside of one has its
+/// place among the classes of its case, which is another in the next one.
+#[test]
+fn a_class_with_a_class_in_it_is_the_same_in_each_case() {
+    for others in 0..3 {
+        let case = std::thread::spawn(move || {
+            let run = |code: &str| rust_backend::php(code, vec![]).unwrap();
+            for _ in 0..others {
+                assert_eq!(
+                    run(
+                        "(new class { public function read(): string { return 'other'; } })->read()"
+                    ),
+                    text("other")
+                );
+            }
+            assert_eq!(
+                run(r"(new \Tests\Support\Marker)->marked('a')"),
+                text("[a]")
+            );
+            assert_eq!(
+                run(r"(new \Tests\Support\WideBasket('wide'))->add('a')->shown()"),
+                text("wide:a!")
+            );
+        });
+        case.join().unwrap();
+    }
 }
 
 /// `new` and app() of a class that no PHP runs, when the project's helpers answer for it.

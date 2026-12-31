@@ -1,7 +1,7 @@
 // PHP's own functions, operators and constants for the evaluator, and the classes that a test writes. Compiled
 // inside backend.rs, with the application's data or without it: tests/php_functions.rs compares them with PHP.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 fn listed(values: impl IntoIterator<Item = Value>) -> Value {
     make_list(values.into_iter().collect())
@@ -321,37 +321,57 @@ pub(super) struct Class {
     pub(super) methods: Vec<(String, bool, Closure)>,
 }
 
+impl Class {
+    /// A method that the class writes itself, with whether it is static.
+    fn method(&self, name: &str) -> Option<(bool, &Closure)> {
+        self.methods.iter().find(|(method, ..)| method.eq_ignore_ascii_case(name)).map(|(_, shared, function)| (*shared, function))
+    }
+}
+
 thread_local! {
-    static CLASSES: RefCell<Vec<Rc<Class>>> = const { RefCell::new(Vec::new()) };
+    static CLASSES: RefCell<Vec<Arc<Class>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(super) fn declare(mut class: Class) -> usize {
     CLASSES.with_borrow_mut(|classes| {
         class.name = format!("{}#{}", class.name, classes.len());
-        classes.push(Rc::new(class));
+        classes.push(Arc::new(class));
         classes.len() - 1
     })
 }
 
-pub(super) fn declared(index: usize) -> Rc<Class> {
+/// How many classes this case has read. When the code that it reads next adds none, no other case tells it apart: a
+/// `new class` has its place among them.
+pub(super) fn classes() -> usize {
+    CLASSES.with_borrow(Vec::len)
+}
+
+pub(super) fn declared(index: usize) -> Arc<Class> {
     CLASSES.with_borrow(|classes| classes[index].clone())
 }
 
 /// Whether the file of the case is the test of this class of the application, which makes data for the others.
 fn is_tested(name: &str) -> bool {
-    let known = crate::factories::TEST_CLASSES.iter().any(|(class, _)| *class == name);
     let uses = STATE.with_borrow(|state| state.uses);
-    known && uses.iter().filter_map(|class| class.strip_prefix("$tests ")).any(|subject| short(name).strip_suffix("Service").unwrap_or(short(name)) == subject.strip_suffix("Service").unwrap_or(subject))
+    let bare = |class: &str| class.strip_suffix("Service").unwrap_or(class).to_owned();
+    uses.iter().filter_map(|class| class.strip_prefix("$tests ")).any(|subject| bare(short(name)) == bare(subject)) && crate::factories::TEST_CLASSES.iter().any(|(class, _)| *class == name)
 }
 
-/// The class of an object of the tests by its name, read from its PHP the first time.
-fn class_of(name: &str) -> Result<Option<Rc<Class>>> {
+/// The class of an object of the tests by its name, read from its PHP the first time that a case of the run asks for it.
+fn class_of(name: &str) -> Result<Option<Arc<Class>>> {
     let name = name.trim_start_matches('\\');
     if !["Tests\\", "Database\\"].iter().any(|own| name.starts_with(own)) && is_tested(name) {
         return Err(format!("needs PHP ({} is the class that the test is about)", short(name)).into());
     }
     if let Some(found) = CLASSES.with_borrow(|classes| classes.iter().find(|class| class.name == name).cloned()) {
         return Ok(Some(found));
+    }
+    static READ: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Arc<Class>>>> = std::sync::LazyLock::new(Default::default);
+    let read = || READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let known = read().get(name).cloned();
+    if let Some(class) = known {
+        CLASSES.with_borrow_mut(|classes| classes.push(class.clone()));
+        return Ok(Some(class));
     }
     let source = crate::factories::TEST_CLASSES.iter().find(|(class, _)| *class == name).map(|(_, source)| (*source).to_owned());
     let source = match source {
@@ -360,17 +380,21 @@ fn class_of(name: &str) -> Result<Option<Rc<Class>>> {
     };
     let Some(source) = source else { return Ok(None) };
     let mut parser = Parser { tokens: tokens(&source)?, at: 0, depth: 0 };
-    let class = Rc::new(parser.class_body(name).map_err(|error| format!("needs PHP (the class {}: {error})", short(name)))?);
+    let before = classes();
+    let class = Arc::new(parser.class_body(name).map_err(|error| format!("needs PHP (the class {}: {error})", short(name)))?);
+    if classes() == before {
+        read().insert(name.to_owned(), class.clone());
+    }
     CLASSES.with_borrow_mut(|classes| classes.push(class.clone()));
     Ok(Some(class))
 }
 
 pub(super) fn constructor(class: &Class) -> Option<Closure> {
-    class.methods.iter().find(|(name, ..)| name.eq_ignore_ascii_case("__construct")).map(|(.., method)| method.clone())
+    class.method("__construct").map(|(_, function)| function.clone())
 }
 
 /// The class and those that it extends, up to one that is not of the tests.
-fn lineage(class: &Rc<Class>) -> Result<Vec<Rc<Class>>> {
+fn lineage(class: &Arc<Class>) -> Result<Vec<Arc<Class>>> {
     let mut found = vec![class.clone()];
     while let Some(parent) = found.last().and_then(|last| last.parents.first().cloned()) {
         match class_of(&parent)? {
@@ -382,7 +406,7 @@ fn lineage(class: &Rc<Class>) -> Result<Vec<Rc<Class>>> {
 }
 
 /// What the properties of an object start with, those of its parents under its own.
-fn property_values(class: &Rc<Class>) -> Result<Vec<(String, Value)>> {
+fn property_values(class: &Arc<Class>) -> Result<Vec<(String, Value)>> {
     let mut found: Vec<(String, Value)> = Vec::new();
     for class in lineage(class)?.iter().rev() {
         if class.parents.iter().any(|parent| parent.trim_start_matches('\\') == super::seeders::SEEDER) {
@@ -408,7 +432,7 @@ fn own_values(class: &Class) -> Result<Vec<(String, Value)>> {
 }
 
 /// An object of a class of the tests.
-pub(super) fn instance(class: &Rc<Class>, args: Vec<Value>, _outside: &[(String, Value)]) -> Result<Value> {
+pub(super) fn instance(class: &Arc<Class>, args: Vec<Value>, _outside: &[(String, Value)]) -> Result<Value> {
     // The methods and the state that a parent has are PHP's, or the application's.
     let lineage = lineage(class)?;
     if let Some(parent) = lineage.last().and_then(|last| last.parents.first()) {
@@ -428,7 +452,7 @@ pub(super) fn instance(class: &Rc<Class>, args: Vec<Value>, _outside: &[(String,
         }
     }
     let this = object(&class.name, property_values(class)?);
-    if let Some(class) = lineage.iter().find(|class| constructor(class).is_some()) {
+    if let Some(class) = lineage.iter().find(|class| class.method("__construct").is_some()) {
         construct(class, &this, args)?;
     }
     Ok(this)
@@ -456,8 +480,8 @@ pub(super) fn of_parent(this: &Value, class: &str, name: &str, args: &[Value]) -
     }
     let Some(class) = class_of(class)? else { return Ok(None) };
     for class in lineage(&class)? {
-        if let Some((_, shared, function)) = class.methods.iter().find(|(method, ..)| method.eq_ignore_ascii_case(name)) {
-            return match (*shared, name.eq_ignore_ascii_case("__construct")) {
+        if let Some((shared, function)) = class.method(name) {
+            return match (shared, name.eq_ignore_ascii_case("__construct")) {
                 (true, _) => Ok(None),
                 (_, true) => construct(&class, this, args.to_vec()).map(Some),
                 _ => bound(function.clone(), this, args.to_vec()).map(Some),
@@ -473,7 +497,7 @@ fn bound(mut function: Closure, this: &Value, args: Vec<Value>) -> Result<Value>
 }
 
 /// A function as a value that can be called.
-fn kept(function: Closure) -> Value {
+pub(super) fn kept(function: Closure) -> Value {
     STATE.with_borrow_mut(|state| {
         state.closures.push(function);
         Callback(CLOSURES + state.closures.len() - 1)
@@ -520,19 +544,24 @@ pub(super) fn injected(class: &str, given: &[(Value, Value)]) -> Result<Option<V
     if class_of(class)?.is_none() {
         return Ok(None);
     }
-    let mut args = Vec::new();
-    for param in parameters(class, "__construct").map(|made| made.params).unwrap_or_default() {
-        args.push(match (given.iter().find(|(name, _)| *name == text(&param.name)), &param.default) {
-            (Some((_, value)), _) => value.clone(),
-            (None, Some(default)) => Scope { locals: Vec::new() }.eval(default)?,
-            (None, None) => of_container(&param.kind)?.ok_or_else(|| format!("{} needs ${}", short(class), param.name))?,
-        });
-    }
-    new_of_test(class, &args)
+    let params = parameters(class, "__construct").map(|made| made.params).unwrap_or_default();
+    let given = |_, name: &str| given.iter().find(|(known, _)| *known == text(name)).map(|(_, value)| value.clone());
+    new_of_test(class, &container_args(&params, &given, short(class))?)
+}
+
+/// The arguments with which the container calls `what`: those that `given` has by their place and name, the default of
+/// the rest, and a service for each class.
+pub(super) fn container_args(params: &[Param], given: &dyn Fn(usize, &str) -> Option<Value>, what: &str) -> Result<Vec<Value>> {
+    let arg = |(index, param): (usize, &Param)| match (given(index, &param.name), &param.default) {
+        (Some(value), _) => Ok(value),
+        (None, Some(default)) => Scope { locals: Vec::new() }.eval(default),
+        (None, None) => of_container(&param.kind)?.ok_or_else(|| format!("{what} needs ${}", param.name).into()),
+    };
+    params.iter().enumerate().map(arg).collect()
 }
 
 /// What the container gives to a parameter of this type: nothing for one that is no class.
-pub(super) fn of_container(kind: &str) -> Result<Option<Value>> {
+fn of_container(kind: &str) -> Result<Option<Value>> {
     let kind = kind.trim_start_matches('\\');
     if !kind.contains('\\') {
         return Ok(None);
@@ -604,8 +633,8 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
     let name_of = class;
     let Some(class) = class_of(&name_of)? else { return super::seeders::method(target, &name_of, name, args) };
     for class in lineage(&class)? {
-        if let Some((_, shared, function)) = class.methods.iter().find(|(method, ..)| method.eq_ignore_ascii_case(name)) {
-            return if *shared { static_method(&class.name, name, args) } else { bound(function.clone(), target, args.to_vec()).map(Some) };
+        if let Some((shared, function)) = class.method(name) {
+            return if shared { static_method(&class.name, name, args) } else { bound(function.clone(), target, args.to_vec()).map(Some) };
         }
         if let Some(helper) = class.traits.iter().find_map(|used| helper(&format!("{}->{name}", short(used)))) {
             return helper(std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some);
@@ -628,13 +657,8 @@ pub(super) fn static_method(class: &str, name: &str, args: &[Value]) -> Result<O
             _ => Ok(None),
         };
     };
-    let lineage = lineage(&found)?;
-    if let Some((.., function)) = lineage.iter().flat_map(|class| &class.methods).find(|(method, shared, _)| *shared && method.eq_ignore_ascii_case(name)) {
-        let id = STATE.with_borrow_mut(|state| {
-            state.closures.push(function.clone());
-            CLOSURES + state.closures.len() - 1
-        });
-        return invoke(&Callback(id), args.to_vec()).map(Some);
+    if let Some((_, function)) = lineage(&found)?.iter().find_map(|class| class.method(name).filter(|(shared, _)| *shared)) {
+        return invoke(&kept(function.clone()), args.to_vec()).map(Some);
     }
     if name == "new" && makes_requests(&found) && args.len() <= 1 {
         let made = instance(&found, Vec::new(), &[])?;
@@ -782,7 +806,7 @@ pub(super) fn forgotten(value: &Value, path: &str) -> Result<Value> {
 /// The parameters of a method of a class of the tests, for its named arguments.
 pub(super) fn parameters(class: &str, method: &str) -> Option<Closure> {
     let class = class_of(class).ok()??;
-    lineage(&class).ok()?.iter().flat_map(|class| &class.methods).find(|(name, ..)| name.eq_ignore_ascii_case(method)).map(|(.., function)| function.clone())
+    lineage(&class).ok()?.iter().find_map(|class| class.method(method)).map(|(_, function)| function.clone())
 }
 
 /// `Class::NAME` and the first value of `Class::$name`.

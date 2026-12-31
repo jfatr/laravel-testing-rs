@@ -62,21 +62,30 @@ pub struct Setter<M: Typed> {
     name: &'static str,
     /// `Issue.user_id`, as the factory calls a column that it computes from others.
     given: &'static str,
-    create: Box<dyn Fn(CreateBuilder<M>, &Row) -> laravel::Result<CreateBuilder<M>> + Send + Sync>,
-    update: Box<dyn for<'a> Fn(UpdateBuilder<'a, M>, &Row) -> laravel::Result<UpdateBuilder<'a, M>> + Send + Sync>,
+    create: Create<M>,
+    update: Update<M>,
 }
 
-pub fn setter<M: Typed, T: laravel::db::Decode + Send + 'static>(model: &str, column: Column<M, T>) -> Setter<M>
+type Create<M> = fn(CreateBuilder<M>, &Row) -> laravel::Result<CreateBuilder<M>>;
+type Update<M> = for<'a> fn(UpdateBuilder<'a, M>, &Row) -> laravel::Result<UpdateBuilder<'a, M>>;
+
+fn setter<M: Typed>(model: &str, name: &'static str, create: Create<M>, update: Update<M>) -> Setter<M> {
+    Setter { name, given: Box::leak(format!("{model}.{name}").into_boxed_str()), create, update }
+}
+
+/// Compiled once for the columns of a model that have the same type, as `updated` is.
+fn created<M: Typed, T: laravel::db::Decode + Send + 'static>(create: CreateBuilder<M>, column: Column<M, T>, row: &Row) -> laravel::Result<CreateBuilder<M>>
 where
     Column<M, T>: laravel::model::ColumnsOf<M, Value = T>,
 {
-    let name = column.name();
-    Setter {
-        name,
-        given: Box::leak(format!("{model}.{name}").into_boxed_str()),
-        create: Box::new(move |create, row| Ok(create.set(column, row.try_get::<T>(name)?))),
-        update: Box::new(move |update, row| Ok(update.set(column, row.try_get::<T>(name)?))),
-    }
+    Ok(create.set(column, row.try_get::<T>(column.name())?))
+}
+
+fn updated<'a, M: Typed, T: laravel::db::Decode + Send + 'static>(update: UpdateBuilder<'a, M>, column: Column<M, T>, row: &Row) -> laravel::Result<UpdateBuilder<'a, M>>
+where
+    Column<M, T>: laravel::model::ColumnsOf<M, Value = T>,
+{
+    Ok(update.set(column, row.try_get::<T>(column.name())?))
 }
 
 /// Tells the factory that a state gave that column, which it does not compute from others then. The models of
@@ -126,14 +135,16 @@ pub fn parents<M: Typed>(arguments: &[Value], index: usize) -> Result<Vec<M>> {
 
 /// The columns of `row` that the model has a setter for; one that it lacks fails the case.
 pub fn columns_of<'a, M: Typed>(setters: &'a [Setter<M>], class: &str, row: &Array_) -> Result<Vec<&'a Setter<M>>> {
-    row.iter()
-        .map(|(column, _)| {
-            setters
-                .iter()
-                .find(|setter| setter.name == column)
-                .ok_or_else(|| lacks(format!("the model of {} in Rust has no column {column}", short(class))))
-        })
-        .collect()
+    let mut chosen = Vec::new();
+    for (column, _) in row {
+        let Some(setter) = setters.iter().find(|setter| setter.name == column) else { return Err(no_column(class, column)) };
+        chosen.push(setter);
+    }
+    Ok(chosen)
+}
+
+fn no_column(class: &str, column: &str) -> Box<dyn std::error::Error> {
+    lacks(format!("the model of {} in Rust has no column {column}", short(class)))
 }
 
 /// Sets decoded columns on a create, checked before on another one.
@@ -163,14 +174,32 @@ pub fn key_value<M: Typed>(model: &M) -> Result<Value> {
     parse_json(json.as_bytes()).ok_or_else(|| "a model without a key".into())
 }
 
+/// Waits for a future of a model. What the runtime does around it compiles once, and not again for each model.
+fn wait_for<T>(work: impl Future<Output = T>) -> T {
+    let mut done = None;
+    let work: std::pin::Pin<Box<dyn Future<Output = ()> + '_>> = Box::pin(async { done = Some(work.await) });
+    wait(work);
+    done.expect("the work of a model ended")
+}
+
 /// The model of a key, on the columns that laravel-rust reads.
 pub fn find<M: Typed>(key: &Value) -> Result<M> {
-    let table = M::META.table;
+    let row = row_of(M::META.table, M::META.key.name(), key)?;
+    match wait_for(row.select_one_as::<M>()) {
+        Ok(Some(found)) => Ok(found),
+        Ok(None) => Err(no_row(M::META.name, key)),
+        Err(error) => Err(database_error(error)),
+    }
+}
+
+fn row_of(table: &str, column: &str, key: &Value) -> Result<laravel::db::Query<'static>> {
     let mut binds = Vec::new();
-    let condition = condition(table, M::META.key.name(), "=", key, &mut binds)?;
-    let sql = format!("SELECT * FROM {} AS t WHERE {condition}", quoted(table)?);
-    let found = wait(query(&sql, binds)?.select_one_as::<M>()).map_err(database_error)?;
-    found.ok_or_else(|| Box::new(Failed(format!("No query results for model [{}] {}", M::META.name, shown(key)))) as Box<dyn std::error::Error>)
+    let condition = condition(table, column, "=", key, &mut binds)?;
+    query(&format!("SELECT * FROM {} AS t WHERE {condition}", quoted(table)?), binds)
+}
+
+fn no_row(model: &str, key: &Value) -> Box<dyn std::error::Error> {
+    Box::new(Failed(format!("No query results for model [{model}] {}", shown(key))))
 }
 
 pub fn update<M: Typed>(setters: &'static [Setter<M>], class: &'static str, key: &Value, row: &Array_) -> Result<()> {
@@ -181,7 +210,7 @@ pub fn update<M: Typed>(setters: &'static [Setter<M>], class: &'static str, key:
     for setter in chosen {
         update = (setter.update)(update, &decoded).map_err(|error| written(class, setter.name, &error))?;
     }
-    wait(std::future::IntoFuture::into_future(update)).map_err(database_error)
+    wait_for(std::future::IntoFuture::into_future(update)).map_err(database_error)
 }
 
 macro_rules! typed_model {
@@ -201,7 +230,14 @@ macro_rules! typed_model {
 
             fn setters() -> &'static [Setter<$name>] {
                 static SETTERS: std::sync::OnceLock<Vec<Setter<$name>>> = std::sync::OnceLock::new();
-                SETTERS.get_or_init(|| vec![$(setter(stringify!($name), $name::$column)),*])
+                SETTERS.get_or_init(|| {
+                    vec![$(setter(
+                        stringify!($name),
+                        $name::$column.name(),
+                        |create, row| created(create, $name::$column, row),
+                        |update, row| updated(update, $name::$column, row),
+                    )),*]
+                })
             }
 
             fn columns() -> Vec<&'static str> {
@@ -213,11 +249,11 @@ macro_rules! typed_model {
             fn create(layers: Vec<Layer>, factory: bool, given: &Array_) -> Result<Value> {
                 let create = if factory {
                     // create([...]) is one more state.
-                    wait(made([layers, vec![Layer::Columns(given.to_vec())]].concat()))?
+                    wait_for(made([layers, vec![Layer::Columns(given.to_vec())]].concat()))?
                 } else {
                     state_of(setters(), $class, given)?(CreateBuilder::<$name>::new())
                 };
-                let model: $name = wait(std::future::IntoFuture::into_future(create)).map_err(database_error)?;
+                let model: $name = wait_for(std::future::IntoFuture::into_future(create)).map_err(database_error)?;
                 key_value(&model)
             }
 
@@ -226,7 +262,7 @@ macro_rules! typed_model {
             }
 
             fn delete(key: &Value) -> Result<()> {
-                wait(find::<$name>(key)?.delete()).map_err(database_error)
+                wait_for(find::<$name>(key)?.delete()).map_err(database_error)
             }
 
             typed_model!(@sign_in $signs_in $name);
@@ -955,11 +991,24 @@ pub fn zone() -> laravel::time::tz::TimeZone {
     ZONE.get_or_init(|| laravel::time::tz::TimeZone::get(crate::app_facts::TIMEZONE).unwrap_or_else(|_| panic!("the timezone {} of the application", crate::app_facts::TIMEZONE))).clone()
 }
 
+/// The rows of a table by their class and name, found once in a run: a project may have thousands.
+type Named = std::sync::LazyLock<HashMap<(&'static str, &'static str), &'static str>>;
+
+static CASTS: Named = Named::new(|| by_name(crate::app_facts::CASTS));
+static MODEL_METHODS: Named = Named::new(|| by_name(crate::factories::MODEL_METHODS));
+static FACTORY_METHODS: Named = Named::new(|| by_name(crate::factories::FACTORY_METHODS));
+static TEST_METHODS: Named = Named::new(|| by_name(crate::factories::TEST_METHODS));
+
+/// The first row stays when two have the same class and name.
+fn by_name(table: &'static [(&'static str, &'static str, &'static str)]) -> HashMap<(&'static str, &'static str), &'static str> {
+    table.iter().rev().map(|(class, name, value)| ((*class, *name), *value)).collect()
+}
+
 fn cast_of(info: &ModelInfo, column: &str) -> Option<&'static str> {
     if [info.created_at, info.updated_at].contains(&Some(column)) {
         return Some("datetime");
     }
-    crate::app_facts::CASTS.iter().find(|(class, name, _)| *class == info.class && *name == column).map(|(_, _, cast)| *cast)
+    CASTS.get(&(info.class, column)).copied()
 }
 
 const DATES: [&str; 6] = ["date", "datetime", "immutable_date", "immutable_datetime", "custom_datetime", "timestamp"];
@@ -971,10 +1020,9 @@ pub fn cast_set(info: &ModelInfo, column: &str, value: Value, row: &[(String, Va
         return Err(format!("needs PHP (the mutator of {}->{column} has no Rust form: {why})", short(info.class)).into());
     }
     let value = plain_model(value)?;
-    if cast_of(info, column).is_none() && super::tenancy::is_virtual(info.class, column) {
-        return Ok(value);
-    }
-    let Some(cast) = cast_of(info, column) else { return if let Array(_) = value { plain(&value) } else { Ok(value) } };
+    let Some(cast) = cast_of(info, column) else {
+        return if matches!(value, Array(_)) && !super::tenancy::is_virtual(info.class, column) { plain(&value) } else { Ok(value) };
+    };
     if value == Null {
         return Ok(Null);
     }
@@ -1605,7 +1653,7 @@ fn scoped(info: &ModelInfo, scope: &str, query: &Value, args: &[Value]) -> Resul
     if let Some(answer) = scope.strip_prefix("scope:").and_then(|name| helper(&format!("{}::scope{}{}", short(info.class), name[..1].to_ascii_uppercase(), &name[1..]))) {
         return answer(given).map(Some);
     }
-    let made = php(source, Vec::new()).and_then(|function| invoke(&function, given)).map_err(|error| -> Box<dyn std::error::Error> {
+    let made = code_of(source).and_then(|function| invoke(&function, given)).map_err(|error| -> Box<dyn std::error::Error> {
         if error.to_string().contains("needs PHP") { error } else { format!("needs PHP (the scope {scope} of {}: {error})", short(info.class)).into() }
     })?;
     Ok(Some(made))
@@ -2564,9 +2612,8 @@ fn finished(info: Option<&'static ModelInfo>, mut attributes: Vec<(String, Value
         // `invoices.number` is the attribute `number`.
         columns = columns.iter().map(|column| column.rsplit('.').next().unwrap_or(column).to_owned()).collect();
     }
-    let through = conditions.iter().find_map(|condition| note_of(condition, PIVOT)).as_ref().and_then(pivot_parts);
-    let pivot = match (&through, info) {
-        (Some((parent, relation)), Some(_)) => pivot_row(parent, relation, &attributes)?,
+    let pivot = match (pivot_relation(conditions), info) {
+        (Some((parent, relation)), Some(_)) => pivot_row(&parent, &relation, &attributes)?,
         _ => None,
     };
     if !columns.is_empty() && !columns.iter().any(|column| column == "*") && notes_of(conditions, SELECT).is_empty() {
@@ -2628,7 +2675,7 @@ fn pivot_row(parent: &Value, relation: &str, attributes: &[(String, Value)]) -> 
 
 /// The table of the pivot that a query comes through, the key of its own rows, their column there and its rows.
 fn pivot_of(conditions: &[Value]) -> Result<(&'static str, &'static str, &'static str, Value)> {
-    let (parent, relation) = conditions.iter().find_map(|condition| note_of(condition, PIVOT)).as_ref().and_then(pivot_parts).ok_or("a condition of a pivot on a query without one")?;
+    let (parent, relation) = pivot_relation(conditions).ok_or("a condition of a pivot on a query without one")?;
     let own = info(&model(&parent).ok_or("expected a model")?.class)?;
     let joined = joined(own, &relation).ok_or("a condition of a pivot that is not known")?;
     let &(_, table, _, related, _, related_key, ..) = joined.0;
@@ -2731,7 +2778,7 @@ fn array_with(value: &Value, with_relations: bool) -> Result<Value> {
 }
 
 pub fn has_own(info: &ModelInfo, name: &str) -> bool {
-    crate::factories::MODEL_METHODS.iter().any(|(class, method, _)| *class == info.class && *method == name)
+    MODEL_METHODS.contains_key(&(info.class, name))
 }
 
 /// The kind of relation that `$model->relation()` is, as its class is called.
@@ -2850,7 +2897,7 @@ pub fn own_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
         _ => {}
     }
     let info = info(&found.class)?;
-    let Some((_, _, source)) = crate::factories::MODEL_METHODS.iter().find(|(class, method, _)| *class == info.class && *method == name) else { return role_method(target, name, args) };
+    let Some(source) = MODEL_METHODS.get(&(info.class, name)) else { return role_method(target, name, args) };
     run_source(info.class, name, source, std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some)
 }
 
@@ -2932,13 +2979,37 @@ pub fn own_static(class: &str, name: &str, args: &[Value]) -> Result<Option<Valu
     run_source(class, name, source, args.to_vec()).map(Some)
 }
 
-fn run_source(class: &str, name: &str, source: &str, args: Vec<Value>) -> Result<Value> {
+/// The function that the application or the tests write in this PHP, made anew for each call and read only once in a
+/// run. One with a `new class` is read each time: it has the place of that class among those of its case.
+fn code_of(source: &'static str) -> Result<Value> {
+    static READ: std::sync::LazyLock<std::sync::Mutex<HashMap<(usize, usize), Closure>>> = std::sync::LazyLock::new(Default::default);
+    let read = || READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // By its place: the texts of the tables never move, and some are long.
+    let place = (source.as_ptr() as usize, source.len());
+    let known = read().get(&place).cloned();
+    if let Some(function) = known {
+        return Ok(super::language::kept(function));
+    }
+    let classes = super::language::classes();
+    let function = php(source, Vec::new())?;
+    if let Some(closure) = closure_of(&function).filter(|_| super::language::classes() == classes) {
+        read().insert(place, closure);
+    }
+    Ok(function)
+}
+
+fn closure_of(function: &Value) -> Option<Closure> {
+    let Callback(id) = function else { return None };
+    STATE.with_borrow(|state| state.closures.get(id.checked_sub(CLOSURES)?).cloned())
+}
+
+fn run_source(class: &str, name: &str, source: &'static str, args: Vec<Value>) -> Result<Value> {
     run_written(source, args, || format!("{}::{name}()", short(class)))
 }
 
 /// Runs a function that the application or the tests wrote. An error that isn't of the case says which function it is.
-fn run_written(source: &str, args: Vec<Value>, named: impl FnOnce() -> String) -> Result<Value> {
-    php(source, Vec::new()).and_then(|function| invoke(&function, args)).map_err(|error| {
+fn run_written(source: &'static str, args: Vec<Value>, named: impl FnOnce() -> String) -> Result<Value> {
+    code_of(source).and_then(|function| invoke(&function, args)).map_err(|error| {
         if error.to_string().contains("needs PHP") || error.is::<Failed>() || error.is::<ServiceException>() || error.is::<Restart>() { error } else { format!("needs PHP ({}: {error})", named()).into() }
     })
 }
@@ -2962,9 +3033,7 @@ pub fn case_method(name: &str, args: &[Value]) -> Result<Option<Value>> {
 /// The parameters of that method, for its named arguments: the first of its PHP is the test case.
 pub fn case_parameters(name: &str) -> Result<Option<Closure>> {
     let Some((_, source)) = case_source(name)? else { return Ok(None) };
-    let Callback(id) = php(source, Vec::new())? else { return Ok(None) };
-    let function = STATE.with_borrow(|state| state.closures.get(id.checked_sub(CLOSURES)?).cloned());
-    Ok(function.map(|mut function| {
+    Ok(closure_of(&code_of(source)?).map(|mut function| {
         function.params.remove(0);
         function
     }))
@@ -3040,7 +3109,7 @@ pub fn case_helper(method: &str) -> Option<Helper> {
 /// setUp() of the test case as its PHP says it, from the parent to the class, when the project has no helper for it.
 pub fn set_up() -> Result<()> {
     for class in lineage().iter().rev() {
-        let Some((_, _, source)) = crate::factories::TEST_METHODS.iter().find(|(owner, name, _)| owner == class && *name == "setUp") else { continue };
+        let Some(source) = TEST_METHODS.get(&(*class, "setUp")) else { continue };
         match run_source(class, "setUp", source, vec![Object(u64::MAX)]) {
             Err(error) if error.is::<Restart>() => return Err(error),
             // Most cases ask nothing of what it left undone: one that fails says so.
@@ -3059,7 +3128,7 @@ pub fn set_up_traits() -> Result<()> {
         let method = format!("setUp{}", short(class));
         if let Some(set_up) = helper(&format!("{}::{method}", short(class))) {
             set_up(Vec::new())?;
-        } else if let Some((_, _, source)) = crate::factories::TEST_METHODS.iter().find(|(owner, name, _)| owner == class && *name == method) {
+        } else if let Some(source) = TEST_METHODS.get(&(*class, method.as_str())) {
             match run_source(class, &method, source, vec![Object(u64::MAX)]) {
                 Ok(_) => {}
                 // Every case has the traits of its test case, whatever it asks of them.
@@ -3140,8 +3209,7 @@ fn keyed_query(value: &Value, name: &str) -> Result<Option<Value>> {
     let found = model(value).ok_or("expected a model")?;
     let own = info(&found.class)?;
     if let Some((_, _, key, sql, values, orders)) = crate::app_facts::NESTED.iter().find(|(owner, relation, ..)| *owner == own.class && *relation == name) {
-        let class = crate::app_facts::RELATED.iter().find(|(class, relation, _)| *class == own.class && *relation == name).map(|(_, _, related)| *related).ok_or("a relation without its model")?;
-        let related = info(class)?;
+        let related = info(related_class(own, name)?)?;
         let parent = attribute(value, key)?;
         let values = values.iter().map(|json| if *json == "parent" { Ok(parent.clone()) } else { parse_json(json.as_bytes()).ok_or("a value of a relation") }).collect::<std::result::Result<Vec<_>, _>>()?;
         let sql = format!("t.{} IN ({sql})", quote(key_name(related)?)?);
@@ -3167,10 +3235,9 @@ fn keyed_query(value: &Value, name: &str) -> Result<Option<Value>> {
     }
     if let Some(joined) = joined(own, name) {
         let &(_, table, _, related, _, related_key, ..) = joined.0;
-        let class = crate::app_facts::RELATED.iter().find(|(class, relation, _)| *class == own.class && *relation == name).map(|(_, _, related)| *related).ok_or("a relation without its model")?;
         let pivot = query_with(Null, table, of_parent(joined, value)?, Vec::new(), Null);
         let ids = query_method(&pivot, "pluck", &[text(related)])?;
-        return Ok(Some(query_method(&query_of(info(class)?)?, "whereIn", &[text(related_key), ids])?));
+        return Ok(Some(query_method(&query_of(info(related_class(own, name)?)?)?, "whereIn", &[text(related_key), ids])?));
     }
     morph_query(&found, name)
 }
@@ -3271,21 +3338,18 @@ const PARENT: &str = "parent_";
 
 /// A method that the application writes in a factory.
 fn written_method(factory: &Value, own: &ModelInfo, method: &str, given: &[Value]) -> Result<Value> {
-    let (_, _, source) = crate::factories::FACTORY_METHODS.iter().find(|(owner, name, _)| *owner == own.class && *name == method).ok_or("a method")?;
+    let source = FACTORY_METHODS.get(&(own.class, method)).ok_or("a method")?;
     let given = std::iter::once(factory.clone()).chain(given.iter().cloned()).collect();
     run_written(source, given, || format!("the factory of {}, ->{method}()", short(own.class)))
 }
 
-/// `Model::factory()`: `["__factory" => [class, states, relations, count]]`. A state is
-/// `["state", name, arguments]`, `["columns", [...]]` or `["sequence", [[...], ...]]`; a relation,
-/// `["for", name, parent]` or `["has", name, factory, pivot]`.
 /// `$this` in what the factory of a model writes: its own properties, and its methods.
 pub const FACTORY_OF: &str = "the factory of ";
 
 pub fn factory_object(info: &ModelInfo) -> Result<Value> {
     let mut properties = Vec::new();
     for (_, name, source) in crate::factories::FACTORY_METHODS.iter().filter(|(class, name, _)| *class == info.class && name.starts_with('$')) {
-        properties.push((name[1..].to_owned(), invoke(&php(source, Vec::new())?, vec![Null])?));
+        properties.push((name[1..].to_owned(), invoke(&code_of(source)?, vec![Null])?));
     }
     Ok(super::object(&format!("{FACTORY_OF}{}", info.class), properties))
 }
@@ -3298,12 +3362,15 @@ fn of_factory(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     if name == "getRandomRecycledModel" {
         return Ok(Some(Null));
     }
-    let Some((_, _, source)) = crate::factories::FACTORY_METHODS.iter().find(|(owner, method, _)| *owner == class && *method == name) else {
+    let Some(source) = FACTORY_METHODS.get(&(class, name)) else {
         return factory_method(&array!["__factory" => list![class, list![], list![], Null]], name, args).map(Some);
     };
-    php(source, Vec::new()).and_then(|function| invoke(&function, std::iter::once(target.clone()).chain(args.iter().cloned()).collect())).map(Some)
+    code_of(source).and_then(|function| invoke(&function, std::iter::once(target.clone()).chain(args.iter().cloned()).collect())).map(Some)
 }
 
+/// `Model::factory()`: `["__factory" => [class, states, relations, count]]`. A state is
+/// `["state", name, arguments]`, `["columns", [...]]` or `["sequence", [[...], ...]]`; a relation,
+/// `["for", name, parent]` or `["has", name, factory, pivot]`.
 pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Value> {
     let parts = items_of(factory.plain_entry(&text("__factory")).ok_or("expected a factory")?);
     let [class, states, relations, count] = parts.as_slice() else { return Err("expected a factory".into()) };
@@ -3367,12 +3434,12 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
         }
         // The factory has a create() in place of Laravel's, which it calls by the other name.
         ("create", given) if given.len() <= 1 && has_method(own, "create") => {
-            let (_, _, source) = crate::factories::FACTORY_METHODS.iter().find(|(owner, method, _)| *owner == own.class && *method == "create").ok_or("a method")?;
+            let source = FACTORY_METHODS.get(&(own.class, "create")).ok_or("a method")?;
             if source.is_empty() {
                 return Err(format!("needs PHP (the factory of {} has a create() of its own)", short(own.class)).into());
             }
             let given = vec![factory.clone(), given.first().cloned().unwrap_or(list![]), Null];
-            return php(source, Vec::new()).and_then(|function| invoke(&function, given)).map_err(|error| {
+            return code_of(source).and_then(|function| invoke(&function, given)).map_err(|error| {
                 if error.to_string().contains("needs PHP") || error.is::<Failed>() { error } else { format!("needs PHP (the factory of {}, ->create(): {error})", short(own.class)).into() }
             });
         }
@@ -3514,7 +3581,7 @@ fn related_class(info: &ModelInfo, name: &str) -> Result<&'static str> {
 
 /// Whether the factory of a model has this method, other than its states.
 fn has_method(info: &ModelInfo, name: &str) -> bool {
-    crate::factories::FACTORY_METHODS.iter().any(|(class, method, _)| *class == info.class && *method == name)
+    FACTORY_METHODS.contains_key(&(info.class, name))
 }
 
 /// What a factory gives: rows, models without theirs, or only the columns.
