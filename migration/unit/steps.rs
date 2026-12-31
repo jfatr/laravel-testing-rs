@@ -55,6 +55,9 @@ pub fn constant(name: &str) -> Option<Value> {
 }
 
 fn path_parts(path: &str) -> [Option<String>; 4] {
+    if path.is_empty() {
+        return [None, Some(String::new()), None, Some(String::new())];
+    }
     let trimmed = path.trim_end_matches('/');
     let (folder, base) = trimmed.rsplit_once('/').map_or((None, trimmed), |(folder, base)| (Some(folder), base));
     let folder = folder.map_or(".", |folder| if folder.is_empty() { "/" } else { folder });

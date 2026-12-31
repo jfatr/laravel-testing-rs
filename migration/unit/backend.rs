@@ -7267,6 +7267,26 @@ pub mod rust_backend {
             }
         }
 
+        /// Whether PHP counts on from a key that these functions took out of the array, which the value here doesn't tell.
+        fn lost_keys(expression: &Expr) -> bool {
+            match expression {
+                Expr::Method(object, name, ..) => matches!(name.as_str(), "intersect" | "unique") || matches!(name.as_str(), "each" | "tap" | "when" | "unless") && Self::lost_keys(object),
+                Expr::Call(name, args) => name == "array_intersect" || name == "collect" && args.first().is_some_and(Self::lost_keys),
+                _ => false,
+            }
+        }
+
+        /// Whether the items of a collection are collections, which are arrays here.
+        fn holds_collections(&self, expression: &Expr) -> bool {
+            const KEEPS: [&str; 26] = [
+                "concat", "each", "except", "filter", "forPage", "keyBy", "merge", "only", "prepend", "push", "put", "reject", "replace", "reverse", "skip", "slice", "sort", "sortBy",
+                "sortByDesc", "sortDesc", "sortKeys", "sortKeysDesc", "take", "union", "values", "where",
+            ];
+            let Expr::Method(object, name, ..) = expression else { return false };
+            matches!(name.as_str(), "chunk" | "chunkWhile" | "groupBy" | "mapToGroups" | "partition" | "sliding" | "split" | "splitIn") && self.made(object) == Some(Made::Collection)
+                || KEEPS.contains(&name.as_str()) && self.holds_collections(object)
+        }
+
         /// `$items->push(1)`: PHP changes the collection, which is the same one for each variable that has it.
         fn change_collection(&mut self, object: &Expr, name: &str, args: &[Expr]) -> Result<Option<Value>> {
             // `$items->push(1)->push(2)` changes the one of `$items`.
@@ -7304,7 +7324,7 @@ pub mod rust_backend {
                     self.assign(place, after.clone())?;
                 }
                 // PHP counts on from the last key that there was.
-                if matches!(name, "forget" | "pull" | "push" | "add" | "put") {
+                if matches!(name, "forget" | "pull" | "put") {
                     if let Some(next) = next.max(integer(&append_key(&before)?)).filter(|next| Some(*next) > append_key(&after).ok().as_ref().and_then(integer)) {
                         self.keep_next_key(place, next)?;
                     }
@@ -7821,6 +7841,7 @@ pub mod rust_backend {
                         return Ok(());
                     }
                     match self.next_key(array) {
+                        Some(i64::MAX) => return Err("the next key of an array that lost some".into()),
                         Some(next) => {
                             let after = append_key(&current)?;
                             current.put(if integer(&after) > Some(next) { after } else { Int(next) }, value)?;
@@ -8007,6 +8028,9 @@ pub mod rust_backend {
                     let own = matches!(value, Array(_)) && self.makes_collection(given);
                     self.assign(target, value.clone())?;
                     self.hold_dates(target, dates, kept);
+                    if matches!(&**target, Expr::Variable(_)) && Self::lost_keys(given) {
+                        self.keep_next_key(target, i64::MAX)?;
+                    }
                     if let (Expr::Variable(name), true) = (&**target, own) {
                         self.locals.push((format!("{name}{OWN}"), Null));
                     }
@@ -8233,6 +8257,9 @@ pub mod rust_backend {
                             return Ok(target);
                         }
                     }
+                    if (matches!(name.as_str(), "push" | "add" | "concat") || matches!(name.as_str(), "each" | "tap" | "when" | "unless" | "pipe") && args.iter().any(|arg| matches!(arg, Expr::Lambda(..)))) && Self::lost_keys(object) {
+                        return Err("the next key of a collection that lost some".into());
+                    }
                     if language::changes_collection(name) {
                         if let Some(value) = self.change_collection(object, name, args)? {
                             return Ok(value);
@@ -8259,7 +8286,14 @@ pub mod rust_backend {
                             return data::query_method(&target, name, &[function]);
                         }
                         if let Array(items) = &target {
-                            return collected(items, name, &[function])?.ok_or_else(|| format!("->{name}(fn) of an array").into());
+                            let of_collections = self.holds_collections(object);
+                            STATE.with_borrow_mut(|state| state.of_collections = of_collections);
+                            let value = collected(items, name, &[function]);
+                            STATE.with_borrow_mut(|state| state.of_collections = false);
+                            return value?.ok_or_else(|| format!("->{name}(fn) of an array").into());
+                        }
+                        if plain_object(&target).is_some() {
+                            return method(&target, object, name, vec![function]);
                         }
                         return Err(format!("->{name}(fn) of {}", shown(&target)).into());
                     }
@@ -8295,6 +8329,17 @@ pub mod rust_backend {
                     #[cfg(rust_data)]
                     if jobs::injected(&target, name, args) {
                         return method(&target, object, name, Vec::new());
+                    }
+                    // PHP warns when it compares a collection with a number, and a text is no collection.
+                    if matches!(name.as_str(), "contains" | "containsStrict" | "doesntContain" | "max" | "min" | "reject" | "search" | "some" | "sum")
+                        && !args.iter().any(|arg| matches!(arg, Expr::Lambda(..)))
+                        && self.holds_collections(object)
+                    {
+                        return Err(format!("->{name}() of a collection of collections").into());
+                    }
+                    // An empty collection is true.
+                    if name == "filter" && args.is_empty() && self.holds_collections(object) {
+                        return Ok(target);
                     }
                     let own = plain_object(&target).and_then(|(class, _)| language::parameters(&class, name));
                     let sources = args;
@@ -8594,6 +8639,9 @@ pub mod rust_backend {
                 Expr::Call(name, args) if language::changes_first(name) && !args.is_empty() => {
                     let before = self.eval(&args[0]).or_else(|error| if name == "data_set" { Err(error) } else { Ok(Null) })?;
                     let rest = self.eval_named(&args[1..], name)?;
+                    if name == "array_push" && self.next_key(&args[0]) == Some(i64::MAX) {
+                        return Err("the next key of an array that lost some".into());
+                    }
                     let (result, after) = language::changing(name, &before, &rest)?;
                     if after != before {
                         self.assign(&args[0], after)?;
@@ -9157,7 +9205,13 @@ pub mod rust_backend {
         let of_parameter = |local: &str| closure.params.iter().any(|param| [DATED, MADE, ENUM_OF].iter().any(|note| local.strip_suffix(note) == Some(&param.name)));
         locals.extend(closure.captured.iter().filter(|(local, _)| !of_parameter(local)).cloned());
         let mut scope = Scope { locals };
+        // This function's own calls get other things.
+        let of_collections = STATE.with_borrow_mut(|state| std::mem::take(&mut state.of_collections));
+        if let (true, Some(param)) = (of_collections, closure.params.first()) {
+            scope.locals.push((format!("{}{MADE}", param.name), Int(Made::Collection as i64)));
+        }
         let value = scope.signed(&closure.body);
+        STATE.with_borrow_mut(|state| state.of_collections = of_collections);
         for param in closure.params.iter().filter(|param| param.by_reference) {
             let after = scope.locals.iter().find(|(name, _)| *name == param.name).map(|(_, value)| in_cell(value));
             if value.is_ok() && after != given.iter().find(|(name, _)| *name == param.name).map(|(_, value)| value.clone()) {
@@ -13377,6 +13431,8 @@ pub mod rust_backend {
                 [(_, item)] => item.clone(),
                 found => return Err(Box::new(Failed(format!("->sole() of a collection found {}", found.len())))),
             },
+            // A collection of collections is this too, and PHP makes no number of one.
+            ("contains" | "some" | "search", [Int(_) | Float(_)]) if items.iter().any(|(_, item)| matches!(item, Array(_))) => return Err("a number and what may be a collection".into()),
             ("contains" | "some", [value]) if !matches!(value, Callback(_)) => Bool(items.iter().any(|(_, item)| same(item, value))),
             ("contains" | "some", [_, ..]) => Bool(!wanted(args)?.is_empty()),
             ("doesntContain", [value]) if !matches!(value, Callback(_)) => Bool(!items.iter().any(|(_, item)| same(item, value))),

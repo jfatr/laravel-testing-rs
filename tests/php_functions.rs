@@ -1600,6 +1600,33 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("array_unique([1, [1]])", None),
     // isset() of what the evaluator can't tell.
     ("isset(collect([1])->unknown()['a'])", None),
+    // What a function of Str leaves as it was keeps its type.
+    (
+        "[\\Illuminate\\Support\\Str::limit(5), \\Illuminate\\Support\\Str::limit(12345, 2), \\Illuminate\\Support\\Str::afterLast(null, '/'), \\Illuminate\\Support\\Str::before(false, '/')]",
+        Some(r#"[5,"12...",null,false]"#),
+    ),
+    (
+        "(function () { parse_str('1=a&x[2]=3&x[]=4&y[]=1&y[5]=2&y[]=3', $o); return $o; })()",
+        Some(r#"{"1":"a","x":{"2":"3","3":"4"},"y":{"0":"1","5":"2","6":"3"}}"#),
+    ),
+    (
+        "(function () { try { throw new \\RuntimeException('no', '5'); } catch (\\RuntimeException $e) { return $e->getCode(); } })()",
+        None,
+    ),
+    // A collection of collections: each is an object, and true.
+    (
+        "collect([1, 2, 3])->chunk(2)->map(fn ($part) => [gettype($part), is_array($part), (bool) $part])",
+        Some(r#"[["object",false,true],["object",false,true]]"#),
+    ),
+    (
+        "collect([1, 2])->partition(fn ($n) => $n > 0)->filter()->count()",
+        Some(r#"2"#),
+    ),
+    ("collect([1, 2])->chunk(1)->contains(1)", None),
+    (
+        "(function () { $c = collect([1, 2, 3])->intersect([1]); $c->push(4); return $c; })()",
+        None,
+    ),
     // The text goes after the pattern, and the result of pipe() is another Stringable.
     (
         "[str('abc')->pipe(fn ($text) => $text->length())->append('!')]",
