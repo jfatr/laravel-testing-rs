@@ -62,21 +62,30 @@ pub struct Setter<M: Typed> {
     name: &'static str,
     /// `Issue.user_id`, as the factory calls a column that it computes from others.
     given: &'static str,
-    create: Box<dyn Fn(CreateBuilder<M>, &Row) -> laravel::Result<CreateBuilder<M>> + Send + Sync>,
-    update: Box<dyn for<'a> Fn(UpdateBuilder<'a, M>, &Row) -> laravel::Result<UpdateBuilder<'a, M>> + Send + Sync>,
+    create: Create<M>,
+    update: Update<M>,
 }
 
-pub fn setter<M: Typed, T: laravel::db::Decode + Send + 'static>(model: &str, column: Column<M, T>) -> Setter<M>
+type Create<M> = fn(CreateBuilder<M>, &Row) -> laravel::Result<CreateBuilder<M>>;
+type Update<M> = for<'a> fn(UpdateBuilder<'a, M>, &Row) -> laravel::Result<UpdateBuilder<'a, M>>;
+
+fn setter<M: Typed>(model: &str, name: &'static str, create: Create<M>, update: Update<M>) -> Setter<M> {
+    Setter { name, given: Box::leak(format!("{model}.{name}").into_boxed_str()), create, update }
+}
+
+/// Compiled once for the columns of a model that have the same type, as `updated` is.
+fn created<M: Typed, T: laravel::db::Decode + Send + 'static>(create: CreateBuilder<M>, column: Column<M, T>, row: &Row) -> laravel::Result<CreateBuilder<M>>
 where
     Column<M, T>: laravel::model::ColumnsOf<M, Value = T>,
 {
-    let name = column.name();
-    Setter {
-        name,
-        given: Box::leak(format!("{model}.{name}").into_boxed_str()),
-        create: Box::new(move |create, row| Ok(create.set(column, row.try_get::<T>(name)?))),
-        update: Box::new(move |update, row| Ok(update.set(column, row.try_get::<T>(name)?))),
-    }
+    Ok(create.set(column, row.try_get::<T>(column.name())?))
+}
+
+fn updated<'a, M: Typed, T: laravel::db::Decode + Send + 'static>(update: UpdateBuilder<'a, M>, column: Column<M, T>, row: &Row) -> laravel::Result<UpdateBuilder<'a, M>>
+where
+    Column<M, T>: laravel::model::ColumnsOf<M, Value = T>,
+{
+    Ok(update.set(column, row.try_get::<T>(column.name())?))
 }
 
 /// Tells the factory that a state gave that column, which it does not compute from others then. The models of
@@ -126,14 +135,16 @@ pub fn parents<M: Typed>(arguments: &[Value], index: usize) -> Result<Vec<M>> {
 
 /// The columns of `row` that the model has a setter for; one that it lacks fails the case.
 pub fn columns_of<'a, M: Typed>(setters: &'a [Setter<M>], class: &str, row: &Array_) -> Result<Vec<&'a Setter<M>>> {
-    row.iter()
-        .map(|(column, _)| {
-            setters
-                .iter()
-                .find(|setter| setter.name == column)
-                .ok_or_else(|| lacks(format!("the model of {} in Rust has no column {column}", short(class))))
-        })
-        .collect()
+    let mut chosen = Vec::new();
+    for (column, _) in row {
+        let Some(setter) = setters.iter().find(|setter| setter.name == column) else { return Err(no_column(class, column)) };
+        chosen.push(setter);
+    }
+    Ok(chosen)
+}
+
+fn no_column(class: &str, column: &str) -> Box<dyn std::error::Error> {
+    lacks(format!("the model of {} in Rust has no column {column}", short(class)))
 }
 
 /// Sets decoded columns on a create, checked before on another one.
@@ -173,12 +184,22 @@ fn wait_for<T>(work: impl Future<Output = T>) -> T {
 
 /// The model of a key, on the columns that laravel-rust reads.
 pub fn find<M: Typed>(key: &Value) -> Result<M> {
-    let table = M::META.table;
+    let row = row_of(M::META.table, M::META.key.name(), key)?;
+    match wait_for(row.select_one_as::<M>()) {
+        Ok(Some(found)) => Ok(found),
+        Ok(None) => Err(no_row(M::META.name, key)),
+        Err(error) => Err(database_error(error)),
+    }
+}
+
+fn row_of(table: &str, column: &str, key: &Value) -> Result<laravel::db::Query<'static>> {
     let mut binds = Vec::new();
-    let condition = condition(table, M::META.key.name(), "=", key, &mut binds)?;
-    let sql = format!("SELECT * FROM {} AS t WHERE {condition}", quoted(table)?);
-    let found = wait_for(query(&sql, binds)?.select_one_as::<M>()).map_err(database_error)?;
-    found.ok_or_else(|| Box::new(Failed(format!("No query results for model [{}] {}", M::META.name, shown(key)))) as Box<dyn std::error::Error>)
+    let condition = condition(table, column, "=", key, &mut binds)?;
+    query(&format!("SELECT * FROM {} AS t WHERE {condition}", quoted(table)?), binds)
+}
+
+fn no_row(model: &str, key: &Value) -> Box<dyn std::error::Error> {
+    Box::new(Failed(format!("No query results for model [{model}] {}", shown(key))))
 }
 
 pub fn update<M: Typed>(setters: &'static [Setter<M>], class: &'static str, key: &Value, row: &Array_) -> Result<()> {
@@ -209,7 +230,14 @@ macro_rules! typed_model {
 
             fn setters() -> &'static [Setter<$name>] {
                 static SETTERS: std::sync::OnceLock<Vec<Setter<$name>>> = std::sync::OnceLock::new();
-                SETTERS.get_or_init(|| vec![$(setter(stringify!($name), $name::$column)),*])
+                SETTERS.get_or_init(|| {
+                    vec![$(setter(
+                        stringify!($name),
+                        $name::$column.name(),
+                        |create, row| created(create, $name::$column, row),
+                        |update, row| updated(update, $name::$column, row),
+                    )),*]
+                })
             }
 
             fn columns() -> Vec<&'static str> {
