@@ -824,7 +824,8 @@ function databaseQuery(string|\Illuminate\Database\Eloquent\Model $table, ?strin
 
 function databaseHas($table, array $data, ?string $connection): bool
 {
-    if ($data && array_is_list($data)) throw new \RuntimeException('Expected one row of column values');
+    // Laravel asserts on each row of a list of them. Any other list has numbers for columns.
+    if ($data && array_is_list($data) && array_all($data,static fn($row)=>is_array($row))) throw new \RuntimeException('Expected one row of column values');
     if ($table instanceof \Illuminate\Database\Eloquent\Model) {
         $data = [$table->getKeyName()=>$table->getKey(),...$data];
     }

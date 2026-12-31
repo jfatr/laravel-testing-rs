@@ -18,6 +18,10 @@ it('starts with its own rows', function () {
     $this->assertDatabaseHas('users', ['email' => 'same@example.test', 'name' => 'Second']);
 });
 
+it('takes a number for a column, as SQLite does', function () {
+    $this->assertDatabaseMissing('users', [0 => 5]);
+});
+
 it('fails an incorrect SQLite count', function () {
     $this->assertDatabaseCount('users', 1);
 });

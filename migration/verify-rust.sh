@@ -57,7 +57,7 @@ if (cd app && DB_CONNECTION=sqlite DB_DATABASE=:memory: vendor/bin/pest "$sqlite
     cat sqlite-pest.log
     exit 1
 fi
-[[ $(grep -c "^Test Passed (" sqlite-pest-events.log) -eq 2 ]]
+[[ $(grep -c "^Test Passed (" sqlite-pest-events.log) -eq 3 ]]
 [[ $(grep -c "^Test Failed (" sqlite-pest-events.log) -eq 1 ]]
 for database in :memory: testing.sqlite; do
     { echo 'rust_data = true'; sed -e 's/port_testing/'"$database"'/' -e 's/"pgsql"/"sqlite"/' laravel-testing.toml; } > sqlite.toml
@@ -65,9 +65,9 @@ for database in :memory: testing.sqlite; do
         cat sqlite.log
         exit 1
     fi
-    grep -q '2 passed, 0 skipped, 1 failed of 3 cases' sqlite.log || { cat sqlite.log; exit 1; }
+    grep -q '3 passed, 0 skipped, 1 failed of 4 cases' sqlite.log || { cat sqlite.log; exit 1; }
     grep -q 'Failed: .*fails an incorrect SQLite count' sqlite.log
-    grep -qE 'Factories: 0 in Rust, 1 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 2 in PHP' sqlite.log
+    grep -qE 'Factories: 0 in Rust, 1 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 3 in PHP' sqlite.log
     grep -q 'the database assertion names a connection' sqlite.log
     grep -q 'SQLite table or column name requires' sqlite.log
     if grep -q 'Differs:' sqlite.log; then cat sqlite.log; exit 1; fi
