@@ -1875,11 +1875,20 @@ function dataMakers(string $root, PhpParser\Parser $parser, Kept $kept): array
         if (preg_match('/^namespace\s+([^;]+);/m', $source, $namespace) &&
             preg_match_all('/^(?:final\s+|abstract\s+|readonly\s+)*class\s+(\w+)/m', $source, $declared)) foreach ($declared[1] as $class) $known[$namespace[1].'\\'.$class] = $file;
     }
-    $named = static fn (string $file): array => array_intersect_key($known, array_flip(said($file, $parser, $kept)['names'] ?? []));
+    if (!$known) return [];
     $found = [];
     for ($next = [...$files('tests'), ...$files('database/factories'), ...$files('database/seeders/DatabaseSeeder.php')]; $next; $next = $more) {
         $more = [];
-        foreach ($next as $file) foreach (array_diff_key($named($file), $found) as $class => $path) $more[] = $found[$class] = $path;
+        foreach ($next as $file) {
+            $names = array_flip(said($file, $parser, $kept)['names'] ?? []);
+            // Preserve declaration order within each file's matches. A class already
+            // queued cannot add another path, even if a later file names it again.
+            foreach (array_intersect_key($known, $names) as $class => $path) {
+                $more[] = $found[$class] = $path;
+                unset($known[$class]);
+            }
+            if (!$known) return $found;
+        }
     }
     return $found;
 }
