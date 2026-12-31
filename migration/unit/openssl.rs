@@ -373,6 +373,7 @@ fn sodium(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("sodium_crypto_sign_secretkey", [pair]) => Text(sized(pair, 96)?[..64].to_vec()),
         ("sodium_crypto_sign_publickey", [pair]) => Text(sized(pair, 96)?[64..].to_vec()),
+        // The command of OpenSSL 3.0 can't sign empty data: that error says so, and the step is one for PHP.
         ("sodium_crypto_sign_detached", [data, key]) => {
             let folder = Folder::new()?;
             let key = folder.file("key", &[&ED25519, &sized(key, 64)?[..32]].concat())?;
