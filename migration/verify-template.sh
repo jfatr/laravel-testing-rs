@@ -1028,14 +1028,14 @@ it('replays a binary row in PHP', function (string $bytes, string $hex): void {
     expect(bin2hex($bytes))->toBe($hex);
 })->with(fn () => binaryDatasetRows());
 PHP
-(cd app && vendor/bin/pest "$binary" --log-junit ../binary.xml)
+# Pest can emit invalid XML when JUnit uses the original bytes as a name.
+(cd app && vendor/bin/pest "$binary" --fail-on-skipped --fail-on-risky --log-events-text ../binary-events.log)
+[[ $(LC_ALL=C grep -ac '^Test Passed (' binary-events.log) -eq 6 ]]
 "$bin" laravel-test suite test --config classes.toml --workers 1 --report binary.json "$binary"
 php <<'PHP'
 <?php
-$reference = simplexml_load_file('binary.xml');
 $report = json_decode(file_get_contents('binary.json'),true,flags:JSON_THROW_ON_ERROR);
-if (count($reference->xpath('//testcase')) !== 6 || $reference->xpath('//error|//failure|//skipped') ||
-    $report['expected'] !== 6 || $report['passed'] !== 6 || $report['whole_in_php'] !== 3 ||
+if ($report['expected'] !== 6 || $report['passed'] !== 6 || $report['whole_in_php'] !== 3 ||
     $report['skipped'] !== 0 || $report['failed'] || $report['untranslated']) exit(1);
 PHP
 
