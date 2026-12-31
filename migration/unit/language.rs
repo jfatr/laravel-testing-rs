@@ -1546,7 +1546,7 @@ fn wordwrap(value: &[u8], width: i64, glue: &[u8], cut: bool) -> Result<Vec<u8>>
 /// always the same. glibc gives -1 or 1 on arm64, and on x86-64 the distance of the bytes or another number, as the
 /// processor and the length of the texts have it.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct OnlySign(pub i64);
+pub struct OnlySign(pub i64);
 
 impl std::fmt::Display for OnlySign {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1574,7 +1574,7 @@ pub(super) fn unsized_value(only: OnlySign) -> Value {
     object(UNSIZED, vec![("sign".into(), Int(only.0))])
 }
 
-pub(super) fn read_unsized(value: &Value) -> Option<OnlySign> {
+pub fn read_unsized(value: &Value) -> Option<OnlySign> {
     let Object(id) = value else { return None };
     STATE.with_borrow(|state| match state.objects.get(id.checked_sub(OBJECTS)? as usize)? {
         (class, parts) if class == UNSIZED => integer(&parts[0].1).map(OnlySign),

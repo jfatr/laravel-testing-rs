@@ -2717,8 +2717,13 @@ fn the_evaluator_gives_what_was_recorded() {
                 "\\Carbon\\Carbon::setTestNow('2026-03-15 10:20:30')",
                 vec![],
             )?;
-            let given = std::panic::catch_unwind(|| rust_backend::php(code, vec![]))
+            let given = std::panic::catch_unwind(|| rust_backend::evaluated(code, vec![]))
                 .unwrap_or_else(|_| Ok(text("a panic")));
+            let given =
+                given.and_then(|value| match rust_backend::language::read_unsized(&value) {
+                    Some(only) => Err(only.into()),
+                    None => Ok(value),
+                });
             let (kind, given) = match given {
                 Ok(value) => (None, written_value(&value)),
                 // What PHP throws, where it does.
