@@ -739,8 +739,10 @@ function runWhole(array &$row, array $tests, string $path, string $file): void
                 $code .= "\npub fn $function() -> Result<()> {\n    Err(".quoteRs("Untranslated: $reason").".into())\n}\n";
                 continue;
             }
+            $bytes = $item[2] ?? null;
+            $expression = $bytes===null ? '$row' : 'hex2bin($row)';
             $code .= "\n// ".strtr($name,["\n"=>' ',"\r"=>' '])."\n".'// The translator has no form for it: PHP runs it whole.'."\npub fn $function() -> Result<()> {\n    let mut app = Application::for_case()?;\n".
-                '    let result = php!(app, "WholeTest::run($test, $row)", test = '.quoteRs($test).', row = '.quoteRs($label).")?;\n    whole_case(app, result)\n}\n";
+                '    let result = php!(app, "WholeTest::run($test, '.$expression.')", test = '.quoteRs($test).', row = '.quoteRs($bytes ?? $label).")?;\n    whole_case(app, result)\n}\n";
         }
     }
     if ($code==='') return;

@@ -5667,7 +5667,9 @@ final class PestCompiler
         $providerRows = [];
         if ($known = $x->getAttribute('pestRow')) {
             $this->context = true;
-            $known = $this->invoke('\\PestRustUnit\\Suite::row('.implode(',',array_map(static fn($v)=>var_export($v,true),$known)).')',[]);
+            [$rowTest,$rowLabel,$rowCount,$rowBytes] = $known;
+            $argument = $rowBytes===null ? var_export($rowLabel,true) : 'hex2bin('.var_export($rowBytes,true).')';
+            $known = $this->invoke('\\PestRustUnit\\Suite::row('.var_export($rowTest,true).','.$argument.','.$rowCount.')',[]);
         }
         foreach ($body->params as $j=>$param) {
             $type = $param->type;
