@@ -796,6 +796,22 @@ impl<'a> Project<'a> {
     /// stamps because the PHP events variant and the Rust events variant use them both.
     fn models(&self) -> Result<()> {
         fs::create_dir_all(&self.generated)?;
+        // A killed writer can leave its tempfile staging directory behind. The application
+        // lock excludes any other writer here, including one extracting facts only.
+        for entry in fs::read_dir(&self.generated)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_dir()
+                && name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(".tmp"))
+                    .is_some_and(|suffix| {
+                        suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    })
+            {
+                remove_dir(&entry.path())?;
+            }
+        }
         let state = inputs::state(&self.suite.root);
         let sources = sources(&self.suite.root)?;
         let without_tests: String = sources

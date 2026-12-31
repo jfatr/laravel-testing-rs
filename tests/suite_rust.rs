@@ -753,3 +753,31 @@ fn suite_data_rejects_a_child_waiting_for_its_application_lock() {
         "{output:?}"
     );
 }
+
+#[test]
+fn the_next_command_removes_an_interrupted_model_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let run = || {
+        let output = suite_rust(base, "tests/Alpha.php").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    run();
+    let variant = std::fs::read_dir(base.join(".laravel-test/application"))
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| std::fs::read_dir(entry.path()).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.join("inputs.version").is_file())
+        .unwrap();
+    let stage = variant.join(".tmpAb12Cd");
+    let other = variant.join(".tmp-other");
+    write(&stage.join("models/half.rs"), "abandoned");
+    write(&other.join("preserve"), "unrelated");
+    run();
+    assert!(!stage.exists());
+    assert!(other.join("preserve").is_file());
+}
