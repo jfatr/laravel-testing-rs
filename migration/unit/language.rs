@@ -1100,7 +1100,7 @@ pub(super) fn sorted_with(mut items: Vec<(Value, Value)>, order: &dyn Fn(&(Value
 /// The same by a function of the test, which gets the key or the value of each.
 fn sorted_by(items: &[(Value, Value)], function: &Value, part: fn(&(Value, Value)) -> &Value) -> Result<Vec<(Value, Value)>> {
     let parts: Vec<(Value, Value)> = items.iter().map(|item| (Null, part(item).clone())).collect();
-    let of_one_type = parts.windows(2).all(|pair| std::mem::discriminant(&pair[0].1) == std::mem::discriminant(&pair[1].1));
+    let of_one_type = !matches!(parts.first(), Some((_, Array(_)))) && parts.windows(2).all(|pair| std::mem::discriminant(&pair[0].1) == std::mem::discriminant(&pair[1].1));
     // An array may be a collection here, which PHP can't compare with a number.
     let is = |kind: fn(&Value) -> bool| parts.iter().any(|(_, part)| kind(part));
     let may_warn = is(|part| matches!(part, Array(_))) && is(|part| matches!(part, Int(_) | Float(_)));

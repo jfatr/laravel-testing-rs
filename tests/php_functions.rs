@@ -1572,6 +1572,11 @@ const RECORDED: &[(&str, Option<&str>)] = &[
         "[isset(['a' => 1]['a']['b']), ['a' => 1]['a']['b'] ?? 'none']",
         Some(r#"[false,"none"]"#),
     ),
+    // The order of these contradicts itself.
+    (
+        "(function () { $all = [[null, 'img12'], [0, 'img10'], ['', 'img2'], [null, 'IMG1']]; usort($all, fn ($a, $b) => $b <=> $a); return $all; })()",
+        None,
+    ),
     // PHP throws for a collection that a number is compared with.
     (
         "collect([1, 2])->chunk(1)->push(1.5)->sort(fn ($a, $b) => $b <=> $a)->values()",
