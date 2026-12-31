@@ -515,6 +515,9 @@ pub(super) fn new_of_test(class: &str, args: &[Value]) -> Result<Option<Value>> 
         let next = args.get(1).cloned().unwrap_or(Bool(true));
         return Ok(Some(object(CURSOR, vec![("parameters".into(), parameters.clone()), ("next".into(), next)])));
     }
+    if let (HTML, [] | [Text(_)]) = (class.trim_start_matches('\\'), args) {
+        return Ok(Some(object(HTML, vec![("html".into(), args.first().cloned().unwrap_or_else(|| text("")))])));
+    }
     if let ("ArrayObject", [] | [Array(_)]) = (class.trim_start_matches('\\'), args) {
         return Ok(Some(object("ArrayObject", vec![("storage".into(), args.first().cloned().unwrap_or_else(|| Array(Vec::new())))])));
     }
@@ -580,6 +583,9 @@ fn thrown_class(value: &Value) -> Option<Value> {
 
 pub(super) fn is_kind(actual: &str, class: &str) -> bool {
     let class = class.trim_start_matches('\\');
+    if matches!((actual, short(class)), (STRINGABLE, "Stringable" | "JsonSerializable" | "ArrayAccess") | (HTML, "Stringable" | "Htmlable")) {
+        return true;
+    }
     if known_parents(actual).is_some_and(|parents| parents.iter().any(|parent| parent == class)) {
         return true;
     }
@@ -597,6 +603,13 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
     let Some((class, properties)) = plain_object(target) else { return Ok(None) };
     if class == STRINGABLE {
         return of_stringable(&properties[0].1, name, args).map(Some);
+    }
+    if class == HTML {
+        return match (name, args) {
+            ("toHtml" | "__toString", []) => Ok(Some(properties[0].1.clone())),
+            ("isEmpty" | "isNotEmpty", []) => Ok(Some(Bool(string(&properties[0].1)?.is_empty() == (name == "isEmpty")))),
+            _ => Err(format!("needs PHP (->{name}() of an HtmlString)").into()),
+        };
     }
     if class == CURSOR {
         let [(_, Array(parameters)), (_, next)] = properties.as_slice() else { return Ok(None) };
@@ -2964,10 +2977,15 @@ pub(super) fn laid_out(json: &str, flags: i64) -> String {
 // --- Str::of() -----------------------------------------------------------------------
 
 const STRINGABLE: &str = "Illuminate\\Support\\Stringable";
+const HTML: &str = "Illuminate\\Support\\HtmlString";
 
-/// `str('...')` and Str::of(): the text that each method changes.
+/// The text of `str('...')`, of Str::of() and of an HtmlString.
 pub(super) fn stringable(value: &Value) -> Option<Value> {
-    plain_object(value).filter(|(class, _)| class == STRINGABLE).map(|(_, parts)| parts[0].1.clone())
+    plain_object(value).filter(|(class, _)| class == STRINGABLE || class == HTML).map(|(_, parts)| parts[0].1.clone())
+}
+
+pub(super) fn is_html(value: &Value) -> bool {
+    plain_object(value).is_some_and(|(class, _)| class == HTML)
 }
 
 fn stringable_of(value: Value) -> Value {
@@ -2977,7 +2995,8 @@ fn stringable_of(value: Value) -> Value {
 fn of_stringable(value: &Value, name: &str, args: &[Value]) -> Result<Value> {
     let whole = |given: Vec<Value>| -> Vec<Value> { given.into_iter().chain(args.iter().cloned()).collect() };
     Ok(match (name, args) {
-        ("toString" | "value" | "__toString" | "jsonSerialize" | "toHtmlString", []) => value.clone(),
+        ("toString" | "value" | "__toString" | "jsonSerialize", []) => value.clone(),
+        ("toHtmlString", []) => object(HTML, vec![("html".into(), value.clone())]),
         ("append", parts) => stringable_of(text(&parts.iter().try_fold(string(value)?, |all, part| -> Result<String> { Ok(all + &string(part)?) })?)),
         ("prepend", parts) => stringable_of(text(&(parts.iter().map(string).collect::<Result<String>>()? + &string(value)?))),
         ("explode", [mark]) => super::function("explode", vec![mark.clone(), value.clone()])?,

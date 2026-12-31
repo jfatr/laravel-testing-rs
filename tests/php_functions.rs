@@ -1564,6 +1564,21 @@ fn laravel_answers_as_recorded() {
 }
 
 const RECORDED: &[(&str, Option<&str>)] = &[
+    // An HtmlString is an object, whose text is not in its JSON.
+    ("str('<b>')->toHtmlString()", Some("{}")),
+    ("new \\Illuminate\\Support\\HtmlString('<b>')", Some("{}")),
+    ("is_object(str('<b>')->toHtmlString())", Some("true")),
+    ("str('<b>')->toHtmlString()->toHtml()", Some(r#""<b>""#)),
+    ("str('<b>')->toHtmlString().'!'", Some(r#""<b>!""#)),
+    ("str('<b>')->toHtmlString() == '<b>'", Some("true")),
+    (
+        "str('<b>')->toHtmlString() instanceof \\Illuminate\\Contracts\\Support\\Htmlable",
+        Some("true"),
+    ),
+    (
+        "[e(str('&')->toHtmlString()), e(str('&'))]",
+        Some(r#"["&","&amp;"]"#),
+    ),
     // The type of a parameter: an integer is a float for one, and other values depend on strict_types.
     ("is_float((fn (float $a) => $a)(2))", Some("true")),
     ("(fn (?int $a) => $a)(null)", Some("null")),
@@ -2540,8 +2555,14 @@ fn written_value(value: &Value) -> String {
         }
         Callback(_) => "a function".into(),
         other => match rust_backend::plain_object(other) {
-            Some((class, parts)) if class.ends_with("\\Stringable") => {
-                format!("Stringable {}", written_value(&parts[0].1))
+            Some((class, parts))
+                if ["Stringable", "HtmlString"].contains(&rust_backend::short(&class)) =>
+            {
+                format!(
+                    "{} {}",
+                    rust_backend::short(&class),
+                    written_value(&parts[0].1)
+                )
             }
             Some((class, parts)) => {
                 let parts = parts

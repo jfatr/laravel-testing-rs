@@ -4087,6 +4087,7 @@ pub mod rust_backend {
                 let properties = |all: Vec<(String, Value)>| Array(all.into_iter().map(|(name, value)| (text(&name), value)).collect());
                 a == b || class == other && loosely_equal(&properties(own), &properties(others))?
             }
+            (object @ Object(_), other @ Text(_)) | (other @ Text(_), object @ Object(_)) => return loosely_equal(&language::stringable(object)?, other),
             (Callback(_) | Object(_) | Stream(_), _) | (_, Callback(_) | Object(_) | Stream(_)) => {
                 return None;
             }
@@ -4274,6 +4275,8 @@ pub mod rust_backend {
                     php_json(&items, flags, out)?;
                 }
             }
+            // Its text is no public property.
+            object @ Object(_) if language::is_html(object) => out.push_str("{}"),
             object @ Object(_) if language::stringable(object).is_some() => php_json(&language::stringable(object).unwrap_or(Null), flags, out)?,
             other => encode_json(other, out)?,
         }
@@ -9620,6 +9623,7 @@ pub mod rust_backend {
                 }
                 Array(split_bytes(&value, &separator).into_iter().enumerate().map(|(index, part)| (Int(index as i64), Text(part.to_vec()))).collect())
             }
+            ("e", [html]) if language::is_html(html) => text(&string(html)?),
             ("e", [value]) => text(&string(value)?.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#039;")),
             ("str_contains", [haystack, needle]) => Bool(find_bytes(&bytes_of(haystack)?, &bytes_of(needle)?).is_some()),
             ("strtok", [subject, delimiters]) => {
