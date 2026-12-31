@@ -4040,6 +4040,8 @@ pub mod objects {
         static SEEN: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
         /// The objects that the step got, each beside its value.
         static GIVEN: std::cell::RefCell<Vec<(Value, Held)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The collections among them, by their place.
+        static COLLECTIONS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
         /// The cases among them, and those that the PHP names or makes, with their enum.
         static CASES: std::cell::RefCell<Vec<(String, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// The lists that helpers of the project gave for a method in this step: PHP's arrays, and no collections.
@@ -4180,6 +4182,9 @@ pub mod objects {
         });
         fn within(value: &Value, found: &mut Vec<(Value, Held)>, items: &mut Vec<(Value, Value)>) {
             if let Some(one) = held(value) {
+                if let (Held::Collection(_), Object(id)) = (&one, value) {
+                    COLLECTIONS.with_borrow_mut(|collections| if !collections.contains(id) { collections.push(*id) });
+                }
                 if let Held::Collection(Array(inside)) = &one {
                     items.extend(inside.iter().filter(|(_, item)| held(item).is_some()).map(|(_, item)| (opened(item), item.clone())));
                 }
@@ -4188,6 +4193,7 @@ pub mod objects {
                 parts.iter().for_each(|(_, item)| within(item, found, items));
             }
         }
+        COLLECTIONS.take();
         let (mut found, mut items) = (Vec::new(), Vec::new());
         values.for_each(|value| within(value, &mut found, &mut items));
         GIVEN.set(found);
@@ -4322,7 +4328,32 @@ pub mod objects {
         CHANGED.with_borrow_mut(|changed| changed.extend(of_test.into_iter().filter(|id| super::objects::changes(&Object(*id)) != Some(false))));
     }
 
-    /// A date that a step before changed needs PHP.
+    /// The collections that the step got, by their place. A function of the test that it calls has steps of its own.
+    pub fn collections() -> Vec<u64> {
+        COLLECTIONS.take()
+    }
+
+    /// The step changed the collection with these items: the test's has those that it has now, if the step knows them.
+    pub fn changed_collection(given: &[u64], before: &Value, after: Option<&Value>) {
+        let mut same = given.to_vec();
+        same.retain(|id| opened(&Object(*id)) == *before);
+        if same.is_empty() {
+            // A function from a step before changed it: any of the test's with these items.
+            same = (HANDLES..HANDLES + HELD.with_borrow(Vec::len) as u64).filter(|id| collection(&Object(*id)).is_some() && opened(&Object(*id)) == *before).collect();
+            return CHANGED.with_borrow_mut(|changed| changed.extend(same));
+        }
+        let plain = |id: &u64| collection(&Object(*id)).is_some_and(|items| items == *before);
+        match (same.as_slice(), after) {
+            ([id], Some(after)) if plain(id) => HELD.with_borrow_mut(|held| {
+                if let Some(one) = held.get_mut((*id - HANDLES) as usize) {
+                    *one = Held::Collection(after.clone());
+                }
+            }),
+            _ => CHANGED.with_borrow_mut(|changed| changed.extend(same)),
+        }
+    }
+
+    /// A date or a collection that a step before changed, as this step can't tell, needs PHP.
     pub fn unchanged(args: &[Value]) -> Result<()> {
         fn is_changed(value: &Value, changed: &[u64]) -> bool {
             match value {
@@ -4332,7 +4363,7 @@ pub mod objects {
             }
         }
         let found = CHANGED.with_borrow(|changed| !changed.is_empty() && args.iter().any(|arg| is_changed(arg, changed)));
-        if found { Err("needs PHP (a step before may have changed this date)".into()) } else { Ok(()) }
+        if found { Err("needs PHP (a step before may have changed this date or collection)".into()) } else { Ok(()) }
     }
 
     pub fn date(value: &Value) -> Option<String> {

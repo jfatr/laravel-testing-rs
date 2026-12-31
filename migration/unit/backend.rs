@@ -5130,8 +5130,14 @@ pub mod rust_backend {
         hear()?;
         #[cfg(rust_data)]
         data::objects::begin();
+        #[cfg(rust_data)]
+        let collections = data::objects::collections();
         STATE.with_borrow_mut(|state| state.moved.retain(|(_, of_case)| *of_case));
         let found = expression(code, args);
+        #[cfg(rust_data)]
+        if let Ok((_, _, scope)) = &found {
+            scope.give_back(&collections);
+        }
         // The next step may read only its sign.
         if let Some(only) = language::only_sign(&found) {
             return Ok(language::unsized_value(only));
@@ -7433,6 +7439,20 @@ pub mod rust_backend {
                 }
             }
             Ok(Some(answer.unwrap_or(after)))
+        }
+
+        /// Gives the collections of the test what the step changed in them.
+        #[cfg(rust_data)]
+        fn give_back(&self, collections: &[u64]) {
+            let moved: Vec<Value> = STATE.with_borrow(|state| state.moved.iter().filter(|(value, _)| matches!(value, Array(_))).map(|(value, _)| value.clone()).collect());
+            let keeps_a_key = self.locals.iter().any(|(name, _)| name.ends_with(NEXT_KEY));
+            let given = self.locals.iter().find(|(name, _)| name == "args").map(|(_, given)| given);
+            for before in &moved {
+                let place = given.and_then(|given| if let Array(given) = given { given.iter().position(|(_, value)| value == before) } else { None });
+                let after = place.and_then(|place| self.locals.iter().find(|(name, _)| *name == format!("value{place}"))).map(|(_, value)| value);
+                let known = moved.len() == 1 && !keeps_a_key;
+                data::objects::changed_collection(collections, before, after.filter(|after| known && *after != before));
+            }
         }
 
         /// Whether a method like addDay() changes the date that an expression gives, or makes another one. None: nothing says.
