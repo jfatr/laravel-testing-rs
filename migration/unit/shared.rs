@@ -43,7 +43,7 @@ pub fn start(target: &str) -> std::io::Result<u16> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
-    let runtime = &*super::super::RUNTIME;
+    let runtime = super::super::runtime();
     let _guard = runtime.enter();
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let (target, lines) = (target.to_owned(), Lines::default());
@@ -172,7 +172,7 @@ async fn leave(lines: &Lines, key: &[u8], line: &Arc<Turns<Line>>) -> std::io::R
     if let Some(mut server) = line.server.take() {
         if reset(&mut server).await? {
             let (startup, greeting) = (line.startup.clone(), line.greeting.clone());
-            IDLE.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).entry(startup).or_default().push((server, greeting));
+            keep(startup, server, greeting)?;
         }
     }
     Ok(())
@@ -210,8 +210,7 @@ async fn serve(mut stream: TcpStream, target: String, lines: Lines) -> std::io::
                 line
             }
             None => {
-                let kept = IDLE.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(HashMap::new).get_mut(&startup).and_then(Vec::pop);
-                let (server, greeting) = match kept {
+                let (server, greeting) = match kept(&startup) {
                     Some((server, greeting)) => {
                         client.stream.write_all(&greeting).await?;
                         (server, greeting)

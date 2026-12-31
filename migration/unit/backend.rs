@@ -234,7 +234,7 @@ pub mod rust_backend {
         }
     }
 
-    /// Waits outside of any case, on the runtime of all of them.
+    /// Waits outside of any case, on the runtime that is of none.
     #[cfg(rust_data)]
     pub fn block_on<F: Future>(future: F) -> F::Output {
         RUNTIME.block_on(future)
@@ -245,7 +245,8 @@ pub mod rust_backend {
 
     /// The outcome of a case, in the application that its configuration asks for.
     fn outcome(name: &'static str, application: &dyn Fn(&[(String, Value)]) -> laravel::Application, uses: &'static [&'static str], case: &dyn Fn() -> Result<()>) -> Outcome {
-        let runtime = &*RUNTIME;
+        let lane = Lane::free();
+        let runtime = lane.0;
         // config([...]) runs the case again in an application created with those values: the
         // application in Rust reads its configuration once. The case's rows roll back between runs.
         let mut overrides: Vec<(String, Value)> = Vec::new();
@@ -307,15 +308,46 @@ pub mod rust_backend {
         }
     }
 
-    /// One runtime for every case of the binary, with a worker per core: building one for each
-    /// case costs more than the case. The database relay runs on it too.
-    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(std::thread::available_parallelism().map_or(1, usize::from))
-            .enable_all()
-            .build()
-            .expect("the test runtime couldn't be created")
-    });
+    /// The runtime of a case while it runs, and of the next one after it: building one for each case costs more than the
+    /// case. The connections of its application and the database relay in front of them run on it too, one after the
+    /// other. It has one worker: with more, each message of a query woke another thread, in another core. What blocks one
+    /// does it in `block_in_place`, which puts another in its place.
+    struct Lane(&'static tokio::runtime::Runtime);
+
+    impl Lane {
+        fn free() -> Self {
+            let kept = locked(&LANES).pop();
+            let runtime = kept.unwrap_or_else(|| Box::leak(Box::new(started_runtime(1))));
+            LANE.set(Some(runtime));
+            Self(runtime)
+        }
+    }
+
+    impl Drop for Lane {
+        fn drop(&mut self) {
+            LANE.set(None);
+            locked(&LANES).push(self.0);
+        }
+    }
+
+    /// The runtimes that no case has: as many as ran at a time.
+    static LANES: std::sync::Mutex<Vec<&'static tokio::runtime::Runtime>> = std::sync::Mutex::new(Vec::new());
+
+    thread_local! {
+        static LANE: std::cell::Cell<Option<&'static tokio::runtime::Runtime>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The runtime of the case of this thread, or that of what runs outside of any.
+    fn runtime() -> &'static tokio::runtime::Runtime {
+        LANE.get().unwrap_or_else(|| &RUNTIME)
+    }
+
+    fn started_runtime(workers: usize) -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build().expect("the test runtime couldn't be created")
+    }
+
+    /// The runtime of what runs outside of any case, with a worker per core.
+    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| started_runtime(std::thread::available_parallelism().map_or(1, usize::from)));
 
     /// The application's environment, with `DATABASE_URL` sent through the [`relay`] when it names
     /// a PostgreSQL server.
@@ -357,13 +389,27 @@ pub mod rust_backend {
         const PROTOCOL_3: u32 = 196_608;
         const MARKER: &str = "laravel-test-relay-reset";
 
-        /// Sessions by startup message: the server's stream and the greeting to replay.
-        type Idle = HashMap<Vec<u8>, Vec<(Framed, Vec<u8>)>>;
+        /// Sessions by startup message: the server's stream, of no runtime until a case takes it, and the greeting to
+        /// replay.
+        type Idle = HashMap<Vec<u8>, Vec<(std::net::TcpStream, Vec<u8>)>>;
         static IDLE: Mutex<Option<Idle>> = Mutex::new(None);
-        /// The relays started, by the server they front: their local ports.
-        static RELAYS: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
+        /// The relays started, by the runtime they run on and the server they front: their local ports.
+        static RELAYS: Mutex<Vec<(tokio::runtime::Id, String, u16)>> = Mutex::new(Vec::new());
         /// The databases whose session the server closed while an application held it.
         static LOST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        /// A session that a case left for this startup message.
+        fn kept(startup: &[u8]) -> Option<(Framed, Vec<u8>)> {
+            let (server, greeting) = locked(&IDLE).get_or_insert_with(HashMap::new).get_mut(startup)?.pop()?;
+            Some((Framed::new(TcpStream::from_std(server).ok()?), greeting))
+        }
+
+        /// Leaves a session that came back clean for the next case, on whichever runtime it runs.
+        fn keep(startup: Vec<u8>, server: Framed, greeting: Vec<u8>) -> std::io::Result<()> {
+            let server = server.stream.into_std()?;
+            locked(&IDLE).get_or_insert_with(HashMap::new).entry(startup).or_default().push((server, greeting));
+            Ok(())
+        }
 
         /// Whether the server closed a session, of any case, since each was [`take_lost`].
         pub fn any_lost() -> bool {
@@ -423,15 +469,16 @@ pub mod rust_backend {
 
         fn start(target: &str) -> std::io::Result<u16> {
             let mut relays = locked(&RELAYS);
-            if let Some((_, port)) = relays.iter().find(|(known, _)| known == target) {
+            let runtime = super::runtime();
+            let of = runtime.handle().id();
+            if let Some((.., port)) = relays.iter().find(|(own, known, _)| *own == of && known == target) {
                 return Ok(*port);
             }
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
             listener.set_nonblocking(true)?;
             let port = listener.local_addr()?.port();
             let target = target.to_owned();
-            relays.push((target.clone(), port));
-            let runtime = &*super::RUNTIME;
+            relays.push((of, target.clone(), port));
             let _guard = runtime.enter();
             let listener = tokio::net::TcpListener::from_std(listener)?;
             runtime.spawn(async move {
@@ -525,9 +572,8 @@ pub mod rust_backend {
 
         async fn serve(mut client: TcpStream, target: String) -> std::io::Result<()> {
             let Some(startup) = started(&mut client, &target).await? else { return Ok(()) };
-            let kept = locked(&IDLE).get_or_insert_with(HashMap::new).get_mut(&startup).and_then(Vec::pop);
             let mut client = Framed::new(client);
-            let (mut server, greeting) = match kept {
+            let (mut server, greeting) = match kept(&startup) {
                 Some((server, greeting)) => {
                     client.stream.write_all(&greeting).await?;
                     (server, greeting)
@@ -612,7 +658,7 @@ pub mod rust_backend {
             }
             drop(client);
             if reset(&mut server).await? {
-                locked(&IDLE).get_or_insert_with(HashMap::new).entry(startup).or_default().push((server, greeting));
+                keep(startup, server, greeting)?;
             }
             Ok(())
         }
