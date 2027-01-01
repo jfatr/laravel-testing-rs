@@ -249,6 +249,8 @@ foreach (array_unique($classes) as $class) {
         }
     }
     foreach ($type->getMethods(ReflectionMethod::IS_PUBLIC | ReflectionMethod::IS_PROTECTED) as $method) {
+        // The helper guesses a name from its caller. Only a model's actual relation has columns.
+        if ($method->name === 'morphTo' && $method->getDeclaringClass()->getName() === Model::class) continue;
         $returns = $method->getReturnType();
         $returns = $returns instanceof ReflectionNamedType ? $returns->getName() : '';
         // The methods of the framework's traits are the class's own for reflection.

@@ -84,6 +84,13 @@ grep -q "$cases passed, 0 skipped, 0 failed of $cases cases" php.log
 rust() { env -u CARGO_BUILD_BUILD_DIR "$bin" laravel-test suite rust "$@"; }
 rust | tee rust.log
 grep -q "test result: ok. $cases passed; 0 failed; 0 ignored" rust.log
+# An inherited relation builder must not record a column based on the inspector's temporary path.
+facts=$(find .laravel-test/application -path '*/rust-*/facts/app.rs' -print)
+grep -Fq '"notifiable", "notifiable_type", "notifiable_id"' "$facts"
+if grep -Fq ', "morphTo", ' "$facts"; then
+    echo 'The inherited morphTo helper was exported as a model relation' >&2
+    exit 1
+fi
 # Reloading an edited [rust] schema also replaces objects outside public.
 schema_template=lt_app_00000000000000000000000000000000
 for value in 1 2; do
