@@ -101,7 +101,9 @@ def run(cmd, cwd, log):
             if samples[i][0] >= a:
                 peak = max(peak, samples[i][1])
             i += 1
-    return dict(wall=wall, cpu=used, pss=max(v for _, v in samples)/1024,
+    first = intervals[0][0] if intervals else float('inf')
+    before = max((v for t, v in samples if t < first), default=0)
+    return dict(before=before/1024, wall=wall, cpu=used, pss=max(v for _, v in samples)/1024,
                 read=elapsed/1e9, processor=micros/1e6, during=peak/1024,
                 parses=sum(k == 'parse' for *_, k in intervals), calls=len(intervals))
 
@@ -129,7 +131,8 @@ def series(app, edit, repo, binary, out):
             ]:
                 result = run(cmd, out, out/'log')
                 print(json.dumps(dict(stage=stage, changed=changed, **result)), flush=True)
-            assert (tests/'manifest.json').stat().st_size > 2
+            rows = json.loads((tests/'manifest.json').read_text())
+            assert rows and rows[edit]['cases'], edit
             assert (out/'factories.rs').stat().st_size > 0
             if not changed:
                 for args in [['init', '-q'], ['add', 'translated'], ['commit', '-qm', 'Translation']]:
