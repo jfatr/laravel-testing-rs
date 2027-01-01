@@ -97,7 +97,7 @@ done
 rm app/tests/Feature/SqliteRowsTest.php
 
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=366 rows=374
+cases=376 rows=384
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
@@ -162,7 +162,7 @@ cp fakes/*.php app/tests/Feature/
 suite translate
 suite contexts
 if suite pipeline --output fakes-out tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php > php-fakes.log 2>&1; then cat php-fakes.log; exit 1; fi
-grep -q '96 passed, 0 skipped, 30 failed of 126 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
+grep -q '98 passed, 0 skipped, 30 failed of 128 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
 
 # An application in Rust that keeps the language it answers in elsewhere leaves APP_LOCALE as it was: nobody chose that one.
 cp language/LanguageTest.php app/tests/Feature/
@@ -184,7 +184,7 @@ sed '/"Artisan::double"/d' helpers.rs > helpers.new && mv helpers.new helpers.rs
 # In one run, which compiles the four files once.
 if rust tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
 found() { [[ $(grep -cE "$2" fails.log) == "$1" ]] || { cat fails.log; echo "Expected $1 of: $2"; exit 1; }; }
-found 1 'test result: FAILED\. 0 passed; 127 failed; 0 ignored'
+found 1 'test result: FAILED\. 0 passed; 129 failed; 0 ignored'
 found 1 "^it .*: the PostgreSQL server closed the case's connection"
 found 25 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
 # What the page answered takes lines of its own between the name of the case and this.
@@ -193,7 +193,7 @@ found 1 '^it .*: Method critical\(\) should be called exactly 1 times but called
 found 1 "^it .*: the application in Rust lacks the class App.Support.Counter: register it in the project's helpers \(resolve\(Counter\)\)"
 found 1 "^it .*: the application in Rust lacks the method Till->total\(\): register it in the project's helpers"
 found 1 "^it expects no command .*: the application in Rust lacks the method Artisan::double: register it in the project's helpers \(Artisan::shouldReceive\)"
-found 1 '^Of 127 that failed, [0-9]+ need PHP, 3 lack a class of the application in Rust and [0-9]+ fail for another reason'
+found 1 '^Of 129 that failed, [0-9]+ need PHP, 3 lack a class of the application in Rust and [0-9]+ fail for another reason'
 found 1 '^it fails in what it leaves for the end: .*It ends badly'
 found 4 '^it .*: needs PHP \(.* with a callback'
 found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
@@ -247,6 +247,8 @@ found 1 '^it runs a method that begins as a relation: '
 found 1 "^it .*: .*needs PHP \(config\('services.shop.key'\) needs a"
 found 1 '^it .*: .*needs PHP \(.*sqlite'
 found 1 '^it .*: .*needs PHP \(.*prefix'
+found 1 '^it .*: .*needs PHP \(app\(\)->forgetInstance\(Greeter\) once the application ran'
+found 1 '^it .*: .*needs PHP \(app\(\)->forgetInstance\(greeting\) of what a function'
 found 1 '^it .*: needs PHP \(Notification::assertNotSentTo\(\): several rows of users have the mail address'
 found 1 '^it .*: needs PHP \(->save\(\) of Keepsake, which is its own'
 found 1 '^it .*: needs PHP \(->forceDelete\(\) of Keeper, which has a delete\(\) of its own'

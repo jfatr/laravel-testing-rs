@@ -39,6 +39,7 @@ use App\Models\User;
 use App\Models\Visit;
 use App\Notifications\AccountOpened;
 use App\Notifications\Archive\AccountClosed;
+use App\Services\Greeter;
 use App\Services\OwnerNames;
 use App\Support\Counter;
 use App\Support\Till;
@@ -645,4 +646,16 @@ it('asks a connection of another driver', function () {
 it('asks a connection with a prefix', function () {
     config(['database.connections.archive' => array_merge(config('database.connections.pgsql'), ['prefix' => 'old_'])]);
     expect(DB::connection('archive')->scalar('select 1 + 1'))->toBe(2);
+});
+
+it('forgets a service that the application may have made', function () {
+    $this->getJson('/api/accounts')->assertOk();
+    app()->forgetInstance(Greeter::class);
+    $this->getJson('/api/accounts')->assertOk();
+});
+
+it('forgets what a function made', function () {
+    app()->singleton('greeting', fn () => ['hello' => 1]);
+    app()->forgetInstance('greeting');
+    expect(app('greeting'))->toBe(['hello' => 1]);
 });

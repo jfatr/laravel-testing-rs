@@ -11866,7 +11866,7 @@ pub mod rust_backend {
             ("mockTarget", [double]) => doubles::target(double),
             ("expectsTarget", [target]) => target.clone(),
             ("jsonApiType", [builder, kind]) => method_of_json_api(builder, "expects", std::slice::from_ref(kind))?,
-            ("resolve" | "app", [Text(class)]) if doubles::resolved(&String::from_utf8_lossy(class)).is_some() => {
+            ("resolve" | "app", [Text(class)]) if doubles::is_bound(&String::from_utf8_lossy(class)) => {
                 doubles::resolved(&String::from_utf8_lossy(class)).ok_or("a bound service")?
             }
             #[cfg(rust_data)]
@@ -11892,6 +11892,10 @@ pub mod rust_backend {
                 }
                 if let Some(made) = language::injected(&name, &[])? {
                     return Ok(made);
+                }
+                #[cfg(rust_data)]
+                if let Some(service) = steps::service(&name)? {
+                    return Ok(service);
                 }
                 let asked = format!("resolve({})", short(&name));
                 return Err(lacks(&name, &asked).unwrap_or_else(|| format!("needs PHP ({asked}: a service that only PHP has)")).into());
@@ -15873,6 +15877,9 @@ pub mod rust_backend {
             }
             if class == facades::EVENT_FAKE {
                 return static_call("Event", name, args);
+            }
+            if let Some(facade) = steps::facade_of(&properties) {
+                return static_call(&facade, name, args);
             }
             // A helper may give the routes of the application, which are of the same class.
             if class == routes::ROUTE && properties.first().is_some_and(|(name, _)| name == "index") {

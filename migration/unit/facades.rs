@@ -1188,7 +1188,11 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             text(&encrypt_string(&plain)?)
         }
         ("encrypt", [value, Bool(false)]) => text(&encrypt_string(&string(value)?)?),
-        ("decrypt", [value]) => unserialize(decrypt_string(&string(value)?)?.as_bytes()).ok_or("needs PHP (decrypt() of an object)")?,
+        ("decrypt", [value]) => {
+            let value = unserialize(decrypt_string(&string(value)?)?.as_bytes()).ok_or("needs PHP (decrypt() of an object)")?;
+            super::data::objects::listed_by_helper(&value);
+            value
+        }
         ("decrypt", [value, Bool(false)]) => text(&decrypt_string(&string(value)?)?),
         _ => return Ok(None),
     }))
@@ -1233,6 +1237,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         }
         ("URL", "temporarySignedRoute", [route, expiration, rest @ ..]) if rest.len() <= 2 => signed_route(route, rest.first(), Some(expiration), rest.get(1))?,
         ("URL", "signedRoute", [route, rest @ ..]) if rest.len() <= 3 => signed_route(route, rest.first(), rest.get(1).filter(|expiration| **expiration != Null), rest.get(2))?,
+        ("URL", "to", [path]) => super::function("url", vec![path.clone()])?,
         ("URL", "forceRootUrl", [root]) if cfg!(not(php_application)) && !crate::browser_data::PAGE => {
             super::rust_backend::force_root(if *root == Null { None } else { Some(string(root)?) }.as_deref());
             Null

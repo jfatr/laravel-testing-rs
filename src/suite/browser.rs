@@ -56,6 +56,7 @@ pub(super) const EVALUATOR: &[&str] = &[
     "doubled_disks.rs",
     "models.rs",
     "steps.rs",
+    "services.rs",
     "jobs.rs",
     "facades.rs",
     "forms.rs",

@@ -80,6 +80,8 @@ pub enum Kind {
 }
 use Kind as K;
 
+include!("../../../migration/unit/services.rs");
+
 impl Kind {
     fn list(of: Kind) -> Kind {
         K::List(Box::new(of))
@@ -2107,11 +2109,11 @@ impl<'a> Walk<'a> {
         if let Answer::Yes = self.table(Of::New, class, &[], &|_, _| true) {
             return K::Object(class.to_owned());
         }
-        if class == "auth" {
-            return K::Foreign;
-        }
         if class == "events" {
             return K::Object("Illuminate\\Events\\Dispatcher".into());
+        }
+        if SERVICES.iter().any(|(known, _)| *known == class) {
+            return K::Foreign;
         }
         // What the package of roles and permissions keeps in the cache.
         if class == "Spatie\\Permission\\PermissionRegistrar" && !facts.roles.is_empty() {
@@ -3741,12 +3743,14 @@ impl<'a> Walk<'a> {
                     _ => K::Unknown,
                 },
                 // The container makes it with what the application gives each service.
-                "build" if matches!(given.first(), Some(K::Text(Some(class))) if facts.is_app(class)) => {
-                    match given[0].text().map(str::to_owned) {
+                "build" => match given.first().cloned() {
+                    Some(function @ K::Closure(_)) => self.invoke(&function, vec![target.clone()]),
+                    Some(class) => match class.text().map(str::to_owned) {
                         Some(class) => self.resolve(&class),
                         None => K::Unknown,
-                    }
-                }
+                    },
+                    None => K::Unknown,
+                },
                 "make" | "makeWith" | "get" => match given
                     .first()
                     .and_then(|class| class.text().map(str::to_owned))
@@ -3758,9 +3762,21 @@ impl<'a> Walk<'a> {
                     if let (Some(class), Some(double)) =
                         (given.first().and_then(Kind::text), given.get(1))
                     {
-                        let double = match double {
+                        // What the class or the function makes, and not the class or the function.
+                        let double = match double.clone() {
+                            function @ K::Closure(_) if name == "extend" => {
+                                let before = self.resolve(class);
+                                self.invoke(&function, vec![before, target.clone()])
+                            }
                             K::Closure(_) => K::Double,
-                            double => double.clone(),
+                            K::Text(Some(other))
+                                if other.trim_start_matches('\\')
+                                    == class.trim_start_matches('\\') =>
+                            {
+                                return K::Unknown;
+                            }
+                            K::Text(Some(other)) => self.resolve(&other),
+                            double => double,
                         };
                         self.bound
                             .insert(class.trim_start_matches('\\').to_owned(), double.clone());

@@ -1029,7 +1029,7 @@ pub(super) fn container_args(params: &[Param], given: &dyn Fn(usize, &str) -> Op
 /// What the container gives to a parameter of this type: nothing for one that is no class.
 fn of_container(kind: &str) -> Result<Option<Value>> {
     let kind = kind.trim_start_matches('\\');
-    if !kind.contains('\\') {
+    if !kind.contains('\\') && !is_written(kind) {
         return Ok(None);
     }
     if let Some(bound) = super::doubles::resolved(kind) {

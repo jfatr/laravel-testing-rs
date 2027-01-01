@@ -1426,6 +1426,9 @@ test application (`laravel::Application::scope`): a request step goes through
   such key. Setting a value that it has already changes nothing. One that laravel-rust reads on each request
   (`app.name`, `app.debug`, `session.lifetime`, ...) and another address, user or database of a `pgsql` connection go on;
   another driver and a key that neither side has a place for need PHP, or the `configure` of the project.
+- **Container.** `app()->build()`, `bind()`, `singleton()`, `scoped()` and `extend()` with the classes of the test, and
+  `forgetInstance()` of what the test bound or of anything before the application runs: laravel-rust makes its services
+  once. `resolve(Hasher::class)`, `app('cache')` and the other names of a service of Laravel are what its facade calls.
 - **Schedule.** `resolve(Schedule::class)->events()` has the tasks that the application in Rust lists with
   `schedule:list --json`: their `expression`, `command`, `description`, `timezone` and `onOneServer`. The list doesn't
   tell whether a task may overlap, so the helper `Schedule::overlap` gets its name and gives the minutes of its lock,

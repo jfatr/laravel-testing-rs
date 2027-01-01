@@ -8,6 +8,9 @@ const FILES: &str = "Illuminate\\Http\\Testing\\FileFactory";
 const IMAGE: &str = "GdImage";
 pub const APPLICATION: &str = "Illuminate\\Foundation\\Application";
 pub const AUTH: &str = "Illuminate\\Auth\\AuthManager";
+include!("services.rs");
+/// The facade that stands for a service of Laravel, in the object that the container gave.
+const FACADE: &str = "\0facade";
 const COMMAND: &str = "Illuminate\\Testing\\PendingCommand";
 
 pub fn failed<T>(why: impl Into<String>) -> Result<T> {
@@ -219,7 +222,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             Bool(found.map(|value| equal(&value, wanted)).transpose()?.unwrap_or(false))
         }
         ("app", []) => application(),
-        ("auth", rest) if rest.len() <= 1 => object(AUTH, Vec::new()),
+        ("auth", rest) if rest.len() <= 1 => who("guard", rest)?,
         ("cache", []) => object(STORE, Vec::new()),
         // cache('key'), and cache(['key' => $value], $seconds).
         ("cache", [Array(items), rest @ ..]) if items.len() == 1 => {
@@ -717,6 +720,38 @@ fn locale(name: &str, args: &[Value]) -> Result<Option<Value>> {
 /// `app()->environment()`: `testing`, or what `detectEnvironment()` said.
 fn environment() -> Value {
     STATE.with_borrow(|state| state.config_set.iter().find(|(key, _)| key == "app.env").map_or_else(|| text("testing"), |(_, name)| name.clone()))
+}
+
+/// `resolve(Hasher::class)`: what the facade Hash calls.
+pub fn service(name: &str) -> Result<Option<Value>> {
+    let Some((_, facade)) = SERVICES.iter().find(|(known, _)| *known == name) else { return Ok(None) };
+    Ok(Some(match *facade {
+        "auth" => object(AUTH, Vec::new()),
+        "config" => super::rust_backend::function("config", Vec::new())?,
+        facade => object(name, vec![(FACADE.into(), text(facade))]),
+    }))
+}
+
+/// The facade that answers for a service that the container gave.
+pub fn facade_of(properties: &[(String, Value)]) -> Option<String> {
+    properties.iter().find(|(name, _)| name == FACADE).and_then(|(_, facade)| string(facade).ok())
+}
+
+/// `app()->build($concrete)`: a new one, whatever is bound in the place of the class itself.
+fn build(target: &Value, concrete: &Value) -> Result<Value> {
+    if let Callback(_) = concrete {
+        return invoke(concrete, vec![target.clone(), list![]]);
+    }
+    let class = string(concrete)?;
+    let name = class.trim_start_matches('\\');
+    if !super::doubles::is_bound(name) {
+        return super::rust_backend::function("resolve", vec![text(name)]);
+    }
+    super::doubles::unbound()?;
+    match super::language::of_application(name, &[])? {
+        Some(made) => Ok(made),
+        None => super::language::injected(name, &[])?.ok_or_else(|| format!("needs PHP (app()->build({}) with another one bound in its place)", short(name)).into()),
+    }
 }
 
 fn who(name: &str, args: &[Value]) -> Result<Value> {
@@ -1585,6 +1620,7 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             }
         }
         APPLICATION => match (name, args) {
+            ("build", [concrete]) => build(target, concrete)?,
             ("make" | "get", [class]) => super::rust_backend::function("resolve", vec![class.clone()])?,
             ("make" | "makeWith", [class, given]) => super::rust_backend::function("resolve", vec![class.clone(), given.clone()])?,
             // What the application in Rust or the test has for it is bound. What neither has may be so in PHP alone.
