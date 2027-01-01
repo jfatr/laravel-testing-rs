@@ -1,8 +1,8 @@
 # What changing the PHP reader could save
 
-**On #63 the observed upper limit on elapsed savings is 21.2% on the
-large first pass and 8.1% after editing a test.** On Vue it is 16.4% and
-6.1%. Those are medians of ratios, not ratios of medians. Even a free reader
+**On #63 the observed upper limit on elapsed savings is 19.6% on the
+large first pass and 8.4% after editing a test.** On Vue it is 12.3% and
+10.2%. Those are medians of ratios, not ratios of medians. Even a free reader
 would leave most of this workload. The large edit drops from 2,734 to
 288 parses in the facts stage between main and #63. Mago gets no credit
 for that. The revisions have other differences too, including #55 in #63's
@@ -15,44 +15,44 @@ A dash indicates no in-call sample in the median run. [Raw runs](runs.jsonl).
 
 | Workload | Rev | Stage | Total | Reader | Wall / CPU % | PSS bound |
 |---|---|---|---:|---:|---:|---:|
-| vue first | main | all | 3.426 / 3.363 / 56.0 | 0.432 / 0.430 / 55.7 | 12.6 / 12.8 | 2.9 |
-| vue first | #63 | all | 2.895 / 2.851 / 56.0 | 0.389 / 0.389 / 55.8 | 16.4 / 16.7 | 2.9 |
-| vue edit | main | all | 3.713 / 3.613 / 56.2 | 0.208 / 0.208 / 55.2 | 6.4 / 6.5 | 3.8 |
-| vue edit | #63 | all | 2.083 / 2.055 / 54.7 | 0.126 / 0.127 / 53.3 | 6.1 / 6.2 | 2.5 |
-| big first | main | all | 105.032 / 110.462 / 877.9 | 34.388 / 33.714 / 841.5 | 30.7 / 29.3 | 775.0 |
-| big first | #63 | all | 91.877 / 97.544 / 245.9 | 19.350 / 19.455 / 236.2 | 21.2 / 20.2 | 143.7 |
-| big edit | main | all | 47.437 / 44.839 / 909.7 | 19.719 / 18.885 / 872.6 | 42.9 / 43.1 | 754.5 |
-| big edit | #63 | all | 16.048 / 15.520 / 249.1 | 1.292 / 1.259 / 159.4 | 8.1 / 8.2 | 146.3 |
+| vue first | main | all | 3.928 / 3.617 / 136.8 | 0.447 / 0.447 / 93.7 | 12.5 / 12.6 | 70.0 |
+| vue first | #63 | all | 2.740 / 2.668 / 136.8 | 0.373 / 0.373 / 93.2 | 12.3 / 12.5 | 70.0 |
+| vue edit | main | all | 2.359 / 2.325 / 137.0 | 0.213 / 0.213 / 86.5 | 7.9 / 8.0 | 69.4 |
+| vue edit | #63 | all | 1.720 / 1.674 / 136.9 | 0.176 / 0.176 / 86.3 | 10.2 / 10.5 | 70.5 |
+| big first | main | all | 92.462 / 93.709 / 875.8 | 25.472 / 24.732 / 840.4 | 28.2 / 26.4 | 771.6 |
+| big first | #63 | all | 73.753 / 76.824 / 266.8 | 14.475 / 14.614 / 236.6 | 19.6 / 19.0 | 162.5 |
+| big edit | main | all | 35.163 / 33.195 / 909.7 | 14.445 / 13.449 / 872.9 | 39.9 / 39.6 | 754.7 |
+| big edit | #63 | all | 10.537 / 10.296 / 266.9 | 0.883 / 0.877 / 159.5 | 8.4 / 8.5 | 163.9 |
 
 <details>
 <summary>Breakdown by stage, same units</summary>
 
 | Workload | Rev | Stage | Total | Reader | Wall / CPU % | PSS bound |
 |---|---|---|---:|---:|---:|---:|
-| vue first | main | tests | 1.911 / 1.888 / 30.7 | 0.347 / 0.345 / 29.1 | 25.4 / 25.5 | 1.4 |
-| vue first | main | models | 0.744 / 0.713 / 53.6 | 0.011 / 0.011 / 53.1 | 1.1 / 1.1 | 0.5 |
-| vue first | main | facts | 0.877 / 0.853 / 56.0 | 0.066 / 0.067 / 55.7 | 6.5 / 6.7 | 14.2 |
-| vue first | #63 | tests | 1.258 / 1.253 / 31.2 | 0.348 / 0.347 / 29.5 | 27.9 / 28.3 | 1.7 |
-| vue first | #63 | models | 0.932 / 0.906 / 53.7 | 0.006 / 0.006 / — | 1.3 / 1.3 | 0.5 |
-| vue first | #63 | facts | 0.614 / 0.605 / 56.0 | 0.041 / 0.042 / 55.8 | 6.7 / 6.9 | 14.2 |
-| vue edit | main | tests | 1.416 / 1.400 / 31.5 | 0.156 / 0.154 / 30.0 | 11.0 / 11.0 | 1.5 |
-| vue edit | main | models | 0.875 / 0.839 / 53.7 | 0.010 / 0.010 / 53.3 | 1.3 / 1.3 | 1.3 |
-| vue edit | main | facts | 1.034 / 1.019 / 56.2 | 0.042 / 0.043 / 55.2 | 3.9 / 3.5 | 14.1 |
-| vue edit | #63 | tests | 0.803 / 0.801 / 31.2 | 0.108 / 0.108 / 29.8 | 14.4 / 14.3 | 1.6 |
-| vue edit | #63 | models | 0.758 / 0.734 / 53.7 | 0.006 / 0.006 / 53.3 | 0.8 / 0.8 | 1.4 |
-| vue edit | #63 | facts | 0.577 / 0.569 / 54.7 | 0.012 / 0.012 / 42.1 | 2.4 / 2.5 | 12.8 |
-| big first | main | tests | 56.406 / 63.778 / 44.6 | 6.553 / 6.706 / 29.9 | 11.6 / 10.9 | 14.5 |
-| big first | main | models | 10.388 / 10.198 / 184.9 | 1.088 / 1.067 / 160.0 | 10.8 / 10.9 | 82.1 |
-| big first | main | facts | 43.297 / 41.599 / 877.9 | 26.537 / 25.737 / 841.5 | 61.3 / 61.9 | 843.5 |
-| big first | #63 | tests | 60.627 / 66.229 / 44.5 | 7.554 / 7.719 / 29.7 | 12.5 / 11.7 | 14.9 |
-| big first | #63 | models | 7.877 / 7.720 / 184.9 | 0.957 / 0.949 / 160.2 | 12.2 / 12.3 | 83.0 |
-| big first | #63 | facts | 21.638 / 21.201 / 245.9 | 10.563 / 10.525 / 236.2 | 48.8 / 49.6 | 212.6 |
-| big edit | main | tests | 0.911 / 0.897 / 44.7 | 0.011 / 0.011 / 29.8 | 1.2 / 1.2 | 14.8 |
-| big edit | main | models | 11.412 / 11.159 / 184.8 | 1.189 / 1.180 / 160.2 | 10.5 / 10.6 | 81.7 |
-| big edit | main | facts | 34.736 / 32.379 / 909.7 | 18.497 / 17.675 / 872.6 | 53.6 / 54.4 | 754.5 |
-| big edit | #63 | tests | 1.457 / 1.399 / 44.5 | 0.014 / 0.014 / 29.8 | 0.9 / 1.0 | 14.6 |
-| big edit | #63 | models | 8.612 / 8.420 / 184.9 | 0.931 / 0.917 / 159.4 | 11.1 / 11.2 | 82.1 |
-| big edit | #63 | facts | 5.979 / 5.700 / 249.1 | 0.264 / 0.265 / 79.3 | 4.8 / 5.1 | 179.9 |
+| vue first | main | tests | 1.940 / 1.885 / 112.5 | 0.366 / 0.365 / 93.7 | 18.8 / 19.4 | 45.7 |
+| vue first | main | models | 1.047 / 0.869 / 136.8 | 0.010 / 0.010 / 53.5 | 1.0 / 1.2 | 83.5 |
+| vue first | main | facts | 0.929 / 0.919 / 56.1 | 0.042 / 0.042 / 56.1 | 4.2 / 4.3 | 13.8 |
+| vue first | #63 | tests | 1.152 / 1.124 / 111.9 | 0.279 / 0.278 / 93.2 | 20.3 / 22.0 | 45.1 |
+| vue first | #63 | models | 1.195 / 1.178 / 136.8 | 0.008 / 0.008 / 52.5 | 0.8 / 0.8 | 83.5 |
+| vue first | #63 | facts | 0.465 / 0.458 / 55.7 | 0.033 / 0.033 / 55.7 | 7.6 / 7.7 | 13.6 |
+| vue edit | main | tests | 1.084 / 1.062 / 95.0 | 0.180 / 0.181 / 86.5 | 16.7 / 17.0 | 27.5 |
+| vue edit | main | models | 0.541 / 0.531 / 137.0 | 0.008 / 0.008 / 53.5 | 1.1 / 1.1 | 83.5 |
+| vue edit | main | facts | 0.819 / 0.813 / 56.5 | 0.025 / 0.025 / 55.5 | 3.4 / 3.5 | 14.1 |
+| vue edit | #63 | tests | 0.818 / 0.810 / 86.8 | 0.163 / 0.163 / 86.3 | 19.9 / 19.8 | 19.5 |
+| vue edit | #63 | models | 0.574 / 0.563 / 136.9 | 0.006 / 0.006 / 53.6 | 1.1 / 1.1 | 84.9 |
+| vue edit | #63 | facts | 0.412 / 0.390 / 54.8 | 0.011 / 0.011 / 42.4 | 2.7 / 2.9 | 12.9 |
+| big first | main | tests | 53.223 / 58.434 / 149.4 | 6.095 / 6.240 / 97.8 | 12.1 / 11.4 | 82.2 |
+| big first | main | models | 8.010 / 7.898 / 266.7 | 0.798 / 0.794 / 160.2 | 10.1 / 10.2 | 162.6 |
+| big first | main | facts | 28.755 / 27.377 / 875.8 | 17.825 / 16.952 / 840.4 | 61.8 / 61.7 | 842.9 |
+| big first | #63 | tests | 50.090 / 53.432 / 149.2 | 6.312 / 6.427 / 97.4 | 12.6 / 11.9 | 82.2 |
+| big first | #63 | models | 8.079 / 7.948 / 266.8 | 0.799 / 0.800 / 159.8 | 9.5 / 9.6 | 162.5 |
+| big first | #63 | facts | 15.220 / 15.045 / 246.3 | 7.404 / 7.421 / 236.6 | 48.4 / 49.1 | 214.0 |
+| big edit | main | tests | 1.869 / 1.849 / 72.2 | 0.017 / 0.017 / 70.1 | 1.0 / 1.0 | 4.9 |
+| big edit | main | models | 7.467 / 7.314 / 266.8 | 0.944 / 0.933 / 159.3 | 10.4 / 10.6 | 164.0 |
+| big edit | main | facts | 26.052 / 24.285 / 909.7 | 13.526 / 12.632 / 872.9 | 51.9 / 52.0 | 754.7 |
+| big edit | #63 | tests | 1.340 / 1.331 / 92.8 | 0.018 / 0.018 / 52.4 | 1.3 / 1.3 | 26.0 |
+| big edit | #63 | models | 5.696 / 5.598 / 266.9 | 0.720 / 0.715 / 159.5 | 12.6 / 12.8 | 163.9 |
+| big edit | #63 | facts | 3.565 / 3.397 / 249.5 | 0.138 / 0.139 / 79.5 | 3.8 / 4.0 | 182.4 |
 
 </details>
 
@@ -80,9 +80,8 @@ OPcache available, Laravel 13.50.0, PHP-Parser 5.10.0, SQLite.
 One translation job, one application reader at a time. The CLI still
 starts separate formatters for chunks of up to 1,000 files. Three series
 per revision, alternating in pairs with order reversed between rounds.
-Vue started with main, the synthetic workload with #63. A single-job
-Cargo check or build ran in the background. The sampler and background
-work can perturb timings, especially short calls. Use the order of magnitude
+Vue started with main, the synthetic workload with #63. The other verification queues were paused. The sampler can perturb
+timings, especially short calls. Use the order of magnitude
 of the ceiling, not small differences between runs. For each revision
 and app, group the rows in runs.jsonl by series to replay summary.py.
 The revisions were `b2ad17b` and `17cdc09`.
@@ -109,7 +108,9 @@ are outside the interval. Probe writes are in the total, outside the
 interval. The first parse can include autoloading.
 
 Total CPU uses waited children. Sample summed Linux PSS via
-`smaps_rollup` across descendants, sleeping 5 ms between sweeps. The sampler
+`smaps_rollup` across descendants by PPID, sleeping 5 ms between sweeps.
+The kernel here omits the optional per-thread children files. A separate
+32 MiB child allocation verified the sampler included child memory. The sampler
 is outside the tree. Short peaks can be missed. The peak **during** the
 reader includes Laravel, generated data and other processes. It cannot
 be claimed as memory saved. For a loose upper bound, subtract the highest
