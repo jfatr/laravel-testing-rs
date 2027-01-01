@@ -650,16 +650,7 @@ foreach ($morphTos as [$class, $relation, $type, $id]) {
             $found = $probe->{$relation}();
             $owner = $found instanceof R\MorphTo ? $found->getOwnerKeyName() : null;
             if ($owner !== null && $found->getRelated()::class === $target && $owner !== (new $target)->getKeyName()) $morphOwners[] = '    ('.implode(', ', array_map(rust(...), [$class, $relation, $target, $owner])).'),';
-        } catch (Throwable $error) {
-            // Reflection also found Model::morphTo itself. Called directly from this script,
-            // Laravel cannot infer a caller's relation name. That failure precedes any read
-            // of the target. Keep the probes for application methods and overrides.
-            if ($relation === 'morphTo' && $error instanceof ErrorException &&
-                $error->getMessage() === 'Undefined array key 2' &&
-                (new ReflectionMethod($class, 'morphTo'))->class === Model::class &&
-                ($guess = new ReflectionMethod($class, 'guessBelongsToRelation'))->class === Model::class &&
-                $error->getFile() === $guess->getFileName() &&
-                $error->getLine() >= $guess->getStartLine() && $error->getLine() <= $guess->getEndLine()) break;
+        } catch (Throwable) {
         }
     }
 }
