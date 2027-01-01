@@ -13214,6 +13214,11 @@ pub mod rust_backend {
             // fakes, whose assertions take the Rust type: a PHP class names it by its last segment.
             #[cfg(all(rust_data, not(php_application)))]
             ("Mail", "raw" | "mailer", _) if FAKES.with_borrow(|fakes| fakes.mail.is_none()) && helper("Mail::deliver").is_some() => forms::mail(name, &args)?,
+            #[cfg(all(rust_data, not(php_application)))]
+            ("Queue", "before" | "after", [listener @ Callback(_)]) => {
+                doubles::queue::listen(if name == "before" { "JobProcessing" } else { "JobProcessed" }, listener)?;
+                Null
+            }
             ("Mail" | "Notification" | "Queue" | "Bus", _, _) => fake_call(facade(class), name, &args)?,
             ("Sanctum", "actingAs", [user, rest @ ..]) => {
                 acting_as(user.clone(), rest.first().cloned().unwrap_or(list![]), rest.get(1).unwrap_or(&text("sanctum")))?;
@@ -13239,8 +13244,8 @@ pub mod rust_backend {
                 Null
             }
             #[cfg(all(rust_data, not(php_application)))]
-            ("Event", "listen", [event, listener @ Callback(_)]) if string(event)?.trim_start_matches('\\') == "Illuminate\\Queue\\Events\\JobProcessing" => {
-                doubles::queue::listen(listener)?;
+            ("Event", "listen", [event, listener @ Callback(_)]) if doubles::queue::event(&string(event)?).is_some() => {
+                doubles::queue::listen(doubles::queue::event(&string(event)?).ok_or("an event of the queue")?, listener)?;
                 Null
             }
             // The events of the application stay in its process: this listener would hear nothing, and a test that

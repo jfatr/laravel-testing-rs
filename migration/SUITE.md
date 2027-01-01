@@ -1201,7 +1201,7 @@ test application (`laravel::Application::scope`): a request step goes through
   row the model of the application in Rust writes runs its hooks and its listeners of `Created`,
   `Updated` and `Deleted`, and those of PHP only for the events that it doesn't hear. What the
   application itself writes has only its own. A listener that the test adds
-  (`Task::creating(fn ...)`) hears the writes of the steps, and those of the application for
+  (`Task::creating(fn ...)`, or a double as `[$listener, 'handle']` or by its class) hears the writes of the steps, and those of the application for
   `creating`, `created`, `updating`, `updated`, `deleting`, `deleted` and `retrieved`, for a write by
   the key of one row: what it throws before a write stops the write. One of before a write, or of `retrieved`, that
   changes the model needs PHP, as the application in Rust doesn't see the change. laravel-rust tells the SQL of a
@@ -1410,7 +1410,10 @@ test application (`laravel::Application::scope`): a request step goes through
 - **Session, users and facades.** `assertAuthenticatedAs()`, `Auth::user()`, `session()`, `assertRedirect()`,
   `assertSessionHas()`, cookies, signed URLs, `Crypt`, `Password::createToken()`, `Lang::get()`, `trans()`,
   `Exceptions::fake()`, `Embeddings::fake()` and `DB::listen()` are answered from what the application in Rust did.
-  `Event::listen(JobProcessing::class, ...)` hears each job of the `sync` queue before it runs.
+  `Event::listen()` of `JobProcessing`, `JobProcessed` and `JobAttempted`, `Queue::before()` and `Queue::after()` hear each
+  job of the `sync` queue, and `$event->job->resolveName()` is its class in PHP. One that fails while a test
+  listens needs PHP, and so does a `dispatchSync()`; a `dispatch_sync` that the application in Rust does inside
+  tells nobody.
   A listener gets the SQL as Laravel's builder writes it. Where the application in Rust does the work of one of PHP's
   queries with another text, the helper `QueryExecuted::sql` gets the text it has and gives the one that PHP has, or
   null: it has to read there what the test asks about, such as the lock, so that a query without it isn't taken for PHP's.

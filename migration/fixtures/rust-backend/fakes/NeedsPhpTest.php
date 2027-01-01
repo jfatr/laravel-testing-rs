@@ -11,8 +11,10 @@ use App\Jobs\AuditAccount;
 use App\Jobs\CheckAccount;
 use App\Jobs\CountAccount;
 use App\Jobs\ExportAccount;
+use App\Jobs\RenameAccount;
 use App\Jobs\SyncAccount;
 use App\Jobs\TidyAccount;
+use App\Listeners\HearDraft;
 use App\Listeners\RecordSync;
 use App\Mail\Archive\Goodbye;
 use App\Mail\OldWelcome;
@@ -45,9 +47,12 @@ use App\Support\Counter;
 use App\Support\Till;
 use Illuminate\Bus\ChainedBatch;
 use Illuminate\Database\MultipleRecordsFoundException;
+use Illuminate\Queue\Events\JobFailed;
+use Illuminate\Queue\Events\JobProcessing;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Context;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -643,6 +648,34 @@ it('makes a model that says its own key', function () {
     $draft->incrementing = false;
 
     expect($draft->getIncrementing())->toBeFalse();
+});
+
+it('listens to the failure of a job', function () {
+    $heard = [];
+    Event::listen(JobFailed::class, function (JobFailed $event) use (&$heard): void {
+        $heard[] = $event->exception->getMessage();
+    });
+    try {
+        RenameAccount::dispatch(User::factory()->create()->id, '');
+    } catch (Exception) {
+    }
+    expect($heard)->toBe(['Nobody is called so.']);
+});
+
+it('gives a class that is no double to the events of a model', function () {
+    Draft::creating(HearDraft::class);
+
+    expect(Draft::create(['name' => 'one', 'pages' => 3])->exists)->toBeTrue();
+});
+
+it('listens to a job that runs at once', function () {
+    $heard = 0;
+    Event::listen(JobProcessing::class, function () use (&$heard): void {
+        $heard++;
+    });
+    RenameAccount::dispatchSync(User::factory()->create()->id, 'Grace');
+
+    expect($heard)->toBe(1);
 });
 
 it('loads a relation by another column of its model', function () {

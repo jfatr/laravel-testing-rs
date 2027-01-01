@@ -1581,6 +1581,38 @@ pub fn fake(name: &str, args: &[Value]) -> Result<Value> {
     Ok(Null)
 }
 
+/// A listener that the test gives as `[$object, 'method']`, or as a class whose double it puts in the container, which the
+/// dispatcher asks for at each event: `[Listener::class, 'method']`, `'Listener@method'` and `Listener::class`.
+fn as_function(listener: &Value) -> Result<Option<Value>> {
+    let is_name = |name: &str| !name.is_empty() && name.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '_');
+    let of_class = |class: &str, method: &str| -> Result<Option<Value>> {
+        let class = class.trim_start_matches('\\');
+        if !is_name(method) || !class.contains('\\') || !class.split('\\').all(is_name) {
+            return Ok(None);
+        }
+        if super::doubles::resolved(class).is_none_or(|made| !super::doubles::is_double(&made)) {
+            return Err(format!("needs PHP (the listener {}@{method} that the test gives, which is no double)", short(class)).into());
+        }
+        php(&format!("fn ($model) => app(\\{class}::class)->{method}($model)"), Vec::new()).map(Some)
+    };
+    match listener {
+        Text(named) => {
+            let named = String::from_utf8_lossy(named);
+            let (class, method) = named.split_once('@').unwrap_or((&named, "handle"));
+            of_class(class, method)
+        }
+        Array(parts) => match parts.as_slice() {
+            [(_, Text(class)), (_, method @ Text(_))] => of_class(&String::from_utf8_lossy(class), &string(method)?),
+            [(_, object @ Object(_)), (_, method @ Text(_))] if is_name(&string(method)?) => {
+                super::doubles::listens(object)?;
+                php(&format!("fn ($model) => $value0->{}($model)", string(method)?), vec![object.clone()]).map(Some)
+            }
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
 pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
     match (facade(class), name, args) {
         ("Event", "fake", [] | [Null]) => {
@@ -1595,6 +1627,12 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
                 return Err(format!("needs PHP (Event::listen() of the event {event} of {class})").into());
             }
             return static_call(class, event, std::slice::from_ref(function));
+        }
+        ("Event", "listen", [event @ Text(named), listener]) if named.starts_with(b"eloquent.") && !matches!(listener, Callback(_)) => {
+            return match as_function(listener)? {
+                Some(function) => static_call(class, name, &[event.clone(), function]),
+                None => Ok(None),
+            };
         }
         ("DB", "afterCommit", [function @ Callback(_)]) => return after_commit(function.clone()).map(|()| Some(Null)),
         ("Event", "dispatch", [event]) if hears_nobody(event)? => return Ok(Some(Array(Vec::new()))),
@@ -1613,6 +1651,11 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         return Ok(None);
     }
     let Ok(info) = info(class) else { return Ok(None) };
+    if let [listener] = args {
+        if let Some(function) = as_function(listener)?.filter(|_| OBSERVABLE.contains(&name)) {
+            return static_call(class, name, &[function]);
+        }
+    }
     match args {
         [function @ Callback(_)] if OBSERVABLE.contains(&name) => {
             // The page has the models of another process.

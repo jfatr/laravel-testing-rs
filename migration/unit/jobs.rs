@@ -314,6 +314,23 @@ pub(super) fn error_of(value: &Value) -> Result<laravel::Error> {
     }
 }
 
+/// The job of the queue that its events have: `$event->job`.
+pub const SYNC_JOB: &str = "Illuminate\\Queue\\Jobs\\SyncJob";
+
+fn method_of_queued(properties: &[(String, Value)], name: &str) -> Result<Value> {
+    let queued = string(property(properties, "name"))?;
+    match name {
+        "resolveName" | "resolveQueuedJobClass" => {
+            let job = all().find(|job| (job.queued_as)() == queued);
+            let classes = job.map(classes_in_php).unwrap_or_default();
+            if let [class] = classes[..] { Ok(text(class)) } else { Err(format!("needs PHP (which job of PHP the queue has as {queued})").into()) }
+        }
+        "attempts" => Ok(Int(1)),
+        "getQueue" | "getConnectionName" => Ok(text("sync")),
+        _ => Err(format!("needs PHP (->{name}() of the job of an event of the queue)").into()),
+    }
+}
+
 const THROWN: &str = "Throwable";
 const FAKE: &str = "Illuminate\\Queue\\Jobs\\FakeJob";
 
@@ -528,8 +545,16 @@ impl Locked {
 const SHOULD_BE_UNIQUE: &str = "Illuminate\\Contracts\\Queue\\ShouldBeUnique";
 
 fn is_unique(class: &str) -> bool {
+    implements(class, SHOULD_BE_UNIQUE)
+}
+
+fn is_queued(class: &str) -> bool {
+    implements(class, "Illuminate\\Contracts\\Queue\\ShouldQueue")
+}
+
+fn implements(class: &str, contract: &str) -> bool {
     let class = class.trim_start_matches('\\');
-    crate::factories::ANCESTORS.iter().any(|(own, ancestors)| *own == class && ancestors.contains(&SHOULD_BE_UNIQUE))
+    crate::factories::ANCESTORS.iter().any(|(own, ancestors)| *own == class && ancestors.contains(&contract))
 }
 
 /// Whether the lock of `laravel_unique_job:...` is kept where `Cache::lock()` doesn't see it: in laravel-rust's fake, or here.
@@ -571,6 +596,11 @@ fn send(target: &Value, now: bool, takes_lock: bool) -> Result<Value> {
         if queued(vec![target.clone()])? != Bool(false) {
             return Ok(object("Illuminate\\Foundation\\Bus\\PendingDispatch", Vec::new()));
         }
+    }
+    // dispatch_sync() of laravel-rust passes by no connection, which is what tells the test.
+    #[cfg(rust_data)]
+    if now && super::doubles::queue::is_heard() && is_queued(&class) {
+        return Err(format!("needs PHP (a dispatchSync() of {} while the test listens to the events of the queue)", short(&class)).into());
     }
     let job = in_rust(&class)?;
     let fields = fields(&class, job, &properties)?;
@@ -713,6 +743,13 @@ fn method_of_sends(target: &Value, properties: &[(String, Value)], name: &str) -
 }
 
 pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
+    // Only a job that ended well tells of it here.
+    if class == "Illuminate\\Queue\\Events\\JobAttempted" && name == "successful" {
+        return Ok(Some(Bool(true)));
+    }
+    if class == SYNC_JOB {
+        return method_of_queued(properties, name).map(Some);
+    }
     if class == SENDS {
         return method_of_sends(target, properties, name).map(Some);
     }
