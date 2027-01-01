@@ -894,7 +894,7 @@ pub(super) fn copy(value: &Value) -> Result<Value> {
         #[cfg(rust_data)]
         if let Some(path) = name.strip_prefix("App\\") {
             let source = std::fs::read_to_string(format!("{}/app/{}.php", crate::app_facts::ROOT, path.replace('\\', "/")));
-            return Ok(source.is_ok_and(|source| !source.contains("__clone")));
+            return Ok(!crate::factories::COPIERS.contains(&name) && source.is_ok_and(|source| !source.contains("__clone")));
         }
         Ok(class_of(name)?.is_some() && !overrides(value, "__clone")?)
     };

@@ -9,6 +9,7 @@ use App\Jobs\AccountJob;
 use App\Jobs\Archive\CloseAccount;
 use App\Jobs\AuditAccount;
 use App\Jobs\CheckAccount;
+use App\Jobs\CopiedAccountAgain;
 use App\Jobs\CountAccount;
 use App\Jobs\ExportAccount;
 use App\Jobs\SyncAccount;
@@ -603,4 +604,10 @@ it('sends the email of a notification, which is a mailable', function () {
     $user = User::factory()->create();
     $this->postJson('/api/accounts/'.$user->id.'/take')->assertOk();
     Mail::assertNotSent(Welcome::class);
+});
+
+it('copies a job whose parent says how', function () {
+    $job = new CopiedAccountAgain(7);
+
+    expect((clone $job)->copies)->toBe(1);
 });

@@ -900,6 +900,7 @@ preg_match_all('/(?:->|::)([\w\x80-\xff]+)\s*\(/', $testSources.$enumSources.$fa
 $called = array_fill_keys($called[1], true);
 $enumMethods = [];
 $ancestors = [];
+$copiers = [];
 foreach ($classes as $class) {
     try {
         if (enum_exists($class)) {
@@ -919,6 +920,7 @@ foreach ($classes as $class) {
                 in_array(Illuminate\Foundation\Bus\Dispatchable::class, class_uses_recursive($class), true))) {
             $ancestors[$class] = [...array_values(class_parents($class)), ...array_values(class_implements($class))];
         }
+        if (class_exists($class) && method_exists($class, '__clone')) $copiers[] = $class;
         // The public constants a class declares (TaskEvent::NOTE), whose values JSON keeps.
         if (class_exists($class) || interface_exists($class)) {
             foreach ((new ReflectionClass($class))->getReflectionConstants(ReflectionClassConstant::IS_PUBLIC) as $constant) {
@@ -1125,6 +1127,8 @@ $rust .= "/// The application's backed enums and public class constants: class, 
 foreach ($enums as [$class, $case, $value]) $rust .= '    '.rustTuple($class, $case, $value).",\n";
 $rust .= "];\n\n/// The application's mailables, notifications and jobs: each class, with its parents and interfaces.\npub static ANCESTORS: &[(&str, &[&str])] = &[\n";
 foreach ($ancestors as $class => $of) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(rustString(...), $of))."]),\n";
+$rust .= "];\n\n/// The classes of the application that say how one is copied, themselves or by a parent or a trait.\npub static COPIERS: &[&str] = &[\n";
+foreach ($copiers as $class) $rust .= '    '.rustString($class).",\n";
 $rust .= "];\n\n/// The notifications whose toMail() says that it gives a message of Laravel, which is no mailable.\npub static MAIL_MESSAGES: &[&str] = &[\n";
 foreach (array_keys($ancestors) as $class) if (method_exists($class, 'toMail') && ltrim((string) (new ReflectionMethod($class, 'toMail'))->getReturnType(), '\\') === Illuminate\Notifications\Messages\MailMessage::class) $rust .= '    '.rustString($class).",\n";
 $rust .= "];\n\n/// What the methods of the enums that the tests call answer: class, method, and each case with its answer, as JSON.\npub static ENUM_METHODS: &[(&str, &str, &[(&str, &str)])] = &[\n";
