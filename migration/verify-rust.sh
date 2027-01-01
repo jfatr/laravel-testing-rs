@@ -26,7 +26,16 @@ wait "$skeleton"
 
 cd "$work"
 cp -R "$fixtures/." .
-mkdir translated
+mkdir translated .cargo
+# The crate of the cases and the one of the rows take most of their time to compile the same dependencies, each with an
+# optimization of its own. Here they share one build of them, without any: no case asks how fast it runs.
+cat > .cargo/config.toml <<TOML
+[build]
+build-dir = "$work/build"
+
+[profile.dev.package."*"]
+opt-level = 0
+TOML
 # The runner and `suite rust` read the connection here; the tests' process gets it from [env].
 cat >> app/.env <<ENV
 
