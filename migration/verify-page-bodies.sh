@@ -7,6 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 autoload=$(realpath "${1:?Supply the Composer autoload of a project with Laravel, Pest Browser, Mockery and Playwright}")
 project=$(dirname "$(dirname "$autoload")")
+# As the command does in a project: which Pest Browser it has says what a page remembers of the documents before.
+export LARAVEL_TEST_PARSER_AUTOLOAD=$autoload
 fixtures="$PWD/migration/fixtures/bodies"
 topics=("${@:2}")
 if [[ ${#topics[@]} -eq 0 ]]; then
@@ -103,7 +105,7 @@ if problems:
     raise SystemExit("\n".join(problems))
 print(f"{whole} of {total} tests are Rust whole")
 PYTHON
-cargo test --locked --no-run --message-format=json "${targets[@]}" > "$dest/built" 2> "$dest/log" || { cat "$dest/log"; exit 1; }
+cargo test --locked --no-run --message-format=json-render-diagnostics "${targets[@]}" > "$dest/built" 2> "$dest/log" || { cat "$dest/log"; exit 1; }
 python3 - "$dest" "$prefix" "${topics[@]}" <<'PYTHON'
 import hashlib, json, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
