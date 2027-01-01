@@ -333,8 +333,20 @@ final class Once
 
     private static ?object $app = null;
 
+    private static self $typed;
+
+    private object $own;
+
     public static function work(): void
     {
+        // A case in a process of its own is the first one that asks for it, whatever the pool did before.
+        if (getenv('ONCE_TYPED')) {
+            self::$typed ??= new self;
+            self::$typed->own ??= app();
+            if (self::$typed->own !== app()) {
+                throw new \LogicException('It has the application of another case');
+            }
+        }
         // One that keeps the application of an earlier case, as no suite should.
         self::$app ??= app();
         self::$app->make('config');
@@ -719,7 +731,8 @@ if grep -q '^NOTE each process' run.log; then cat run.log; exit 1; fi
 # The pool begins again when its slots cannot share what the setup leaves, and each of them works it out.
 sed 's/^OTHER_DATABASE.*/&\nONCE_SQL = "create table if not exists mark (id int)"/' once.toml > once-writes.toml
 sed 's/^OTHER_DATABASE.*/&\nONCE_CONNECTION = "1"/' once.toml > once-connects.toml
-for name in once-writes:'writes outside a transaction: create table' once-connects:'leaves a connection open'; do
+sed 's/^OTHER_DATABASE.*/&\nONCE_TYPED = "1"/' once.toml > once-typed.toml
+for name in once-writes:'writes outside a transaction: create table' once-connects:'leaves a connection open' once-typed:'leaves in Tests.Once::\$typed what'; do
     UNIT_WARM=1 "$bin" laravel-test suite test --config "${name%%:*}.toml" --workers 1 tests/Feature/Once > run.log 2>&1 || { cat run.log; exit 1; }
     grep -q "^NOTE each process of this run sets up its own statics: its setup ${name#*:}" run.log || { cat run.log; exit 1; }
     work 3

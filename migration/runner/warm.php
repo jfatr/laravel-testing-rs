@@ -45,7 +45,7 @@ final class WarmStart
         $own = array_unique([Suite::config()['database'],...Suite::config()['databases']]);
         $sockets = self::descriptors();
         $start = hrtime(true);
-        $error = $config = null;
+        $error = $config = $kept = null;
         $loaded = get_declared_classes();
         try {
             Suite::useWorkerDatabases($slot);
@@ -71,7 +71,7 @@ final class WarmStart
             Container::setInstance($worker);
             Facade::setFacadeApplication($worker);
             Facade::clearResolvedInstances();
-            self::restore($state,array_map(static fn(string $name): string => Suite::workerDatabase($name,$slot),$own));
+            $kept = self::restore($state,array_map(static fn(string $name): string => Suite::workerDatabase($name,$slot),$own));
             foreach (array_keys(array_diff_key(getenv(),$environment[0])) as $name) putenv((string)$name);
             foreach ($environment[0] as $name=>$value) if (getenv((string)$name)!==$value) putenv("$name=$value");
             [,$_ENV,$_SERVER] = $environment;
@@ -79,6 +79,7 @@ final class WarmStart
         gc_collect_cycles();
         if ($error!==null) return $error;
         if (self::$wrote!==null) return 'its setup writes outside a transaction: '.self::$wrote;
+        if ($kept!==null) return "its setup leaves in $kept what is only its own";
         // `overload:` and `alias:` of Mockery need that nobody loaded the class.
         if ($double = KeptClasses::double(array_slice(get_declared_classes(),count($loaded)),Suite::root(),$files)) return "a test doubles $double";
         // A connection that something static keeps would be one for all the slots.
@@ -154,18 +155,24 @@ final class WarmStart
     // Closing a case empties what Laravel and the packages keep, and the application of the pool still uses it: they
     // go back to what they had. The project's own classes keep what they worked out, when it is only data: an object
     // can hold the application that has ended or its connection, and a name with the slot is not for the others.
-    private static function restore(array $before, array $own): void
+    // PHP has no way to empty a typed one that began without a value: its name, when that is more than data, or null.
+    private static function restore(array $before, array $own): ?string
     {
         $packages = array_map(static fn(string $path): string => (realpath($path) ?: $path).'/',array_keys(\Composer\Autoload\ClassLoader::getRegisteredLoaders()));
+        $kept = null;
         foreach (self::statics() as $name=>[$property,$value]) {
             if (isset($before[$name])) $old = $before[$name][1];
             // Its class was not loaded.
             elseif ($property->hasDefaultValue()) $old = $property->getDefaultValue();
-            else continue;
+            else {
+                if (!self::data($value,$own)) $kept ??= preg_replace('/::(?=\w+$)/','::$',$name);
+                continue;
+            }
             if ($value===$old) continue;
             $class = $property->getDeclaringClass();
             if ($class->name===Suite::class || !self::data($value,$own) || array_any($packages,static fn(string $path): bool => str_starts_with((string)$class->getFileName(),$path))) $property->setValue(null,$old);
         }
+        return $kept;
     }
 
     private static function data(mixed $value, array $own): bool
