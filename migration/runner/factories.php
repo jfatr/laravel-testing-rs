@@ -204,10 +204,20 @@ final class Kept
         return $hash;
     }
 
+    /** Reuse the bytes already read by the application scan. */
+    public function digest(string $file, string $text): string
+    {
+        return $this->contents[$file] ??= hash('sha256', $text);
+    }
+
     /** What $read gives of a file, whose answer comes from its text alone. */
     public function of(string $what, string $file, Closure $read): mixed
     {
-        $key = $what.' '.$this->content($file);
+        return $this->remember($what.' '.$this->content($file), $read);
+    }
+
+    public function remember(string $key, Closure $read): mixed
+    {
         if (!array_key_exists($key, $this->now)) $this->now[$key] = array_key_exists($key, $this->before) ? $this->before[$key] : $read();
         return $this->now[$key];
     }
@@ -264,6 +274,7 @@ final class Kept
     public function save(): void
     {
         // A whole serialized cache can be tens of megabytes. Write its header separately.
+        if ($this->now === $this->before) return;
         $this->before = [];
         $kept = serialize($this->now);
         $checksum = hash('sha256', $kept);
@@ -865,14 +876,26 @@ foreach (phpFiles($root.'/app') as $file) {
 }
 // The classes of the tests' own, for their constants, and the models of packages that the tests import.
 $testSources = '';
+$chunks = $possibleClasses = $checked = [];
+$digests = '';
 $testClasses = [];
 if (is_dir($root.'/tests')) foreach (phpFiles($root.'/tests') as $file) {
     $source = file_get_contents($file->getPathname());
     $testSources .= $source;
+    $digests .= $kept->digest($file->getPathname(), $source);
+    // Keep repeated words once per group. Only split at a newline, since two
+    // adjacent files without a separator can contribute to the same match.
+    if (strlen($digests) >= 32 * 64 && str_ends_with($source, "\n")) {
+        $chunks[strlen($testSources)] = hash('sha256', $digests);
+        $digests = '';
+    }
+    if (preg_match('/^\s*((final|abstract|readonly)\s+)*class\s+\w/mi', $source)) $possibleClasses[$file->getPathname()] = true;
     preg_match_all('/^use\s+([\w\\\\]+)(?:\s+as\s+\w+)?;/m', $source, $imports);
     foreach ($imports[1] as $class) {
+        if (isset($checked[$class])) continue;
         try {
             if (!str_starts_with($class, 'Tests\\') && class_exists($class) && is_subclass_of($class, Illuminate\Database\Eloquent\Model::class)) $classes[] = $class;
+            if (class_exists($class, false)) $checked[$class] = true;
         } catch (Throwable) {
         }
     }
@@ -885,8 +908,13 @@ if (is_dir($root.'/tests')) foreach (phpFiles($root.'/tests') as $file) {
 // The listeners and the methods of the models ask the enums too.
 foreach (['Models', 'Observers', 'Providers'] as $directory) {
     if (!is_dir("$root/app/$directory")) continue;
-    foreach (phpFiles("$root/app/$directory") as $file) $testSources .= contents($file);
+    foreach (phpFiles("$root/app/$directory") as $file) {
+        $testSources .= $source = contents($file);
+        $digests .= $kept->digest($file->getPathname(), $source);
+    }
 }
+if ($digests !== '') $chunks[strlen($testSources)] = hash('sha256', $digests);
+unset($digests, $checked);
 // The enums of packages that the seeders, the operations on the data and the tests name.
 $named = $testSources;
 foreach (["$root/database/seeders", "$root/database/operations"] as $directory) {
@@ -1116,7 +1144,9 @@ $translator->factory = null;
 $rust .= "pub static MODELS: &[ModelInfo] = &[\n$entries];\n\n";
 preg_match_all('/^use ([\\\\\w]+);/m', $testSources.$factorySources, $imported);
 $makers = dataMakers($root, $parser, $kept);
-$seeders = seeders($root, $testSources, array_keys($makers), $parser, $translator, $kept);
+[$names, $operations, $words] = testWords($testSources, $chunks, $kept);
+$seeders = seeders($root, $names, $operations, array_keys($makers), $parser, $translator, $kept);
+unset($testSources, $chunks, $names, $operations);
 // The seeders and the operations have whole names.
 preg_match_all('/\\\\((?:\w+\\\\)+\w+)/', implode("\n", $seeders), $seeded);
 $dataCasts = array_merge(...array_values(array_map(static fn (array $info) => array_map(static fn (string $cast) => explode(':', $cast)[0], array_values($info['php_casts'])), $models)));
@@ -1153,18 +1183,6 @@ foreach ($classes as $class) if (enum_exists($class) && is_subclass_of($class, B
 }
 $rust .= "];\n\n/// What the methods of the models and the enums say that they give, a case of an enum or an array: class, method (`::` before a static one) and the enum or `array`.\npub static RETURNS: &[(&str, &str, &str)] = &[\n";
 foreach (array_unique([...array_keys($models), ...array_filter($classes, enum_exists(...))]) as $class) foreach (returned($class) as $name => $type) $rust .= '    '.rustTuple($class, (string) $name, $type).",\n";
-// By the words of the tests, which are read once for all the classes.
-$words = [];
-// Split at newlines so that even a word spanning two source files is unchanged.
-// On ASCII text the two definitions of a word agree.
-for ($offset = 0; $offset < strlen($testSources); $offset = $end) {
-    $end = $offset + 65536;
-    $end = $end < strlen($testSources) ? (strpos($testSources, "\n", $end) ?: strlen($testSources)) : strlen($testSources);
-    $chunk = substr($testSources, $offset, $end - $offset);
-    if (preg_match_all('/\w+/', $chunk, $found)) $words += array_fill_keys($found[0], true);
-    if (preg_match('/[\x80-\xff]/', $chunk) && preg_match_all('/[\w\x80-\xff]+/', $chunk, $found)) $words += array_fill_keys($found[0], true);
-}
-unset($found, $chunk, $testSources);
 $services = array_filter($classes, static fn (string $class): bool => !isset($models[$class]) && isset($words[substr((string) strrchr('\\'.$class, '\\'), 1)]) && class_exists($class) && !enum_exists($class));
 $rust .= "];\n\n/// The same of the other classes of the application that the tests name, with `date` and `collection` too.\npub static SERVICE_RETURNS: &[(&str, &str, &str)] = &[\n";
 foreach ($services as $class) foreach (serviceReturns($class) as $name => $type) $rust .= '    '.rustTuple($class, (string) $name, $type).",\n";
@@ -1188,7 +1206,7 @@ $rust .= "];\n\n/// What a method of an enum, of a model or of the tests declare
 foreach (listTypes([...array_filter($classes, static fn ($class) => isset($models[$class]) || enum_exists($class)), ...array_keys($testClasses)]) as $method => $type) $rust .= '    '.rustTuple((string) $method, $type).",\n";
 $rust .= "];\n\n/// The same of the other classes of the application, and the enum that a method of theirs gives.\npub static CLASS_TYPES: &[(&str, &str)] = &[\n";
 foreach (classTypes(array_filter($classes, static fn ($class) => !isset($models[$class]) && !enum_exists($class))) as $method => $type) $rust .= '    '.rustTuple((string) $method, $type).",\n";
-$used = testUses($root, $testClasses, $makers, $parser, $translator, array_keys($models), $kept);
+$used = testUses($root, $testClasses, $possibleClasses, $makers, $parser, $translator, array_keys($models), $kept);
 $rust .= "];\n\n/// The constants that the tests use, of PHP, of their own files and of classes that ENUMS doesn't have: name and value as JSON.\npub static PHP_CONSTANTS: &[(&str, &str)] = &[\n";
 foreach ($used['constants'] as $name => $value) $rust .= '    '.rustTuple((string) $name, $value).",\n";
 $rust .= "];\n\n/// The exceptions that the tests name: class, its parents and interfaces, and whether its constructor is PHP's own.\npub static EXCEPTIONS: &[(&str, &[&str], bool)] = &[\n";
@@ -1309,6 +1327,32 @@ function withTraits(T\Class_ $node, string $root, PhpParser\Parser $parser): T\C
     return $node;
 }
 
+/** The patterns below cannot cross a newline. Keep first-occurrence order for
+ * names, and all explicit operation paths before any inferred from dates. */
+function testWords(string $source, array $chunks, Kept $kept): array
+{
+    $names = $paths = $dates = $words = [];
+    $start = 0;
+    foreach ($chunks as $end => $digest) {
+        [$named, $files, $dated, $found] = $kept->remember('words '.$digest, static function () use ($source, $start, $end) {
+            $text = substr($source, $start, $end - $start);
+            preg_match_all('/\\\\?((?:\w+\\\\)+\w+)/', $text, $named);
+            preg_match_all('~operations/([\w-]+)\.php~', $text, $files);
+            preg_match_all('~\b\d{4}_\d\d_\d\d_\d{6}_\w+~', $text, $dated);
+            preg_match_all('/\w+/', $text, $matches);
+            $words = array_fill_keys($matches[0], true);
+            if (preg_match('/[\x80-\xff]/', $text) && preg_match_all('/[\w\x80-\xff]+/', $text, $matches)) $words += array_fill_keys($matches[0], true);
+            return [array_unique($named[1]), array_unique($files[1]), array_unique($dated[0]), array_keys($words)];
+        });
+        $names += array_fill_keys($named, true);
+        $paths += array_fill_keys($files, true);
+        $dates += array_fill_keys($dated, true);
+        $words += array_fill_keys($found, true);
+        $start = $end;
+    }
+    return [array_keys($names), array_keys($paths + $dates), $words];
+}
+
 /**
  * The seeders that the tests name, and those that these call or extend; the classes that the files of
  * database/operations return, for the tests that run one, by the name of the file.
@@ -1316,16 +1360,12 @@ function withTraits(T\Class_ $node, string $root, PhpParser\Parser $parser): T\C
  * @param list<string> $makers the classes that make data, some of them seeders that only another one names
  * @return array<string, string>
  */
-function seeders(string $root, string $tests, array $makers, PhpParser\Parser $parser, FactoryTranslator $translator, Kept $kept): array
+function seeders(string $root, array $names, array $operations, array $makers, PhpParser\Parser $parser, FactoryTranslator $translator, Kept $kept): array
 {
     $base = 'Illuminate\Database\Seeder';
-    preg_match_all('/\\\\?((?:\w+\\\\)+\w+)/', $tests, $named);
-    $wanted = [...array_unique($named[1]), ...$makers, 'Database\Seeders\DatabaseSeeder'];
+    $wanted = [...$names, ...$makers, 'Database\Seeders\DatabaseSeeder'];
     $found = [];
-    preg_match_all('~operations/([\w-]+)\.php~', $tests, $files);
-    // `require database_path("operations/{$name}.php")`: the name is in another place of the test.
-    preg_match_all('~\b\d{4}_\d\d_\d\d_\d{6}_\w+~', $tests, $dated);
-    foreach (array_unique([...$files[1], ...$dated[0]]) as $name) {
+    foreach ($operations as $name) {
         if (!is_file($file = "$root/database/operations/$name.php")) continue;
         $class = 'Operations\\'.preg_replace('/\W/', '_', "_$name");
         $result = $kept->seeder($class, $file, $translator, $root, $parser, true);
@@ -1935,7 +1975,7 @@ function declaredProperty(E\PropertyFetch $node): ?array
  * @param list<string> $models
  * @return array{constants: array<string, string>, signatures: array<string, list<array{string, string}>>, exceptions: array<string, array{list<string>, bool}>, collections: array<string, true>, classes: array<string, string>}
  */
-function testUses(string $root, array $testClasses, array $makers, PhpParser\Parser $parser, FactoryTranslator $translator, array $models, Kept $kept): array
+function testUses(string $root, array $testClasses, array $possibleClasses, array $makers, PhpParser\Parser $parser, FactoryTranslator $translator, array $models, Kept $kept): array
 {
     // What a date answers for the time between two changes with it.
     $carbon = class_exists(Composer\InstalledVersions::class) && Composer\InstalledVersions::isInstalled('nesbot/carbon') ? (int) ltrim((string) Composer\InstalledVersions::getVersion('nesbot/carbon'), 'v') : 0;
@@ -1962,7 +2002,7 @@ function testUses(string $root, array $testClasses, array $makers, PhpParser\Par
             if ($source !== null) $found['functions'][$function->namespacedName->toString()] ??= $source;
         }
         // A class that a test's file declares for its cases, by what its code says: only running the file loads it.
-        elseif (preg_match('/^\s*((final|abstract|readonly)\s+)*class\s+\w/mi', (string) file_get_contents($file->getPathname()))) foreach ($finder->findInstanceOf(parsed($file->getPathname(), $parser), T\Class_::class) as $class) {
+        elseif (isset($possibleClasses[$file->getPathname()])) foreach ($finder->findInstanceOf(parsed($file->getPathname(), $parser), T\Class_::class) as $class) {
             $name = $class->namespacedName?->toString();
             if ($name === null || str_ends_with((string) $class->extends?->toString(), 'TestCase')) continue;
             try {
