@@ -46,18 +46,7 @@ sort($kinds);
 if ($kinds!==["incomplete run","missing result","runner error","runner error"]) exit(1);
 ' "$fuzz/compare.php" "$work"
 
-skeleton() (
-    set -e
-    cd "$work"
-    composer create-project laravel/laravel:^13 app --no-interaction --prefer-dist --quiet
-    cd app
-    rm -rf tests/Unit/* tests/Feature/*
-    composer remove --dev phpunit/phpunit --no-interaction --quiet
-    composer config allow-plugins.pestphp/pest-plugin true
-    composer require laravel/octane:^2 --no-interaction --quiet
-    composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 -W --no-interaction --quiet
-)
-skeleton &
+bash migration/skeleton.sh "$work/app" laravel/octane:^2 -- pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 &
 skeleton=$!
 if [[ -z "${CARGO_LARAVEL_TEST:-}" ]]; then
     cargo build --locked --bin cargo-laravel-test

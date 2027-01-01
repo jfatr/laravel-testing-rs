@@ -20,16 +20,8 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
+bash migration/skeleton.sh "$work/app" laravel/octane:^2 -- pestphp/pest:^5 pestphp/pest-plugin-laravel:^5
 cd "$work"
-composer create-project laravel/laravel:^13 app --no-interaction --prefer-dist --quiet
-(
-    cd app
-    rm -rf tests/Feature/* tests/Unit/*
-    composer remove --dev phpunit/phpunit --no-interaction --quiet
-    composer config allow-plugins.pestphp/pest-plugin true
-    composer require laravel/octane:^2 --no-interaction --quiet
-    composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 -W --no-interaction --quiet
-)
 mkdir translated
 cat >app/app/Providers/AppServiceProvider.php <<'PHP'
 <?php
