@@ -778,11 +778,28 @@ foreach ($translates as $class) {
     if (!$every && !($known && $text)) $untranslated[] = '    ('.rust($class).", $names),";
     elseif ($known) $translatable[] = '    ('.rust($class).", $names, ".($model->useFallbackLocale() ? 'true' : 'false').', '.(($texts->fallbackLocale ?? null) === null ? 'None' : 'Some('.rust($texts->fallbackLocale).')').', '.($texts->fallbackAny ? 'true' : 'false').', '.($text ? 'true' : 'false').'),';
 }
-// The package of features: its table, and the features that are classes.
-$pennant = $features = [];
-if (class_exists('Laravel\\Pennant\\Feature') && ($store = config('pennant.stores.'.config('pennant.default'))) && $store['driver'] === 'database') {
-    $morphs = (fn () => $this->useMorphMap)->call(app('Laravel\\Pennant\\FeatureManager'));
-    $pennant[] = '    ('.rust(TenantTables::name(null, $store['table'] ?? 'features')).', '.($morphs ? 'true' : 'false').'),';
+// The package of features: its table or that it keeps them in the process, the features that are classes and those that
+// the application defines, with the value of one that is always the same.
+$pennant = $features = $defined = $scopes = [];
+$inMemory = $ownScope = false;
+if (class_exists('Laravel\\Pennant\\Feature') && ($store = config('pennant.stores.'.config('pennant.default'))) && in_array($store['driver'], ['database', 'array'], true)) {
+    $manager = app('Laravel\\Pennant\\FeatureManager');
+    $morphs = (fn () => $this->useMorphMap)->call($manager);
+    $ownScope = (fn () => $this->defaultScopeResolver !== null)->call($manager);
+    $inMemory = $store['driver'] === 'array';
+    foreach ($manager->store()->nameMap() as $name => $resolver) {
+        $constant = is_scalar($resolver) && !(is_string($resolver) && class_exists($resolver)) ? json_encode($resolver) : '';
+        $defined[$name] = '    ('.rust((string) $name).', '.rust($constant).'),';
+    }
+    // What a file of the project defines later, such as in the setUp() of its test case.
+    foreach (["$root/app", "$root/tests"] as $folder)
+        foreach (is_dir($folder) ? new RecursiveIteratorIterator(new RecursiveDirectoryIterator($folder, FilesystemIterator::SKIP_DOTS)) : [] as $file) {
+            if ($file->getExtension() !== 'php' || !str_contains($source = (string) file_get_contents((string) $file), 'Pennant') || !preg_match_all('/::define\(\s*(?:([\'"])([^\'"$]+)\1\s*,)?/', $source, $found)) continue;
+            foreach ($found[2] as $name) $defined[$name ?: '*'] ??= '    ('.rust($name ?: '*').', ""),';
+        }
+    foreach (array_keys($facts) as $class)
+        if (is_a($class, 'Laravel\\Pennant\\Contracts\\FeatureScopeSerializeable', true) || is_a($class, 'Laravel\\Pennant\\Contracts\\FeatureScopeable', true)) $scopes[] = '    '.rust($class).',';
+    if (!$inMemory) $pennant[] = '    ('.rust(TenantTables::name(null, $store['table'] ?? 'features')).', '.($morphs ? 'true' : 'false').'),';
     if (is_dir("$root/app/Features")) foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/app/Features", FilesystemIterator::SKIP_DOTS)) as $file) {
         $class = 'App\\'.str_replace('/', '\\', substr((string) $file, strlen($root.'/app/'), -4));
         if ($file->getExtension() !== 'php' || !class_exists($class) || !(new ReflectionClass($class))->isInstantiable() || !method_exists($class, 'resolve') && !method_exists($class, '__invoke')) continue;
@@ -841,6 +858,10 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// The files of the package that keeps them: their disk, that of what is made of them, the bytes that one may have, whether their address is the one of their disk.\npub static MEDIA_SETTINGS: &[(&str, &str, i64, bool)] = &[\n".implode("\n", $mediaSettings)."\n];\n\n".
     "/// The models with files: class, the class of the files, the collections (name, disk, disk of what is made of them, how many it keeps, the types that it takes), those that something is made of (`*`, one without a name), where a file goes in the collection `default` and in another one, why it is only in PHP.\n#[allow(clippy::type_complexity)]\npub static MEDIA: &[(&str, &str, &[(&str, &str, &str, i64, &[&str])], &[&str], &str, &str, &str)] = &[\n".implode("\n", $media)."\n];\n\n".
     "/// The table of the features, and whether it names a model by the morph map.\npub static PENNANT: &[(&str, bool)] = &[\n".implode("\n", $pennant)."\n];\n\n".
+    "/// Whether it keeps them in the process, with no table.\npub static PENNANT_ARRAY: bool = ".($inMemory ? 'true' : 'false').";\n\n".
+    "/// Whether the application says who a feature without a scope is for.\npub static OWN_SCOPE: bool = ".($ownScope ? 'true' : 'false').";\n\n".
+    "/// The features that something defines: name, the JSON of a value that is always the same. `*`: others, whose name isn't written.\npub static DEFINED_FEATURES: &[(&str, &str)] = &[\n".implode("\n", $defined)."\n];\n\n".
+    "/// The models that say themselves how a feature names them.\npub static SCOPES: &[&str] = &[\n".implode("\n", $scopes)."\n];\n\n".
     "/// The features that are classes: class, name, whether it has a before().\npub static FEATURES: &[(&str, &str, bool)] = &[\n".implode("\n", $features)."\n];\n\n".
     "/// What the pivot of a relation of many to many has: class, relation, the name of the pivot, its columns and its class when it has one.\npub static PIVOTS: &[(&str, &str, &str, &[&str], &str)] = &[\n".implode("\n", $pivots)."\n];\n\n".
     "/// The key that the class of a pivot gives to its rows, an ordered uuid: class, relation, column.\npub static PIVOT_KEYS: &[(&str, &str, &str)] = &[\n".implode("\n", $pivotKeys)."\n];\n\n".

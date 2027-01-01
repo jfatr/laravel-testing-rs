@@ -175,7 +175,7 @@ pub fn of_cached_query(class: &str, name: &str, args: &[Value]) -> bool {
 
 pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let class = class.trim_start_matches('\\');
-    if matches!(class, "Feature" | "Laravel\\Pennant\\Feature") && !crate::app_facts::PENNANT.is_empty() {
+    if matches!(class, "Feature" | "Laravel\\Pennant\\Feature") && has_features() {
         // The project may say how the application in Rust has what the test defines.
         if name == "define" && helper("Feature::define").is_some() {
             return Ok(None);
@@ -185,6 +185,10 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             // What a scope has in the table stays: only a scope without a value asks a definition again.
             ("flushCache", _) => {
                 STATE.with_borrow_mut(|state| state.asked_features = false);
+                #[cfg(all(rust_data, not(php_application)))]
+                if in_memory() {
+                    super::features::purge(None)?;
+                }
                 Null
             }
             // The next one has the features that are classes, and none that the test defined before.
@@ -193,8 +197,14 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
                     state.asked_features = false;
                     state.features.clear();
                 });
+                #[cfg(all(rust_data, not(php_application)))]
+                if in_memory() {
+                    super::features::purge(None)?;
+                }
                 Null
             }
+            // A scope of this store has every name of its model.
+            ("useMorphMap", [] | [Bool(_)]) if in_memory() => Null,
             ("useMorphMap", [] | [Bool(_)]) if crate::app_facts::PENNANT.first().is_some_and(|(_, by_map)| args.first().is_none_or(Value::truthy) == *by_map) => Null,
             ("useMorphMap", _) => return Err("needs PHP (Feature::useMorphMap() that the application in Rust doesn't have)".into()),
             // The class answers for itself, as it does without this.
@@ -203,6 +213,16 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             ("activateForEveryone", [names]) => for_everyone(names, Bool(true))?,
             ("activateForEveryone", [names, value]) => for_everyone(names, value.clone())?,
             ("deactivateForEveryone", [names]) => for_everyone(names, Bool(false))?,
+            #[cfg(all(rust_data, not(php_application)))]
+            ("purge", []) if in_memory() => {
+                super::features::purge(None)?;
+                Null
+            }
+            #[cfg(all(rust_data, not(php_application)))]
+            ("purge", [names]) if in_memory() => {
+                super::features::purge(Some(&names_of(names)?))?;
+                Null
+            }
             ("purge", []) => {
                 delete_rows(crate::app_facts::PENNANT[0].0, &[])?;
                 Null
@@ -213,6 +233,7 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
                 Null
             }
             // Without a scope, that of who is signed in.
+            _ if crate::app_facts::OWN_SCOPE => return Err("needs PHP (Feature::resolveScopeUsing(), which says who a feature without a scope is for)".into()),
             _ => features(&[("scope".into(), list![steps_user()])], name, args)?,
         }));
     }
@@ -227,7 +248,7 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
     }
 }
 
-fn steps_user() -> Value {
+pub fn steps_user() -> Value {
     STATE.with_borrow(|state| state.actor.as_ref().map(|(user, _)| user.clone())).unwrap_or(Null)
 }
 
@@ -467,8 +488,25 @@ fn name_of(feature: &str) -> String {
     crate::app_facts::FEATURES.iter().find(|(class, ..)| *class == feature).map_or(feature, |(_, name, _)| name).to_owned()
 }
 
+/// Whether Pennant keeps the values where the evaluator has them too.
+fn has_features() -> bool {
+    !crate::app_facts::PENNANT.is_empty() || in_memory()
+}
+
+/// Whether that is the store `array`, which the application in Rust shares: see features.rs.
+pub fn in_memory() -> bool {
+    cfg!(all(rust_data, not(php_application))) && !crate::browser_data::PAGE && crate::app_facts::PENNANT_ARRAY
+}
+
+/// Whether nothing of the application in PHP defines a feature, which is then off.
+pub fn is_undefined(feature: &str) -> bool {
+    let is = |known: &str| known == feature || known == "*";
+    // Pennant asks any class that it is given.
+    !feature.contains('\\') && !crate::app_facts::FEATURES.iter().any(|(class, name, _)| is(class) || is(name)) && !crate::app_facts::DEFINED_FEATURES.iter().any(|(name, _)| is(name))
+}
+
 /// How the table names who a feature is for.
-fn scope_name(scope: &Value) -> Result<String> {
+pub fn scope_name(scope: &Value) -> Result<String> {
     if let Some(found) = model(scope) {
         let class = if crate::app_facts::PENNANT[0].1 { crate::app_facts::MORPH_CLASSES.iter().find(|(class, _)| *class == found.class).map_or(found.class.as_str(), |(_, name)| name) } else { &found.class };
         return Ok(format!("{class}|{}", string(&key(scope)?)?));
@@ -484,7 +522,53 @@ fn json(value: &Value) -> Result<Value> {
     json_text(value).map(|json| text(&json))
 }
 
+/// The value that a feature has for a scope.
+fn stored(name: &str, scope: &Value) -> Result<Option<Value>> {
+    has_own_scope(scope)?;
+    #[cfg(all(rust_data, not(php_application)))]
+    if in_memory() {
+        return super::features::stored(name, scope);
+    }
+    let row = [(text("name"), text(name)), (text("scope"), text(&scope_name(scope)?))];
+    let Some(found) = super::data::one_row(crate::app_facts::PENNANT[0].0, &row)? else { return Ok(None) };
+    let stored = found.iter().find(|(column, _)| column == "value").map(|(_, value)| string(value)).transpose()?.ok_or("a feature without its value")?;
+    Ok(Some(parse_json(stored.as_bytes()).ok_or("a feature whose value is no JSON")?))
+}
+
+fn put(name: &str, scope: &Value, value: &Value) -> Result<()> {
+    has_own_scope(scope)?;
+    #[cfg(all(rust_data, not(php_application)))]
+    if in_memory() {
+        return super::features::put(name, scope, value);
+    }
+    let row = [(text("name"), text(name)), (text("scope"), text(&scope_name(scope)?))];
+    let now = text(&now());
+    put_row(crate::app_facts::PENNANT[0].0, &row, &[(text("value"), json(value)?), (text("updated_at"), now.clone())], &[(text("created_at"), now)])
+}
+
+fn forget(name: &str, scope: &Value) -> Result<()> {
+    has_own_scope(scope)?;
+    #[cfg(all(rust_data, not(php_application)))]
+    if in_memory() {
+        return super::features::forget(name, scope);
+    }
+    delete_rows(crate::app_facts::PENNANT[0].0, &[list!["name", "=", name], list!["scope", "=", scope_name(scope)?.as_str()]]).map(drop)
+}
+
+/// A model may say itself how a feature names it, which only its class in PHP knows.
+fn has_own_scope(scope: &Value) -> Result<()> {
+    match model(scope).filter(|found| crate::app_facts::SCOPES.contains(&found.class.as_str())) {
+        Some(found) => Err(format!("needs PHP (a feature for {}, which names itself as a scope)", short(&found.class)).into()),
+        None => Ok(()),
+    }
+}
+
 fn for_everyone(names: &Value, value: Value) -> Result<Value> {
+    #[cfg(all(rust_data, not(php_application)))]
+    if in_memory() {
+        super::features::for_everyone(&names_of(names)?, &value)?;
+        return Ok(Null);
+    }
     let query = query_method(&static_call("DB", "table", vec![text(crate::app_facts::PENNANT[0].0)])?, "whereIn", &[text("name"), list_of(names_of(names)?.iter().map(|name| text(name)))])?;
     query_method(&query, "update", &[array!["value" => json(&value)?, "updated_at" => now().as_str()]])?;
     Ok(Null)
@@ -492,7 +576,7 @@ fn for_everyone(names: &Value, value: Value) -> Result<Value> {
 
 /// Whether a class is a feature whose values the application in Rust reads from the table.
 pub fn is_feature(class: &str) -> bool {
-    !crate::app_facts::PENNANT.is_empty() && crate::app_facts::FEATURES.iter().any(|(known, ..)| *known == class.trim_start_matches('\\'))
+    has_features() && crate::app_facts::FEATURES.iter().any(|(known, ..)| *known == class.trim_start_matches('\\'))
 }
 
 /// `Feature::define(Beta::class, fn (User $user) => ...)`: what answers for a scope that has no value yet.
@@ -511,7 +595,7 @@ fn definition(feature: &str) -> Option<Defined> {
 /// value that is kept. A project whose application asks for others too says with `Feature::define` how it has it.
 fn define(feature: &str, resolver: &Value) -> Result<Value> {
     // What was answered stays, and only the application knows for whom it asked.
-    if STATE.with_borrow(|state| state.asked_features) {
+    if !in_memory() && STATE.with_borrow(|state| state.asked_features) {
         return Err(format!("needs PHP (Feature::define() of {} after a request, which may have its value already)", short(feature)).into());
     }
     let name = name_of(feature);
@@ -524,13 +608,42 @@ fn define(feature: &str, resolver: &Value) -> Result<Value> {
 
 /// The answer of a definition for a scope, kept as Pennant keeps it unless the scope has a value.
 fn defined_answer(defined: &Defined, scope: &Value) -> Result<Option<Value>> {
-    let answer = |scope: &Value| if matches!(defined.resolver, Callback(_)) { invoke(&defined.resolver, vec![scope.clone()]) } else { Ok(defined.resolver.clone()) };
-    keep(&defined.name, scope, &|| answer(scope))
+    keep(&defined.name, scope, &|| defined.answer(scope))
+}
+
+impl Defined {
+    fn answer(&self, scope: &Value) -> Result<Value> {
+        match &self.resolver {
+            // Pennant doesn't ask one that can't take that there is nobody: the feature is off.
+            resolver @ Callback(_) if *scope == Null && !takes_null(resolver) => Ok(Bool(false)),
+            resolver @ Callback(_) => invoke(resolver, vec![scope.clone()]),
+            value => Ok(value.clone()),
+        }
+    }
+}
+
+/// The features that the test answers itself: those that it defines, and those whose class it bound to an object.
+#[cfg(all(rust_data, not(php_application)))]
+pub fn answered_by_test() -> Vec<String> {
+    let (mut names, bound) = STATE.with_borrow(|state| (state.features.iter().map(|defined| defined.name.clone()).collect::<Vec<_>>(), state.bound.iter().map(|(class, _)| class.clone()).collect::<Vec<_>>()));
+    names.extend(bound.iter().filter(|class| is_feature(class)).map(|class| name_of(class)));
+    names
+}
+
+/// What the test answers for a feature of those, which whoever asks keeps.
+#[cfg(all(rust_data, not(php_application)))]
+pub fn answer_of_test(name: &str, scope: &Value) -> Result<Option<Value>> {
+    if let Some(defined) = definition(name) {
+        return defined.answer(scope).map(Some);
+    }
+    let class = crate::app_facts::FEATURES.iter().find(|(_, known, _)| *known == name).map_or(name, |(class, ..)| class);
+    super::doubles::resolved(class).map(|object| php("$object->resolve($scope)\0object\0scope", vec![object, scope.clone()])).transpose()
 }
 
 /// `app()->instance(Beta::class, new BetaForEveryone)`: Pennant asks that object, the first time that the application
 /// wants the feature of who is signed in, and keeps the answer in the table.
 pub fn ask_bound() -> Result<()> {
+    // The application asks the test itself when it has to.
     if crate::app_facts::PENNANT.is_empty() {
         return Ok(());
     }
@@ -558,45 +671,32 @@ fn answered(feature: &str, scope: &Value) -> Result<Option<Value>> {
 
 /// The answer for a scope that has no value, which is its value from then on.
 fn keep(name: &str, scope: &Value, answer: &dyn Fn() -> Result<Value>) -> Result<Option<Value>> {
-    let (table, _) = crate::app_facts::PENNANT[0];
-    let row = [(text("name"), text(name)), (text("scope"), text(&scope_name(scope)?))];
-    if super::data::one_row(table, &row)?.is_some() {
+    if stored(name, scope)?.is_some() {
         return Ok(None);
     }
     let answer = answer()?;
-    let now = text(&now());
-    put_row(table, &row, &[(text("value"), json(&answer)?), (text("updated_at"), now.clone())], &[(text("created_at"), now)])?;
+    put(name, scope, &answer)?;
     Ok(Some(answer))
 }
 
 /// `Feature::for($user)->activate(...)`: the rows that the application in Rust reads too.
 fn features(properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
     let scopes = flat(&properties.iter().map(|(_, scope)| scope.clone()).collect::<Vec<_>>())?;
-    let (table, _) = crate::app_facts::PENNANT[0];
-    let each = |names: &Value, work: &dyn Fn(&[(Value, Value)]) -> Result<()>| -> Result<Value> {
+    let each = |names: &Value, work: &dyn Fn(&str, &Value) -> Result<()>| -> Result<Value> {
         for name in names_of(names)? {
             for scope in &scopes {
-                work(&[(text("name"), text(&name)), (text("scope"), text(&scope_name(scope)?))])?;
+                work(&name, scope)?;
             }
         }
         Ok(Null)
     };
-    let set = |names: &Value, value: &Value| {
-        let value = json(value)?;
-        each(names, &|row| {
-            let now = text(&now());
-            put_row(table, row, &[(text("value"), value.clone()), (text("updated_at"), now.clone())], &[(text("created_at"), now)])
-        })
-    };
-    let value_of = |feature: &str| -> Result<Value> {
-        let [scope] = scopes.as_slice() else { return Err("needs PHP (the value of a feature for several scopes)".into()) };
+    let set = |names: &Value, value: &Value| each(names, &|name, scope| put(name, scope, value));
+    let value_for = |feature: &str, scope: &Value| -> Result<Value> {
         let known = crate::app_facts::FEATURES.iter().find(|(class, name, _)| *class == feature || *name == feature);
         // What a feature answers before the table does is of the application.
         if !known.is_some_and(|(.., before)| *before) {
-            let row = [(text("name"), text(&name_of(feature))), (text("scope"), text(&scope_name(scope)?))];
-            if let Some(found) = super::data::one_row(table, &row)? {
-                let stored = found.iter().find(|(column, _)| column == "value").map(|(_, value)| string(value)).transpose()?.ok_or("a feature without its value")?;
-                return Ok(parse_json(stored.as_bytes()).ok_or("a feature whose value is no JSON")?);
+            if let Some(found) = stored(&name_of(feature), scope)? {
+                return Ok(found);
             }
         }
         if let Some(defined) = definition(feature).filter(|_| !known.is_some_and(|(.., before)| *before)) {
@@ -609,29 +709,59 @@ fn features(properties: &[(String, Value)], name: &str, args: &[Value]) -> Resul
                 return Ok(answer);
             }
         }
+        if known.is_none() {
+            if is_undefined(feature) && (in_memory() || helper("Feature::value").is_none()) {
+                return Ok(Bool(false));
+            }
+            if let Some((_, constant)) = crate::app_facts::DEFINED_FEATURES.iter().find(|(name, constant)| *name == feature && !constant.is_empty()) {
+                let value = parse_json(constant.as_bytes()).ok_or("a feature whose value is no JSON")?;
+                put(feature, scope, &value)?;
+                return Ok(value);
+            }
+        }
         match helper("Feature::value") {
             Some(helper) => helper(vec![scope.clone(), text(known.map_or(feature, |(class, ..)| class))]),
             None => Err(format!("needs PHP (what the feature {} answers)", short(feature)).into()),
         }
     };
-    let is_active = |feature: &Value| -> Result<bool> { Ok(value_of(&string(feature)?)? != Bool(false)) };
+    let value_of = |feature: &str| match scopes.as_slice() {
+        [scope] => value_for(feature, scope),
+        _ => Err("needs PHP (the value of a feature for several scopes)".into()),
+    };
+    // Every value is read, since reading one keeps it.
+    let is_active = |features: &[Value], scope: &Value| features.iter().map(|feature| Ok(value_for(&string(feature)?, scope)? != Bool(false))).collect::<Result<Vec<_>>>();
+    let are = |features: &[Value], all: bool, wanted: bool| -> Result<Value> {
+        let active = scopes.iter().map(|scope| is_active(features, scope)).collect::<Result<Vec<_>>>()?;
+        Ok(Bool(active.iter().all(|of_scope| if all { of_scope.iter().all(|active| *active == wanted) } else { of_scope.contains(&wanted) })))
+    };
     Ok(match (name, args) {
         ("for", scope) => object(SCOPED, vec![("scope".into(), list_of(scopes.iter().chain(scope).cloned()))]),
         ("activate", [names]) => set(names, &Bool(true))?,
         ("activate", [names, value]) => set(names, value)?,
         ("deactivate", [names]) => set(names, &Bool(false))?,
-        ("forget", [names]) => each(names, &|row| delete_rows(table, &row.iter().map(|(column, value)| list![column.clone(), "=", value.clone()]).collect::<Vec<_>>()).map(drop))?,
+        ("forget", [names]) => each(names, &forget)?,
         ("value", [feature]) => value_of(&string(feature)?)?,
-        ("active", [feature]) => Bool(is_active(feature)?),
-        ("inactive", [feature]) => Bool(!is_active(feature)?),
-        ("allAreActive" | "someAreActive" | "allAreInactive" | "someAreInactive", [features]) => {
-            let (all, wanted) = (name.starts_with("all"), name.ends_with("Active"));
-            for (_, feature) in array_items(features.clone()) {
-                if (is_active(&feature)? == wanted) != all {
-                    return Ok(Bool(!all));
-                }
+        ("active", [feature]) => are(std::slice::from_ref(feature), true, true)?,
+        ("inactive", [feature]) => are(std::slice::from_ref(feature), true, false)?,
+        ("values", [features]) => {
+            let named = |feature: Value| Ok((text(&name_of(&string(&feature)?)), value_of(&string(&feature)?)?));
+            let values = Array(array_items(features.clone()).into_iter().map(|(_, feature)| named(feature)).collect::<Result<_>>()?);
+            super::data::objects::listed_by_helper(&values);
+            values
+        }
+        ("when" | "unless", [feature, first, rest @ ..]) if rest.len() <= 1 => {
+            let otherwise = rest.first().cloned().unwrap_or(Null);
+            let (active, inactive) = if name == "when" { (first, &otherwise) } else { (&otherwise, first) };
+            match value_of(&string(feature)?)? {
+                Bool(false) if *inactive == Null => Null,
+                Bool(false) => invoke(inactive, vec![object(SCOPED, properties.to_vec())])?,
+                _ if *active == Null => Null,
+                value => invoke(active, vec![value, object(SCOPED, properties.to_vec())])?,
             }
-            Bool(all)
+        }
+        ("allAreActive" | "someAreActive" | "allAreInactive" | "someAreInactive", [features]) => {
+            let features: Vec<Value> = array_items(features.clone()).into_iter().map(|(_, feature)| feature).collect();
+            are(&features, name.starts_with("all"), name.ends_with("Active"))?
         }
         _ => return Err(format!("needs PHP (Feature::{name}())").into()),
     })

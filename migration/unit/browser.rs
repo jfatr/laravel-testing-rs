@@ -303,6 +303,12 @@ pub mod browser_data {
         Ok(())
     }
 
+    /// Pennant's store in the process is not shared with the application of a page.
+    #[cfg(all(rust_data, not(php_application)))]
+    pub fn hears_jobs() -> Result<Option<usize>> {
+        Ok(None)
+    }
+
     #[cfg(not(php_application))]
     pub fn clock(at: Option<laravel::time::Timestamp>) -> Result<()> {
         let app = rust_backend::app()?;

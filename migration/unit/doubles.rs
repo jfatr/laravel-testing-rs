@@ -162,7 +162,12 @@ pub fn hand(services: &[Value]) -> Result<bool> {
 /// Before anything enters the application: it has no place for what the test bound. A case that asks what a double was
 /// not called for can't be told; any other goes on without it, and one that then fails is one that needs PHP.
 pub fn unbound() -> Result<()> {
-    let (bound, asks) = STATE.with_borrow(|state| (state.doubles.first().cloned(), state.asks_doubles));
+    #[cfg(all(rust_data, not(php_application)))]
+    super::features::entered()?;
+    let (bound, asks) = STATE.with_borrow_mut(|state| {
+        state.entered = true;
+        (state.doubles.first().cloned(), state.asks_doubles)
+    });
     if let Some(reason) = lacking().filter(|_| asks) {
         return Err(reason.into());
     }
@@ -996,6 +1001,8 @@ pub mod queue {
     }
 
     pub fn register(app: &mut laravel::container::Registrar) {
+        #[cfg(not(php_application))]
+        features::register(app);
         app.queue().extend(SETTING, |_, _| std::future::ready(Ok(Asked)));
         app.queue().extend(HEARD, |_, _| std::future::ready(Ok(Told)));
         app.queue().extend(UNDEFINED, |_, connection| {

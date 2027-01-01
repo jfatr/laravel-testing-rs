@@ -9,6 +9,7 @@ use laravel::axum::body::Bytes;
 use laravel::axum::http::Uri;
 use laravel::cache;
 use laravel::event::{Event, listener};
+use laravel::feature::{self, HasFeatures, ScopeKey, flag};
 use laravel::foundation::ApplicationBuilder;
 use laravel::http::{HeaderMap, StatusCode, client};
 use laravel::mail::{self, Address, Mailable, Message};
@@ -29,6 +30,49 @@ pub struct User {
     pub password: String,
     pub created_at: laravel::time::Timestamp,
     pub updated_at: laravel::time::Timestamp,
+}
+
+impl HasFeatures for User {
+    fn feature_key(&self) -> ScopeKey {
+        ScopeKey::new("User", self.id)
+    }
+}
+
+/// The flag of `App\\Features\\NewDashboard`.
+#[flag]
+pub fn new_dashboard(user: &User) -> bool {
+    user.email.starts_with("staff")
+}
+
+#[flag]
+pub fn beta_search(_user: Option<&User>) -> bool {
+    false
+}
+
+#[flag(name = "plan-color")]
+pub fn plan_color(_user: &User) -> Option<String> {
+    Some("blue".into())
+}
+
+async fn features_of(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
+    let user = User::find_or_fail(id).await?;
+    let features = user.features();
+    Ok(Json(json!({
+        "dashboard": features.active(new_dashboard).await?,
+        "search": features.active(beta_search).await?,
+        "color": features.value(plan_color).await?,
+    })))
+}
+
+async fn change_features(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
+    let user = User::find_or_fail(id).await?;
+    user.features().activate(beta_search).await?;
+    user.features().deactivate(new_dashboard).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn features_of_nobody() -> laravel::Result<Json<Value>> {
+    Ok(Json(json!({ "search": feature::guest::<User>().active(beta_search).await? })))
 }
 
 #[model(table = "stamps")]
@@ -446,6 +490,12 @@ async fn plates() -> laravel::Result<Json<Value>> {
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn name() -> Json<Value> {
+    let config = laravel::config();
+    let minutes = std::time::Duration::from(config.session.lifetime).as_secs() / 60;
+    Json(json!({ "name": config.app.name, "minutes": minutes }))
+}
+
 /// The team that the request says.
 async fn team(headers: HeaderMap) -> Json<Value> {
     let team = headers.get("x-team").and_then(|team| team.to_str().ok());
@@ -513,6 +563,10 @@ pub fn configure() -> ApplicationBuilder {
             route.get("/ip", ip);
             route.post("/bytes", bytes);
             route.get("/team", team);
+            route.get("/name", name);
+            route.get("/features", features_of_nobody);
+            route.get("/accounts/{user}/features", features_of);
+            route.post("/accounts/{user}/features", change_features);
             route.post("/plates", plates);
         });
     })

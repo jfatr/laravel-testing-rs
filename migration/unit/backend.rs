@@ -181,6 +181,13 @@ pub mod rust_backend {
         include!("packages.rs");
     }
 
+    /// The features that Pennant keeps in the process, which the application in Rust shares.
+    #[cfg(all(rust_data, not(php_application)))]
+    pub mod features {
+        use super::*;
+        include!("features.rs");
+    }
+
     /// The files of the models.
     #[cfg(rust_data)]
     pub mod media {
@@ -527,6 +534,8 @@ pub mod rust_backend {
                     let disks: Vec<String> = applied.iter().filter_map(|(key, _)| key.strip_prefix(EARLY_DISK).map(str::to_owned)).collect();
                     #[cfg(rust_data)]
                     settings::begin();
+                    #[cfg(all(rust_data, not(php_application)))]
+                    features::begin();
                     STATE.with_borrow_mut(|state| *state = State { uses, config: applied, skipped: std::mem::take(&mut state.skipped), ..State::default() });
                     // The helper `TestCase::setUp` does what the PHP test case's setUp does
                     // (`$this->user`...), before each case.
@@ -760,6 +769,15 @@ pub mod rust_backend {
         let Callback(id) = function else { return None };
         let index = id.checked_sub(CLOSURES)?;
         STATE.with_borrow(|state| state.closures.get(index).map(|closure| closure.params.len() <= 1 && !closure.params.iter().any(|param| param.variadic)))
+    }
+
+    /// Whether a function of the test can be called with null for its first argument, or without any.
+    #[cfg(rust_data)]
+    pub(crate) fn takes_null(function: &Value) -> bool {
+        let index = if let Callback(id) = function { id.checked_sub(CLOSURES) } else { None };
+        let Some(index) = index else { return true };
+        let can = |param: &Param| param.written.is_empty() || param.written.split('|').any(|kind| matches!(kind, "null" | "mixed"));
+        STATE.with_borrow(|state| state.closures.get(index).is_none_or(|closure| closure.params.first().is_none_or(can)))
     }
 
     /// `Http::assertSent(fn)`, `Http::assertNotSent(fn)` and `Http::recorded(fn)`.
@@ -2137,6 +2155,10 @@ pub mod rust_backend {
         /// are for and the function.
         #[cfg(all(rust_data, not(php_application)))]
         signers: Vec<(String, &'static str, Value)>,
+        /// Those of the container that a function or a class of the test makes.
+        pub rebound: Vec<String>,
+        /// Whether a step asked the application for something, or may have.
+        entered: bool,
         /// Whether the case checks that a double gets no call.
         asks_doubles: bool,
         expected: doubles::Expected,

@@ -17,6 +17,7 @@ CACHE_STORE = "array"
 SESSION_DRIVER = "array"
 QUEUE_CONNECTION = "sync"
 MAIL_MAILER = "array"
+PENNANT_STORE = "array"
 
 [rust]
 crate = "api"

@@ -1412,6 +1412,16 @@ test application (`laravel::Application::scope`): a request step goes through
   the address, is what the application reads of the user before the guard; `Session::cookies`, given the values of
   `withSession()`, is the header of an application that keeps its own sessions; `App::getLocale`, given the headers, is
   the language of a request; `Server::abilities` is what a token of an MCP server may do.
+- **Features of Pennant.** With its store `database` both applications read one table. With `array`, the usual one of the
+  tests (`PENNANT_STORE=array`), the evaluator gives the application in Rust its store `memory`, so what
+  `Feature::for($user)->activate(...)`, `deactivate()`, `forget()`, `define()` and `flushCache()` do is what
+  `laravel::feature` reads, and the test reads what the application activated or found out. A flag is the feature with the
+  same name, whatever its case and its dashes: `App\Features\NewDashboard`, `new-dashboard` and `new_dashboard` are one.
+  A feature without a flag stays in the test; before the application runs, the helper `Feature::set` has to have taken it
+  (the feature, the scope and the value), or the case needs PHP. So it does with a value that the flag doesn't take, and
+  when something reads a value after a job ran: Pennant forgets its values after each job of a queue, and laravel-rust
+  doesn't tell those from a job that runs at once. What the application answers for a scope that has no value yet is of its
+  flag, which laravel-rust gives nobody by the key of the scope: the helper `Feature::value` (the scope, the feature) asks it.
 - **Schedule.** `resolve(Schedule::class)->events()` has the tasks that the application in Rust lists with
   `schedule:list --json`: their `expression`, `command`, `description`, `timezone` and `onOneServer`. The list doesn't
   tell whether a task may overlap, so the helper `Schedule::overlap` gets its name and gives the minutes of its lock,

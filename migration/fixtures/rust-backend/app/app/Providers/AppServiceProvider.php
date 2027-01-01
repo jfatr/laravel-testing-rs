@@ -12,6 +12,7 @@ use App\Services\LoudGreeter;
 use App\Services\Sealer;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\ServiceProvider;
+use Laravel\Pennant\Feature;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -31,6 +32,8 @@ class AppServiceProvider extends ServiceProvider
     /** Relations that the model's class doesn't write. */
     public function boot(): void
     {
+        Feature::define('beta-search', fn (?User $user) => false);
+        Feature::define('plan-color', 'blue');
         Artisan::command('accounts:greet {--ask}', function () {
             if ($this->option('ask')) {
                 $this->ask('Name?');

@@ -2,6 +2,7 @@
 
 use App\Enums\Mood;
 use App\Events\AccountSynced;
+use App\Features\NewDashboard;
 use App\Http\Requests\RenameRequest;
 use App\Jobs\AuditAccount;
 use App\Jobs\CloseAccount;
@@ -28,6 +29,7 @@ use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Storage;
+use Laravel\Pennant\Feature;
 
 Route::get('/labels', fn () => '')->name('labels.index');
 Route::get('/labels/{label?}', fn () => '')->name('labels.show');
@@ -40,6 +42,19 @@ Route::prefix('api')->group(function () {
 
         return ['ok' => true];
     });
+    Route::get('/accounts/{user}/features', fn (User $user) => [
+        'dashboard' => Feature::for($user)->active(NewDashboard::class),
+        'search' => Feature::for($user)->active('beta-search'),
+        'color' => Feature::for($user)->value('plan-color'),
+    ]);
+    Route::post('/accounts/{user}/features', function (User $user) {
+        Feature::for($user)->activate('beta-search');
+        Feature::for($user)->deactivate(NewDashboard::class);
+
+        return ['ok' => true];
+    });
+    Route::get('/features', fn () => ['search' => Feature::for(null)->active('beta-search')]);
+    Route::get('/name', fn () => ['name' => config('app.name'), 'minutes' => (int) config('session.lifetime')]);
     Route::get('/team', fn (Request $request) => ['team' => $request->header('X-Team')]);
     Route::get('/accounts', fn () => ['count' => User::count()]);
 

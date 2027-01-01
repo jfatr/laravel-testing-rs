@@ -72,17 +72,46 @@ pub mod browser_data {
         target == "laravel::errors" || !OTHERS.iter().any(|other| target.starts_with(other))
     }
 
+    /// The span of laravel-rust around each job that it runs at once, which ends with the job.
+    fn is_job(metadata: &tracing::Metadata<'_>) -> bool {
+        cfg!(rust_data) && metadata.is_span() && metadata.target() == "laravel::queue" && metadata.name() == "job"
+    }
+
+    /// The jobs that run now: their spans, and the configuration of their application.
+    static JOBS: Mutex<(u64, Vec<(u64, usize)>)> = Mutex::new((1, Vec::new()));
+    static HEARS_JOBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     impl tracing::Subscriber for Recorder {
         fn register_callsite(&self, metadata: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
-            if metadata.is_event() && is_of_the_application(metadata.target()) { tracing::subscriber::Interest::sometimes() } else { tracing::subscriber::Interest::never() }
+            if is_job(metadata) || metadata.is_event() && is_of_the_application(metadata.target()) { tracing::subscriber::Interest::sometimes() } else { tracing::subscriber::Interest::never() }
         }
 
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            if is_job(metadata) {
+                return HEARS_JOBS.load(std::sync::atomic::Ordering::Relaxed);
+            }
             READS_LOGS.load(std::sync::atomic::Ordering::Relaxed) && metadata.is_event() && is_of_the_application(metadata.target())
         }
 
         fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
+            let Some(application) = application() else { return tracing::span::Id::from_u64(1) };
+            let mut jobs = locked(&JOBS);
+            jobs.0 += 1;
+            let id = jobs.0;
+            jobs.1.push((id, application));
+            tracing::span::Id::from_u64(id)
+        }
+
+        fn try_close(&self, id: tracing::span::Id) -> bool {
+            let ended = {
+                let mut jobs = locked(&JOBS);
+                jobs.1.iter().position(|(known, _)| *known == id.into_u64()).map(|at| jobs.1.swap_remove(at))
+            };
+            #[cfg(rust_data)]
+            if let Some((_, application)) = ended {
+                rust_backend::features::job_ran(application);
+            }
+            ended.is_some()
         }
 
         fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
@@ -120,15 +149,28 @@ pub mod browser_data {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
+    fn installed() -> Result<()> {
+        static INSTALLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| tracing::subscriber::set_global_default(Recorder).is_ok());
+        if !*INSTALLED {
+            return Err("needs PHP (the log: the tests have another subscriber of tracing)".into());
+        }
+        Ok(())
+    }
+
+    /// Hears of the jobs that the applications run from now on, and tells which of them this one is.
+    #[cfg(rust_data)]
+    pub fn hears_jobs() -> Result<Option<usize>> {
+        installed()?;
+        HEARS_JOBS.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(application())
+    }
+
     /// Reads the log from now on, until the case ends.
     pub fn logs() -> Result<()> {
         if LOG.get().is_some() {
             return Ok(());
         }
-        static INSTALLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| tracing::subscriber::set_global_default(Recorder).is_ok());
-        if !*INSTALLED {
-            return Err("needs PHP (the log: the tests have another subscriber of tracing)".into());
-        }
+        installed()?;
         let application = application().ok_or("no Rust application is running")?;
         LOG.set(Some(application));
         locked(&LOGS).push((application, Vec::new()));

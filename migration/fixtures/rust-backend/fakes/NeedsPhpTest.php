@@ -4,6 +4,8 @@
 // on PHP and need it on Rust.
 use App\Enums\Mood;
 use App\Exceptions\SeatTaken;
+use App\Features\NewDashboard;
+use App\Features\OldReports;
 use App\Http\Requests\RenameRequest;
 use App\Jobs\AccountJob;
 use App\Jobs\Archive\CloseAccount;
@@ -40,6 +42,7 @@ use App\Notifications\Archive\AccountClosed;
 use App\Services\OwnerNames;
 use App\Support\Counter;
 use App\Support\Till;
+use Illuminate\Support\Facades\Route;
 use Illuminate\Bus\ChainedBatch;
 use Illuminate\Database\MultipleRecordsFoundException;
 use Illuminate\Support\Collection;
@@ -55,6 +58,7 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
+use Laravel\Pennant\Feature;
 use LaravelJsonApi\Testing\MakesJsonApiRequests;
 
 uses(MakesJsonApiRequests::class);
@@ -603,4 +607,27 @@ it('sends the email of a notification, which is a mailable', function () {
     $user = User::factory()->create();
     $this->postJson('/api/accounts/'.$user->id.'/take')->assertOk();
     Mail::assertNotSent(Welcome::class);
+});
+
+it('activates a feature that the application has no flag for', function () {
+    $user = User::factory()->create();
+    Feature::for($user)->activate(OldReports::class);
+    $this->getJson("/api/accounts/{$user->id}/features")->assertOk();
+});
+
+it('reads a feature after a job, when Pennant forgot it', function () {
+    $user = User::factory()->create();
+    Feature::for($user)->activate('beta-search');
+    $this->postJson("/api/accounts/{$user->id}/rename")->assertOk();
+    $this->getJson("/api/accounts/{$user->id}/features")->assertJson(['search' => false]);
+});
+
+it('gives a flag a value that it does not take', function () {
+    $user = User::factory()->create();
+    Feature::for($user)->activate('beta-search', 'green');
+    $this->getJson("/api/accounts/{$user->id}/features")->assertJson(['search' => true]);
+});
+
+it('asks a class of the application what it answers', function () {
+    expect(Feature::for(User::factory()->create(['email' => 'staff@example.com']))->active(NewDashboard::class))->toBeTrue();
 });
