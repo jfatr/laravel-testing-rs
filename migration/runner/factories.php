@@ -1232,6 +1232,8 @@ $rust .= "];\n\n/// The listeners that the application queues, which Queue::fake
 foreach (queuedListeners() as $class) $rust .= '    '.rustString($class).",\n";
 $rust .= "];\n\n/// The jobs that the application only dispatches in a batch or when one ends, which Bus::fake() never runs, and whether each is one of the jobs of the batch.\npub static BATCHED: &[(&str, bool)] = &[\n";
 foreach (batchedJobs($root, array_keys($ancestors), $parser) as $class) $rust .= '    ('.rustString($class).', '.(in_array(Illuminate\Bus\Batchable::class, class_uses_recursive($class), true) ? 'true' : 'false')."),\n";
+$rust .= "];\n\n/// The jobs that a batch may have, and whether their code asks for the batch that they are in.\npub static BATCHABLE: &[(&str, bool)] = &[\n";
+foreach (array_keys($ancestors) as $class) if (jobParameters($class) !== null && in_array(Illuminate\Bus\Batchable::class, class_uses_recursive($class), true)) $rust .= '    ('.rustString($class).', '.(asksItsBatch($class) ? 'true' : 'false')."),\n";
 $observers = [];
 $rust .= "];\n\n/// The closures that a model gives to its events: model, where, and what it does, in PHP.\npub static LISTENERS: &[(&str, &str, &str)] = &[\n";
 $heard = '';
@@ -2610,6 +2612,17 @@ function methodParameters(?ReflectionMethod $method): array
         $params[] = [$param->getName(), (string) $default, $type instanceof ReflectionNamedType ? $type->getName() : ''];
     }
     return $params;
+}
+
+/** Whether a job names its batch anywhere in its code, its parents' or its traits', but for Laravel's. */
+function asksItsBatch(string $class): bool
+{
+    foreach ([$class, ...class_parents($class), ...class_uses_recursive($class)] as $part) {
+        if (str_starts_with($part, 'Illuminate\\')) continue;
+        $file = (new ReflectionClass($part))->getFileName();
+        if (!$file || preg_match('/batch(?!able\b)/i', (string) preg_replace('~/\*.*?\*/|//[^\n]*~s', '', (string) file_get_contents($file)))) return true;
+    }
+    return false;
 }
 
 /**

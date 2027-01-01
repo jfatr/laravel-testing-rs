@@ -87,3 +87,55 @@ impl WarnAccount {
         Ok(())
     }
 }
+
+#[derive(Queueable)]
+pub struct GreetAccount {
+    pub user_id: i64,
+    pub greeting: String,
+}
+
+#[job]
+impl GreetAccount {
+    async fn handle(self) -> laravel::Result<()> {
+        let mut user = User::find_or_fail(self.user_id).await?;
+        let name = format!("{} {}", self.greeting, user.name);
+        update!(user { name: name }).await?;
+        Ok(())
+    }
+}
+
+#[derive(Queueable)]
+pub struct MergeAccounts {
+    pub user_id: i64,
+}
+
+#[job]
+impl MergeAccounts {
+    async fn handle(self) {}
+}
+
+#[derive(Queueable)]
+pub struct SignAccount {
+    pub id: i64,
+    pub sign: String,
+}
+
+#[job]
+impl SignAccount {
+    async fn handle(self) -> laravel::Result<()> {
+        let mut user = User::find_or_fail(self.id).await?;
+        let name = format!("{}{}", user.name, self.sign);
+        update!(user { name: name }).await?;
+        Ok(())
+    }
+}
+
+#[derive(Queueable)]
+pub struct WatchAccount {
+    pub id: i64,
+}
+
+#[job]
+impl WatchAccount {
+    async fn handle(self) {}
+}

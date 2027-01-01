@@ -628,6 +628,8 @@ foreach (array_keys($asked) as $class) {
 }
 // What Sanctum begins its tokens with.
 if (class_exists('Laravel\Sanctum\Sanctum')) $named['sanctum.token_prefix'] = true;
+// Where a batch has its row.
+$named += ['queue.batching.table' => true, 'queue.batching.database' => true, 'database.default' => true];
 // The brokers of passwords, which a test names by one word.
 foreach (array_keys((array) config('auth.passwords')) as $broker) $named += ['auth.defaults.passwords' => true, "auth.passwords.$broker.table" => true, "auth.passwords.$broker.expire" => true, "auth.passwords.$broker.driver" => true];
 // And what the observers and the classes that make data read of it with `config('...')` or `Config::string('...')`: the

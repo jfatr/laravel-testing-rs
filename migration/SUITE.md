@@ -1391,7 +1391,12 @@ test application (`laravel::Application::scope`): a request step goes through
   `SendInvoiceJob::dispatch($order)`, `dispatch_sync(...)` and `Bus::dispatch(...)` run the job of the application in
   Rust. It is the one whose documentation starts with the PHP class (`/// `SendInvoiceJob`: ...`), or else the one
   called as it, with or without `Job`; `suite rust` finds them in `src/jobs` when their module is public. Its fields
-  get the arguments of the constructor by name (`$orderId` is `order_id`, and a model is its key).
+  get the arguments of the constructor by name (`$orderId` is `order_id`, and a model is its key), and the only parameter
+  of a model `Order` is `order_id` whatever its name is.
+  `Bus::batch([...])->name(...)->dispatch()` without `Bus::fake()` runs its jobs on `sync` and writes the row of
+  `job_batches` that PHP leaves. It needs PHP with `then()`, `catch()`, `finally()`, `before()` or `progress()`, whose
+  closures are serialized in that row, for a job that is unique, that fails or that names its batch, and while the test
+  hears the queries or the events of the queue.
   `withFakeQueueInteractions()`, `setJob(new FakeJob)`, `assertReleased()`, `assertFailed()`, `assertFailedWith()`,
   `assertDeleted()`, `failed(new RuntimeException('...'))`, `uniqueId()`, `$job->tries`, `$job->backoff` and
   `$job->timeout` work, and the closures of `assertPushed()` read the parameters, the `queue` and the `delay` of the

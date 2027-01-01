@@ -11,7 +11,10 @@ use App\Jobs\AuditAccount;
 use App\Jobs\CheckAccount;
 use App\Jobs\CountAccount;
 use App\Jobs\ExportAccount;
+use App\Jobs\MergeAccounts;
 use App\Jobs\RenameAccount;
+use App\Jobs\SignAccount;
+use App\Jobs\WatchAccount;
 use App\Jobs\SyncAccount;
 use App\Jobs\TidyAccount;
 use App\Listeners\HearDraft;
@@ -650,6 +653,12 @@ it('makes a model that says its own key', function () {
     expect($draft->getIncrementing())->toBeFalse();
 });
 
+it('runs a job with two parameters of one model', function () {
+    (new MergeAccounts(User::factory()->create()))->handle();
+
+    expect(User::count())->toBe(1);
+});
+
 it('listens to the failure of a job', function () {
     $heard = [];
     Event::listen(JobFailed::class, function (JobFailed $event) use (&$heard): void {
@@ -676,6 +685,31 @@ it('listens to a job that runs at once', function () {
     RenameAccount::dispatchSync(User::factory()->create()->id, 'Grace');
 
     expect($heard)->toBe(1);
+});
+
+it('runs a batch with a function for its end', function () {
+    $id = User::factory()->create()->id;
+    Bus::batch([new SignAccount($id, '!')])->then(fn () => User::query()->update(['name' => 'Done']))->dispatch();
+
+    expect(User::value('name'))->toBe('Done');
+});
+
+it('runs a batch whose job asks for it', function () {
+    Bus::batch([new WatchAccount(User::factory()->create()->id)])->dispatch();
+
+    expect(DB::table('job_batches')->value('pending_jobs'))->toBe(0);
+});
+
+it('counts the queries of a batch', function () {
+    $id = User::factory()->create()->id;
+    DB::enableQueryLog();
+    Bus::batch([new SignAccount($id, '!')])->dispatch();
+
+    expect(count(DB::getQueryLog()))->toBeGreaterThan(4);
+});
+
+it('fails in a batch', function () {
+    expect(fn () => Bus::batch([new SignAccount(0, '!')])->dispatch())->toThrow(Exception::class);
 });
 
 it('loads a relation by another column of its model', function () {
