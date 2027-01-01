@@ -53,19 +53,31 @@ def instrument(vendor):
 
 
 def pss(pid):
-    # Include children launched from any thread. Only process leaders have their PSS counted.
-    root = Path('/proc') / str(pid)
+    # Some kernels omit /proc/PID/task/TID/children. Build a fresh PPID
+    # index of process leaders instead, including forks from worker threads.
+    children = {}
+    for entry in os.listdir('/proc'):
+        if not entry.isdecimal():
+            continue
+        try:
+            with open(f'/proc/{entry}/stat', 'rb') as stat:
+                parent = stat.read().rsplit(b')', 1)[1].split()[1]
+        except (ProcessLookupError, FileNotFoundError):
+            continue
+        children.setdefault(int(parent), []).append(int(entry))
     total = 0
-    try:
-        for line in (root / 'smaps_rollup').read_text().splitlines():
-            if line.startswith('Pss:'):
-                total += int(line.split()[1])
-                break
-        for path in (root / 'task').glob('*/children'):
-            for child in path.read_text().split():
-                total += pss(child)
-    except (ProcessLookupError, FileNotFoundError):
-        pass
+    pending = [pid]
+    while pending:
+        process = pending.pop()
+        pending.extend(children.get(process, []))
+        try:
+            with open(f'/proc/{process}/smaps_rollup') as memory:
+                for line in memory:
+                    if line.startswith('Pss:'):
+                        total += int(line.split()[1])
+                        break
+        except (ProcessLookupError, FileNotFoundError):
+            pass
     return total
 
 
