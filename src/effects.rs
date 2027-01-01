@@ -186,15 +186,22 @@ impl Recorder {
 }
 
 #[cfg(test)]
+fn recording() -> (tempfile::TempDir, Recorder, File) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let recorder = Recorder::create(&path);
+    let writer = File::options().append(true).open(path).unwrap();
+    (dir, recorder, writer)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
     #[test]
     fn only_counts_new_rows() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("log");
-        let mut recorder = Recorder::create(&path);
-        let mut writer = File::options().append(true).open(path).unwrap();
+        let (_dir, mut recorder, mut writer) = recording();
         for n in 1..=100 {
             let row = r#"{"status":200,"sent":{"Mail":1},"queued":{},"pushed":{"Pdf":2}}"#;
             writeln!(writer, "{row}").unwrap();
@@ -208,10 +215,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "PHP HTTP capture unavailable")]
     fn incomplete_http_capture_is_not_zero() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("log");
-        let mut reader = Recorder::create(&path);
-        let mut writer = File::options().append(true).open(path).unwrap();
+        let (_dir, mut reader, mut writer) = recording();
         for count in ["0", "2", "null"] {
             writeln!(
                 writer,
@@ -227,10 +231,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "bus job not tracked")]
     fn incomplete_bus_plan_cannot_satisfy_zero_count() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("log");
-        let mut reader = Recorder::create(&path);
-        let mut writer = File::options().append(true).open(path).unwrap();
+        let (_dir, mut reader, mut writer) = recording();
         for jobs in [r#"{"Issue":0}"#, r#"{"Other":1}"#] {
             writeln!(
                 writer,
@@ -251,11 +252,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "PHP event capture unavailable")]
     fn unavailable_events_are_not_zero() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("log");
-        let mut reader = Recorder::create(&path);
+        let (_dir, mut reader, mut writer) = recording();
         let row = r#"{"status":200,"sent":{},"queued":{},"pushed":{}}"#;
-        writeln!(File::options().append(true).open(path).unwrap(), "{row}").unwrap();
+        writeln!(writer, "{row}").unwrap();
         reader.count("dispatched", "Issued");
     }
 }
@@ -264,10 +263,8 @@ mod tests {
 #[should_panic(expected = "event not tracked")]
 fn untracked_event_cannot_pass_a_zero_assertion() {
     use std::io::Write;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("log");
-    let mut reader = Recorder::create(&path);
+    let (_dir, mut reader, mut writer) = recording();
     let row = r#"{"status":200,"sent":{},"queued":{},"pushed":{},"dispatched":{"Tracked":0}}"#;
-    writeln!(File::options().append(true).open(path).unwrap(), "{row}").unwrap();
+    writeln!(writer, "{row}").unwrap();
     reader.count("dispatched", "Other");
 }

@@ -408,14 +408,14 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 | `database` | required | `DB_DATABASE`. Use `test` or `testing` as the last word, optionally followed by `.sqlite`, `.sqlite3` or `.db`. SQLite also accepts `:memory:`. |
 | `databases` | `[database]` | The databases that each worker gets a copy of. |
 | `contexts` | `contexts.php` in `tests` | The map with the PHP class that each test file runs in. The runner writes it. |
-| `workers` | CPU cores | PHP processes that run cases at the same time, at most. A run whose cases take little, by the durations of `--timings`, starts fewer: each process needs its own copy of the databases. `--workers` sets the number. |
+| `workers` | CPU cores | PHP processes that run cases at the same time, at most. The runner estimates case time from `--timings`. With in-memory SQLite, automatic selection also respects the CPU capacity available to the process and keeps the smallest pool near its fastest estimate. Each extra worker needs its own heap and database. `--workers` sets the number directly. |
 | `pools` | 1 | Parent processes. `workers` must be a multiple of it. A run has no more of them than batches, and one when `workers` is not a multiple. |
 | `shared` | `["tests/"]` | Folders whose cases reuse one PHP process for each batch. |
 | `isolated` | `fork` | A case that needs its own process starts PHP (`process`) or forks the booted slot (`fork`). |
 | `cached_boot` | `true` | Cases boot from configuration, routes, event listeners, commands and `blade-icons` sets read once. A folder of the application, but not `storage/`, that a package lists while it boots is listed once for each process. Laravel does not load the route files then: when they register anything else, such as a `Route::bind()` or a middleware, the run says so and each case loads them. |
 | `split_isolated` | `false` | In a `shared` folder, only the cases that need their own process run alone. The others of their files reuse one, as in the rest of the folder. Off, a case that needs its own process gives one to every case of its batch. |
 | `codegen` | `"forge"` | The code generator of the compiled tests. With `"forge"`, [Forge](https://github.com/0xtlt/forge) generates the code instead of LLVM where a release of it is known (Apple silicon and Linux with glibc on x86_64 or aarch64): a build takes about a third less CPU. The first build of a machine installs Rust 1.101.0 with rustup and downloads the release into `~/.cache/laravel-testing-rs/forge`, checked against its digest. When any of it is missing, or cannot compile a small program, the batches compile with the `rustc` on PATH, as with `"llvm"`. If Forge fails later, on a batch, the run stops: set `"llvm"`. On a CI that starts each job with an empty home, keep that folder and rustup's toolchains between jobs, or the archive (54–75 MB) and the toolchain are downloaded each time. `suite rust` builds its crate the same way, in `.laravel-test/rust/target/forge`: a cold build takes about half the time and a third of the CPU, and the tests run as fast. It uses Rust 1.101.0 also when there is a `rust-toolchain.toml`, and LLVM when a cargo configuration has `rustflags`. `LARAVEL_TESTING_CODEGEN` overrides it. |
-| `rust_data` | `false` | `suite test` makes the rows of the factories, and asks for those of `assertDatabaseHas()` and the like, in Rust. PostgreSQL only. See [The data in Rust](#the-data-in-rust). |
+| `rust_data` | `false` | `suite test` makes the rows of the factories, and asks for those of `assertDatabaseHas()` and the like, in Rust on PostgreSQL. SQLite supports plain-table assertions. See [The data in Rust](#the-data-in-rust). |
 | `reuse_postgres` | `true` | Each connection name of the worker database keeps its PostgreSQL session between cases, after `DISCARD ALL`. It also applies when a package binds its own connector. |
 | `[template]` | none | Build the suite database once and copy it for each worker, without hooks. See below. |
 | `parallel_prepare` | `false` | The `prepare` hook copies the worker databases at the same time, in one child process per worker. Turn it on only when the hook does not lock the database. |
@@ -992,10 +992,12 @@ the same with both backends.
 rust_data = true
 ```
 
-The first run writes the models and compiles one more program, in `.laravel-test/data/`; later runs compile it
-again only when the models, the factories or the schema change. One process of it serves all the workers. PHP
-lends it the connection of the case, so its rows are in the transaction of the case, PHP sees them at once and
-the rollback takes them away.
+The first run prepares the models in `.laravel-test/application/` and compiles a program in
+`.laravel-test/data/process/`. One process serves all the workers. PHP lends it the connection
+of each case, so PHP sees the rows at once and the case rollback takes them away. On SQLite, Rust prepares `assertDatabaseHas()`, `assertDatabaseMissing()`
+and count queries for plain tables. The PHP worker executes that SQL on Laravel's existing write PDO,
+including for `:memory:` databases. SQLite factories, queries requiring Laravel's grammar, and cases
+without an active transaction stay in PHP with a reason in the data report.
 
 What belongs to the application stays in PHP, around each row: the events of the model and its observers, its
 mutators and casts for what a test gives, its unique ids, and the `afterMaking()` of a factory's `configure()`
@@ -1571,9 +1573,25 @@ A database step doesn't wait, as in Pest: assert what the page shows after the c
 
 ### Where the data comes from
 
-- **Against PHP**, `migration/models.php` writes the models of the application in a crate in `.laravel-test/browser/models`.
+- **Against PHP**, `migration/models.php` writes the models of the application to a crate in
+  `.laravel-test/application/`. The crate uses the Rust events variant.
 - **Against Rust**, the application's own models and factories are used. What its models lack of a step (a column, a
   state) is said by the cases that use it, and the others run.
+
+Each compatible PHP configuration in `.laravel-test/application/` keeps a template, its schema, the factory
+facts and their parsing cache, and the translated seeders. The models and their facts have a PHP events
+variant for `rust_data` and a Rust events variant for `suite rust` and `suite browser`. The latter reads the
+union of the configured test folders. `suite rust` reads its facts and compiles against the application's
+own `src/models`. With no `[browser]` section, it can discard the temporary Rust events models once it has
+read their facts.
+
+Configurations with different drivers, databases, schema files, boot files, template options or `[rust] data`
+have distinct cache entries. Other PHP environment changes refresh the same entry. If the server address changes,
+the command tries to retire the former template using the recorded address and name and the current credentials.
+An unreachable template stays in the record.
+The generated browser crates in `.laravel-test/browser/` and the data process include their shared sources
+by relative path. The browser case databases, translated tests and run reports still belong to their run
+directories. A project lock protects the template and shared files while a suite command uses them.
 
 The rows go through the typed models of laravel-rust, so observers and defaults run. Reading, queries and database
 assertions go through the evaluator of `suite rust` (`migration/unit/backend.rs`), with

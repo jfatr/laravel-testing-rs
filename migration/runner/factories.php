@@ -10,7 +10,8 @@ declare(strict_types=1);
 //
 //   php factories.php APP_ROOT OUTPUT.rs
 //
-// It boots the application (no database) to read the models, and parses the factories.
+// It boots the application, inspects the models, and parses the factories. Model and application
+// methods can consult the database while they are being inspected.
 
 use PhpParser\ConstExprEvaluator;
 use PhpParser\Node;
@@ -43,6 +44,17 @@ require dirname(__DIR__).'/relation-type.php';
 if ($boot = (string) getenv('LARAVEL_TEST_BOOT')) {
     TenantTables::before();
     (static function () use ($boot, $app): void { require $boot; })();
+}
+
+/** Leave the date of an unchanged Rust include alone, and only publish a complete file. */
+function writeGenerated(string $path, string $contents): void
+{
+    if (@hash_file('sha256', $path) === hash('sha256', $contents)) return;
+    $new = $path.'.'.getmypid();
+    if (file_put_contents($new, $contents) !== strlen($contents) || !rename($new, $path)) {
+        @unlink($new);
+        throw new RuntimeException("cannot write $path");
+    }
 }
 
 function rustString(string $value): string
@@ -160,13 +172,22 @@ final class Kept
     /** @var array<string, string> */
     private array $contents = [];
     private string $version;
+    private ?string $checksum = null;
 
     public function __construct(private string $file)
     {
         $parser = Composer\InstalledVersions::isInstalled('nikic/php-parser') ? Composer\InstalledVersions::getVersion('nikic/php-parser').Composer\InstalledVersions::getReference('nikic/php-parser') : '';
         $this->version = hash('sha256', PHP_VERSION.$parser.hash_file('sha256', __FILE__));
-        [$version, $sum, $kept] = explode("\n", (string) @file_get_contents($file), 3) + ['', '', ''];
-        if ($version === $this->version && $sum === hash('sha256', $kept)) $this->before = unserialize($kept);
+        $input = @fopen($file, 'rb');
+        if (!$input) return;
+        $version = fgets($input, 66);
+        $sum = fgets($input, 66);
+        $kept = $version === $this->version."\n" ? stream_get_contents($input) : false;
+        fclose($input);
+        if ($kept !== false && $sum === ($checksum = hash('sha256', $kept))."\n") {
+            $this->before = unserialize($kept);
+            $this->checksum = $checksum;
+        }
     }
 
     /** What $read gives of a file, whose answer comes from its text alone. */
@@ -197,9 +218,19 @@ final class Kept
     /** It only saves time: a run that can't write it reads everything the next time. */
     public function save(): void
     {
+        // A whole serialized cache can be tens of megabytes. Write its header separately.
+        $this->before = [];
         $kept = serialize($this->now);
+        $checksum = hash('sha256', $kept);
+        if ($checksum === $this->checksum) return;
+        $header = $this->version."\n".$checksum."\n";
         $new = $this->file.'.'.getmypid();
-        if (@file_put_contents($new, $this->version."\n".hash('sha256', $kept)."\n".$kept) === false || !@rename($new, $this->file)) @unlink($new);
+        $output = @fopen($new, 'wb');
+        if (!$output) return;
+        $whole = @fwrite($output, $header) === strlen($header)
+            && @fwrite($output, $kept) === strlen($kept);
+        $closed = @fclose($output);
+        if (!$whole || !$closed || !@rename($new, $this->file)) @unlink($new);
     }
 }
 
@@ -1113,12 +1144,15 @@ $rust .= "];\n\n/// The functions that the files shared by the tests declare, in
 foreach ($used['functions'] as $name => $source) $rust .= '    '.rustTuple((string) $name, $source).",\n";
 $rust .= "];\n\n/// The seeders that the tests run and those that they call, and the operations on the data: class and the file with their PHP, what follows the name.\npub static SEEDERS: &[(&str, &str)] = &[\n";
 $folder = dirname($output).'/seeders';
-if (!is_dir($folder)) mkdir($folder, 0o777, true);
-foreach (glob("$folder/*.php") as $old) unlink($old);
+if (!is_dir($folder) && !mkdir($folder, 0o777, true)) throw new RuntimeException("cannot create $folder");
+$written = [];
 foreach ($seeders as $class => $source) {
-    file_put_contents($file = $folder.'/'.str_replace('\\', '.', $class).'.php', $source);
+    $file = $folder.'/'.str_replace('\\', '.', $class).'.php';
+    writeGenerated($file, $source);
+    $written[$file] = true;
     $rust .= '    '.rustTuple($class, (string) realpath($file)).",\n";
 }
+foreach (glob("$folder/*.php") as $old) if (!isset($written[$old]) && !unlink($old)) throw new RuntimeException("cannot remove $old");
 // After the models, whose observers listen once they boot.
 $rust .= "];\n\n/// The classes of ENUMS that are no enum: what they have is constants.\npub static CONSTANTS: &[&str] = &[\n";
 foreach (array_unique(array_column($enums, 0)) as $class) if (!enum_exists($class)) $rust .= '    '.rustString($class).",\n";
@@ -1163,7 +1197,7 @@ foreach ($used['signatures'] as $name => $params) $rust .= '    ('.rustString((s
 $rust .= "];\n\n/// The properties that the models declare besides their columns, with their first value as JSON.\npub static MODEL_PROPERTIES: &[(&str, &str, &str)] = &[\n";
 foreach (array_keys($models) as $class) foreach (modelProperties($class) as $name => $value) $rust .= '    '.rustTuple($class, $name, $value).",\n";
 $rust .= "];\n\n$functions}\n";
-file_put_contents($output, $rust);
+writeGenerated($output, $rust);
 $kept->save();
 fwrite(STDOUT, sprintf("Wrote %d models, %d factories and %d enum cases and constants to %s\n", count($models), count(array_intersect_key($factories, $models)), count($enums), $output));
 

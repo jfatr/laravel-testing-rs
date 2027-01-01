@@ -509,7 +509,9 @@ fn said(rule: &str, field: &str, given: &[(&str, &str)]) -> Result<Option<String
     let translated = |key: &str| super::rust_backend::function("__", vec![text(key)]);
     let own = format!("validation.custom.{field}.{}", rule.split('.').next().unwrap_or(rule));
     // A message or a name may also be of each field that a `*` stands for.
-    if translated(&own)? != text(&own) || ["validation.custom", "validation.attributes"].into_iter().any(super::rust_backend::has_wild_line) {
+    let of_size = ["numeric", "string", "array"].map(|kind| format!("{own}.{kind}"));
+    let is_wild = of_size.iter().chain([&own, &format!("validation.attributes.{field}")]).any(|key| super::rust_backend::has_wild_line(key));
+    if translated(&own)? != text(&own) || is_wild {
         return Err("needs PHP (a message of a validator for one field)".into());
     }
     let attribute = attribute_name(field)?;

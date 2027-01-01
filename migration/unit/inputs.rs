@@ -63,6 +63,11 @@ pub fn changed(root: &std::path::Path, record: &std::path::Path) -> Option<Strin
     let Ok(before) = std::fs::read_to_string(record) else {
         return Some("nothing says from what they were written".to_owned());
     };
+    changed_from(root, &before)
+}
+
+/// Compare with the inputs recorded when the application was generated.
+pub fn changed_from(root: &std::path::Path, before: &str) -> Option<String> {
     let now = state(root);
     if before == now {
         return None;
@@ -70,7 +75,7 @@ pub fn changed(root: &std::path::Path, record: &std::path::Path) -> Option<Strin
     let has = |text: &str, line: &str| text.lines().any(|other| other == line);
     let line = now
         .lines()
-        .find(|line| !has(&before, line))
+        .find(|line| !has(before, line))
         .or_else(|| before.lines().find(|line| !has(&now, line)));
     Some(line.map_or_else(
         || "their order".to_owned(),

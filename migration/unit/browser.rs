@@ -354,7 +354,11 @@ pub mod browser_data {
         pub fn served(name: &'static str, uses: &'static [&'static str], case: Case) -> std::thread::Result<Result<()>> {
             // The models of this binary are those of the application as it was when it was built.
             static FRESH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-            if let Some(changed) = FRESH.get_or_init(|| crate::inputs::changed(std::path::Path::new(settings::ROOT), std::path::Path::new(settings::INPUTS))) {
+            if let Some(changed) = FRESH.get_or_init(|| {
+                let record = std::env::var_os("LARAVEL_TEST_BROWSER_INPUTS").map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(settings::INPUTS));
+                crate::inputs::changed(std::path::Path::new(settings::ROOT), &record)
+            }) {
                 return Ok(Err(format!("the application in PHP changed after its models were written in Rust ({changed}): run `cargo laravel-test suite browser` again").into()));
             }
             let lane = match Lane::take() {
