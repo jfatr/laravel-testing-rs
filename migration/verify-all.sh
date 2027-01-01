@@ -89,6 +89,8 @@ for name in "${names[@]}"; do
     # The DB_* of the caller are those of that check: the others have a server of their own, and Laravel would read these.
     database=(env)
     if [[ $name != mysql-template || -z "${DB_PORT:-}${DB_SOCKET:-}" ]]; then for variable in $(compgen -e DB_ || true); do database+=(-u "$variable"); done; fi
+    # Those of each database share what they compile.
+    [[ $name != browser-data* ]] || database+=(BUILD="$work/build")
     case $name in
         mysql-template) if [[ -z "${DB_PORT:-}${DB_SOCKET:-}" ]]; then start_mysql; database+=(DB_PORT="$mysql_port" DB_USERNAME=suite DB_PASSWORD=suite); fi ;;
         browser-data-mysql)
