@@ -97,7 +97,7 @@ done
 rm app/tests/Feature/SqliteRowsTest.php
 
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=376 rows=384
+cases=388 rows=396
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
@@ -162,7 +162,7 @@ cp fakes/*.php app/tests/Feature/
 suite translate
 suite contexts
 if suite pipeline --output fakes-out tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php > php-fakes.log 2>&1; then cat php-fakes.log; exit 1; fi
-grep -q '98 passed, 0 skipped, 30 failed of 128 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
+grep -q '111 passed, 0 skipped, 30 failed of 141 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
 
 # An application in Rust that keeps the language it answers in elsewhere leaves APP_LOCALE as it was: nobody chose that one.
 cp language/LanguageTest.php app/tests/Feature/
@@ -184,7 +184,7 @@ sed '/"Artisan::double"/d' helpers.rs > helpers.new && mv helpers.new helpers.rs
 # In one run, which compiles the four files once.
 if rust tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
 found() { [[ $(grep -cE "$2" fails.log) == "$1" ]] || { cat fails.log; echo "Expected $1 of: $2"; exit 1; }; }
-found 1 'test result: FAILED\. 0 passed; 129 failed; 0 ignored'
+found 1 'test result: FAILED\. 0 passed; 142 failed; 0 ignored'
 found 1 "^it .*: the PostgreSQL server closed the case's connection"
 found 25 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
 # What the page answered takes lines of its own between the name of the case and this.
@@ -193,7 +193,7 @@ found 1 '^it .*: Method critical\(\) should be called exactly 1 times but called
 found 1 "^it .*: the application in Rust lacks the class App.Support.Counter: register it in the project's helpers \(resolve\(Counter\)\)"
 found 1 "^it .*: the application in Rust lacks the method Till->total\(\): register it in the project's helpers"
 found 1 "^it expects no command .*: the application in Rust lacks the method Artisan::double: register it in the project's helpers \(Artisan::shouldReceive\)"
-found 1 '^Of 129 that failed, [0-9]+ need PHP, 3 lack a class of the application in Rust and [0-9]+ fail for another reason'
+found 1 '^Of 142 that failed, [0-9]+ need PHP, 3 lack a class of the application in Rust and [0-9]+ fail for another reason'
 found 1 '^it fails in what it leaves for the end: .*It ends badly'
 found 4 '^it .*: needs PHP \(.* with a callback'
 found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
@@ -249,6 +249,19 @@ found 1 '^it .*: .*needs PHP \(.*sqlite'
 found 1 '^it .*: .*needs PHP \(.*prefix'
 found 1 '^it .*: .*needs PHP \(app\(\)->forgetInstance\(Greeter\) once the application ran'
 found 1 '^it .*: .*needs PHP \(app\(\)->forgetInstance\(greeting\) of what a function'
+found 1 '^it .*: .*needs PHP \(\$this->withoutMiddleware\(CountVisits\): .* goes through'
+found 1 '^it .*: .*needs PHP \(\$this->withoutMiddleware\(Authenticate\): .* answered 401'
+found 1 '^it .*: .*needs PHP \(\$this->withoutMiddleware\(\): .* takes a model of its address'
+found 1 '^it .*: .*needs PHP \(\$this->withoutMiddleware\(\): TrimStrings would change a text'
+found 1 '^it .*: .*needs PHP \(\$this->withoutMiddleware\(\): .* then has no session'
+found 1 '^it .*: .*needs PHP \(->middleware\(".*CountVisits"\) of a route of the test'
+found 1 '^it .*: .*needs PHP \(->assertCookie\(\) of a route of the test inside the session'
+found 1 '^it .*: .*needs PHP \(what the test wrote in request\(\), for what runs without a request'
+found 1 '^it .*: .*needs PHP \(request\(\) after a request'
+found 1 '^it .*: .*needs PHP \(a request of who is signed in with Auth::guard\("external"\)'
+found 1 '^it .*: .*needs PHP \(Auth::guard\("keys"\)->check\(\): who signs in with it'
+found 1 '^it .*: needs PHP \(view\("welcome"\): the application in Rust has no view'
+found 1 '^it .*: needs PHP \(view\("accounts.card"\) with an object in \$name'
 found 1 '^it .*: needs PHP \(Notification::assertNotSentTo\(\): several rows of users have the mail address'
 found 1 '^it .*: needs PHP \(->save\(\) of Keepsake, which is its own'
 found 1 '^it .*: needs PHP \(->forceDelete\(\) of Keeper, which has a delete\(\) of its own'

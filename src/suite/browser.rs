@@ -87,6 +87,7 @@ pub(super) const EVALUATOR: &[&str] = &[
     "tenancy.rs",
     "packages.rs",
     "features.rs",
+    "middleware.rs",
     "translations.rs",
     "seeders.rs",
     "shared.rs",

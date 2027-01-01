@@ -496,6 +496,26 @@ async fn name() -> Json<Value> {
     Json(json!({ "name": config.app.name, "minutes": minutes }))
 }
 
+async fn open_team(uri: Uri) -> Json<Value> {
+    let team = uri.query().and_then(|query| query.strip_prefix("team="));
+    Json(json!({ "team": team.map(|team| team.replace("%20", " ").trim().to_owned()) }))
+}
+
+/// Nobody can sign in here.
+async fn open_me() -> (StatusCode, Json<Value>) {
+    let message = json!({ "message": "Unauthenticated." });
+    (StatusCode::UNAUTHORIZED, Json(message))
+}
+
+async fn open_ok() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}
+
+async fn open_account(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
+    let user = User::find_or_fail(id).await?;
+    Ok(Json(json!({ "name": user.name })))
+}
+
 /// The team that the request says.
 async fn team(headers: HeaderMap) -> Json<Value> {
     let team = headers.get("x-team").and_then(|team| team.to_str().ok());
@@ -530,6 +550,12 @@ pub fn configure() -> ApplicationBuilder {
     });
     application.with_routing(|routing, _| {
         routing.api(|route: &mut Router| {
+            route.get("/open/team", open_team);
+            route.get("/open/me", open_me);
+            route.get("/open/limited", open_ok);
+            route.get("/open/counted", open_ok);
+            route.get("/open/night", open_ok);
+            route.get("/open/accounts/{user}", open_account);
             route.get("/accounts", index);
             route.post("/accounts", store);
             route.put("/accounts/{user}", rename);

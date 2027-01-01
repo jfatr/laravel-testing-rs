@@ -620,6 +620,9 @@ pub fn retrieved(values: Vec<Value>) -> Result<Vec<Value>> {
 /// hear. So a step that enters the application needs PHP while there is one, but for those that the queries of the
 /// application tell: see `reads()` and `writes()`.
 pub fn unheard() -> Result<()> {
+    if STATE.with_borrow(|state| state.console.1) {
+        return Err("needs PHP (what the test wrote in request(), for what runs without a request: the application in Rust has none there)".into());
+    }
     super::doubles::unbound()?;
     STATE.with_borrow_mut(|state| {
         state.ran = true;

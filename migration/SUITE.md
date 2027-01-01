@@ -1429,6 +1429,20 @@ test application (`laravel::Application::scope`): a request step goes through
 - **Container.** `app()->build()`, `bind()`, `singleton()`, `scoped()` and `extend()` with the classes of the test, and
   `forgetInstance()` of what the test bound or of anything before the application runs: laravel-rust makes its services
   once. `resolve(Hasher::class)`, `app('cache')` and the other names of a service of Laravel are what its facade calls.
+- **Middleware.** `withoutMiddleware()` holds for a request that the middleware of its route would have let through as it
+  was. Those of Laravel that only refuse are judged by the answer: a 401 under `Authenticate` or a 429 under a limit needs
+  PHP. So does a text that `TrimStrings` would change, a model in the address without `SubstituteBindings`, a route with a
+  session, and any middleware of the application, unless the helper `TestCase::withoutMiddleware` (the list of classes, or
+  null for all) says that the application leaves them out. A route of the test takes `web`, `api`, `auth` for who is signed
+  in, and the others of Laravel that refuse nothing; the application's own never run around it.
+- **The current request.** Before any request `request()` is the one of the console, with `merge()`, `mergeIfMissing()` and
+  `replace()`. A job or a command that runs after it needs PHP, for laravel-rust gives them no request.
+  A helper may ask for it with `rust_backend::function("request", vec![])`.
+- **Other guards.** `Auth::guard('admin')` tells whom the test signed in with it, until the first request: laravel-rust keeps
+  one guard with a session. For a request the helper `Auth::guard` gets the guard and the user, and says whether it signed
+  them in.
+- **Views.** `view($name, $data)->render()` is the template of that name in the application in Rust, for data of texts,
+  numbers and arrays. Without such a template, or with a model in the data, the helper `view` gives it.
 - **Schedule.** `resolve(Schedule::class)->events()` has the tasks that the application in Rust lists with
   `schedule:list --json`: their `expression`, `command`, `description`, `timezone` and `onOneServer`. The list doesn't
   tell whether a task may overlap, so the helper `Schedule::overlap` gets its name and gives the minutes of its lock,

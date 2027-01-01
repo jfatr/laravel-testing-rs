@@ -188,6 +188,13 @@ pub mod rust_backend {
         include!("features.rs");
     }
 
+    /// The middleware that a test leaves out, and that of its own routes.
+    #[cfg(all(rust_data, not(php_application)))]
+    pub mod middleware {
+        use super::*;
+        include!("middleware.rs");
+    }
+
     /// The files of the models.
     #[cfg(rust_data)]
     pub mod media {
@@ -1257,8 +1264,10 @@ pub mod rust_backend {
             pub method: String,
             pub uri: String,
             pub wheres: Vec<(String, String)>,
+            /// The middleware that the test gave it, by its names.
+            through: Vec<String>,
             closure: usize,
-            case: Option<asks::Case>,
+            home: asks::Home,
             /// What its address is, with the names of its parameters: read once, by the first request that it is asked about.
             address: Arc<std::sync::OnceLock<Option<(regex::Regex, Vec<String>)>>>,
         }
@@ -1281,6 +1290,8 @@ pub mod rust_backend {
 
         thread_local! {
             static ROUTES: Routes = Arc::default();
+            /// The middleware of the groups that are open.
+            static GROUPS: std::cell::RefCell<Vec<Vec<String>>> = const { std::cell::RefCell::new(Vec::new()) };
         }
 
         pub fn all() -> Routes {
@@ -1299,15 +1310,36 @@ pub mod rust_backend {
             let routes = all();
             let index = {
                 let mut routes = locked(&routes);
-                routes.push(Route { method: method.to_uppercase(), uri, wheres: Vec::new(), closure, case: asks::sender(), address: Arc::default() });
+                routes.push(Route { method: method.to_uppercase(), uri, wheres: Vec::new(), through: GROUPS.with_borrow(|groups| groups.concat()), closure, home: asks::Home::here(), address: Arc::default() });
                 routes.len() - 1
             };
             crate::browser_data::routed()?;
             Ok(object(ROUTE, vec![("index".into(), Int(index as i64))]))
         }
 
+        /// `Route::middleware('api')->get(...)`, and the same with a group.
+        #[cfg(not(php_application))]
+        pub fn through_these(names: Vec<String>, name: &str, args: &[Value]) -> Result<Value> {
+            GROUPS.with_borrow_mut(|groups| groups.push(names));
+            let made = match (name, args) {
+                ("group", [routes @ Callback(_)]) => invoke(routes, Vec::new()).map(|_| Null),
+                ("get" | "post" | "put" | "patch" | "delete", [uri, Callback(closure)]) => add(name, uri, *closure),
+                _ => Err(format!("needs PHP (Route::middleware()->{name}())").into()),
+            };
+            GROUPS.with_borrow_mut(Vec::pop);
+            made
+        }
+
         pub fn method(target: &Value, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
             let Some((_, Int(index))) = properties.first() else { return Err("a route of the test".into()) };
+            #[cfg(not(php_application))]
+            if name == "middleware" && !args.is_empty() {
+                let names = super::middleware::names(args)?;
+                if let Some(route) = locked(&all()).get_mut(*index as usize) {
+                    route.through.extend(names);
+                }
+                return Ok(target.clone());
+            }
             let wheres: Vec<(String, String)> = match (name, args) {
                 ("where", [Array(all)]) => all.iter().map(|(name, pattern)| Ok((string(name)?, string(pattern)?))).collect::<Result<_>>()?,
                 ("where", [name, pattern]) => vec![(string(name)?, string(pattern)?)],
@@ -1357,6 +1389,17 @@ pub mod rust_backend {
             }
         }
 
+        /// The middleware of the route that Laravel takes for a request, after that of every one; None when it can't be told.
+        #[cfg(not(php_application))]
+        pub fn through(method: &str, uri: &str) -> Option<&'static [&'static str]> {
+            let path = path_of(uri);
+            let found = PATHS.iter().position(|(methods, pattern, _)| methods.contains(&method) && pattern.as_ref().is_none_or(|pattern| pattern.is_match(&path)));
+            match found {
+                None => (!crate::app_facts::EVERYWHERE.contains(&"//fallback")).then_some(&[]),
+                Some(at) => crate::app_facts::THROUGH.get(at).copied().filter(|through| PATHS[at].1.is_some() && !through.contains(&"//")),
+            }
+        }
+
         impl Route {
             /// The parameters of the address when it is of this route.
             pub fn parameters(&self, method: &str, path: &str) -> Option<Vec<(String, String)>> {
@@ -1388,8 +1431,13 @@ pub mod rust_backend {
             /// Off the thread of the case: what its closure answers.
             pub fn answer(&self, asked: Asked) -> std::result::Result<Answer, String> {
                 let closure = self.closure;
-                asks::on_case(&self.case, "a route of the test", move || {
-                    answer(closure, asked).map_err(|error| {
+                let through = self.through.clone();
+                self.home.run("a route of the test", move || {
+                    #[cfg(not(php_application))]
+                    let has_passed = super::middleware::passes(&through).map(|has_session| STATE.with_borrow_mut(|state| state.has_cookies_of_php = has_session));
+                    #[cfg(php_application)]
+                    let has_passed = through.is_empty().then_some(()).ok_or_else(|| "needs PHP (->middleware() of a route of the test)".into());
+                    has_passed.and_then(|()| answer(closure, asked)).map_err(|error| {
                         let error = error.to_string();
                         failed_answer(std::thread::current().id(), &error);
                         error
@@ -2164,6 +2212,19 @@ pub mod rust_backend {
         pub told_queries: usize,
         /// Whether the test took the middleware ThrottleRequests away.
         pub unthrottled: bool,
+        /// What `$this->withoutMiddleware()` leaves out.
+        #[cfg(all(rust_data, not(php_application)))]
+        pub without: middleware::Without,
+        /// Whether a route of the test answered the last request inside the session, whose cookies only PHP sends.
+        pub has_cookies_of_php: bool,
+        /// Such answers.
+        pub without_cookies: Vec<u64>,
+        /// The request that there is before any other, and whether the test wrote in it.
+        pub console: (Option<Value>, bool),
+        /// Whether the application answered a request.
+        pub served: bool,
+        /// Who is signed in with guards that are not the default one.
+        pub guards: Vec<(String, Value)>,
         /// Whether the test took the limit away from a limiter by its name.
         pub unlimited: bool,
         #[cfg(rust_data)]
@@ -2654,6 +2715,9 @@ pub mod rust_backend {
         #[cfg(not(all(rust_data, php_application)))]
         use laravel::testing::MakesHttpRequests;
         let [method, uri, kind, body, headers, user, guard] = <[Value; 7]>::try_from(args).map_err(|_| "invalid request step")?;
+        // Laravel makes a request of its own of it, whatever the one before had.
+        #[cfg(all(rust_data, not(php_application)))]
+        STATE.with_borrow_mut(|state| (state.console, state.served, state.has_cookies_of_php) = ((None, false), true, false));
         events::unheard()?;
         #[cfg(rust_data)]
         let _turn = steps::Turn::of_application();
@@ -2804,6 +2868,8 @@ pub mod rust_backend {
         }
         #[cfg(all(rust_data, not(php_application)))]
         let own_token = matches!(&headers, Array(headers) if headers.iter().any(|(name, _)| string(name).is_ok_and(|name| name.eq_ignore_ascii_case("authorization"))));
+        #[cfg(all(rust_data, not(php_application)))]
+        let left_out = middleware::left_out(method.as_str(), &uri, &body, &headers)?;
         if let Array(headers) = &headers {
             for (name, value) in headers {
                 // Of a list, Symfony answers the first value to who asks for the header, and the request of laravel-rust has one.
@@ -2829,6 +2895,8 @@ pub mod rust_backend {
             // the others.
             #[cfg(rust_data)]
             crate::browser_data::signed_out();
+            #[cfg(rust_data)]
+            steps::guarded()?;
             #[cfg(rust_data)]
             let has_user = match (helper("TestCase::signIn"), STATE.with_borrow(|state| state.actor.clone())) {
                 (Some(sign_in), Some((user, abilities))) if !own_token => sign_in(vec![user, abilities])?.truthy(),
@@ -2878,6 +2946,10 @@ pub mod rust_backend {
         let hidden = STATE.with_borrow(|state| state.unhandled) && status >= 400;
         UNSHOWN.set(hidden.then(|| format!("needs PHP (which exception is behind the answer {status}, without exception handling)")));
         STATE.with_borrow_mut(|state| state.last_request = format!("{} -> {status}", state.last_request));
+        #[cfg(all(rust_data, not(php_application)))]
+        if let Some(left_out) = left_out {
+            left_out.answered(status)?;
+        }
         if status == 429 && STATE.with_borrow(|state| state.unthrottled) {
             return Err("needs PHP ($this->withoutMiddleware(ThrottleRequests::class): the application in Rust refused the request for its limits)".into());
         }
@@ -2904,6 +2976,9 @@ pub mod rust_backend {
     fn remembered(status: i64, headers: Vec<(Value, Value)>, body: Vec<u8>) -> Result<Value> {
         let id = STATE.with_borrow_mut(|state| {
             state.responses += 1;
+            if std::mem::take(&mut state.has_cookies_of_php) {
+                state.without_cookies.push(state.responses);
+            }
             state.responses
         });
         #[cfg(all(rust_data, not(php_application)))]
@@ -6107,6 +6182,9 @@ pub mod rust_backend {
 
     #[cfg(rust_data)]
     const HANDLED: &str = "Illuminate\\Http\\Request";
+    /// `Route::middleware(...)`, before its routes.
+    #[cfg(all(rust_data, not(php_application)))]
+    const ROUTES_THROUGH: &str = "Illuminate\\Routing\\RouteRegistrar";
 
     /// `[$object, 'method']`.
     #[cfg(rust_data)]
@@ -13111,6 +13189,8 @@ pub mod rust_backend {
             ("Route", "get" | "post" | "put" | "patch" | "delete", [uri, Callback(closure)]) => routes::add(name, uri, *closure)?,
             #[cfg(rust_data)]
             ("Response", _, _) => routes::response(name, &args)?,
+            #[cfg(all(rust_data, not(php_application)))]
+            ("Route", "middleware", [_, ..]) => object(ROUTES_THROUGH, vec![("names".into(), steps::list_of(middleware::names(&args)?.iter().map(|name| text(name))))]),
             #[cfg(rust_data)]
             ("Storage", _, _) => storage_method(None, name, &args)?,
             // Http::swap(new Factory): the client as it starts, with no answer given and no request recorded.
@@ -15885,6 +15965,15 @@ pub mod rust_backend {
             if class == routes::ROUTE && properties.first().is_some_and(|(name, _)| name == "index") {
                 return routes::method(target, &properties, name, &args);
             }
+            #[cfg(not(php_application))]
+            if class == ROUTES_THROUGH {
+                let mut names = middleware::names(&[steps::property(&properties, "names").clone()])?;
+                if name == "middleware" {
+                    names.extend(middleware::names(&args)?);
+                    return Ok(object(ROUTES_THROUGH, vec![("names".into(), steps::list_of(names.iter().map(|name| text(name))))]));
+                }
+                return routes::through_these(names, name, &args);
+            }
             if class == routes::FACTORY {
                 return routes::response(name, &args);
             }
@@ -15960,9 +16049,16 @@ pub mod rust_backend {
                     STATE.with_borrow_mut(|state| state.unthrottled = true);
                     Object(u64::MAX)
                 }
-                // Only the limits are ever without theirs. What the application counted before, PHP didn't.
+                #[cfg(all(rust_data, not(php_application)))]
+                ("withoutMiddleware", [] | [Null | Text(_) | Array(_)]) if !crate::browser_data::PAGE => {
+                    middleware::leave_out(args.first())?;
+                    Object(u64::MAX)
+                }
+                // What the application counted before without its limits, PHP didn't.
                 #[cfg(rust_data)]
                 ("withMiddleware", [] | [Null | Text(_) | Array(_)]) => {
+                    #[cfg(not(php_application))]
+                    middleware::put_back(args.first())?;
                     let classes = match args.first() {
                         Some(Array(classes)) => classes.iter().map(|(_, class)| string(class)).collect::<Result<Vec<_>>>()?,
                         Some(Text(class)) => vec![String::from_utf8_lossy(class).into_owned()],

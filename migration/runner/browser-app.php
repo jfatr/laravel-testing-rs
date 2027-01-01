@@ -542,7 +542,20 @@ foreach (array_keys($facts) as $class) {
     if (!$model->usesUniqueIds() && !array_intersect(array_keys((fn () => $this->dispatchesEvents)->call($model)), ['saving', 'creating', 'created', 'saved']) && !array_filter(['saving', 'creating', 'created', 'saved'], static fn ($event) => app('events')->hasListeners("eloquent.$event: $class"))) $silent[] = '    '.rust($class).',';
 }
 
-$routes = $paths = [];
+$routes = $paths = $through = [];
+// The middleware: its classes with their parameters, and the class of Laravel of one that changes nothing of it.
+$router = app('router');
+$middleware = static function (mixed $written): string {
+    if (!is_string($written)) return '//function';
+    [$class, $parameters] = explode(':', $written, 2) + [1 => ''];
+    $parent = $class;
+    while (class_exists($parent) && !str_starts_with($parent, 'Illuminate\\') && ($above = get_parent_class($parent)) && array_filter((new ReflectionClass($parent))->getMethods(), static fn ($method) => $method->class === $parent && $method->name !== 'redirectTo') === []) $parent = $above;
+    return $class.($parent !== $class && str_starts_with($parent, 'Illuminate\\') ? "=$parent" : '').($parameters === '' ? '' : ":$parameters");
+};
+$everywhere = array_map($middleware, app(Illuminate\Contracts\Http\Kernel::class)->getGlobalMiddleware());
+$namedMiddleware = [];
+foreach ($router->getMiddleware() + $router->getMiddlewareGroups() as $name => $_)
+    $namedMiddleware[] = '    ('.rust((string) $name).', &['.implode(', ', array_map(static fn ($one) => rust($middleware($one)), Illuminate\Support\Arr::flatten([Illuminate\Routing\MiddlewareNameResolver::resolve($name, $router->getMiddleware(), $router->getMiddlewareGroups())]))).']),';
 foreach (Illuminate\Support\Facades\Route::getRoutes() as $route) {
     // The form requests of its action, with their parents; `//` is for one that can't be told: that of a domain, or of an action that isn't there.
     $forms = $route->getDomain() ? ['//'] : [];
@@ -556,6 +569,16 @@ foreach (Illuminate\Support\Facades\Route::getRoutes() as $route) {
     }
     $forms = '&['.implode(', ', array_map(rust(...), array_values(array_unique($forms)))).']';
     // As Symfony compiles it, without its delimiters and flags. A fallback is no route of its own.
+    // What it goes through, and whether a parameter of it is a model.
+    try {
+        $goes = $route->getDomain() ? ['//'] : array_map($middleware, array_values($router->gatherRouteMiddleware($route)));
+        $isBound = $route->signatureParameters(['subClass' => Illuminate\Contracts\Routing\UrlRoutable::class]) !== [] || $route->signatureParameters(['backedEnum' => true]) !== [] || array_filter($route->parameterNames(), static fn ($name) => $router->getBindingCallback($name) !== null) !== [];
+        if ($isBound) $goes[] = '//bound';
+    } catch (Throwable) {
+        $goes = ['//'];
+    }
+    if ($route->isFallback) $everywhere[] = '//fallback';
+    else $through[] = '    &['.implode(', ', array_map(rust(...), $goes)).'],';
     if (!$route->isFallback) $paths[] = '    ('.rust(implode('|', $route->methods())).', '.rust(substr($regex = $route->toSymfonyRoute()->compile()->getRegex(), 1, (int) strrpos($regex, '}') - 1)).', '.$forms.'),';
     if (!$route->getName()) continue;
     $fields = array_map(static fn ($name, $field) => '('.rust($name).', '.rust($field).')', array_keys($route->bindingFields()), $route->bindingFields());
@@ -564,6 +587,11 @@ foreach (Illuminate\Support\Facades\Route::getRoutes() as $route) {
 sort($routes);
 // In their order: Laravel takes the first one that matches.
 $paths = array_unique($paths);
+$through = array_intersect_key($through, $paths);
+// Whether the application leaves anything for after its answer.
+$defers = false;
+foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator(app_path(), FilesystemIterator::SKIP_DOTS)) as $file)
+    $defers = $defers || ($file->getExtension() === 'php' && preg_match('/\b(?:defer|flexible)\s*\(/', (string) file_get_contents((string) $file)) === 1);
 // The configuration that the tests name, and nothing else of it: a key may be a secret.
 $named = $configured = $unconfigured = [];
 foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests", FilesystemIterator::SKIP_DOTS)) as $file)
@@ -852,6 +880,11 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// The models whose saves nothing of the application hears.\npub static SILENT: &[&str] = &[\n".implode("\n", $silent)."\n];\n\n".
     "/// The named routes: name, URI and the columns that bind its parameters.\npub static ROUTES: &[(&str, &str, &[(&str, &str)])] = &[\n".implode("\n", $routes)."\n];\n\n".
     "/// Every route, in their order: its methods, the pattern of its path and its form requests.\npub static PATHS: &[(&str, &str, &[&str])] = &[\n".implode("\n", $paths)."\n];\n\n".
+    "/// The middleware of each of those, `//bound` for one that takes a model, and `//` for one that can't be told.\npub static THROUGH: &[&[&str]] = &[\n".implode("\n", $through)."\n];\n\n".
+    "/// That of every request.\npub static EVERYWHERE: &[&str] = &[".implode(', ', array_map(rust(...), array_values(array_unique($everywhere))))."];\n\n".
+    "/// What the names of a middleware and of a group of them stand for.\npub static MIDDLEWARE: &[(&str, &[&str])] = &[\n".implode("\n", $namedMiddleware)."\n];\n\n".
+    "/// Whether the application leaves anything for after its answer.\npub static DEFERS: bool = ".($defers ? 'true' : 'false').";\n\n".
+    "/// The guards and their drivers.\npub static GUARDS: &[(&str, &str)] = &[".implode(', ', array_map(static fn ($name, $guard) => '('.rust((string) $name).', '.rust((string) ($guard['driver'] ?? '')).')', array_keys((array) config('auth.guards')), (array) config('auth.guards')))."];\n\n".
     "/// The relations: class, name, the class that they give.\npub static RELATED: &[(&str, &str, &str)] = &[\n".implode("\n", $related)."\n];\n\n".
     "/// Those that give one model.\npub static ONE: &[(&str, &str)] = &[\n".implode("\n", $one)."\n];\n\n".
     "/// What a relation of one gives when it finds no model: class, name, the column that gets the key of its owner and that of the owner, and its attributes as JSON, or nothing when only PHP can make it.\npub static FALLBACKS: &[(&str, &str, &str, &str, &str)] = &[\n".implode("\n", $fallbacks)."\n];\n\n".

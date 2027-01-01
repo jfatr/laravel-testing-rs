@@ -676,9 +676,9 @@ pub static REQUEST_FACTORIES: &[(&str, &str)] = &[
         ),
         // A method that the evaluator has of another kind of value.
         (
-            "fn () => request()->merge(['a' => 1]))",
+            "fn () => request()->mapSpread(fn () => 1))",
             "unknown",
-            "no_such_boot(); ->merge() of an object of Laravel, which the evaluator has of other values",
+            "no_such_boot(); ->mapSpread() of an object of Laravel, which the evaluator has of other values",
         ),
         // Functions by their names.
         (

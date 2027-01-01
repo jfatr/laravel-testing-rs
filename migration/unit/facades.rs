@@ -99,6 +99,11 @@ fn is_session_id(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
+/// Whether the test put a value in the session.
+pub fn session_has(key: &str) -> bool {
+    held(|held| held.session.iter().any(|(name, _)| *name == text(key)))
+}
+
 /// The name that the guard of Laravel's sessions gives its user in them.
 pub fn login_key(guard: &str) -> String {
     format!("login_{guard}_{}", hex(&sha1(b"Illuminate\\Auth\\SessionGuard")))
@@ -387,6 +392,9 @@ fn response(target: &Value, response: &Response, name: &str, args: &[Value]) -> 
         let (wanted, actual) = (absolute(&string(uri)?), absolute(&response.header("location").unwrap_or_default()));
         holds(wanted == actual, format!("expected the location {wanted}, it is {actual}"))
     };
+    if name.contains("Cookie") && matches!(target, Object(id) if STATE.with_borrow(|state| state.without_cookies.contains(id))) {
+        return Err(format!("needs PHP (->{name}() of a route of the test inside the session, whose cookies only PHP sends)").into());
+    }
     let set = || cookies_of(response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())));
     match (name, args) {
         ("isRedirect", []) => Ok(Some(Bool(is_redirect(response.status)))),
