@@ -1,4 +1,4 @@
-"""Price an isolated reader distribution with all three study binaries."""
+"""Price the isolated prototype, then relink each reader with warm dependencies."""
 import json
 from pathlib import Path
 import shutil
@@ -30,18 +30,19 @@ def prepare(folder, full):
 
 def build(folder, full, series):
     deps = prepare(folder, full)
-    bins = {'mago-study': 'main.rs'}
-    if full:
-        bins.update(read='bin/read.rs', facts='bin/facts.rs')
+    sources = {'mago-study': 'main.rs', 'read': 'bin/read.rs', 'facts': 'bin/facts.rs'}
     args = ['cargo', 'build', '--locked', '--offline', '--release', '--quiet', '-j4']
+    bins = ['facts', 'read', 'mago-study'] if full else ['mago-study']
     for name in ['clean', *bins]:
-        command = args.copy()
+        binary = bins[0] if name == 'clean' else name
+        command = [*args, '--bin', binary]
         if name != 'clean':
-            path = folder/'src'/bins[name]
+            if binary != bins[0]:
+                subprocess.run(command, cwd=folder, check=True)
+            path = folder/'src'/sources[binary]
             path.write_text(path.read_text()+'\n// Local edit\n')
-            command += ['--bin', name]
         stats = run(command, folder, folder/'trace')
-        sizes = {k: (folder/'target/release'/k).stat().st_size for k in bins}
+        sizes = {binary: (folder/'target/release'/binary).stat().st_size}
         print(json.dumps(dict(graph='study' if full else 'control', series=series, build=name,
                               packages=deps, sizes=sizes,
                               **{k: stats[k] for k in ('wall', 'cpu', 'pss')})), flush=True)
