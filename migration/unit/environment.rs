@@ -97,6 +97,113 @@ pub fn refresh() -> Result<Value> {
     Ok(Null)
 }
 
+/// What a PHP file of the application returns where it only has data, such as `require lang_path('en/quota.php')`: an
+/// array of texts, numbers and names of classes. An error says what else it does.
+pub fn data_of(path: &str) -> Result<Value> {
+    let why = |what: &str| format!("needs PHP (require {}: {what})", path.strip_prefix(crate::app_facts::ROOT).unwrap_or(path).trim_start_matches('/'));
+    let source = std::fs::read_to_string(path).map_err(|_| why("no such file, or none that is a text"))?;
+    let code = source.strip_prefix("<?php").and_then(without_comments).ok_or_else(|| why("it isn't plain PHP"))?;
+    let mut parser = Parser { tokens: tokens(&code).map_err(|error| why(&error.to_string()))?, at: 0, depth: 0, returns: String::new() };
+    let mut imports: Vec<(String, String)> = Vec::new();
+    loop {
+        match parser.tokens[parser.at..].first() {
+            Some(Token::Name(word)) if word == "return" => break,
+            Some(Token::Name(word)) if word == "declare" => parser.at += parser.tokens[parser.at..].iter().position(|token| matches!(token, Token::Symbol(";"))).map_or(0, |end| end + 1).max(1),
+            Some(Token::Name(word)) if word == "use" => match &parser.tokens[parser.at + 1..] {
+                [Token::Name(class), Token::Symbol(";"), ..] => {
+                    imports.push((short(class).to_owned(), class.trim_start_matches('\\').to_owned()));
+                    parser.at += 3;
+                }
+                _ => return Err(why("it imports more than classes").into()),
+            },
+            _ => return Err(why("it does more than return data").into()),
+        }
+    }
+    parser.at += 1;
+    let given = parser.statement().map_err(|error| why(&error))?;
+    if !matches!(parser.tokens[parser.at..], [Token::Symbol(";")]) {
+        return Err(why("it does more than return data").into());
+    }
+    data(&given, &imports).ok_or_else(|| why("it does more than return data").into())
+}
+
+fn data(expression: &Expr, imports: &[(String, String)]) -> Option<Value> {
+    Some(match expression {
+        Expr::Literal(value) => value.clone(),
+        Expr::Negate(number) => match data(number, imports)? {
+            Int(number) => Int(number.checked_neg()?),
+            Float(number) => Float(-number),
+            _ => return None,
+        },
+        Expr::Binary(".", one, other) => match (data(one, imports)?, data(other, imports)?) {
+            (Text(one), Text(other)) => Text([one, other].concat()),
+            _ => return None,
+        },
+        Expr::Constant(class, name) if name == "class" && !matches!(class.as_str(), "self" | "static" | "parent") => {
+            let (first, rest) = class.split_once('\\').map_or((class.as_str(), None), |(first, rest)| (first, Some(rest)));
+            text(&match (imports.iter().find(|(known, _)| known.eq_ignore_ascii_case(first)), rest) {
+                (Some((_, whole)), None) => whole.clone(),
+                (Some((_, whole)), Some(rest)) => format!("{whole}\\{rest}"),
+                _ => class.trim_start_matches('\\').to_owned(),
+            })
+        }
+        Expr::Array(entries) => {
+            let (mut items, mut next): (Vec<(Value, Value)>, i64) = (Vec::new(), 0);
+            for (key, item, spread) in entries {
+                if *spread {
+                    return None;
+                }
+                let key = match key {
+                    Some(key) => array_key(&data(key, imports).filter(|key| matches!(key, Int(_) | Text(_)))?).ok()?,
+                    None => Int(next),
+                };
+                if let Int(key) = key {
+                    next = next.max(key.checked_add(1)?);
+                }
+                let item = data(item, imports)?;
+                match items.iter_mut().find(|(known, _)| *known == key) {
+                    Some((_, known)) => *known = item,
+                    None => items.push((key, item)),
+                }
+            }
+            Array(items)
+        }
+        _ => return None,
+    })
+}
+
+/// The code without its comments. None for what ends the PHP or has a heredoc.
+fn without_comments(code: &str) -> Option<String> {
+    let mut plain = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(first) = rest.chars().next() {
+        if rest.starts_with("?>") || rest.starts_with("<<<") {
+            return None;
+        }
+        let taken = if first == '\'' || first == '"' {
+            let mut escaped = false;
+            let end = rest[1..].char_indices().find(|(_, letter)| {
+                let ends = *letter == first && !escaped;
+                escaped = *letter == '\\' && !escaped;
+                ends
+            });
+            let end = end?.0 + 2;
+            plain.push_str(&rest[..end]);
+            end
+        } else if rest.starts_with("//") || first == '#' && !rest.starts_with("#[") {
+            rest.find('\n').unwrap_or(rest.len())
+        } else if rest.starts_with("/*") {
+            plain.push(' ');
+            rest.find("*/")? + 2
+        } else {
+            plain.push(first);
+            first.len_utf8()
+        };
+        rest = &rest[taken..];
+    }
+    Some(plain)
+}
+
 /// `require config_path('mail.php')`.
 pub fn file(path: &str) -> Option<Value> {
     let name = path.strip_prefix(crate::app_facts::ROOT)?.strip_prefix("/config/")?.strip_suffix(".php")?;

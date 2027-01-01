@@ -12002,7 +12002,15 @@ pub mod rust_backend {
             #[cfg(rust_data)]
             ("setTestEnvironment", [setting]) => environment::put(&string(setting)?),
             #[cfg(rust_data)]
-            ("require", [file]) if environment::file(&string(file)?).is_some() => environment::file(&string(file)?).unwrap_or(Null),
+            ("require", [file]) => match environment::data_of(&string(file)?) {
+                Ok(data) => {
+                    data::objects::listed_by_helper(&data);
+                    data
+                }
+                // The settings that the environment changes, which a helper of the project says.
+                Err(why) => environment::file(&string(file)?).ok_or(why)?,
+            },
+            #[cfg(not(rust_data))]
             ("require", [file]) => return Err(format!("needs PHP (require {})", string(file)?).into()),
             // No PHP runs, so no double of PHPUnit expects a call.
             ("mockExpectations", []) => Int(doubles::count()),
