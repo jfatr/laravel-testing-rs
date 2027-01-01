@@ -311,6 +311,8 @@ pub struct Walk<'a> {
     requested: bool,
     /// The class whose method is walked, for `self` and `static`.
     own: Vec<String>,
+    /// How many listeners of the application it is in, one inside another.
+    heard: usize,
 }
 
 const DEEPEST: usize = 40;
@@ -373,6 +375,7 @@ impl<'a> Walk<'a> {
             class: None,
             returned: Vec::new(),
             own: Vec::new(),
+            heard: 0,
             mute: false,
             requested: false,
         }
@@ -2095,6 +2098,16 @@ impl<'a> Walk<'a> {
             return K::Object(class.to_owned());
         }
         if self.written(class).is_some() || facts.test_classes.contains_key(class) {
+            if let Some((_, why)) = facts
+                .listener_classes
+                .get(class)
+                .filter(|(_, why)| !why.is_empty())
+            {
+                self.why(
+                    Whose::Php,
+                    format!("what the container gives for {}: {why}", short(class)),
+                );
+            }
             return K::Object(class.to_owned());
         }
         // A name that the application gives to one of its services: Laravel's own have no dash.
@@ -2148,7 +2161,15 @@ impl<'a> Walk<'a> {
             static READ: std::cell::RefCell<HashMap<String, Option<Rc<language::Class>>>> = std::cell::RefCell::default();
         }
         let facts = self.facts();
-        if !facts.test_classes.contains_key(class) && !facts.seeders.contains_key(class) {
+        // One that only the listeners make, unless the project has helpers for it.
+        let listened = facts
+            .listener_classes
+            .get(class)
+            .filter(|_| self.heard > 0 && !facts.served.contains(short(class)));
+        if !facts.test_classes.contains_key(class)
+            && !facts.seeders.contains_key(class)
+            && listened.is_none()
+        {
             return None;
         }
         READ.with_borrow_mut(|read| {
@@ -2157,7 +2178,13 @@ impl<'a> Walk<'a> {
                     // The PHP of a seeder is in its own file.
                     let source = match facts.test_classes.get(class) {
                         Some(source) => source.clone(),
-                        None => std::fs::read_to_string(facts.seeders.get(class)?).ok()?,
+                        None => std::fs::read_to_string(
+                            facts
+                                .seeders
+                                .get(class)
+                                .or(listened.map(|(path, _)| path))?,
+                        )
+                        .ok()?,
                     };
                     let tokens = tokens(&source).ok()?;
                     Parser {
@@ -2880,6 +2907,12 @@ impl<'a> Walk<'a> {
     }
 
     fn listener(&mut self, class: &str, event: &str, place: &str) {
+        self.heard += 1;
+        self.hears(class, event, place);
+        self.heard -= 1;
+    }
+
+    fn hears(&mut self, class: &str, event: &str, place: &str) {
         let facts = self.facts();
         let what = format!("{} runs PHP on {event}: {}", short(class), short(place));
         if place.contains(".php:") {

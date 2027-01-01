@@ -113,12 +113,12 @@ pub async fn run_queued(payload: &str) -> laravel::Result<()> {
     let queued: Json = serde_json::from_str(payload)?;
     let has = |name: &str| queued.get(name).is_some_and(|part| !part.is_null());
     if let Some(part) = ["chain", "batch", "unique"].into_iter().find(|part| has(part)) {
-        return Err(laravel::Error::msg(format!("needs PHP (Event::listen(JobProcessing) of a job with its {part})")));
+        return Err(laravel::Error::msg(format!("needs PHP (Event::listen() of a job with its {part})")));
     }
     let payload: Payload = serde_json::from_str(payload)?;
     match payload.run(Place { connection: "sync", queue: "default", number: 1 }).await.outcome {
-        Outcome::Failed { error, .. } => Err(laravel::Error::msg(format!("needs PHP (Event::listen(JobProcessing) of a job that fails: {error:#})"))),
-        Outcome::Released(_) | Outcome::Settled(_) => Err(laravel::Error::msg("needs PHP (Event::listen(JobProcessing) of a job that doesn't end)")),
+        Outcome::Failed { error, .. } => Err(laravel::Error::msg(format!("needs PHP (Event::listen() of a job that fails: {error:#})"))),
+        Outcome::Released(_) | Outcome::Settled(_) => Err(laravel::Error::msg("needs PHP (Event::listen() of a job that doesn't end)")),
         _ => Ok(()),
     }
 }

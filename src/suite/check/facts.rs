@@ -140,6 +140,8 @@ pub struct Facts {
     pub listeners: Sources,
     pub observers: HashMap<String, (Vec<(String, String)>, String)>,
     pub observer_methods: Sources,
+    /// The classes that the listeners make or ask for: the file with the PHP of each, and why the container's has none.
+    pub listener_classes: HashMap<String, (String, String)>,
     pub seeders: HashMap<String, String>,
     pub ancestors: HashMap<String, Vec<String>>,
     pub jobs: HashSet<String>,
@@ -365,6 +367,17 @@ impl Facts {
                 .insert(row.at(0).text().into(), (given, row.at(2).text().into()));
         }
         facts.observer_methods = sources(own.get("OBSERVER_METHODS"));
+        for row in own
+            .get("LISTENER_CLASSES")
+            .map_or(&[][..], Fact::items)
+            .iter()
+            .filter(|row| !row.at(1).text().is_empty())
+        {
+            facts.listener_classes.insert(
+                row.at(0).text().into(),
+                (row.at(1).text().into(), row.at(3).text().into()),
+            );
+        }
         facts.seeders = pairs(own.get("SEEDERS")).collect();
         for row in own.get("ANCESTORS").map_or(&[][..], Fact::items) {
             let all = row

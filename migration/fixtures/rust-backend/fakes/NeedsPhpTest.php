@@ -11,8 +11,13 @@ use App\Jobs\AuditAccount;
 use App\Jobs\CheckAccount;
 use App\Jobs\CountAccount;
 use App\Jobs\ExportAccount;
+use App\Jobs\MergeAccounts;
+use App\Jobs\RenameAccount;
+use App\Jobs\SignAccount;
+use App\Jobs\WatchAccount;
 use App\Jobs\SyncAccount;
 use App\Jobs\TidyAccount;
+use App\Listeners\HearDraft;
 use App\Listeners\RecordSync;
 use App\Mail\Archive\Goodbye;
 use App\Mail\OldWelcome;
@@ -35,6 +40,9 @@ use App\Models\SaidLetter;
 use App\Models\Ticket;
 use App\Models\User;
 use App\Models\Visit;
+use App\Models\Volumes\Closed;
+use App\Models\Volumes\Counted;
+use App\Models\Volumes\Timed;
 use App\Notifications\AccountOpened;
 use App\Notifications\Archive\AccountClosed;
 use App\Services\OwnerNames;
@@ -42,9 +50,12 @@ use App\Support\Counter;
 use App\Support\Till;
 use Illuminate\Bus\ChainedBatch;
 use Illuminate\Database\MultipleRecordsFoundException;
+use Illuminate\Queue\Events\JobFailed;
+use Illuminate\Queue\Events\JobProcessing;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Context;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -394,7 +405,7 @@ it('reads a relation with more than a key', function (string $relation) {
     $gauge = Gauge::create(['name' => 'A']);
 
     expect($gauge->{$relation}()->count())->toBe(0);
-})->with(['laterReadings', 'firstProbed', 'joinedReadings', 'readingsOfLanguage']);
+})->with(['laterReadings', 'firstProbed', 'joinedReadings', 'readingsOfLanguage', 'longReadings']);
 
 it('reads what a function gives for none', function () {
     expect(Gauge::create(['name' => 'A'])->computedReading->label)->toBe('computed');
@@ -430,6 +441,24 @@ it('makes a row whose observer asks a service', function () {
     $chapter = Chapter::create(['name' => 'one']);
 
     expect($chapter->refresh()->pages)->toBe(7);
+});
+
+it('makes a row whose observer asks what the process counted', function () {
+    Counted::create(['name' => 'one']);
+
+    expect(DB::table('volumes')->value('number'))->toBe(7);
+});
+
+it('makes a row whose observer tells it to the application', function () {
+    Closed::create(['name' => 'one']);
+
+    expect(DB::table('series')->value('name'))->toBe('one');
+});
+
+it('makes a row whose observer writes an array with a date', function () {
+    Timed::create(['name' => 'one']);
+
+    expect(DB::table('volumes')->value('label'))->toBe('{"first":"2025-01-02T03:04:05.000000Z"}');
 });
 
 it('notifies one of two accounts with an address', function () {
@@ -603,4 +632,92 @@ it('sends the email of a notification, which is a mailable', function () {
     $user = User::factory()->create();
     $this->postJson('/api/accounts/'.$user->id.'/take')->assertOk();
     Mail::assertNotSent(Welcome::class);
+});
+
+it('asks a relation of two tables for the query of its models', function () {
+    $draft = Draft::create(['name' => 'one', 'pages' => 3]);
+
+    expect($draft->labels()->getQuery()->count())->toBe(0);
+});
+
+it('asks for the query in the function of a relation', function () {
+    $draft = Draft::create(['name' => 'one', 'pages' => 3]);
+
+    expect($draft->remarks()->when(true, fn ($query) => $query->getQuery()->where('text', 'first'))->count())->toBe(0);
+});
+
+it('makes a model that says its own key', function () {
+    $draft = new Draft(['name' => 'one', 'pages' => 3]);
+    $draft->incrementing = false;
+
+    expect($draft->getIncrementing())->toBeFalse();
+});
+
+it('runs a job with two parameters of one model', function () {
+    (new MergeAccounts(User::factory()->create()))->handle();
+
+    expect(User::count())->toBe(1);
+});
+
+it('listens to the failure of a job', function () {
+    $heard = [];
+    Event::listen(JobFailed::class, function (JobFailed $event) use (&$heard): void {
+        $heard[] = $event->exception->getMessage();
+    });
+    try {
+        RenameAccount::dispatch(User::factory()->create()->id, '');
+    } catch (Exception) {
+    }
+    expect($heard)->toBe(['Nobody is called so.']);
+});
+
+it('gives a class that is no double to the events of a model', function () {
+    Draft::creating(HearDraft::class);
+
+    expect(Draft::create(['name' => 'one', 'pages' => 3])->exists)->toBeTrue();
+});
+
+it('listens to a job that runs at once', function () {
+    $heard = 0;
+    Event::listen(JobProcessing::class, function () use (&$heard): void {
+        $heard++;
+    });
+    RenameAccount::dispatchSync(User::factory()->create()->id, 'Grace');
+
+    expect($heard)->toBe(1);
+});
+
+it('runs a batch with a function for its end', function () {
+    $id = User::factory()->create()->id;
+    Bus::batch([new SignAccount($id, '!')])->then(fn () => User::query()->update(['name' => 'Done']))->dispatch();
+
+    expect(User::value('name'))->toBe('Done');
+});
+
+it('runs a batch whose job asks for it', function () {
+    Bus::batch([new WatchAccount(User::factory()->create()->id)])->dispatch();
+
+    expect(DB::table('job_batches')->value('pending_jobs'))->toBe(0);
+});
+
+it('counts the queries of a batch', function () {
+    $id = User::factory()->create()->id;
+    DB::enableQueryLog();
+    Bus::batch([new SignAccount($id, '!')])->dispatch();
+
+    expect(count(DB::getQueryLog()))->toBeGreaterThan(4);
+});
+
+it('fails in a batch', function () {
+    expect(fn () => Bus::batch([new SignAccount(0, '!')])->dispatch())->toThrow(Exception::class);
+});
+
+it('loads a relation by another column of its model', function () {
+    Gauge::create(['name' => 'A']);
+
+    expect(Gauge::with('namedReadings')->first()->namedReadings)->toHaveCount(0);
+});
+
+it('asks for a relation by a column that is null', function () {
+    expect((new Gauge)->forceFill(['id' => 1, 'name' => null])->namedReadings()->count())->toBe(0);
 });

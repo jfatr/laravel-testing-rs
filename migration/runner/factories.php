@@ -1016,6 +1016,7 @@ foreach ($classes as $class) {
         'route_key' => (new ReflectionMethod($model,'getRouteKey'))->getDeclaringClass()->getName()===Illuminate\Database\Eloquent\Model::class
             ? $model->getRouteKeyName() : null,
         'key_type' => $keyType,
+        'incrementing' => $model->getIncrementing(),
         // What Model::replicate() leaves out, and whether the model makes the value by itself.
         'replicated_without' => array_fill_keys(array_filter([$model->getKeyName(), $model->getCreatedAtColumn(), $model->getUpdatedAtColumn(), 'laravel_through_key']), false)
             + array_fill_keys(array_filter([...(method_exists($model, 'uniqueIds') ? $model->uniqueIds() : []), ...(property_exists($model, 'refreshes') ? (fn () => $this->refreshes)->call($model) : [])]), true),
@@ -1135,9 +1136,16 @@ foreach (array_keys($models) as $class) if (is_subclass_of($class, 'Franzose\Clo
 $rust .= "];\n\n/// The factories, by class, and the model of each one.\npub static FACTORY_CLASSES: &[(&str, &str)] = &[\n";
 foreach ($factories as $class => [$factoryClass]) if (isset($models[$class])) $rust .= '    '.rustTuple($factoryClass, $class).",\n";
 $rust .= "];\n\n/// The other methods of the models and those of the enums (`::` before the static ones), in PHP, with the model or the case as their first argument.\npub static MODEL_METHODS: &[(&str, &str, &str)] = &[\n";
-foreach (array_keys($models) as $class) foreach (modelMethods($class, $parser, $translator, $kept) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
+$methodSources = [];
+foreach (array_keys($models) as $class) foreach (modelMethods($class, $parser, $translator, $kept) as $name => $source) {
+    $methodSources[ltrim((string) $name, ':')][] = $source;
+    $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
+}
 foreach ($classes as $class) if (enum_exists($class) && is_subclass_of($class, BackedEnum::class)) {
-    foreach (modelMethods($class, $parser, $translator, $kept) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
+    foreach (modelMethods($class, $parser, $translator, $kept) as $name => $source) {
+        $methodSources[ltrim((string) $name, ':')][] = $source;
+        $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
+    }
 }
 $rust .= "];\n\n/// What the methods of the models and the enums say that they give, a case of an enum or an array: class, method (`::` before a static one) and the enum or `array`.\npub static RETURNS: &[(&str, &str, &str)] = &[\n";
 foreach (array_unique([...array_keys($models), ...array_filter($classes, enum_exists(...))]) as $class) foreach (returned($class) as $name => $type) $rust .= '    '.rustTuple($class, (string) $name, $type).",\n";
@@ -1179,9 +1187,18 @@ $used = testUses($root, $testClasses, $makers, $parser, $translator, array_keys(
 $rust .= "];\n\n/// The constants that the tests use, of PHP, of their own files and of classes that ENUMS doesn't have: name and value as JSON.\npub static PHP_CONSTANTS: &[(&str, &str)] = &[\n";
 foreach ($used['constants'] as $name => $value) $rust .= '    '.rustTuple((string) $name, $value).",\n";
 $rust .= "];\n\n/// The exceptions that the tests name: class, its parents and interfaces, and whether its constructor is PHP's own.\npub static EXCEPTIONS: &[(&str, &[&str], bool)] = &[\n";
-foreach ($used['exceptions'] as $class => [$parents, $plain]) $rust .= '    ('.rustString((string) $class).', &['.implode(', ', array_map(rustString(...), $parents)).'], '.($plain ? 'true' : 'false')."),\n";
+$exception = static fn (string $class, array $parents, bool $plain): string => '    ('.rustString($class).', &['.implode(', ', array_map(rustString(...), $parents)).'], '.($plain ? 'true' : 'false')."),\n";
+foreach ($used['exceptions'] as $class => [$parents, $plain]) $rust .= $exception((string) $class, $parents, $plain);
+// Those that the listeners throw, once they are read.
+$rust .= $ofListeners = "// The exceptions of the listeners.\n";
 $rust .= "];\n\n/// Their static methods in PHP, which make one: `NotEnough::of()`.\npub static EXCEPTION_METHODS: &[(&str, &str, &str)] = &[\n";
-foreach (array_keys($used['exceptions']) as $class) foreach (modelMethods((string) $class, $parser, $translator, $kept) as $name => $source) if (str_starts_with((string) $name, '::')) $rust .= '    '.rustTuple((string) $class, (string) $name, $source).",\n";
+$makesException = static function (string $class) use ($parser, $translator, &$kept): string {
+    $made = '';
+    foreach (modelMethods($class, $parser, $translator, $kept) as $name => $source) if (str_starts_with((string) $name, '::')) $made .= '    '.rustTuple($class, (string) $name, $source).",\n";
+    return $made;
+};
+foreach (array_keys($used['exceptions']) as $class) $rust .= $makesException((string) $class);
+$rust .= $ofThrown = "// Those of the exceptions of the listeners.\n";
 $rust .= "];\n\n/// The collections of other packages that the tests make.\npub static COLLECTIONS: &[&str] = &[\n";
 foreach (array_keys($used['collections']) as $class) $rust .= '    '.rustString($class).",\n";
 $rust .= "];\n\n/// The classes of the tests that are no test case, in PHP: what follows the name.\npub static TEST_CLASSES: &[(&str, &str)] = &[\n";
@@ -1215,6 +1232,8 @@ $rust .= "];\n\n/// The listeners that the application queues, which Queue::fake
 foreach (queuedListeners() as $class) $rust .= '    '.rustString($class).",\n";
 $rust .= "];\n\n/// The jobs that the application only dispatches in a batch or when one ends, which Bus::fake() never runs, and whether each is one of the jobs of the batch.\npub static BATCHED: &[(&str, bool)] = &[\n";
 foreach (batchedJobs($root, array_keys($ancestors), $parser) as $class) $rust .= '    ('.rustString($class).', '.(in_array(Illuminate\Bus\Batchable::class, class_uses_recursive($class), true) ? 'true' : 'false')."),\n";
+$rust .= "];\n\n/// The jobs that a batch may have, and whether their code asks for the batch that they are in.\npub static BATCHABLE: &[(&str, bool)] = &[\n";
+foreach (array_keys($ancestors) as $class) if (jobParameters($class) !== null && in_array(Illuminate\Bus\Batchable::class, class_uses_recursive($class), true)) $rust .= '    ('.rustString($class).', '.(asksItsBatch($class) ? 'true' : 'false')."),\n";
 $observers = [];
 $rust .= "];\n\n/// The closures that a model gives to its events: model, where, and what it does, in PHP.\npub static LISTENERS: &[(&str, &str, &str)] = &[\n";
 $heard = '';
@@ -1249,8 +1268,27 @@ foreach (array_unique(array_column(array_filter($listened, static fn (array $one
     if ($given = observerProperties($class)) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(static fn ($name, $type) => rustTuple($name, $type), array_keys($given), $given))."]),\n";
 $rust .= "];\n\n/// What the container gives for a class that they ask for, when it is another: the one that a provider binds, or none when only PHP knows.\npub static LISTENER_BINDINGS: &[(&str, &str)] = &[\n";
 $asking = [...array_keys($observers), ...array_column($listened, 0)];
-foreach (array_unique(array_merge(...array_map(static fn (string $class): array => array_values(observerProperties($class)), $asking))) as $type)
+$reached = listenerClasses($heard.implode('', array_column($listened, 2)), array_keys($observers), array_keys($models), $methodSources, $root, $parser, $translator);
+foreach (array_unique([...array_merge(...array_map(static fn (string $class): array => array_values(observerProperties($class)), $asking)), ...array_keys($reached)]) as $type)
     if (!in_array($type, [Illuminate\Contracts\Auth\Factory::class, Illuminate\Contracts\Cache\Factory::class], true) && ($made = containerGives($type)) !== $type) $rust .= '    '.rustTuple($type, (string) $made).",\n";
+$rust .= "];\n\n/// The classes of the application that the listeners make or ask the container for: class, the file with its PHP (what follows the name, none for one that can't be read whole), why it can't, and why the container's can't be made here.\npub static LISTENER_CLASSES: &[(&str, &str, &str, &str)] = &[\n";
+$folder = $output.'.listeners';
+if (!is_dir($folder)) mkdir($folder, 0o777, true);
+$old = array_flip(glob("$folder/*.php"));
+$thrown = $makesThrown = '';
+foreach ($reached as $class => [$source, $gap, $made]) {
+    if (is_subclass_of($class, Throwable::class) && !isset($used['exceptions'][$class])) {
+        $makesThrown .= $makesException($class);
+        $thrown .= $exception($class, [...array_values(class_parents($class)), ...array_values(class_implements($class))], in_array((new ReflectionClass($class))->getConstructor()?->getDeclaringClass()->getName(), [Exception::class, Error::class], true));
+    }
+    if ($source !== '' && (!is_file($file = $folder.'/'.str_replace('\\', '.', $class).'.php') || file_get_contents($file) !== $source)) file_put_contents($file, $source);
+    if ($source !== '') unset($old[$file]);
+    $rust .= '    '.rustTuple($class, $source === '' ? '' : (string) realpath($file), $gap, $made).",\n";
+}
+foreach (array_keys($old) as $file) unlink($file);
+$rust = str_replace([$ofListeners, $ofThrown], [$thrown, $makesThrown], $rust);
+$rust .= "];\n\n/// Those of them that are events, and what hears each one: nothing when it says nothing.\npub static LISTENER_EVENTS: &[(&str, &str)] = &[\n";
+foreach ($reached as $class => [$source]) if ($source !== '' && ($hears = hearsEvent($class)) !== null) $rust .= '    '.rustTuple($class, $hears).",\n";
 ksort($used['signatures']);
 $rust .= "];\n\n/// The parameters, with their defaults in PHP, of what the tests and the observers call with a named argument.\npub static PHP_SIGNATURES: &[(&str, &[(&str, &str)])] = &[\n";
 foreach ($used['signatures'] as $name => $params) $rust .= '    ('.rustString((string) $name).', &['.implode(', ', array_map(static fn (array $param) => rustTuple($param[0], $param[1]), $params))."]),\n";
@@ -1259,6 +1297,8 @@ foreach (array_keys($models) as $class) foreach (modelProperties($class) as $nam
 $rust .= "];\n\n/// The casts of the application that may give something for a column without a value.\npub static CASTS_OF_NULL: &[&str] = &[\n";
 foreach (array_unique(array_merge(...array_map(static fn (array $model): array => array_values($model['php_casts']), array_values($models)))) as $cast)
     if (readsNull($class = explode(':', $cast)[0])) $rust .= '    '.rustString($class).",\n";
+$rust .= "];\n\n/// The models whose `getIncrementing()` is true.\npub static INCREMENTING: &[&str] = &[\n";
+foreach ($models as $class => $info) if ($info['incrementing']) $rust .= '    '.rustString($class).",\n";
 $rust .= "];\n\n/// What a model's `\$with` loads with every query of it: class and relation.\npub static EAGER: &[(&str, &str)] = &[\n";
 foreach (array_keys($models) as $class) foreach ((new ReflectionClass($class))->getDefaultProperties()['with'] ?? [] as $name => $relation)
     $rust .= '    '.rustTuple($class, preg_split('/[.:]/', is_string($name) ? $name : (string) $relation)[0]).",\n";
@@ -2574,6 +2614,17 @@ function methodParameters(?ReflectionMethod $method): array
     return $params;
 }
 
+/** Whether a job names its batch anywhere in its code, its parents' or its traits', but for Laravel's. */
+function asksItsBatch(string $class): bool
+{
+    foreach ([$class, ...class_parents($class), ...class_uses_recursive($class)] as $part) {
+        if (str_starts_with($part, 'Illuminate\\')) continue;
+        $file = (new ReflectionClass($part))->getFileName();
+        if (!$file || preg_match('/batch(?!able\b)/i', (string) preg_replace('~/\*.*?\*/|//[^\n]*~s', '', (string) file_get_contents($file)))) return true;
+    }
+    return false;
+}
+
 /**
  * Which of these jobs the application only makes for a batch: with Batchable where it calls Bus::batch(), or in what the
  * batch does when it ends. One that it dispatches anywhere else too is none of them.
@@ -2896,6 +2947,166 @@ function listenerMethods(string $heard, array $observers, array $models, PhpPars
         $asks($source, $method->isStatic() ? [] : [$class, ...array_values(array_map(givenClass(...), observerProperties($class)))]);
     }
     return $found;
+}
+
+/**
+ * The classes of the application that the listeners make (`new Label(...)`), ask the container for (`app(Numbers::class)`)
+ * or call a static method of, and those that these name in turn: an object of one is its own PHP, as one of a class of the
+ * tests. What PHP would do with it and the evaluator can't see is a gap, and then nothing of the class is read.
+ *
+ * @param string $heard what the listeners, the observers and what they ask do, in PHP
+ * @param list<class-string> $observers
+ * @param list<class-string> $models
+ * @param array<string, list<string>> $methods what the methods of the models and the enums do, by their names
+ * @return array<class-string, array{string, string, string}> the PHP, why it has none, and why the container's has none
+ */
+function listenerClasses(string $heard, array $observers, array $models, array $methods, string $root, PhpParser\Parser $parser, FactoryTranslator $translator): array
+{
+    $found = $called = [];
+    $waiting = array_map(givenClass(...), array_merge([], ...array_map(static fn (string $class): array => array_values(observerProperties($class)), $observers)));
+    $reads = static function (string $source) use (&$reads, &$waiting, &$called, $methods): void {
+        preg_match_all('/\\\\(App\\\\[\w\\\\]+)/', $source, $named);
+        array_push($waiting, ...array_unique($named[1]));
+        preg_match_all('/(?:->|::)(\w+)\(/', $source, $asked);
+        foreach (array_unique($asked[1]) as $name) {
+            if (isset($called[$name])) continue;
+            $called[$name] = true;
+            foreach ($methods[$name] ?? [] as $one) $reads($one);
+        }
+    };
+    $reads($heard);
+    array_push($waiting, ...$observers);
+    while (($class = array_shift($waiting)) !== null) {
+        if (isset($found[$class]) || in_array($class, $models, true) || enum_exists($class) || !class_exists($class) && !interface_exists($class)) continue;
+        $reflection = new ReflectionClass($class);
+        if (!str_starts_with((string) $reflection->getFileName(), app_path().'/')) continue;
+        // The evaluator has these in another way, or none.
+        if (jobParameters($class) !== null || array_any([Illuminate\Database\Eloquent\Model::class, Illuminate\Contracts\Mail\Mailable::class, Illuminate\Notifications\Notification::class], static fn (string $kind): bool => is_subclass_of($class, $kind))) continue;
+        // The methods of an observer have a table of their own: only one that keeps something needs more.
+        $observes = in_array($class, $observers, true);
+        if ($observes && onlyGiven($reflection, $parser)) continue;
+        $class = $reflection->getName();
+        if (($given = containerGives($class)) !== null && $given !== $class) $waiting[] = $given;
+        if ($reflection->isInterface()) {
+            $found[$class] = ['', 'an interface', ''];
+            continue;
+        }
+        $node = (new PhpParser\NodeFinder)->findFirst(parsed((string) $reflection->getFileName(), $parser), static fn (Node $node) => $node instanceof T\Class_ && $node->namespacedName?->toString() === $class);
+        $gap = $node instanceof T\Class_ ? listenerGap($reflection, $node = withTraits($node, $root, $parser), $observes) : 'no code of its own';
+        $found[$class] = [$gap === '' ? $source = withTypes($node, $reflection, $translator) : '', $gap, containerGap($reflection)];
+        if ($gap === '') $reads($source);
+    }
+    ksort($found);
+    return $found;
+}
+
+/** @return list<class-string> the traits of Laravel for an event, which do nothing until it is dispatched */
+function ofEvents(): array
+{
+    return [Illuminate\Foundation\Events\Dispatchable::class, Illuminate\Broadcasting\InteractsWithSockets::class, Illuminate\Queue\SerializesModels::class];
+}
+
+/** What PHP does with an event of this class, nothing when nobody hears it. Null for a class that doesn't say that it is one. */
+function hearsEvent(string $class): ?string
+{
+    if (!in_array(Illuminate\Foundation\Events\Dispatchable::class, class_uses_recursive($class), true)) return null;
+    $events = app('events');
+    if (!$events instanceof Illuminate\Events\Dispatcher) return 'the application has a dispatcher of its own';
+    if (is_subclass_of($class, Illuminate\Contracts\Broadcasting\ShouldBroadcast::class)) return 'it goes to a channel';
+    return $events->getListeners($class) === [] ? '' : 'a listener of the application hears it';
+}
+
+/** What an object of this class does in PHP that its code, read as that of a class of the tests, doesn't say. */
+function listenerGap(ReflectionClass $class, T\Class_ $node, bool $observes): string
+{
+    $finder = new PhpParser\NodeFinder;
+    $parent = $class->getParentClass();
+    if ($parent && !str_starts_with((string) $parent->getFileName(), app_path().'/')) return 'a parent that is no class of the application, '.$parent->getName();
+    // The evaluator keeps those of the observers.
+    foreach ($observes ? [] : $class->getProperties(ReflectionProperty::IS_STATIC) as $property) return "the static property \$$property->name, which other code may have changed";
+    foreach ($class->getMethods() as $method) {
+        if (in_array(strtolower($method->name), ['__get', '__set', '__isset', '__unset', '__call', '__callstatic', '__clone', '__destruct', '__set_state', '__debuginfo'], true)) return "its $method->name()";
+        foreach ($method->getParameters() as $param) if ($param->isPassedByReference()) return "\$$param->name of $method->name(), which it takes by reference";
+        if ($method->returnsReference()) return "$method->name(), which gives a reference";
+    }
+    foreach ($class->getTraits() as $name => $trait) if (!str_starts_with((string) $trait->getFileName(), app_path().'/') && !in_array($name, ofEvents(), true)) return "the trait $name";
+    foreach ($node->stmts as $member) if ($member instanceof T\TraitUse && ($member->adaptations || array_diff(array_map(static fn (Node\Name $name): string => $name->toString(), $member->traits), ofEvents()))) return 'a trait with changes';
+    if (property_exists(T\Property::class, 'hooks') && $finder->findFirst($node, static fn (Node $one): bool => ($one instanceof T\Property || $one instanceof Node\Param) && $one->hooks !== [])) return 'a property with hooks';
+    if ($finder->findFirst($node, static fn (Node $one): bool => $one instanceof E\Yield_ || $one instanceof E\YieldFrom)) return 'a generator';
+    for ($above = $parent; $above; $above = $above->getParentClass()) {
+        // `static` of a method is the class of the object, and the code of a class has the one that it is written in.
+        $code = (string) file_get_contents((string) $above->getFileName());
+        if (preg_match('/\bnew static\b|\bstatic::|\binstanceof static\b/', $code)) return 'a parent that asks for its `static`, '.$above->getName();
+        foreach ($above->getProperties(ReflectionProperty::IS_PRIVATE) as $property)
+            if ($class->hasProperty($property->name) && $class->getProperty($property->name)->getDeclaringClass()->getName() !== $above->getName()) return "the property \$$property->name, which a parent has apart";
+        foreach ($above->getMethods(ReflectionMethod::IS_PRIVATE) as $method)
+            if ($class->hasMethod($method->name) && $class->getMethod($method->name)->getDeclaringClass()->getName() !== $above->getName()) return "the method $method->name(), which a parent has apart";
+    }
+    return '';
+}
+
+/** Why the object that the container gives for this class is not one that its constructor makes from what it asks for. */
+function containerGap(ReflectionClass $class): string
+{
+    $name = $class->getName();
+    if (containerGives($name) !== $name) return 'what a provider of the application says of it';
+    if (!$class->isInstantiable()) return 'it makes no objects';
+    foreach ($class->getAttributes() as $attribute) if (str_starts_with($attribute->getName(), 'Illuminate\\Container\\Attributes\\')) return 'its attribute '.$attribute->getName();
+    $given = observerProperties($name);
+    if (app()->isShared($name)) foreach ($class->getProperties() as $property)
+        if (!$property->isStatic() && !isset($given[$property->name])) return "the application has one of it for everybody, which keeps \$$property->name";
+    foreach ($class->getConstructor()?->getParameters() ?? [] as $param) {
+        $type = $param->getType();
+        if ($param->getAttributes()) return "the attribute of \$$param->name in its constructor";
+        if ($param->isVariadic()) return "\$$param->name of its constructor, which takes any number";
+        if ($type instanceof ReflectionNamedType && !$type->isBuiltin() ? $param->isOptional() : !$param->isOptional()) return "\$$param->name of its constructor";
+    }
+    return '';
+}
+
+/**
+ * The properties of an object in the order in which PHP gives them, `public` or not, those of the parents first. None of one
+ * with a value whose JSON the evaluator can't tell from its text, such as a date.
+ *
+ * @return array<string, string> `public`, `public?` when its type may be of a class, or ``
+ */
+function visibleProperties(ReflectionClass $class): array
+{
+    $found = ($parent = $class->getParentClass()) ? visibleProperties($parent) : [];
+    foreach ($class->getProperties() as $property) {
+        if ($property->isStatic() || $property->getDeclaringClass()->getName() !== $class->getName()) continue;
+        $types = $property->getType() instanceof ReflectionUnionType ? $property->getType()->getTypes() : [$property->getType()];
+        $plain = array_all($types, static fn (?ReflectionType $type): bool => $type instanceof ReflectionNamedType && ($type->isBuiltin() && !in_array($type->getName(), ['mixed', 'object', 'iterable', 'callable'], true) || enum_exists($type->getName()) || str_starts_with($type->getName(), 'App\\')));
+        $found[$property->name] = $property->isPublic() ? ($plain ? 'public' : 'public?') : '';
+    }
+    return $found;
+}
+
+/** The code of a class with what PHP makes of its values by their types: those of its properties, and those that its methods give. */
+function withTypes(T\Class_ $node, ReflectionClass $class, FactoryTranslator $translator): string
+{
+    $written = static function (?ReflectionType $type): string {
+        $types = $type instanceof ReflectionUnionType ? $type->getTypes() : [$type];
+        $names = array_map(static fn (?ReflectionType $one): string => $one instanceof ReflectionNamedType ? strtolower($one->getName()) : '', $types);
+        if ($type?->allowsNull() && !in_array('null', $names, true)) $names[] = 'null';
+        // Of a class, or of anything: PHP changes no value for it.
+        return array_diff($names, ['int', 'float', 'string', 'bool', 'array', 'null']) ? '' : implode('|', $names);
+    };
+    $properties = $returns = [];
+    foreach ($class->getProperties() as $property) if (($type = $written($property->getType())) !== '') $properties[$property->name] = $type;
+    foreach ($class->getMethods() as $method) if (($type = $written($method->getReturnType())) !== '') $returns[strtolower($method->name)] = $type;
+    $kinds = [];
+    foreach ($class->getProperties() as $property) if (($type = $property->getType()) instanceof ReflectionNamedType && !$type->isBuiltin()) {
+        if (enum_exists($type->getName())) $kinds[$property->name] = 'enum:'.$type->getName();
+        elseif (is_a($type->getName(), DateTimeInterface::class, true)) $kinds[$property->name] = 'datetime';
+    }
+    $constants = ['__kinds' => $kinds, '__properties' => $properties, '__returns' => $returns, '__visible' => visibleProperties($class)];
+    // A file without strict types, where PHP makes an integer of a text with one.
+    if (!preg_match('/\bdeclare\s*\(\s*strict_types\s*=\s*1\s*\)/', (string) file_get_contents((string) $class->getFileName()))) $constants['__weak'] = true;
+    $node = clone $node;
+    $node->stmts = array_values(array_filter($node->stmts, static fn (Node $member): bool => !$member instanceof T\TraitUse));
+    foreach ($constants as $name => $value) array_unshift($node->stmts, new T\ClassConst([new Node\Const_($name, PhpParser\BuilderHelpers::normalizeValue($value))]));
+    return $translator->classBody($node, $class->getName());
 }
 
 /**

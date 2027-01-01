@@ -164,13 +164,27 @@ fn field(value: &Value, kind: &str) -> Result<Json> {
     })
 }
 
+/// `Invoice $record` is `invoice_id`: the only parameter of that model, which no field is called as, and a field that is
+/// called as no parameter.
+fn named_by_model(params: &[(&str, &str, &str)], (param, _, kind): (&str, &str, &str), is_field: impl Fn(&str) -> bool) -> Option<String> {
+    let of = |param: &str| [snake(param), format!("{}_id", snake(param))];
+    info(kind).ok()?;
+    let field = format!("{}_id", snake(short(kind)));
+    let is_alone = params.iter().filter(|(.., other)| *other == kind).count() == 1;
+    let is_named = of(param).iter().any(|name| is_field(name)) || params.iter().any(|(other, ..)| of(other).contains(&field));
+    (is_alone && !is_named && is_field(&field)).then_some(field)
+}
+
 /// The fields of the job in Rust, from what the constructor in PHP was given. What the names don't tell, the project's
 /// helper `SendInvoiceJob::fields` does: it gets the parameters and what the test set by name and gives the fields by theirs.
 fn fields(class: &str, job: &AppJob, properties: &[(String, Value)]) -> Result<Json> {
     let class = short(class);
     let given = || php_job(class).into_iter().flat_map(|(_, params)| params.iter()).map(|(name, ..)| *name);
     // A parameter without a field of its name, and a field without one: `$recordId` and `issue_id`.
-    let same = |name: &str, param: &str| snake(param) == name || format!("{}_id", snake(param)) == name && model(property(properties, param)).is_some();
+    let params = php_job(class).map_or(&[][..], |(_, params)| *params);
+    let is_field = |name: &str| job.fields.iter().any(|(field, _)| field.trim_start_matches("r#") == name);
+    let by_model: Vec<(&str, String)> = params.iter().filter_map(|param| Some((param.0, named_by_model(params, *param, is_field)?))).collect();
+    let same = |name: &str, param: &str| by_model.iter().any(|(of, field)| *of == param && field == name) || snake(param) == name || format!("{}_id", snake(param)) == name && model(property(properties, param)).is_some();
     let names = || job.fields.iter().map(|(name, _)| name.trim_start_matches("r#"));
     let alone: (Vec<&str>, Vec<&str>) = (
         names().filter(|name| !given().any(|param| same(name, param))).collect(),
@@ -311,6 +325,141 @@ pub(super) fn error_of(value: &Value) -> Result<laravel::Error> {
             }
         }
         _ => Err(format!("needs PHP (->failed() of a job with {})", shown(value)).into()),
+    }
+}
+
+// --- A batch of the test --------------------------------------------------------------------
+//
+// `Bus::batch([...])->dispatch()` without a fake: on `sync` each job has run when dispatch() returns, and the row of the
+// batch says that it ended. What the row can't have as PHP writes it, a serialized closure, needs PHP.
+
+const PENDING_BATCH: &str = "Illuminate\\Bus\\PendingBatch";
+const BATCH: &str = "Illuminate\\Bus\\Batch";
+
+fn batch(jobs: &Value) -> Result<Value> {
+    let jobs = match jobs {
+        Array(jobs) => jobs.iter().map(|(_, job)| job.clone()).filter(Value::truthy).collect(),
+        job => vec![job.clone()],
+    };
+    for job in &jobs {
+        let class = plain_object(job).map(|(class, _)| class).filter(|_| is_job(job)).ok_or("needs PHP (Bus::batch() of what is not a job of the application)")?;
+        match crate::factories::BATCHABLE.iter().find(|(own, _)| *own == class.trim_start_matches('\\')) {
+            // The batch gives its jobs to the queue without their locks.
+            Some(_) if is_unique(&class) || (in_rust(&class)?.options)().unique_for.is_some() => {
+                return Err(format!("needs PHP (Bus::batch() without Bus::fake() of {}, which is unique)", short(&class)).into());
+            }
+            Some((_, false)) => {}
+            Some(_) => return Err(format!("needs PHP (Bus::batch() without Bus::fake() of {}, which asks for its batch)", short(&class)).into()),
+            None => return Err(format!("needs PHP (Bus::batch() of {}, which is not Batchable)", short(&class)).into()),
+        }
+    }
+    if jobs.is_empty() {
+        return Err("needs PHP (Bus::batch() without jobs)".into());
+    }
+    Ok(object(PENDING_BATCH, vec![("jobs".into(), list_of(jobs)), ("name".into(), text("")), ("options".into(), list![])]))
+}
+
+fn method_of_pending_batch(target: &Value, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
+    let option = |key: &str, value: Value| {
+        let mut options = array_items(property(properties, "options").clone());
+        match options.iter_mut().find(|(known, _)| *known == text(key)) {
+            Some((_, known)) => *known = value,
+            None => options.push((text(key), value)),
+        }
+        set_property(target, "options", Array(options));
+    };
+    match (name, args) {
+        ("name", [name @ Text(_)]) => {
+            set_property(target, "name", name.clone());
+        }
+        ("allowFailures", [] | [Bool(_)]) => option("allowFailures", Bool(args.first() != Some(&Bool(false)))),
+        ("onQueue", [queue @ Text(_)]) => option("queue", queue.clone()),
+        ("onConnection", [connection]) if *connection == text("sync") => option("connection", connection.clone()),
+        ("then" | "catch" | "finally" | "before" | "progress", _) => {
+            return Err(format!("needs PHP (->{name}() of a batch without Bus::fake(): its row has the closure serialized)").into());
+        }
+        ("dispatch", []) => return dispatch_batch(properties),
+        _ => return Err(format!("needs PHP (->{name}() of a batch without Bus::fake())").into()),
+    }
+    Ok(target.clone())
+}
+
+fn dispatch_batch(properties: &[(String, Value)]) -> Result<Value> {
+    let ask = |code: &str, args: Vec<Value>| php(code, args);
+    let connection = here(|| laravel::queue::manager().default_connection().to_owned());
+    if connection != "sync" {
+        return Err(format!("needs PHP (a batch without Bus::fake() on the queue {connection})").into());
+    }
+    // PHP reads and writes the row of the batch once for each job, and tells its own event.
+    if STATE.with_borrow(|state| !state.query_listeners.is_empty() || state.logs_queries || !state.query_counts.is_empty()) {
+        return Err("needs PHP (a batch without Bus::fake() while the test counts or hears the queries)".into());
+    }
+    if super::doubles::queue::is_heard() {
+        return Err("needs PHP (a batch without Bus::fake() while the test listens to the events of the queue)".into());
+    }
+    if super::facades::fakes_events() {
+        return Err("needs PHP (a batch without Bus::fake() after Event::fake(), which has its BatchDispatched)".into());
+    }
+    // As PHP has them: an application in Rust keeps no batch in the tables of Laravel.
+    let configured = |key: &str| match super::set_config(key) {
+        Some(value) => Ok(value),
+        None => crate::app_facts::CONFIG.iter().find(|(name, _)| *name == key).and_then(|(_, json)| parse_json(json.as_bytes())).ok_or_else(|| format!("needs PHP (config('{key}'), for the row of a batch)")),
+    };
+    let (table, database) = (configured("queue.batching.table")?, configured("queue.batching.database")?);
+    if database != Null && database != configured("database.default")? {
+        return Err("needs PHP (a batch whose rows are of another database)".into());
+    }
+    let (options, name) = (property(properties, "options").clone(), property(properties, "name").clone());
+    let jobs = array_items(property(properties, "jobs").clone());
+    let (id, total) = (text(&super::ordered_uuid()), Int(jobs.len() as i64));
+    let is_postgres = super::data::connection()?.driver() == laravel::db::Driver::Postgres;
+    let stored = ask(if is_postgres { "base64_encode(serialize($value0))" } else { "serialize($value0)" }, vec![options.clone()])?;
+    let created = ask("time()", Vec::new())?;
+    let row = array![
+        "id" => id.clone(), "name" => name.clone(), "total_jobs" => total.clone(), "pending_jobs" => total.clone(), "failed_jobs" => 0, "failed_job_ids" => "[]",
+        "options" => stored, "created_at" => created.clone(), "cancelled_at" => Null, "finished_at" => Null
+    ];
+    const ROWS: &str = "\\Illuminate\\Support\\Facades\\DB::table($value0)";
+    ask(&format!("{ROWS}->insert($value1)"), vec![table.clone(), row])?;
+    for (_, job) in &jobs {
+        // What a job did before one that fails goes back with the batch in PHP, and the exception is thrown.
+        send(job, true, false).map_err(|error| if is_refusal(&error.to_string()) { error } else { format!("needs PHP (a job of a batch that fails: {error})").into() })?;
+    }
+    let finished = ask("time()", Vec::new())?;
+    ask(&format!("{ROWS}->where('id', $value1)->update(['pending_jobs' => 0, 'finished_at' => $value2])"), vec![table, id.clone(), finished.clone()])?;
+    let moment = |at: Value| ask("\\Carbon\\CarbonImmutable::createFromTimestamp($value0, $value1)", vec![at, text(super::data::zone().iana_name().unwrap_or("UTC"))]);
+    Ok(object(BATCH, vec![
+        ("id".into(), id), ("name".into(), name), ("totalJobs".into(), total), ("pendingJobs".into(), Int(0)), ("failedJobs".into(), Int(0)), ("failedJobIds".into(), list![]),
+        ("options".into(), options), ("createdAt".into(), moment(created)?), ("cancelledAt".into(), Null), ("finishedAt".into(), moment(finished)?),
+    ]))
+}
+
+/// One that ended well, as dispatch() gave it.
+fn method_of_batch(properties: &[(String, Value)], name: &str) -> Result<Value> {
+    Ok(match name {
+        "finished" => Bool(true),
+        "cancelled" | "canceled" | "hasFailures" => Bool(false),
+        "allowsFailures" => Bool(array_items(property(properties, "options").clone()).contains(&(text("allowFailures"), Bool(true)))),
+        "processedJobs" => property(properties, "totalJobs").clone(),
+        "progress" => Int(100),
+        _ => return Err(format!("needs PHP (->{name}() of a batch without Bus::fake())").into()),
+    })
+}
+
+/// The job of the queue that its events have: `$event->job`.
+pub const SYNC_JOB: &str = "Illuminate\\Queue\\Jobs\\SyncJob";
+
+fn method_of_queued(properties: &[(String, Value)], name: &str) -> Result<Value> {
+    let queued = string(property(properties, "name"))?;
+    match name {
+        "resolveName" | "resolveQueuedJobClass" => {
+            let job = all().find(|job| (job.queued_as)() == queued);
+            let classes = job.map(classes_in_php).unwrap_or_default();
+            if let [class] = classes[..] { Ok(text(class)) } else { Err(format!("needs PHP (which job of PHP the queue has as {queued})").into()) }
+        }
+        "attempts" => Ok(Int(1)),
+        "getQueue" | "getConnectionName" => Ok(text("sync")),
+        _ => Err(format!("needs PHP (->{name}() of the job of an event of the queue)").into()),
     }
 }
 
@@ -528,8 +677,16 @@ impl Locked {
 const SHOULD_BE_UNIQUE: &str = "Illuminate\\Contracts\\Queue\\ShouldBeUnique";
 
 fn is_unique(class: &str) -> bool {
+    implements(class, SHOULD_BE_UNIQUE)
+}
+
+fn is_queued(class: &str) -> bool {
+    implements(class, "Illuminate\\Contracts\\Queue\\ShouldQueue")
+}
+
+fn implements(class: &str, contract: &str) -> bool {
     let class = class.trim_start_matches('\\');
-    crate::factories::ANCESTORS.iter().any(|(own, ancestors)| *own == class && ancestors.contains(&SHOULD_BE_UNIQUE))
+    crate::factories::ANCESTORS.iter().any(|(own, ancestors)| *own == class && ancestors.contains(&contract))
 }
 
 /// Whether the lock of `laravel_unique_job:...` is kept where `Cache::lock()` doesn't see it: in laravel-rust's fake, or here.
@@ -571,6 +728,11 @@ fn send(target: &Value, now: bool, takes_lock: bool) -> Result<Value> {
         if queued(vec![target.clone()])? != Bool(false) {
             return Ok(object("Illuminate\\Foundation\\Bus\\PendingDispatch", Vec::new()));
         }
+    }
+    // dispatch_sync() of laravel-rust passes by no connection, which is what tells the test.
+    #[cfg(rust_data)]
+    if now && super::doubles::queue::is_heard() && is_queued(&class) {
+        return Err(format!("needs PHP (a dispatchSync() of {} while the test listens to the events of the queue)", short(&class)).into());
     }
     let job = in_rust(&class)?;
     let fields = fields(&class, job, &properties)?;
@@ -622,6 +784,10 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         if is_job(job) && super::rust_backend::dispatches_to_a_fake(class.trim_start_matches('\\')) {
             return Err("needs PHP (Queue::push() with Bus::fake(): laravel-rust's fake records the jobs of both)".into());
         }
+    }
+    if let ("Bus", "batch", [jobs]) = (facade(class), name, args) {
+        let is_faked = FAKES.with_borrow(|fakes| fakes.queue.is_some() || fakes.bus.is_some());
+        return if is_faked || cfg!(php_application) { Ok(None) } else { batch(jobs).map(Some) };
     }
     if let ("Bus" | "Queue", "dispatch" | "dispatchSync" | "dispatchNow" | "push", [job]) = (facade(class), name, args) {
         return if is_job(job) { send(job, matches!(name, "dispatchSync" | "dispatchNow"), false).map(Some) } else { Ok(None) };
@@ -713,6 +879,19 @@ fn method_of_sends(target: &Value, properties: &[(String, Value)], name: &str) -
 }
 
 pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
+    // Only a job that ended well tells of it here.
+    if class == "Illuminate\\Queue\\Events\\JobAttempted" && name == "successful" {
+        return Ok(Some(Bool(true)));
+    }
+    if class == PENDING_BATCH {
+        return method_of_pending_batch(target, properties, name, args).map(Some);
+    }
+    if class == BATCH {
+        return method_of_batch(properties, name).map(Some);
+    }
+    if class == SYNC_JOB {
+        return method_of_queued(properties, name).map(Some);
+    }
     if class == SENDS {
         return method_of_sends(target, properties, name).map(Some);
     }
@@ -912,7 +1091,7 @@ fn in_php(class: &str, params: &[(&'static str, &'static str, &'static str)], st
         let own = snake(name);
         let value = match told.iter().find(|(param, _)| *param == text(name)) {
             Some((_, value)) => Some(value.clone()),
-            None => match (read(&own), read(&format!("{own}_id"))) {
+            None => match (read(&own), read(&format!("{own}_id")).or_else(|| read(&named_by_model(params, (name, "", kind), |field| stored.get(field).is_some())?))) {
                 (Some(id), _) | (None, Some(id)) if info(kind).is_ok() && id != Null => Some(super::rust_backend::static_call(kind, "find", vec![id])?),
                 (value, _) => value,
             },

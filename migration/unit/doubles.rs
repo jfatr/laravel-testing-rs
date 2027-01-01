@@ -142,6 +142,20 @@ fn is_taken(double: &Value) -> bool {
     plain_object(double).is_some_and(|(_, properties)| property(&properties, "taken").truthy())
 }
 
+/// The test gives its double to the dispatcher, which calls it for what the test writes and for what the application does:
+/// what it was called for is known. The container may give one that it has to somebody else too.
+pub fn listens(double: &Value) -> Result<()> {
+    let of = plain_object(double).filter(|_| is_double(double)).map(|(_, properties)| property(&properties, "of").clone());
+    let is_bound = match &of {
+        Some(class @ Text(_)) => resolved(&string(class)?).as_ref() == Some(double),
+        _ => false,
+    };
+    if of.is_some() && !is_bound {
+        set_property(double, "taken", Bool(true));
+    }
+    Ok(())
+}
+
 /// Gives the application the doubles among the services that a test hands to a job itself. Each has to be one of a class.
 #[cfg(rust_data)]
 pub fn hand(services: &[Value]) -> Result<bool> {
@@ -898,27 +912,42 @@ pub mod queue {
     struct Listener(asks::Home);
 
     thread_local! {
-        static LISTENERS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+        static LISTENERS: RefCell<Vec<(&'static str, Value)>> = const { RefCell::new(Vec::new()) };
     }
 
     pub fn none_listens() {
         LISTENERS.take();
     }
 
+    /// What `sync` tells of a job: before it runs, once it has ended well, and what it only says of one that fails, which
+    /// needs PHP.
+    const TOLD: [&str; 5] = ["JobProcessing", "JobProcessed", "JobAttempted", "JobExceptionOccurred", "JobFailed"];
+
+    /// The event of a queue that a test may listen to.
+    pub fn event(class: &str) -> Option<&'static str> {
+        let name = class.trim_start_matches('\\').strip_prefix("Illuminate\\Queue\\Events\\")?;
+        TOLD.into_iter().find(|told| *told == name)
+    }
+
     /// `Event::listen(JobProcessing::class, ...)`: laravel-rust tells of a job once it has run, so the jobs go to a
     /// connection made here, which tells the test and then runs each one as `sync` does.
-    pub fn listen(listener: &Value) -> Result<()> {
+    pub fn listen(event: &'static str, listener: &Value) -> Result<()> {
         let default = here(|| laravel::queue::manager().default_connection().to_owned());
         if default == "sync" {
             let mut settings = STATE.with_borrow(State::wanted);
             settings.push((HEARD.to_owned(), Bool(true)));
             settings::change(settings)?;
         } else if default != HEARD {
-            return Err(format!("needs PHP (Event::listen(JobProcessing) with the queue {default})").into());
+            return Err(format!("needs PHP (Event::listen({event}) with the queue {default})").into());
         }
-        LISTENERS.with_borrow_mut(|listeners| listeners.push(listener.clone()));
+        LISTENERS.with_borrow_mut(|listeners| listeners.push((event, listener.clone())));
         follow();
         Ok(())
+    }
+
+    /// Whether a test listens to the jobs of `sync`.
+    pub fn is_heard() -> bool {
+        !LISTENERS.with_borrow(Vec::is_empty)
     }
 
     /// The application that the case is in now tells it of the jobs.
@@ -928,11 +957,16 @@ pub mod queue {
         }
     }
 
-    fn tell_job() -> std::result::Result<(), String> {
+    /// Tells who listens to one of these events of the job, which the queue calls `name`.
+    fn tell_job(events: &[&str], name: &str) -> std::result::Result<(), String> {
         data::objects::aside(|| {
-            for listener in LISTENERS.with_borrow(Clone::clone) {
-                let event = object("Illuminate\\Queue\\Events\\JobProcessing", vec![("connectionName".into(), text("sync"))]);
-                invoke(&listener, vec![event]).map_err(|error| error.to_string())?;
+            for (told, listener) in LISTENERS.with_borrow(Clone::clone).into_iter().filter(|(told, _)| events.contains(told)) {
+                let job = object(super::super::jobs::SYNC_JOB, vec![("name".into(), text(name))]);
+                let mut properties = vec![("connectionName".into(), text("sync")), ("job".into(), job)];
+                if told == "JobAttempted" {
+                    properties.push(("exceptionOccurred".into(), Null));
+                }
+                invoke(&listener, vec![object(&format!("Illuminate\\Queue\\Events\\{told}"), properties)]).map_err(|error| error.to_string())?;
             }
             Ok(())
         })
@@ -945,9 +979,16 @@ pub mod queue {
 
         async fn push(&self, _: &str, payload: String, _: Duration) -> laravel::Result<()> {
             let listener = laravel::resolve::<Listener>().await?;
-            listener.0.run("Event::listen(JobProcessing)", tell_job).map_err(laravel::Error::msg)?;
+            let name = serde_json::from_str::<serde_json::Value>(&payload)?.get("job").and_then(|name| name.as_str()).unwrap_or_default().to_owned();
+            let tell = |events: &'static [&'static str]| {
+                let name = name.clone();
+                listener.0.run("Event::listen() of a job", move || tell_job(events, &name)).map_err(laravel::Error::msg)
+            };
+            tell(&["JobProcessing"])?;
             // On the heap: the state of a job is that of all that it does.
-            Box::pin(crate::app_jobs::run_queued(&payload)).await.inspect_err(|error| listener.0.fail(&error.to_string()))
+            Box::pin(crate::app_jobs::run_queued(&payload)).await.inspect_err(|error| listener.0.fail(&error.to_string()))?;
+            tell(&["JobProcessed"])?;
+            tell(&["JobAttempted"])
         }
 
         async fn reserve(&self, _: &[String]) -> laravel::Result<Option<Never>> {

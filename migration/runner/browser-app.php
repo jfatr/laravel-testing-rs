@@ -115,9 +115,9 @@ function codeOf(ReflectionMethod $method): string
 }
 
 /** Whether the conditions of a relation are of the model, the clock, the user or the configuration: others in each test. */
-function changes(ReflectionMethod $method): bool
+function changes(ReflectionMethod $method, ?string $code = null): bool
 {
-    $code = codeOf($method);
+    $code ??= codeOf($method);
     // steady() varies neither the configuration nor the session, which another method of the class may read.
     preg_match_all('/\$this\s*->\s*(\w+)\s*\(/', $code, $called);
     foreach (array_unique($called[1]) as $name) {
@@ -146,6 +146,27 @@ function nestedRelation(string $class, ReflectionMethod $method): ?array
 /** What no relation with a form in Rust may read, and the languages that it is asked in. */
 const RELATION_REFUSES = ['auth', 'auth.driver'];
 const RELATION_LOCALES = ['en', 'zz'];
+
+/**
+ * The same of one that compares a column with another of its own model, `->where('kind', $this->kind)`, whose value is
+ * that of the model when the test calls the relation. Null when the model reads that column in another way than its row.
+ *
+ * @return array{string, string, string, string, string}|null
+ */
+function ofItsModel(string $class, ReflectionMethod $method): ?array
+{
+    $columns = [];
+    $code = preg_replace_callback('/(->where\(\s*\'[\w.]+\'\s*,\s*(?:\'(?:=|!=|<>|<|>|<=|>=)\'\s*,\s*)?)\$this->(\w+)\s*\)/', static function (array $found) use (&$columns): string {
+        $columns[] = $found[2];
+        return "$found[1]'')";
+    }, codeOf($method));
+    $model = new $class;
+    foreach ($columns as $column) {
+        if (property_exists($model, $column) || method_exists($model, $column) || $model->hasCast($column) || $model->hasAnyGetMutator($column) || in_array($column, $model->getDates(), true)) return null;
+    }
+    if ($columns === [] || changes($method, $code)) return null;
+    return steady(static fn (string $now): ?array => relationKeys($class, $method->name, $now, $columns), RELATION_REFUSES, RELATION_LOCALES)[0] ?? null;
+}
 
 /**
  * The same of any relation, also one that a provider gives the model with `resolveRelationUsing()`. Its code may be
@@ -198,7 +219,7 @@ function removedScopes(R\Relation $relation): array
 }
 
 /** @return array{string, string, string, string, string}|null */
-function relationKeys(string $class, string $name, string $now): ?array
+function relationKeys(string $class, string $name, string $now, array $columns = []): ?array
 {
     $parent = 918273645;
     try {
@@ -209,7 +230,9 @@ function relationKeys(string $class, string $name, string $now): ?array
             default => null,
         };
         if ($key === null) return null;
-        $model = (new $class)->setRawAttributes([$key => $parent]);
+        if (in_array($key, $columns, true)) return null;
+        $ofModel = array_combine($columns, array_map(static fn (string $column): string => "laravel-test column $column", $columns));
+        $model = (new $class)->setRawAttributes([$key => $parent, ...$ofModel]);
         // `->limit(1)` of a model that isn't saved is a limit for each parent, for eager loads.
         $model->exists = true;
         $relation = $model->{$name}();
@@ -242,6 +265,10 @@ function relationKeys(string $class, string $name, string $now): ?array
             if ($value instanceof BackedEnum) $value = $value->value;
             if ($value instanceof DateTimeInterface) $value = $value->format('Y-m-d H:i:s');
             if (!is_scalar($value) && $value !== null) return null;
+            if (($column = array_search($value, $ofModel, true)) !== false) {
+                $values[] = "column $column";
+                continue;
+            }
             $values[] = $value === $now ? 'now' : ($value === $parent || $value === (string) $parent ? 'parent' : json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR));
         }
     } catch (Throwable) {
@@ -252,7 +279,7 @@ function relationKeys(string $class, string $name, string $now): ?array
 
 $parser = (new PhpParser\ParserFactory)->createForHostVersion();
 $remote = getenv('LARAVEL_TEST_MODELS_EVENTS') === 'php';
-$castKinds = $castDates = $jsonKeys = $defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $fallbacks = $constrained = $shaped = $nested = $pivots = $joined = $pivotKeys = $unscoped = $serialized = $polymorph = $morphClasses = $morphTos = $morphOwners = [];
+$castKinds = $castDates = $jsonKeys = $defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $fallbacks = $constrained = $shaped = $nested = $ofModel = $pivots = $joined = $pivotKeys = $unscoped = $serialized = $polymorph = $morphClasses = $morphTos = $morphOwners = [];
 $typed = '';
 $hard = $unheard = [];
 foreach (array_unique($classes) as $class) {
@@ -413,6 +440,7 @@ foreach (array_unique($classes) as $class) {
             if (!$isPlain || $ofMany || $relation instanceof R\BelongsToMany || in_array(null, [...$wheres, ...$orders], true) || changes($method) || !isSteady($class, $method->name)) {
                 if ($sql = nestedRelation($class, $method)) $nested[] = '    ('.rust($class).', '.rust($method->name).', '.implode(', ', $sql).'),';
                 else $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
+                if (!$sql && !$ofMany && ($relation instanceof R\HasMany || $relation instanceof R\HasOne || $relation instanceof R\MorphMany || $relation instanceof R\MorphOne) && $sql = ofItsModel($class, $method)) $ofModel[] = '    ('.rust($class).', '.rust($method->name).', '.implode(', ', $sql).'),';
             }
             else $shaped[] = '    ('.rust($class).', '.rust($method->name).', &['.implode(', ', $wheres).'], &['.implode(', ', $orders).']),';
         }
@@ -600,6 +628,8 @@ foreach (array_keys($asked) as $class) {
 }
 // What Sanctum begins its tokens with.
 if (class_exists('Laravel\Sanctum\Sanctum')) $named['sanctum.token_prefix'] = true;
+// Where a batch has its row.
+$named += ['queue.batching.table' => true, 'queue.batching.database' => true, 'database.default' => true];
 // The brokers of passwords, which a test names by one word.
 foreach (array_keys((array) config('auth.passwords')) as $broker) $named += ['auth.defaults.passwords' => true, "auth.passwords.$broker.table" => true, "auth.passwords.$broker.expire" => true, "auth.passwords.$broker.driver" => true];
 // And what the observers and the classes that make data read of it with `config('...')` or `Config::string('...')`: the
@@ -829,6 +859,7 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// Those whose keys are in a column of JSON: class, name, the path of the keys, the column that has each one.\npub static JSON_KEYS: &[(&str, &str, &str, &str)] = &[\n".implode("\n", $jsonKeys)."\n];\n\n".
     "/// Those with conditions and orders on their columns: class, name, the conditions (column, operator, JSON), the orders.\n#[allow(clippy::type_complexity)]\npub static SHAPED: &[(&str, &str, &[(&str, &str, &str)], &[(&str, &str)])] = &[\n".implode("\n", $shaped)."\n];\n\n".
     "/// Those that SQL says: class, name, the column of the model that they compare, the query of their keys, its values as JSON (`parent`, that column, and `now`), the orders and the limit.\n#[allow(clippy::type_complexity)]\npub static NESTED: &[(&str, &str, &str, &str, &[&str], &[(&str, &str)], Option<i64>)] = &[\n".implode("\n", $nested)."\n];\n\n".
+    "/// The same of those whose conditions have a column of their own model, `column kind` among the values, which only the call of the relation has.\n#[allow(clippy::type_complexity)]\npub static OF_MODEL: &[(&str, &str, &str, &str, &[&str], &[(&str, &str)], Option<i64>)] = &[\n".implode("\n", $ofModel)."\n];\n\n".
     "/// The rows of the pivot of each relation of many to many, as a model has its own, and the column and the name of the model's class in a polymorphic one.\n#[allow(clippy::type_complexity)]\npub static JOINED: &[(&str, (&str, &str, &str, &str, &str, &str, &str, &str, bool), &str, &str)] = &[\n".implode("\n", $joined)."\n];\n\n".
     "/// The tenants of the application: their model, the names of their databases or schemas, those of the central application and the columns that change the configuration.\npub struct Tenancy {\n    pub model: &'static str,\n    pub prefix: &'static str,\n    pub suffix: &'static str,\n    pub schemas: bool,\n    pub creates: bool,\n    pub shared: bool,\n    pub column: &'static str,\n    pub central: &'static [&'static str],\n    pub config: &'static [(&'static str, &'static [&'static str])],\n}\npub static TENANCY: &[Tenancy] = &[\n".implode("\n", $tenancy)."\n];\n\n".
     "/// The models that keep the columns that their table lacks in one of JSON: class, that column, the columns of the table.\npub static VIRTUAL: &[(&str, &str, &[&str])] = &[\n".implode("\n", $virtual)."\n];\n\n".

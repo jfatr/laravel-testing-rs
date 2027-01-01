@@ -1188,13 +1188,20 @@ test application (`laravel::Application::scope`): a request step goes through
   `saveQuietly()`. The helper of an event, `Task::creating`, `Task::saving`, `Task::updating`
   (given the columns written and the model, and giving the columns back), `Task::created`,
   `Task::updated`, `Task::saved` (given the model), runs in place of all of them for that event. A
-  listener stops at a class of the application that has no Rust form, and one of the queue doesn't
+  listener reads the PHP of the classes of the application that it makes (`new Code(...)`, `Code::of(...)`) or asks the
+  container for (`app(SeriesNumbers::class)`), with what PHP makes of their values by the types of their properties and
+  methods, unless the project has a helper of the class, which goes first. Only a listener does: a test that asks for the
+  same class asks for the application in Rust. An event that it dispatches does nothing when nobody hears it. It stops at a class that
+  does more than its code says (a static property, `__get()`, a parameter by reference, a parent or a trait of a
+  package), one that the container has for everybody and that keeps something, one that a provider makes in its own way,
+  an event that the application hears, a job without one in Rust, and an array for a column of JSON when nothing says
+  whether a moment in it is a date. One of the queue doesn't
   run: a case that fails afterwards says `needs PHP (Task runs PHP on saving: TaskObserver@saving,
   which stops at ...); then it failed: ...`, and one that passes passes. A step whose
   row the model of the application in Rust writes runs its hooks and its listeners of `Created`,
   `Updated` and `Deleted`, and those of PHP only for the events that it doesn't hear. What the
   application itself writes has only its own. A listener that the test adds
-  (`Task::creating(fn ...)`) hears the writes of the steps, and those of the application for
+  (`Task::creating(fn ...)`, or a double as `[$listener, 'handle']` or by its class) hears the writes of the steps, and those of the application for
   `creating`, `created`, `updating`, `updated`, `deleting`, `deleted` and `retrieved`, for a write by
   the key of one row: what it throws before a write stops the write. One of before a write, or of `retrieved`, that
   changes the model needs PHP, as the application in Rust doesn't see the change. laravel-rust tells the SQL of a
@@ -1257,7 +1264,10 @@ test application (`laravel::Application::scope`): a request step goes through
   database: `where` (`=`, `!=`, arrays of columns), `whereKey`, `whereNull`, `whereIn`, `orderBy`,
   `latest`, `limit`, then `count`, `exists`, `max`/`min`/`sum`/`avg`, `value`, `pluck`, `first`,
   `get`, `update`, `delete`, `create`, `firstOrCreate`, `insert` and `insertGetId`; `toBase()`
-  updates without `updated_at`. `DB::select($sql, $values)` gives rows without dates or decimals. A duplicate key throws `UniqueConstraintViolationException`, a
+  updates without `updated_at`. `getQuery()` of a query of models gives the query of its rows, which shares its later changes, and
+  of a relation that of its models; one that joins two tables needs PHP. A relation that compares a column
+  with one of its own model (`->where('kind', $this->kind)`) is read where the test calls it, `$gauge->readings()`:
+  for `with()` and `has()` Eloquent makes it without the values of the model, so those need PHP. `DB::select($sql, $values)` gives rows without dates or decimals. A duplicate key throws `UniqueConstraintViolationException`, a
   `QueryException`. `$model->delete()` sets `deleted_at` under `SoftDeletes` and removes the row
   otherwise (`forceDelete()` always removes it); its `deleting` and `deleted` listeners run as the
   helpers `Model::deleting` and `Model::deleted`, or need PHP. `Schema::hasIndex()` reads the
@@ -1381,7 +1391,12 @@ test application (`laravel::Application::scope`): a request step goes through
   `SendInvoiceJob::dispatch($order)`, `dispatch_sync(...)` and `Bus::dispatch(...)` run the job of the application in
   Rust. It is the one whose documentation starts with the PHP class (`/// `SendInvoiceJob`: ...`), or else the one
   called as it, with or without `Job`; `suite rust` finds them in `src/jobs` when their module is public. Its fields
-  get the arguments of the constructor by name (`$orderId` is `order_id`, and a model is its key).
+  get the arguments of the constructor by name (`$orderId` is `order_id`, and a model is its key), and the only parameter
+  of a model `Order` is `order_id` whatever its name is.
+  `Bus::batch([...])->name(...)->dispatch()` without `Bus::fake()` runs its jobs on `sync` and writes the row of
+  `job_batches` that PHP leaves. It needs PHP with `then()`, `catch()`, `finally()`, `before()` or `progress()`, whose
+  closures are serialized in that row, for a job that is unique, that fails or that names its batch, and while the test
+  hears the queries or the events of the queue.
   `withFakeQueueInteractions()`, `setJob(new FakeJob)`, `assertReleased()`, `assertFailed()`, `assertFailedWith()`,
   `assertDeleted()`, `failed(new RuntimeException('...'))`, `uniqueId()`, `$job->tries`, `$job->backoff` and
   `$job->timeout` work, and the closures of `assertPushed()` read the parameters, the `queue` and the `delay` of the
@@ -1400,7 +1415,10 @@ test application (`laravel::Application::scope`): a request step goes through
 - **Session, users and facades.** `assertAuthenticatedAs()`, `Auth::user()`, `session()`, `assertRedirect()`,
   `assertSessionHas()`, cookies, signed URLs, `Crypt`, `Password::createToken()`, `Lang::get()`, `trans()`,
   `Exceptions::fake()`, `Embeddings::fake()` and `DB::listen()` are answered from what the application in Rust did.
-  `Event::listen(JobProcessing::class, ...)` hears each job of the `sync` queue before it runs.
+  `Event::listen()` of `JobProcessing`, `JobProcessed` and `JobAttempted`, `Queue::before()` and `Queue::after()` hear each
+  job of the `sync` queue, and `$event->job->resolveName()` is its class in PHP. One that fails while a test
+  listens needs PHP, and so does a `dispatchSync()`; a `dispatch_sync` that the application in Rust does inside
+  tells nobody.
   A listener gets the SQL as Laravel's builder writes it. Where the application in Rust does the work of one of PHP's
   queries with another text, the helper `QueryExecuted::sql` gets the text it has and gives the one that PHP has, or
   null: it has to read there what the test asks about, such as the lock, so that a query without it isn't taken for PHP's.
@@ -1673,7 +1691,8 @@ a PHP process for each step.
 | `travelTo`, `freezeTime`, `travelBack` | PHP | the application's clock | the clock of both applications |
 | `config()`, `cache()`, `session()`, `app()`, a facade's `fake()` | PHP | what the section above lists | some |
 | An accessor, a state or a sequence with a closure, `make`, `recycle`, `afterCreating`, a date in a timezone whose clocks change | PHP | some | needs PHP |
-| A model whose observer calls a class of the application, or whose cast or factory has no Rust form | PHP | helper, or a note | needs PHP, with the listener's name |
+| A model whose observer calls a class of the application | PHP | its PHP when it can be read whole, a helper, or a note | needs PHP, with the listener's name |
+| A model whose cast or factory has no Rust form | PHP | helper, or a note | needs PHP |
 
 A database step doesn't wait, as in Pest: assert what the page shows after the click before asking the database.
 

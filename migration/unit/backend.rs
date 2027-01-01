@@ -3437,7 +3437,7 @@ pub mod rust_backend {
         let columns: Vec<String> = row.iter().map(|(column, _)| quote(column)).collect::<Result<_>>()?;
         let table = quote(name)?;
         let list = columns.join(", ");
-        let json = json_text(&Array(row.iter().map(|(column, value)| (text(column), written(name, column, value))).collect()))?;
+        let json = row_json(name, row)?;
         let sql = format!(
             "INSERT INTO {table} AS t ({list}) SELECT {list} FROM json_populate_record(NULL::{table}, $1::json) RETURNING row_to_json(t)::text"
         );
@@ -3694,7 +3694,7 @@ pub mod rust_backend {
         }
         let table = quote(info.table)?;
         let assignments: Vec<String> = row.iter().map(|(column, _)| Ok(format!("{0} = r.{0}", quote(column)?))).collect::<Result<_>>()?;
-        let json = json_text(&Array(row.iter().map(|(column, value)| (text(column), written(info.table, column, value))).collect()))?;
+        let json = row_json(info.table, &row)?;
         let key_json = json_text(&row_key(value)?)?;
         let sql = format!(
             "UPDATE {table} AS t SET {} FROM json_populate_record(NULL::{table}, $1::json) AS r WHERE t.{key}::text = ($2::json #>> '{{}}') RETURNING row_to_json(t)::text",
@@ -3821,7 +3821,7 @@ pub mod rust_backend {
         match helper(&format!("{}->{relation}", short(&class))) {
             Some(helper) => helper(vec![parent]),
             #[cfg(rust_data)]
-            None => data::relation_query(&parent, &relation)?.ok_or_else(|| format!("->{relation}() of {class}").into()),
+            None => data::called_relation(&parent, &relation)?.ok_or_else(|| format!("->{relation}() of {class}").into()),
             #[cfg(not(rust_data))]
             None => Err(format!("->{relation}() of {class}").into()),
         }
@@ -4190,6 +4190,15 @@ pub mod rust_backend {
         }
         let changed = changed.clone();
         if name == "clone" {
+            return Ok(as_object(changed));
+        }
+        // Of a query of models, the one of its rows is the same unless it has scopes; PHP shares the conditions all the same.
+        #[cfg(rust_data)]
+        if name == "getQuery" && !is_base && query_parts(&query)?.0 != Null {
+            if query_parts(&changed)?.0 == Null && !data::has_scopes(&query)? {
+                return Ok(array!["__query" => list![Int(at as i64)]]);
+            }
+            write_query(at, text("needs PHP (a query after ->getQuery(), which changes with the one that it gave)"));
             return Ok(as_object(changed));
         }
         // Without scopes toBase() gives the query that the model's has inside; with them, that of a copy.
@@ -4703,21 +4712,43 @@ pub mod rust_backend {
     fn json_value(value: &Value) -> Value {
         match model(value) {
             Some(_) => key(value).unwrap_or(Null),
-            None => value.clone(),
+            // The driver binds an object with a text of its own as that text.
+            None => language::stringable(value).unwrap_or_else(|| value.clone()),
         }
+    }
+
+    /// The text with which Laravel binds a float, which has fourteen digits and no point when it is whole.
+    pub fn as_bound(value: Value) -> Value {
+        if let Float(number) = value { text(&php_float(number)) } else { value }
     }
 
     /// The same in a row that PostgreSQL reads from JSON: what a cast wrote for a JSON column is a text of JSON, and
     /// the column has what it says.
     fn written(table: &str, column: &str, value: &Value) -> Value {
         #[cfg(rust_data)]
-        match value {
+        match &json_value(value) {
             Text(json) if data::is_json(table, column) => return parse_json(json).unwrap_or_else(|| value.clone()),
             // Laravel binds a boolean as 1 or 0.
             Bool(value) if !data::is_bool(table, column) => return Int(i64::from(*value)),
+            Float(_) if !data::is_json(table, column) => return as_bound(value.clone()),
             _ => {}
         }
         json_value(value)
+    }
+
+    /// The row as PostgreSQL reads it, with the JSON of a column as the cast wrote it: `{}` is no empty list there.
+    fn row_json(table: &str, row: &[(String, Value)]) -> Result<String> {
+        let entry = |(column, value): &(String, Value)| -> Result<String> {
+            let name = json_text(&text(column))?;
+            #[cfg(rust_data)]
+            if let Text(json) = value {
+                if data::is_json(table, column) && parse_json(json).is_some() {
+                    return Ok(format!("{name}:{}", std::str::from_utf8(json)?));
+                }
+            }
+            Ok(format!("{name}:{}", json_text(&written(table, column, value))?))
+        };
+        Ok(format!("{{{}}}", row.iter().map(entry).collect::<Result<Vec<_>>>()?.join(",")))
     }
 
     // --- Values ----------------------------------------------------------------
@@ -4734,7 +4765,10 @@ pub mod rust_backend {
             object @ Object(_) if data::objects::date(object).is_some() => Ok(data::objects::date(object).unwrap_or_default()),
             object @ Object(_) if matches!(plain_object(object), Some((class, _)) if class == URI) => string(&plain_object(object).map_or(Null, |(_, parts)| parts[0].1.clone())),
             object @ Object(_) if language::stringable(object).is_some() => string(&language::stringable(object).unwrap_or(Null)),
-            other => Err(format!("expected text, got {}", shown(other)).into()),
+            other => match language::own_text(other)? {
+                Some(written) => Ok(written),
+                None => Err(format!("expected text, got {}", shown(other)).into()),
+            },
         }
     }
 
@@ -6244,7 +6278,7 @@ pub mod rust_backend {
         if !is_service && !crate::factories::APPLICATION.iter().any(|space| class.starts_with(space)) || info(class).is_ok() {
             return None;
         }
-        Some(format!("{LACKS_A_CLASS}{class}: {REGISTER}{asked})"))
+        Some(events::gap(class).unwrap_or_else(|| format!("{LACKS_A_CLASS}{class}: {REGISTER}{asked})")))
     }
 
     /// The same for the place of a double of a facade: `Artisan::double`.
@@ -8885,6 +8919,59 @@ pub mod rust_backend {
             Ok(Some(Array(all)))
         }
 
+        /// What a listener gives to a column of JSON, with its dates as PHP writes them there. An array that doesn't say which
+        /// of its texts are dates needs PHP.
+        fn sure_json(&self, source: &Expr, value: Value) -> Result<Value> {
+            if !events::listening() || !events::may_have_dates(&value) {
+                return Ok(value);
+            }
+            let value = self.told_json(source, value)?;
+            events::tells_texts(&value);
+            Ok(value)
+        }
+
+        /// The same for a property, when it is a column: an object keeps its dates.
+        fn sure_property(&mut self, target: &Expr, source: &Expr, value: Value) -> Result<Value> {
+            let Expr::Property(object, ..) = target else { return Ok(value) };
+            let is_column = events::listening() && events::may_have_dates(&value) && matches!(&**object, Expr::Variable(name) if name != "this") && is_model(&self.eval(object)?);
+            if is_column { self.sure_json(source, value) } else { Ok(value) }
+        }
+
+        fn told_json(&self, source: &Expr, value: Value) -> Result<Value> {
+            let unknown = || Err("needs PHP (the JSON of an array with a moment, which may be a date or its text)".into());
+            match (source, value) {
+                (Expr::Array(written), Array(items)) if events::may_have_dates(&Array(items.clone())) => {
+                    if written.len() != items.len() || written.iter().any(|(_, _, spread)| *spread) {
+                        return unknown();
+                    }
+                    Ok(Array(written.iter().zip(items).map(|((_, of, _), (key, item))| Ok((key, self.told_json(of, item)?))).collect::<Result<_>>()?))
+                }
+                (_, Text(moment)) if events::is_moment(&moment) => match self.made(source) {
+                    Some(Made::Date | Made::End) => method(&self.to_the_end(source, Text(moment)), &Expr::Literal(Null), "toJSON", Vec::new()),
+                    _ if self.is_text(source) || matches!(source, Expr::Method(_, name, ..) if name == "format") => Ok(Text(moment)),
+                    _ => unknown(),
+                },
+                (_, value) if events::may_have_dates(&value) => unknown(),
+                (_, value) => Ok(value),
+            }
+        }
+
+        /// The same for the columns of `update(['meta' => [...]])`.
+        fn sure_columns(&self, name: &str, sources: &[Expr], args: &mut [Value]) -> Result<()> {
+            if !events::listening() || sources.len() != args.len() || !matches!(name, "create" | "createQuietly" | "fill" | "firstOrCreate" | "firstOrNew" | "forceCreate" | "forceFill" | "make" | "update" | "updateOrCreate" | "updateQuietly") {
+                return Ok(());
+            }
+            for (source, arg) in sources.iter().zip(args) {
+                let (Expr::Array(written), Array(items)) = (source, arg) else { continue };
+                if written.len() == items.len() && !written.iter().any(|(_, _, spread)| *spread) {
+                    for ((_, of, _), (_, item)) in written.iter().zip(items.iter_mut()).filter(|(_, (_, item))| matches!(item, Array(_))) {
+                        *item = self.sure_json(of, item.clone())?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
         /// What a function asks of an object that is a text or an array here, when that answers another thing.
         fn of_object(&self, name: &str, args: &[Expr], value: &Value) -> Result<Option<Value>> {
             #[cfg(rust_data)]
@@ -8895,8 +8982,11 @@ pub mod rust_backend {
             if let "is_array" | "is_object" | "is_string" | "is_scalar" | "is_int" | "is_numeric" | "gettype" | "get_debug_type" | "get_class" | "serialize" | "var_export" | "print_r" | "in_array" | "array_search" | "json_encode" | "(string)" | "strval" = name.trim_start_matches('\\') {
                 data::objects::told_apart(name, value)?;
             }
-            let Some(made) = args.first().and_then(|arg| self.made(arg)).filter(|_| *value != Null) else { return Ok(None) };
             let name = name.trim_start_matches('\\');
+            if name == "json_encode" && args.len() == 1 && events::listening() && events::may_have_dates(value) {
+                return Ok(Some(function(name, vec![self.told_json(&args[0], value.clone())?])?));
+            }
+            let Some(made) = args.first().and_then(|arg| self.made(arg)).filter(|_| *value != Null) else { return Ok(None) };
             Ok(match (name, made) {
                 ("is_object", Made::Dates) => None,
                 ("is_object", _) => Some(Bool(true)),
@@ -9518,6 +9608,7 @@ pub mod rust_backend {
                     if read && plain_object(&object).is_some_and(|(class, _)| laravel_data::class_of(&class).is_some()) {
                         return Err(format!("needs PHP (->{name} = of the data of a model)").into());
                     }
+                    let value = language::property_of_type(&object, name, value)?;
                     if set_property(&object, name, value.clone()) {
                         return Ok(());
                     }
@@ -9809,6 +9900,7 @@ pub mod rust_backend {
                         (Some(only), Expr::Variable(_) | Expr::Property(..)) => language::unsized_value(only),
                         _ => value?,
                     };
+                    let value = if matches!((&**target, &value), (Expr::Property(..), Array(_))) { self.sure_property(target, given, value)? } else { value };
                     let made = self.made(given);
                     let is_text = self.is_text(given);
                     if let (Expr::Variable(name), false) = (&**target, is_text) {
@@ -10014,6 +10106,7 @@ pub mod rust_backend {
                             return xml::simple_property(&object, name);
                         }
                         if let Some((_, value)) = properties.into_iter().find(|(key, _)| key == name) {
+                            language::read_property(&class, name, &value, matches!(&*from, Expr::Variable(own) if own == "this" || own == "__observer"))?;
                             // A queue in Rust knows when the job is for: PHP has it as a date.
                             #[cfg(rust_data)]
                             if name == "delay" && matches!(value, Text(_)) && jobs::app_job(&class).is_some() {
@@ -10230,6 +10323,8 @@ pub mod rust_backend {
                     if (name == "json" || name.ends_with("Json")) && target == Object(u64::MAX) && sources.iter().any(|arg| matches!(self.made(arg), Some(Made::Date | Made::End | Made::Dates))) {
                         return Err("needs PHP (a date in the JSON of a request that a closure sends)".into());
                     }
+                    let mut args = args;
+                    self.sure_columns(name, &sources, &mut args)?;
                     let mut target = target;
                     if !args.is_empty() {
                         self.is_now(object, &mut target);
@@ -10809,7 +10904,7 @@ pub mod rust_backend {
                         _ => (left, right),
                     };
                     match *op {
-                        "." if [&left, &right].iter().any(|side| language::stringable(side).is_some()) => text(&(string(&left)? + &string(&right)?)),
+                        "." if [&left, &right].iter().any(|side| language::stringable(side).is_some() || plain_object(side).is_some_and(|(class, _)| events::is_listened(&class))) => text(&(string(&left)? + &string(&right)?)),
                         "." if made || other => {
                             // Without the fraction of its second, nor its offset.
                             let written = |date: Value, is: bool| -> Result<Vec<u8>> {
@@ -11778,6 +11873,7 @@ pub mod rust_backend {
             return invoke(&php(source, Vec::new())?, args);
         }
         Ok(match (name, args.as_slice()) {
+            ("event", [event]) if events::hears_nobody(event)? => Array(Vec::new()),
             ("now", []) => text(&now()),
             ("now", [name @ Text(_)]) if zone().iana_name() == Some(string(name)?.as_str()) => text(&now()),
             ("time", []) => Int(laravel::now().timestamp().as_second()),
@@ -12035,7 +12131,7 @@ pub mod rust_backend {
                     return Err(format!("json_encode() with the flags {flags}").into());
                 }
                 let mut out = String::new();
-                php_json(value, flags, &mut out)?;
+                php_json(&language::jsonable(value)?, flags, &mut out)?;
                 text(&language::laid_out(&out, flags))
             }
             ("json_decode", [value, rest @ ..]) => match language::decoded(&bytes_of(value)?, rest)? {
@@ -13118,6 +13214,11 @@ pub mod rust_backend {
             // fakes, whose assertions take the Rust type: a PHP class names it by its last segment.
             #[cfg(all(rust_data, not(php_application)))]
             ("Mail", "raw" | "mailer", _) if FAKES.with_borrow(|fakes| fakes.mail.is_none()) && helper("Mail::deliver").is_some() => forms::mail(name, &args)?,
+            #[cfg(all(rust_data, not(php_application)))]
+            ("Queue", "before" | "after", [listener @ Callback(_)]) => {
+                doubles::queue::listen(if name == "before" { "JobProcessing" } else { "JobProcessed" }, listener)?;
+                Null
+            }
             ("Mail" | "Notification" | "Queue" | "Bus", _, _) => fake_call(facade(class), name, &args)?,
             ("Sanctum", "actingAs", [user, rest @ ..]) => {
                 acting_as(user.clone(), rest.first().cloned().unwrap_or(list![]), rest.get(1).unwrap_or(&text("sanctum")))?;
@@ -13143,8 +13244,8 @@ pub mod rust_backend {
                 Null
             }
             #[cfg(all(rust_data, not(php_application)))]
-            ("Event", "listen", [event, listener @ Callback(_)]) if string(event)?.trim_start_matches('\\') == "Illuminate\\Queue\\Events\\JobProcessing" => {
-                doubles::queue::listen(listener)?;
+            ("Event", "listen", [event, listener @ Callback(_)]) if doubles::queue::event(&string(event)?).is_some() => {
+                doubles::queue::listen(doubles::queue::event(&string(event)?).ok_or("an event of the queue")?, listener)?;
                 Null
             }
             // The events of the application stay in its process: this listener would hear nothing, and a test that
@@ -15807,7 +15908,7 @@ pub mod rust_backend {
             let mut found = helper(with_target(target, args))?;
             // $customer->products() of the project's own: its query, which attach() and sync() ask whose it is.
             if relation && found.plain_entry(&text("__query")).is_some() {
-                found = as_object(data::through_pivot(target, name, found)?);
+                found = as_object(data::as_relation(data::through_pivot(target, name, found)?, false)?);
                 STATE.with_borrow_mut(|state| state.relations.push((found.clone(), target.clone(), name.to_owned())));
             }
             return Ok(found);
@@ -16403,7 +16504,7 @@ pub mod rust_backend {
                     // A relation of a kind that has no writes here: that of `morphTo()`, whose columns say the class.
                     #[cfg(rust_data)]
                     if args.is_empty() {
-                        if let Some(query) = data::relation_query(target, name)? {
+                        if let Some(query) = data::called_relation(target, name)? {
                             return Ok(query);
                         }
                     }
