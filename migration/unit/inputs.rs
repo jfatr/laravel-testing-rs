@@ -66,7 +66,7 @@ pub fn changed(root: &std::path::Path, record: &std::path::Path) -> Option<Strin
     changed_from(root, &before)
 }
 
-/// Compare with the inputs embedded in a compiled browser suite.
+/// Compare with the inputs recorded when the application was generated.
 pub fn changed_from(root: &std::path::Path, before: &str) -> Option<String> {
     let now = state(root);
     if before == now {

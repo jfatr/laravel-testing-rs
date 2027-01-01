@@ -743,6 +743,8 @@ final class PestCompiler
     }
 
     private int $explicitFailures = 0;
+    // The checks that PHPUnit makes, in PHP. What the others fail with is no exception that PHP or the test can catch.
+    private int $phpChecks = 0;
 
     private function recordCheck(int $count = 1): void
     {
@@ -4025,6 +4027,7 @@ final class PestCompiler
             if ((string)$x->name==='fail') $this->explicitFailures++;
             $this->call('\\PHPUnit\\Framework\\Assert::'.$x->name,$x);
             $this->recordCheck();
+            ++$this->phpChecks;
             return;
         }
         if ($this->browserPage && $this->ownCheck($x)) {
@@ -4316,8 +4319,11 @@ final class PestCompiler
                     if ($negated) $checks = 1;
                     $validator = $negated ? 'check_no_exception' : 'check_exception';
                 }
+                // What a failed assertion of the callback gives in Pest: it matches, or it is one more exception.
+                $takesFailure = $negated ? !self::matchesFailure($class) || $message!=='None' : self::matchesFailure($class);
+                $rustChecks = $this->checks-$this->phpChecks;
                 $negated = false;
-                $this->lines[] = $validator.'((|| -> Result<()> {';
+                $this->lines[] = $validator.'(catching(|| -> Result<()> {';
                 if ($subject instanceof E\Closure) {
                     $saved = $this->variables;
                     $savedRefs = $this->references;
@@ -4355,7 +4361,8 @@ final class PestCompiler
                     $this->variables = $outer;
                     $this->references = $outerRefs;
                 }
-                $this->lines[] = 'Ok(()) })(), '.$class.', '.$message.')?;';
+                must(!$takesFailure || $this->checks-$this->phpChecks===$rustChecks,$call,'toThrow() of an assertion made in Rust');
+                $this->lines[] = 'Ok(()) }), '.$class.', '.$message.')?;';
                 $this->recordCheck($checks);
                 if ($inspect !== null) $this->invoke('$args[0]($args[1])',[$inspect,$caught]);
                 $actual = 'exception';
@@ -4771,6 +4778,14 @@ final class PestCompiler
             $negated = false;
         }
         must(!$pendingProperty && !$negated && $actual !== null,$x,'incomplete expectation');
+    }
+
+    // Whether the class that toThrow() expects, as Rust has it, can be one of a failed assertion. One that only
+    // the run knows can.
+    private static function matchesFailure(string $class): bool
+    {
+        return !str_starts_with($class,'text(') || str_contains($class,'PHPUnit') ||
+            in_array($class,['text("Exception")','text("Throwable")','text("RuntimeException")','text("Stringable")'],true);
     }
 
     private function exceptionSpec(E\MethodCall $call, bool $inline = false): array
@@ -5812,8 +5827,9 @@ final class PestCompiler
         }
         $bodyCalls = $this->calls;
         $bodyFailures = $this->explicitFailures;
-        $throws = (bool)$exception;
-        if ($throws) $this->lines[] = 'check_exception_body(|| -> Result<()> {';
+        if ($exception) $this->lines[] = 'check_exception_body(|| -> Result<()> {';
+        $rustChecks = $this->checks-$this->phpChecks;
+        $this->swallowedAssertions([$body,...array_merge(...array_values($hooks))]);
         $this->prepareReferences($body->stmts);
         $deferred = [];
         $expecting = null;
@@ -5837,7 +5853,8 @@ final class PestCompiler
                     must($exception===null,$op,'multiple exception expectations');
                     $exception = (string)$op->name==='expectException' ? $this->exceptionSpec($op)
                         : ['text("Throwable")','Some('.$this->value($expected).')',1];
-                    $this->lines[] = 'check_exception((|| -> Result<()> {';
+                    $this->lines[] = 'check_exception_body(|| -> Result<()> {';
+                    $rustChecks = $this->checks-$this->phpChecks;
                     $expecting = [(string)$op->name,count($this->lines)];
                     continue;
                 }
@@ -5868,7 +5885,8 @@ final class PestCompiler
         }
         if ($exception) {
             [$class,$message,$checks] = $exception;
-            $this->lines[] = 'Ok(()) }'.($throws ? '' : ')()').', '.$class.', '.$message.')?;';
+            must(!str_contains($class,'PHPUnit') || $this->checks-$this->phpChecks===$rustChecks,$x,'throws() of an assertion made in Rust');
+            $this->lines[] = 'Ok(()) }, '.$class.', '.$message.')?;';
             $this->recordCheck($checks);
         }
         if (!$cleanup) array_splice($this->lines,$projectChecks,0,$this->projectCheck());

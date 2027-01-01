@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
 /** One of many of a meter, which is deleted without losing its row. */
@@ -17,5 +18,11 @@ class Reading extends Model
     public function replaced(): BelongsTo
     {
         return $this->belongsTo(self::class, 'replaced_id')->withTrashed();
+    }
+
+    /** The last of those that are instead of this one: of its own table. */
+    public function replacement(): HasOne
+    {
+        return $this->hasOne(self::class, 'replaced_id')->latestOfMany();
     }
 }

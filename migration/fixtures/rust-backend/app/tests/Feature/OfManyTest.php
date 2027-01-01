@@ -85,3 +85,17 @@ it('has the deleted rows of a relation that asks for them', function () {
         ->and(Meter::first()->allReadings()->orderBy('id')->pluck('label')->all())->toBe(['one', 'two', 'three', 'four', 'six', 'seven', 'eight'])
         ->and(Meter::withCount('allReadings')->orderBy('id')->pluck('all_readings_count')->all())->toBe([7, 0, 1, 0]);
 });
+
+it('finds the one of many in its own table', function () {
+    meters();
+    $one = Reading::where('label', 'one')->first();
+    Reading::whereIn('label', ['two', 'four'])->update(['replaced_id' => $one->id]);
+    Reading::withTrashed()->where('label', 'six')->update(['replaced_id' => $one->id]);
+    $labels = fn ($query) => $query->orderBy('id')->pluck('label')->all();
+
+    expect($one->replacement->label)->toBe('four')
+        ->and($labels(Reading::has('replacement')))->toBe(['one'])
+        ->and($labels(Reading::whereHas('replacement', fn ($query) => $query->where('kind', 'paid'))))->toBe(['one'])
+        ->and($labels(Reading::whereHas('replacement', fn ($query) => $query->where('kind', 'free'))))->toBe([])
+        ->and(Reading::withCount('replacement')->where('meter_id', $one->meter_id)->orderBy('id')->pluck('replacement_count')->all())->toBe([1, 0, 0, 0, 0, 0, 0, 0]);
+});

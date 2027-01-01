@@ -18,6 +18,8 @@ final class RustData
     private static ?\WeakMap $later = null;
     /** @var resource|\Socket|null */
     private static $socket = null;
+    /** The process that opened the socket for SQLite. */
+    private static ?int $process = null;
     private static ?\PDO $lent = null;
     private static bool $off = false;
     /** Steps that Rust refused: their code => the reason. */
@@ -57,6 +59,9 @@ final class RustData
         $why = null;
         $connection = self::connection($match[1],$why);
         if (!$connection) return self::refuse($step,$why,false);
+        if ($connection instanceof \Illuminate\Database\SQLiteConnection) {
+            return self::refuse($step,'needs PHP (SQLite factories use Laravel to write their rows)',false);
+        }
         if ($why = self::scoped($code,$match[1])) return self::refuse($step,$why,false);
         if (self::$lent!==$connection->getPdo() && !self::lend($connection,$path)) return null;
         if ($why = self::listened()) return self::refuse($step,$why,false);
@@ -458,6 +463,9 @@ final class RustData
         }
         $connection = self::connection($model,$why);
         if (!$connection) return self::refuse($name,$why,false,'reads');
+        if ($connection instanceof \Illuminate\Database\SQLiteConnection) {
+            return self::readSqlite($connection,$path,$name,$step,$args);
+        }
         if ($step===20 && $why = self::scoped($args[0])) return self::refuse($name,$why,false,'reads');
         try {
             if ($step===20) {
@@ -473,6 +481,59 @@ final class RustData
         if (isset($answer['php'])) return self::refuse($name,$answer['php'],$step===20 && str_contains($answer['php'],'needs PHP'),'reads');
         self::note('rust',$name,'','reads');
         return [self::in($answer['value'])];
+    }
+
+    /** Prepare the SQL in Rust, then use Laravel's write PDO and binding rules for the query. */
+    private static function readSqlite(\Illuminate\Database\SQLiteConnection $connection, string $path, string $name, int $step, array $args): ?array
+    {
+        $refuse = static fn(string $why) => self::refuse($name,"needs PHP ($why)",false,'reads');
+        if (!in_array($step,[2,3],true) || !is_string($args[0]) || is_subclass_of($args[0],Model::class)) {
+            return $refuse('SQLite data supports assertions on plain tables');
+        }
+        if (end($args)!==null) return $refuse('the database assertion names a connection');
+        if ($connection->pretending() || $connection->getQueryGrammar()::class!==\Illuminate\Database\Query\Grammars\SQLiteGrammar::class) {
+            return $refuse('the case replaces SQLite query execution or grammar');
+        }
+        $columns = $bindings = [];
+        foreach (($step===2 ? $args[1] : []) as $column=>$value) {
+            if (!is_string($column) || ($value!==null && !is_scalar($value))) {
+                return $refuse('SQLite predicate needs Laravel query bindings');
+            }
+            $columns[] = [$column,$value===null];
+            if ($value!==null) $bindings[] = $value;
+        }
+        $pdo = $connection->getPdo();
+        if (!$pdo instanceof \PDO || $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME)!=='sqlite' || !$pdo->inTransaction()) {
+            return $refuse('the SQLite write PDO has no active case transaction');
+        }
+        if ($why = self::connectSqlite($path)) return $refuse($why);
+        try {
+            $answer = self::ask(['step'=>$step,'table'=>$args[0],'prefix'=>$connection->getTablePrefix(),'columns'=>$columns],1024*1024);
+        } catch (NeedsPhp $why) {
+            return $refuse($why->getMessage());
+        }
+        if (isset($answer['php'])) return self::refuse($name,$answer['php'],false,'reads');
+        // This is the same PDO as Laravel uses for reads inside the transaction. Preserve its exceptions and events.
+        $result = (array)$connection->selectOne($answer['query'],$bindings,false);
+        $value = $step===3 ? (int)array_change_key_case($result)['aggregate'] : (bool)$result['exists'];
+        self::note('rust',$name,'','reads');
+        return [$value];
+    }
+
+    /** Opens the socket of this process. Returns why it can't. A fork has the one of its parent, whose answers would mix. */
+    private static function connectSqlite(string $path): ?string
+    {
+        if (self::$socket && self::$process===getmypid()) return null;
+        self::close();
+        if (!function_exists('socket_create')) return 'SQLite data requires the PHP sockets extension';
+        $socket = socket_create(AF_UNIX,SOCK_STREAM,0);
+        if (!$socket) return 'could not open a socket for the SQLite data process';
+        if (!@socket_connect($socket,$path)) {
+            socket_close($socket);
+            return 'the SQLite data process did not answer';
+        }
+        [self::$socket,self::$process] = [$socket,getmypid()];
+        return null;
     }
 
     /**
@@ -1010,18 +1071,25 @@ final class RustData
     }
 
     /** @param class-string|null $class the model of the step, or null for a table */
-    private static function connection(?string $class, ?string &$why): ?\Illuminate\Database\PostgresConnection
+    private static function connection(?string $class, ?string &$why): ?\Illuminate\Database\Connection
     {
         if ($class!==null && !is_subclass_of($class,Model::class)) return null;
         $database = app('db');
         if (!$database instanceof \Illuminate\Database\DatabaseManager || $database instanceof \Mockery\MockInterface) { $why = 'the case has its own database'; return null; }
         $connection = $class===null ? $database->connection() : (new $class)->getConnection();
-        if (!$connection instanceof \Illuminate\Database\PostgresConnection) { $why = 'it is not PostgreSQL'; return null; }
+        $sqlite = getenv('LARAVEL_TESTING_RS_DATA_DRIVER')==='sqlite';
+        if ($sqlite ? !$connection instanceof \Illuminate\Database\SQLiteConnection : !$connection instanceof \Illuminate\Database\PostgresConnection) {
+            $why = $sqlite ? 'needs PHP (the case connection is not SQLite)' : 'it is not PostgreSQL';
+            return null;
+        }
         if ($connection!==$database->connection()) { $why = 'its model has another connection'; return null; }
         // PHP counts the queries that it hears.
         if (Registry::$queryCounts) { $why = 'the case counts its queries'; return null; }
         // Without a transaction of the case, PHP may ask for a new connection at any time.
-        if ($connection->transactionLevel()<1) { $why = 'the case has no transaction'; return null; }
+        if ($connection->transactionLevel()<1) {
+            $why = $sqlite ? 'needs PHP (the SQLite case has no transaction)' : 'the case has no transaction';
+            return null;
+        }
         if ($connection->logging()) { $why = 'the case reads the query log'; return null; }
         if ($listener = self::counted()) { $why = "$listener listens to the queries"; return null; }
         return $connection;
@@ -1082,20 +1150,21 @@ final class RustData
         self::$socket = self::$lent = null;
     }
 
-    private static function ask(array $request): array
+    private static function ask(array $request, ?int $limit = null): array
     {
-        self::send($request);
+        self::send($request,$limit);
         return self::receive();
     }
 
-    private static function send(array $message): void
+    private static function send(array $message, ?int $limit = null): void
     {
         $json = json_encode($message,JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE|JSON_PRESERVE_ZERO_FRACTION);
         if ($json===false) throw new NeedsPhp('a value that is not text');
+        if ($limit!==null && strlen($json)>$limit) throw new NeedsPhp('the SQLite data request is too large');
         $bytes = pack('N',strlen($json)).$json;
         for ($sent = 0; $sent<strlen($bytes); $sent += $count) {
             $count = @socket_write(self::$socket,substr($bytes,$sent));
-            if ($count===false) self::ended();
+            if ($count===false || $count===0) self::ended();
         }
     }
 

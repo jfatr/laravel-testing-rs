@@ -189,6 +189,59 @@ trait UnitProjectMethods
         return $this->methodTables[$key] = $table;
     }
 
+    // A closure of the test that makes an assertion, given to a method of the project that catches what it throws.
+    // In Pest the project's code takes the failed assertion, and the test can go on. One of Rust fails the case.
+    private function swallowedAssertions(array $nodes): void
+    {
+        $finder = new PhpParser\NodeFinder;
+        $given = [];
+        foreach ($finder->findInstanceOf($nodes,E\Assign::class) as $assign)
+            if ($assign->var instanceof E\Variable && is_string($assign->var->name)) $given[$assign->var->name][] = $assign->expr;
+        foreach ($finder->find($nodes,static fn($node)=>$node instanceof E\CallLike && !$node->isFirstClassCallable()) as $call) {
+            $closures = array_map(static fn($arg)=>$arg->value instanceof E\Variable && is_string($arg->value->name) && count($given[$arg->value->name] ?? [])===1
+                ? $given[$arg->value->name][0] : $arg->value,$call->getArgs());
+            $closures = array_filter($closures,static fn($value)=>$value instanceof E\Closure || $value instanceof E\ArrowFunction);
+            if (!$closures || !$finder->findFirst($closures,static fn($node)=>called($node,['expect']) ||
+                ($node instanceof E\MethodCall || $node instanceof E\StaticCall) && $node->name instanceof Identifier && str_starts_with((string)$node->name,'assert'))) continue;
+            if (called($call,['rescue'])) must(false,$call,'rescue() of an assertion');
+            if ($call instanceof E\New_) [$class,$method] = [$this->classOf($call,$given),'__construct'];
+            elseif ($call instanceof E\StaticCall && $call->class instanceof Name && $call->name instanceof Identifier)
+                [$class,$method] = [in_array(strtolower((string)$call->class),['self','static','parent'],true) ? null : $this->name($call->class,true),(string)$call->name];
+            elseif ($call instanceof E\MethodCall && $call->name instanceof Identifier) [$class,$method] = [$this->classOf($call->var,$given),(string)$call->name];
+            else continue;
+            must($class===null || !$this->catchesFailure($class,strtolower($method)),$call,"$method() catches the assertions of its closure");
+        }
+    }
+
+    // The class of an object that the test makes or resolves by its name, or null.
+    private function classOf(E $x, array $given, int $depth = 0): ?string
+    {
+        if ($x instanceof E\New_) return $x->class instanceof Name ? $this->name($x->class,true) : null;
+        if (called($x,['app','resolve']) && ($x->args[0]->value ?? null) instanceof E\ClassConstFetch && $x->args[0]->value->class instanceof Name)
+            return $this->name($x->args[0]->value->class,true);
+        if ($x instanceof E\Variable && is_string($x->name) && count($given[$x->name] ?? [])===1 && $depth<4)
+            return $this->classOf($given[$x->name][0],$given,$depth+1);
+        return null;
+    }
+
+    // Whether a method of the project, or one of the same class that it calls, catches a failed assertion.
+    private function catchesFailure(string $class, string $method, array $seen = []): bool
+    {
+        if (isset($seen[$method]) || !($entry=$this->methodTable($class)[$method] ?? null) || !($entry['method'] ?? null)) return false;
+        $seen[$method] = true;
+        $this->sourceHashes[$entry['source']] = $entry['hash'];
+        $finder = new PhpParser\NodeFinder;
+        $body = $entry['method']->stmts ?? [];
+        foreach ($finder->findInstanceOf($body,T\Catch_::class) as $catch) foreach ($catch->types as $type)
+            if (in_array(ltrim((string)$type,'\\'),['Throwable','Exception','RuntimeException','Stringable'],true) || str_starts_with(ltrim((string)$type,'\\'),'PHPUnit\\')) return true;
+        if ($finder->findFirst($body,static fn($node)=>$node instanceof E\FuncCall && $node->name instanceof Name && strtolower($node->name->getLast())==='rescue')) return true;
+        $own = static fn($name)=>$name instanceof Name && (in_array(strtolower((string)$name),['self','static'],true) || strcasecmp(ltrim((string)$name,'\\'),ltrim($class,'\\'))===0);
+        foreach ($finder->find($body,static fn($node)=>$node instanceof E\MethodCall && ($node->var instanceof E\Variable && $node->var->name==='this' ||
+            $node->var instanceof E\New_ && $own($node->var->class)) || $node instanceof E\StaticCall && $own($node->class)) as $call)
+            if ($call->name instanceof Identifier && $this->catchesFailure($class,strtolower((string)$call->name),$seen)) return true;
+        return false;
+    }
+
     // The methods of the test case.
     private array $caseTables = [];
     private function caseTable(): array

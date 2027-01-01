@@ -20,6 +20,11 @@ $has = static function (PDO $server, string $sql, string $name): bool {
 };
 try {
     $server = $connect($pgsql ? 'postgres' : '');
+    if ($suite === '--drop-template') {
+        if (! preg_match('/^lt_app_[0-9a-f]{32}$/D', $template)) throw new InvalidArgumentException('Expected a generated template database');
+        $server->exec($pgsql ? "DROP DATABASE IF EXISTS \"$template\" WITH (FORCE)" : "DROP DATABASE IF EXISTS `$template`");
+        exit(0);
+    }
     $database = $pgsql ? 'select 1 from pg_database where datname = ?' : 'select 1 from information_schema.schemata where schema_name = ?';
     echo $has($server, $database, $template) ? 'there' : 'missing', "\n";
     if ($suite === null) exit(0);

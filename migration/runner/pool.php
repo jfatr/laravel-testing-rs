@@ -39,7 +39,7 @@ Suite::initialize($shared->application(),$files);
 Suite::rememberMissingServiceNames();
 // OPcache's memory already gives them to every slot. And the map of a case would not have what it finds loaded.
 $classes = is_dir($config['compiled'] ?? '') ? $config['compiled'].'/classes.json' : null;
-if ((!ini_get('opcache.enable_cli') || ini_get('opcache.file_cache_only')) && !getenv('UNIT_TIA_DIR')) KeptClasses::start($root,$classes);
+if ((!ini_get('opcache.enable_cli') || ini_get('opcache.file_cache_only')) && !getenv('UNIT_TIA_DIR')) KeptClasses::start($root,$classes,$files);
 foreach (array_keys($shared->application()['db']->getConnections()) as $name) $shared->application()['db']->purge($name);
 // Short: the path of a Unix socket has at most 103 bytes.
 $dir = Suite::temporaryDirectory().'/u'.bin2hex(random_bytes(4));
@@ -132,7 +132,7 @@ try {
     };
     if (!runPoolBatches($dir,$slots,$next,__DIR__.'/worker.php',$offset,$poll,(float)($config['timeout'] ?? 0))) $exit = 1;
     KeptClasses::take($queue);
-    if ($exit===0) KeptClasses::keep($root,$classes);
+    KeptClasses::keep($classes);
 } finally {
     $shared->terminate();
     foreach (glob("$dir/*") as $path) unlink($path);

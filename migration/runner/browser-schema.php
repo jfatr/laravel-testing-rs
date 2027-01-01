@@ -78,18 +78,22 @@ if ($mode === 'copy') {
         SQL);
     exit(0);
 }
-if ($mode === 'load') {
-    // The tables of a file of SQL, in the place of those that the database has.
-    if (Illuminate\Support\Facades\DB::getDriverName() !== 'pgsql') throw new InvalidArgumentException('[rust] schema is of PostgreSQL');
-    Illuminate\Support\Facades\DB::unprepared('DROP SCHEMA IF EXISTS laravel_test CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public');
-    Illuminate\Support\Facades\DB::unprepared((string) file_get_contents($argv[2]));
-    exit(0);
-}
-if ($mode === 'create') {
+if ($mode === 'create' || $mode === 'load') {
     // The template's database, when the server has none of its name.
     $config = Illuminate\Support\Facades\DB::connection()->getConfig();
     $pgsql = $config['driver'] === 'pgsql';
     $pdo = new PDO(($pgsql ? 'pgsql' : 'mysql').":host={$config['host']};port={$config['port']}".($pgsql ? ';dbname=postgres' : ''), $config['username'], $config['password'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+    if ($mode === 'load') {
+        if (! $pgsql) throw new InvalidArgumentException('[rust] schema is of PostgreSQL');
+        // A dump can create schemas, extensions and other objects outside public.
+        if (! preg_match('/^lt_app_[0-9a-f]{32}$/D', $config['database'])) throw new InvalidArgumentException('[rust] schema needs a generated template database');
+        $name = '"'.$config['database'].'"';
+        Illuminate\Support\Facades\DB::purge();
+        $pdo->exec("DROP DATABASE IF EXISTS $name WITH (FORCE)");
+        $pdo->exec("CREATE DATABASE $name");
+        Illuminate\Support\Facades\DB::unprepared((string) file_get_contents($argv[2]));
+        exit(0);
+    }
     if (! $pgsql) {
         $pdo->exec('create database if not exists `'.str_replace('`', '``', $config['database']).'`');
     } elseif (! $pdo->query('select 1 from pg_database where datname = '.$pdo->quote($config['database']))->fetchColumn()) {

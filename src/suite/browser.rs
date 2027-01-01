@@ -7,7 +7,7 @@
 use super::{Suite, rust, workers};
 use crate::source;
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -210,8 +210,8 @@ pub(super) fn run(
         .context("Add a [browser] section to run the browser tests with their data in Rust")?;
     let home = suite.base.join(".laravel-test/browser");
     let _lock = rust::lock(suite, "browser")?;
-    let project = Project::new(suite, browser.clone(), home.clone(), false, None)?;
-    project.models()?;
+    let project = Project::new(suite, browser.clone(), home.clone(), false, None, false)?;
+    project.models(true)?;
     let compiled = project.translate(&suite.select(&browser.tests)?, &suite.select(only)?)?;
     let cases = select_case(&compiled, case_name)?;
     summary(cases);
@@ -225,6 +225,9 @@ pub(super) fn run(
         .or(browser.workers)
         .unwrap_or(suite.config.workers.min(workers()))
         .max(1);
+    // Carry the record for this build into both runs without making Cargo depend on its contents.
+    let inputs = tempfile::NamedTempFile::new_in(&home)?;
+    fs::copy(project.generated.join("inputs.txt"), inputs.path())?;
     // Both are built before any runs: a build takes the processor that the times would need.
     for &side in sides {
         // Keep the compiled suite for the selected files reusable when only the case name changes.
@@ -241,7 +244,7 @@ pub(super) fn run(
             BTreeMap::new()
         } else {
             let files = RunFiles::new(&home, side);
-            let found = project.execute(side, &chosen, threads, &files)?;
+            let found = project.execute(side, &chosen, threads, &files, inputs.path())?;
             runs.insert(side.name(), files.json());
             found
         };
@@ -312,31 +315,51 @@ pub(super) fn run(
 
 /// `rust_data`: the process that makes the rows of the factories in Rust, compiled for the application as it
 /// is now. It only reads the application, so a run with nothing new asks cargo and goes on.
-pub(super) fn data(suite: &Suite) -> Result<(PathBuf, fs::File)> {
+pub(super) fn data(suite: &Suite) -> Result<(PathBuf, fs::File, fs::File)> {
     let home = suite.base.join(".laravel-test/data");
-    let _lock = rust::lock(suite, "data")?;
+    // Only one build can rewrite and start the data executable. Existing processes
+    // use their already opened executable and hold a shared application lock.
+    let build_lock = rust::lock(suite, "data")?;
     let browser = suite.config.browser.clone().unwrap_or_default();
-    let project = Project::new(suite, browser, home.clone(), true, None)?;
+    let project = Project::new(suite, browser, home.clone(), true, None, true)?;
     ensure!(
         project.driver == "pgsql",
-        "rust_data needs PostgreSQL, and DB_CONNECTION is {}",
+        "needs PHP (rust_data supports PostgreSQL and SQLite, and DB_CONNECTION is {})",
         project.driver
     );
-    project.models()?;
-    project.write_data()?;
-    let status = Command::new("cargo")
-        .current_dir(home.join("process"))
-        .args(["build", "--quiet"])
-        .env("CARGO_TARGET_DIR", home.join("target"))
-        .status()
-        .context("Cannot start cargo")?;
-    ensure!(
-        status.success(),
-        "The models of the application in Rust do not compile: see the errors above"
-    );
+    let build = || -> Result<()> {
+        project.write_data()?;
+        let status = Command::new("cargo")
+            .current_dir(home.join("process"))
+            .args(["build", "--quiet"])
+            .env("CARGO_TARGET_DIR", home.join("target"))
+            .status()
+            .context("Cannot start cargo")?;
+        ensure!(
+            status.success(),
+            "The models of the application in Rust do not compile: see the errors above"
+        );
+        Ok(())
+    };
+    if project.models(false)? {
+        build()?;
+    } else {
+        project.application_lock.unlock()?;
+        project.application_lock.lock()?;
+        project.models(true)?;
+        build()?;
+        let before = project.stamps()?;
+        project.application_lock.unlock()?;
+        project.application_lock.lock_shared()?;
+        ensure!(
+            project.stamps()? == before && project.models(false)?,
+            "The application changed while starting the Rust data process: run the command again"
+        );
+    }
     Ok((
         home.join("target/debug/laravel-test-data"),
         project.application_lock,
+        build_lock,
     ))
 }
 
@@ -548,6 +571,13 @@ fn engine() -> Result<&'static str> {
     )
 }
 
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+struct TemplateLocation {
+    name: String,
+    host: String,
+    port: String,
+}
+
 pub(super) struct Project<'a> {
     suite: &'a Suite,
     browser: Browser,
@@ -555,6 +585,7 @@ pub(super) struct Project<'a> {
     home: PathBuf,
     /// The common template and factory output for these PHP settings.
     application: PathBuf,
+    old_application: PathBuf,
     /// The models and the facts that depend on which tests and events they support.
     generated: PathBuf,
     other_variant: PathBuf,
@@ -580,6 +611,7 @@ impl<'a> Project<'a> {
         home: PathBuf,
         remote: bool,
         schema: Option<PathBuf>,
+        shared: bool,
     ) -> Result<Self> {
         let env = rust::php_env(suite);
         let driver = env
@@ -593,28 +625,47 @@ impl<'a> Project<'a> {
         let relative = |path: &Path| path.strip_prefix(&suite.base).unwrap_or(path).to_owned();
         // migrate() gives [browser] database precedence over [rust] schema.
         let schema = schema.filter(|_| browser.database.is_none());
-        let database = &suite.config.database;
+        let root = relative(&suite.root);
+        let schema_path = schema.as_deref().map(relative);
+        let boot = browser
+            .boot
+            .as_ref()
+            .map(|boot| relative(&suite.resolve(boot)));
+        let template = suite
+            .config
+            .template
+            .as_ref()
+            .map(|template| (&template.seeder, template.seed));
+        let data = suite.config.rust.as_ref().map(|backend| &backend.data);
         let key = super::digest_text(&format!(
             "{:?}",
             (
-                relative(&suite.root),
-                database,
-                &env,
+                &root,
+                &suite.config.database,
+                &driver,
                 &browser.database,
-                schema.as_deref().map(relative),
-                browser
-                    .boot
-                    .as_ref()
-                    .map(|boot| relative(&suite.resolve(boot))),
-                suite
-                    .config
-                    .template
-                    .as_ref()
-                    .map(|template| (&template.seeder, template.seed)),
-                suite.config.rust.as_ref().map(|backend| &backend.data),
+                &schema_path,
+                &boot,
+                template,
+                data
             )
         ));
-        let application = suite.base.join(".laravel-test/application").join(&key);
+        let old_key = super::digest_text(&format!(
+            "{:?}",
+            (
+                &root,
+                &suite.config.database,
+                &env,
+                &browser.database,
+                &schema_path,
+                &boot,
+                template,
+                data
+            )
+        ));
+        let cache = suite.base.join(".laravel-test/application");
+        let application = cache.join(&key);
+        let old_application = cache.join(old_key);
         let template = if driver == "sqlite" {
             application.join("template.sqlite").display().to_string()
         } else {
@@ -650,12 +701,13 @@ impl<'a> Project<'a> {
         } else {
             (rust, php, native)
         };
-        let application_lock = rust::lock(suite, "application")?;
+        let application_lock = rust::lock_mode(suite, "application", shared)?;
         Ok(Self {
             suite,
             browser,
             home,
             application,
+            old_application,
             generated,
             other_variant,
             model_tests,
@@ -684,9 +736,9 @@ impl<'a> Project<'a> {
         }
         let schema = backend.schema.as_ref().map(|path| suite.resolve(path));
         let suite_tables = schema.is_none();
-        let mut project = Self::new(suite, browser, home.to_owned(), false, schema)?;
+        let mut project = Self::new(suite, browser, home.to_owned(), false, schema, false)?;
         project.suite_tables = suite_tables;
-        project.models()?;
+        project.models(true)?;
         Ok(project)
     }
 
@@ -766,7 +818,8 @@ impl<'a> Project<'a> {
             .env("DB_CONNECTION", &self.driver)
             .env("DB_DATABASE", &self.template)
             .env("DB_URL", "")
-            .env("DATABASE_URL", "");
+            .env("DATABASE_URL", "")
+            .envs(self.database_environment());
         command.env("LARAVEL_TEST_DATA_FOLDERS", self.data_folders());
         command
     }
@@ -791,8 +844,27 @@ impl<'a> Project<'a> {
 
     /// Read the application once for these inputs. The template and factories have their own
     /// stamps because the PHP events variant and the Rust events variant use them both.
-    fn models(&self) -> Result<()> {
-        fs::create_dir_all(&self.generated)?;
+    fn models(&self, write: bool) -> Result<bool> {
+        if write {
+            fs::create_dir_all(&self.generated)?;
+            // A killed writer can leave its tempfile staging directory behind. The application
+            // lock excludes any other writer here, including one extracting facts only.
+            for entry in fs::read_dir(&self.generated)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if entry.file_type()?.is_dir()
+                    && name
+                        .to_str()
+                        .and_then(|name| name.strip_prefix(".tmp"))
+                        .is_some_and(|suffix| {
+                            suffix.len() == 6
+                                && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                        })
+                {
+                    remove_dir(&entry.path())?;
+                }
+            }
+        }
         let state = inputs::state(&self.suite.root);
         let sources = sources(&self.suite.root)?;
         let without_tests: String = sources
@@ -814,6 +886,9 @@ impl<'a> Project<'a> {
             || known_template
                 .split_once(' ')
                 .is_none_or(|(known, _)| known != non_tests);
+        if make_template && !write {
+            return Ok(false);
+        }
         let template = if make_template {
             remove_file(&template_mark)?;
             self.make_template()?;
@@ -833,6 +908,7 @@ impl<'a> Project<'a> {
         };
         let model_version = super::digest_text(&format!("{template}\n{model_sources}"));
         let read_models = fs::read_to_string(&mark).ok().as_deref() != Some(&model_version)
+            || !record.is_file()
             || !self.generated.join("facts-revision.rs").is_file()
             || self.keeps_models() && !self.generated.join("models/src/lib.rs").is_file()
             || ["app.rs", "typed.rs", "facts.json"]
@@ -849,8 +925,12 @@ impl<'a> Project<'a> {
                 })
             });
 
+        if !write {
+            return Ok(!read_models && !read_factories);
+        }
         if !read_models && !read_factories && !make_template {
-            return self.clean_legacy();
+            self.clean_legacy()?;
+            return Ok(true);
         }
         if read_models {
             let known = fs::read_to_string(&read).unwrap_or_default();
@@ -905,7 +985,16 @@ impl<'a> Project<'a> {
         if make_template {
             fs::write(&template_mark, template)?;
         }
-        self.clean_legacy()
+        self.clean_legacy()?;
+        Ok(true)
+    }
+
+    fn stamps(&self) -> Result<[String; 3]> {
+        Ok([
+            fs::read_to_string(self.application.join("template.version"))?,
+            fs::read_to_string(self.application.join("factories.version"))?,
+            fs::read_to_string(self.generated.join("inputs.version"))?,
+        ])
     }
 
     fn application_settings(&self) -> Result<String> {
@@ -920,8 +1009,13 @@ impl<'a> Project<'a> {
             .as_ref()
             .map(|schema| super::digest(schema))
             .transpose()?;
+        let env = rust::php_env(self.suite);
+        ensure!(
+            env == self.env,
+            "The environment of the application in PHP changed: run the command again"
+        );
         Ok(format!(
-            "{} {:?} {} {boot:?} {schema:?}",
+            "{} {:?} {} {boot:?} {schema:?} {env:?}",
             env!("CARGO_PKG_VERSION"),
             self.suite.root,
             runner_digest(self.suite)?,
@@ -930,6 +1024,9 @@ impl<'a> Project<'a> {
 
     /// Retire the caches with the old inputs stamp. Leave the runner's crates, evidence and locks.
     fn clean_legacy(&self) -> Result<()> {
+        if self.old_application.join("template.version").is_file() {
+            remove_dir(&self.old_application)?;
+        }
         let root = self.suite.base.join(".laravel-test");
         for name in ["data", "browser", "rust/data"] {
             let folder = root.join(name);
@@ -967,7 +1064,11 @@ impl<'a> Project<'a> {
 
     /// The database of the application, and its schema.
     fn make_template(&self) -> Result<()> {
-        self.migrate()?;
+        if self.driver == "sqlite" {
+            self.migrate()?;
+        } else {
+            self.replace_template()?;
+        }
         let schema = self.schema()?;
         // After its schema is read: what goes back between two cases is of the copies, and not of the application.
         if self.driver == "pgsql" {
@@ -977,6 +1078,67 @@ impl<'a> Project<'a> {
             )?;
         }
         write_if_changed(&self.application.join("schema.sql"), &schema)
+    }
+
+    fn database_environment(&self) -> impl Iterator<Item = (&'static str, &String)> {
+        ["DB_HOST", "DB_PORT", "DB_USERNAME", "DB_PASSWORD"]
+            .into_iter()
+            .filter_map(|name| self.env.get(name).map(|value| (name, value)))
+    }
+
+    /// Retire the previously recorded templates of this cache if its server changed.
+    /// Drop them before rebuilding, since two addresses may reach the same server.
+    fn replace_template(&self) -> Result<()> {
+        let path = self.application.join("templates.json");
+        let mut recorded: Vec<TemplateLocation> = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .context("Cannot read the template database record")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let endpoint = |key, default| {
+            self.env
+                .get(key)
+                .filter(|value| !value.is_empty())
+                .map_or(default, String::as_str)
+                .to_owned()
+        };
+        let current = TemplateLocation {
+            name: self.template.clone(),
+            host: endpoint("DB_HOST", "127.0.0.1"),
+            port: endpoint(
+                "DB_PORT",
+                if self.driver == "pgsql" {
+                    "5432"
+                } else {
+                    "3306"
+                },
+            ),
+        };
+        recorded.retain(|old| {
+            if old == &current || old.name != self.template {
+                return old.name == self.template;
+            }
+            let removed = Command::new("php")
+                .arg(self.suite.asset("runner/databases.php"))
+                .args([&self.driver, &old.name, "--drop-template"])
+                .envs(self.database_environment())
+                .env("DB_HOST", &old.host)
+                .env("DB_PORT", &old.port)
+                .output()
+                .is_ok_and(|output| output.status.success());
+            if !removed {
+                eprintln!(
+                    "Could not retire a previous template database; it remains in the cache record."
+                );
+            }
+            !removed
+        });
+        self.migrate()?;
+        if !recorded.contains(&current) {
+            recorded.push(current);
+        }
+        super::write_report(&path, &serde_json::to_value(recorded)?)
     }
 
     fn read_factories(&self) -> Result<()> {
@@ -1053,6 +1215,9 @@ impl<'a> Project<'a> {
                 &self.other_variant.join("models/src"),
             )?;
             write_if_changed(&self.generated.join("models/src/lib.rs"), format!("// Written by `cargo laravel-test suite browser`. Models: {revision}\n#![recursion_limit = \"512\"] // a json! with a whole configuration\npub mod connections;\npub mod dates;\npub mod enums;\npub mod fake;\npub mod models;\n{}", if self.remote { "pub mod backend;\n" } else { "" }).as_bytes())?;
+        } else {
+            // A facts-only refresh cannot stamp models left by a previous browser run as current.
+            remove_dir(&self.generated.join("models"))?;
         }
         Ok(())
     }
@@ -1080,11 +1245,7 @@ impl<'a> Project<'a> {
         if self.suite_tables {
             command.arg(suite);
         }
-        for name in ["DB_HOST", "DB_PORT", "DB_USERNAME", "DB_PASSWORD"] {
-            if let Some(value) = self.env.get(name) {
-                command.env(name, value);
-            }
-        }
+        command.envs(self.database_environment());
         let output = command
             .stderr(Stdio::inherit())
             .output()
@@ -1121,6 +1282,14 @@ impl<'a> Project<'a> {
                 "copy the database of the project",
             );
         }
+        if let Some(schema) = &self.schema {
+            return self.done(
+                self.php("runner/browser-schema.php")
+                    .arg("load")
+                    .arg(schema),
+                "load [rust] schema",
+            );
+        }
         if self.driver == "sqlite" {
             let _ = fs::remove_file(&self.template);
             fs::write(&self.template, b"")?;
@@ -1129,14 +1298,6 @@ impl<'a> Project<'a> {
                 self.php("runner/browser-schema.php").arg("create"),
                 "create the database of the browser tests",
             )?;
-        }
-        if let Some(schema) = &self.schema {
-            return self.done(
-                self.php("runner/browser-schema.php")
-                    .arg("load")
-                    .arg(schema),
-                "load [rust] schema",
-            );
         }
         let output = self
             .template_php()
@@ -1831,13 +1992,13 @@ impl<'a> Project<'a> {
         let marked = self.database_url("\u{1}");
         let (before, after) = marked.split_once('\u{1}').context("a database URL")?;
         Ok(format!(
-            "mod settings {{\n    pub const DRIVER: &str = {:?};\n    pub const TEMPLATE: &str = {:?};\n    pub const ROOT: &str = {:?};\n    pub const LANES: &str = {:?};\n    pub const SERVER: &str = {:?};\n    pub const INPUTS: &str = include_str!({:?});\n    pub static ENV: &[(&str, &str)] = &[{env}];\n    pub fn lane(number: usize) -> String {{\n        {lane}\n    }}\n    pub fn database_url(database: &str) -> String {{\n        format!(\"{{}}{{database}}{{}}\", {before:?}, {after:?})\n    }}\n}}\n",
+            "mod settings {{\n    pub const DRIVER: &str = {:?};\n    pub const TEMPLATE: &str = {:?};\n    pub const ROOT: &str = {:?};\n    pub const LANES: &str = {:?};\n    pub const SERVER: &str = {:?};\n    pub const INPUTS: &str = {:?};\n    pub static ENV: &[(&str, &str)] = &[{env}];\n    pub fn lane(number: usize) -> String {{\n        {lane}\n    }}\n    pub fn database_url(database: &str) -> String {{\n        format!(\"{{}}{{database}}{{}}\", {before:?}, {after:?})\n    }}\n}}\n",
             self.driver,
             self.template,
             self.suite.root.display().to_string(),
             lanes.display().to_string(),
             server.display().to_string(),
-            self.included(&self.generated.join("inputs.txt"), "../../.."),
+            self.included(&self.generated.join("inputs.txt"), "../.."),
         ))
     }
 
@@ -1980,6 +2141,7 @@ impl<'a> Project<'a> {
         cases: &[&Case],
         threads: usize,
         files: &RunFiles,
+        inputs: &Path,
     ) -> Result<BTreeMap<String, Outcome>> {
         let _ = fs::remove_file(&files.results);
         fs::write(&files.results, b"")?;
@@ -1987,6 +2149,7 @@ impl<'a> Project<'a> {
         command.args(["--", "--exact", &format!("--test-threads={threads}")]);
         command.args(cases.iter().filter_map(|case| case.test.as_ref()));
         command.env("LARAVEL_TEST_RESULTS", &files.results);
+        command.env("LARAVEL_TEST_BROWSER_INPUTS", inputs);
         if std::env::var_os("RUST_MIN_STACK").is_none() {
             command.env("RUST_MIN_STACK", (16 << 20).to_string());
         }

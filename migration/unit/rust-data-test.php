@@ -56,3 +56,30 @@ if (substr_count($made,'RustData::made(')!==2) throw new RuntimeException("Expec
 foreach (["'\\\\Tests\\\\Local::factory()->create()',[],false","'\\\\App\\\\Models\\\\Team::factory()->create([ \\'owner_id\\' => {$m}->id, \\'made_at\\' => \\\\time(), ] + $m)',[\$this->owner,\$given],false"] as $step)
     if (!str_contains($made,$step) && !str_contains($made,str_replace('\\\\time()','time()',$step))) throw new RuntimeException("Expected $step in:\n$made");
 echo 'Verified ',count($cases)," steps of the data in Rust\n";
+
+// A fork asks on a socket of its own: on the one of its parent, each could read the answer of the other.
+if (function_exists('pcntl_fork') && function_exists('socket_create')) {
+    $path = sys_get_temp_dir().'/rust-data-'.getmypid().'.sock';
+    $server = socket_create(AF_UNIX,SOCK_STREAM,0);
+    socket_bind($server,$path);
+    socket_listen($server);
+    socket_set_nonblock($server);
+    $connect = new ReflectionMethod(RustData::class,'connectSqlite');
+    $accepted = static function () use ($server): int { for ($n = 0; @socket_accept($server); ++$n); return $n; };
+    try {
+        $connect->invoke(null,$path);
+        $connect->invoke(null,$path);
+        if (($n=$accepted())!==1) throw new RuntimeException("Expected one connection of a process, got $n");
+        $child = pcntl_fork();
+        if ($child===0) {
+            $connect->invoke(null,$path);
+            posix_kill(getmypid(),SIGKILL); // Nothing of the parent runs at the end of its copy.
+        }
+        pcntl_waitpid($child,$status);
+        if (($n=$accepted())!==1) throw new RuntimeException("Expected a connection of the fork, got $n");
+    } finally {
+        socket_close($server);
+        unlink($path);
+    }
+}
+echo "Verified the socket of each process\n";

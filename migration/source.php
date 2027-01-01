@@ -470,7 +470,9 @@ final class RustSource
     public function render(array $cases, string $path): array
     {
         $this->reserve();
-        $names = $used = [];
+        $names = [];
+        preg_match_all('~\bfn (\w+)\b~',$this->code,$functions);
+        $used = array_fill_keys($functions[1],true);
         foreach ($cases as $id=>$label) {
             $name = trim(preg_replace('~[^a-z0-9]+~','_',strtolower(iconv('UTF-8','ASCII//TRANSLIT//IGNORE',
                 preg_replace('~(?<=[a-z0-9])(?=[A-Z])~','_',$label)) ?: '')),'_');
@@ -478,7 +480,7 @@ final class RustSource
             if ($name==='' || ctype_digit($name[0])) $name = "case_$name";
             if (!str_contains($name,'_')) $name = "test_$name"; // Never a keyword or a runtime item.
             $base = $name;
-            for ($i=2;isset($used[$name]) || preg_match('~\bfn '.$name.'\b~',$this->code);++$i) $name = $base.'_'.$i;
+            for ($i=2;isset($used[$name]);++$i) $name = $base.'_'.$i;
             $used[$name] = true;
             $names[$id] = $name;
         }
@@ -836,7 +838,8 @@ function translateAll(UnitCompiler $compiler, array $files, array $config, array
             gc_disable();
             $kept = memory_get_usage();
             $save = static fn(string $path, array $row)=>fwrite($out,json_encode([$path,$row],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES|JSON_UNESCAPED_UNICODE)."\n");
-            // Files that turn out to need Pest: this process asks for them, and goes on with others meanwhile.
+            // The first file that turns out to need Pest: this process asks for it, and goes on with others meanwhile, so a
+            // project with one waits for nothing. One question answers for the rest at the end: each boots the application.
             $later = [];
             $answered = static function (bool $wait) use (&$later,&$enums,$compiler,$config,$root,$target,$save): void {
                 foreach ($later as $path=>[$asking,$answer,$row]) {
@@ -852,7 +855,8 @@ function translateAll(UnitCompiler $compiler, array $files, array $config, array
                 $row = $manifest[$path] ?? translate($compiler,$path,$root,$target,$enums);
                 if (isset($early[$path]) && pestHelps($row,"$root/$path",$config)) $known ??= pestTests("$target/rows-early.json");
                 if (isset($known[$path]) && pestHelps($row,"$root/$path",$config)) $row = translateAgain($compiler,$path,$known[$path],$row,$config,$root,$target,$enums);
-                elseif (!$manifest && !isset($early[$path]) && isset($config['datasets']) && !($config['whole'] ?? false) && count($later)<2 && pestHelps($row,"$root/$path",$config)) {
+                elseif (!$manifest && !isset($early[$path]) && isset($config['datasets']) && !($config['whole'] ?? false) &&
+                    pestHelps($row,"$root/$path",$config) && @fopen("$target/rows-asked.json",'x')) {
                     $answer = "$target/rows-".getmypid().'-'.unpack('N',$next)[1].'.json';
                     $later[$path] = [askPest($config,[$path],$answer),$answer,$row];
                     continue;

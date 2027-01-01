@@ -249,6 +249,8 @@ foreach (array_unique($classes) as $class) {
         }
     }
     foreach ($type->getMethods(ReflectionMethod::IS_PUBLIC | ReflectionMethod::IS_PROTECTED) as $method) {
+        // The helper guesses a name from its caller. Only a model's actual relation has columns.
+        if ($method->name === 'morphTo' && $method->getDeclaringClass()->getName() === Model::class) continue;
         $returns = $method->getReturnType();
         $returns = $returns instanceof ReflectionNamedType ? $returns->getName() : '';
         // The methods of the framework's traits are the class's own for reflection.
@@ -293,8 +295,8 @@ foreach (array_unique($classes) as $class) {
             }
             $ofMany = method_exists($relation, 'isOneOfMany') && $relation->isOneOfMany();
             // has() asks for the one of many with a method that staudenmeir/eloquent-json-relations replaces, where any of
-            // them will do, and that has two tables of one name when the model is related to itself.
-            if ($ofMany && (!str_starts_with((new ReflectionMethod($relation, 'getRelationExistenceQuery'))->getFileName(), dirname((string) (new ReflectionClass(R\Relation::class))->getFileName()).'/') || $relation->getRelated()->getTable() === $model->getTable()))
+            // them will do.
+            if ($ofMany && !str_starts_with((new ReflectionMethod($relation, 'getRelationExistenceQuery'))->getFileName(), dirname((string) (new ReflectionClass(R\Relation::class))->getFileName()).'/'))
                 $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
             // One of a package, as belongsToJson(), finds its rows in a way of its own. That of a morphTo() is only the column
             // of the other row, which $morphOwners has by asking the relation.
