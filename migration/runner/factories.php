@@ -1244,7 +1244,7 @@ foreach ($classes as $class) if (is_subclass_of($class, Throwable::class) && !in
 $rust .= "];\n\n/// The listeners that the application queues, which Queue::fake() has as CallQueuedListener.\npub static QUEUED_LISTENERS: &[&str] = &[\n";
 foreach (queuedListeners() as $class) $rust .= '    '.rustString($class).",\n";
 $rust .= "];\n\n/// The jobs that the application only dispatches in a batch or when one ends, which Bus::fake() never runs, and whether each is one of the jobs of the batch.\npub static BATCHED: &[(&str, bool)] = &[\n";
-foreach (batchedJobs($root, array_keys($ancestors), $parser) as $class) $rust .= '    ('.rustString($class).', '.(in_array(Illuminate\Bus\Batchable::class, class_uses_recursive($class), true) ? 'true' : 'false')."),\n";
+foreach (batchedJobs($root, array_keys($ancestors), $parser, $kept) as $class) $rust .= '    ('.rustString($class).', '.(in_array(Illuminate\Bus\Batchable::class, class_uses_recursive($class), true) ? 'true' : 'false')."),\n";
 $observers = [];
 $rust .= "];\n\n/// The closures that a model gives to its events: model, where, and what it does, in PHP.\npub static LISTENERS: &[(&str, &str, &str)] = &[\n";
 $heard = '';
@@ -2451,18 +2451,9 @@ function methodParameters(?ReflectionMethod $method): array
  *
  * @return list<string>
  */
-function batchedJobs(string $root, array $jobs, PhpParser\Parser $parser): array
+function batchedJobs(string $root, array $jobs, PhpParser\Parser $parser, Kept $kept): array
 {
-    $finder = new PhpParser\NodeFinder;
     $jobs = array_flip(array_filter($jobs, static fn (string $class): bool => jobParameters($class) !== null));
-    $isBatch = static fn (Node $node): bool => $node instanceof E\StaticCall && $node->class instanceof Node\Name && $node->name instanceof Node\Identifier &&
-        in_array($node->class->toString(), [Illuminate\Support\Facades\Bus::class, 'Bus'], true) && $node->name->toString() === 'batch';
-    // `new SendJob(...)` and `SendJob::dispatch(...)`.
-    $made = static fn (Node $node): ?string => match (true) {
-        !$node instanceof E\New_ && !($node instanceof E\StaticCall && $node->name instanceof Node\Identifier && str_starts_with($node->name->toString(), 'dispatch')),
-        !$node->class instanceof Node\Name, !isset($jobs[$node->class->toString()]) => null,
-        default => $node->class->toString(),
-    };
     $files = [];
     foreach (['app', 'routes'] as $folder) {
         if (is_dir("$root/$folder")) foreach (phpFiles("$root/$folder") as $file) $files[$file->getPathname()] = contents($file);
@@ -2470,7 +2461,40 @@ function batchedJobs(string $root, array $jobs, PhpParser\Parser $parser): array
     $batched = $alone = [];
     foreach ($files as $file => $text) {
         if (!str_contains($text, 'Bus::batch(')) continue;
-        $tree = parsed($file, $parser);
+        foreach ($kept->of('jobs', $file, static fn () => jobCalls(parsed($file, $parser), true)) as [$class, $within, $around]) {
+            if (!isset($jobs[$class])) continue;
+            if ($within || $around && in_array(Illuminate\Bus\Batchable::class, class_uses_recursive($class), true)) $batched[$class] = true;
+            else $alone[$class] = true;
+        }
+    }
+    foreach ($files as $file => $text) {
+        if (str_contains($text, 'Bus::batch(')) continue;
+        $named = array_filter(array_keys($batched), static fn (string $class): bool => str_contains($text, substr($class, (int) strrpos($class, '\\') + 1)));
+        if (!$named) continue;
+        foreach ($kept->of('jobs', $file, static fn () => jobCalls(parsed($file, $parser), false)) as [$class]) {
+            if (in_array($class, $named, true)) $alone[$class] = true;
+        }
+    }
+    $only = array_keys(array_diff_key($batched, $alone));
+    sort($only);
+    return $only;
+}
+
+/** Keep syntax only. A class can become a job or acquire Batchable in another file.
+ * @return list<array{string, bool, bool}> class, in a batch callback, beside a batch
+ */
+function jobCalls(array $tree, bool $batch): array
+{
+    $finder = new PhpParser\NodeFinder;
+    $isBatch = static fn (Node $node): bool => $node instanceof E\StaticCall && $node->class instanceof Node\Name && $node->name instanceof Node\Identifier &&
+        in_array($node->class->toString(), [Illuminate\Support\Facades\Bus::class, 'Bus'], true) && $node->name->toString() === 'batch';
+    // `new SendJob(...)` and `SendJob::dispatch(...)`.
+    $made = static fn (Node $node): ?string => match (true) {
+        !$node instanceof E\New_ && !($node instanceof E\StaticCall && $node->name instanceof Node\Identifier && str_starts_with($node->name->toString(), 'dispatch')),
+        !$node->class instanceof Node\Name => null,
+        default => $node->class->toString(),
+    };
+    if ($batch) {
         $around = $within = $dispatched = [];
         foreach ($finder->find($tree, static fn (Node $node) => $node instanceof T\ClassMethod || $node instanceof E\Closure || $node instanceof E\ArrowFunction) as $function) {
             if ($finder->findFirst([$function], $isBatch) !== null) foreach ($finder->findInstanceOf([$function], E\New_::class) as $node) $around[spl_object_id($node)] = true;
@@ -2485,22 +2509,14 @@ function batchedJobs(string $root, array $jobs, PhpParser\Parser $parser): array
             if (!($name instanceof Node\Identifier || $name instanceof Node\Name) || !str_starts_with($name->toString(), 'dispatch') || $call->isFirstClassCallable()) continue;
             foreach ($call->getArgs() as $arg) $dispatched[spl_object_id($arg->value)] = true;
         }
-        foreach ($finder->find($tree, static fn (Node $node) => $made($node) !== null) as $node) {
-            $class = $made($node);
-            $id = spl_object_id($node);
-            $isPart = isset($around[$id]) && !isset($dispatched[$id]) && in_array(Illuminate\Bus\Batchable::class, class_uses_recursive($class), true);
-            if (isset($within[$id]) || $isPart) $batched[$class] = true;
-            else $alone[$class] = true;
-        }
     }
-    foreach ($files as $file => $text) {
-        if (str_contains($text, 'Bus::batch(')) continue;
-        $named = array_filter(array_keys($batched), static fn (string $class): bool => str_contains($text, substr($class, (int) strrpos($class, '\\') + 1)));
-        if ($named !== []) foreach ($finder->find(parsed($file, $parser), static fn (Node $node) => in_array($made($node), $named, true)) as $node) $alone[$made($node)] = true;
+    $found = [];
+    foreach ($finder->find($tree, static fn (Node $node) => $made($node) !== null) as $node) {
+        $class = $made($node);
+        $id = spl_object_id($node);
+        $found[] = [$class, isset($within[$id]), isset($around[$id]) && !isset($dispatched[$id])];
     }
-    $only = array_keys(array_diff_key($batched, $alone));
-    sort($only);
-    return $only;
+    return $found;
 }
 
 /** @return list<string> the classes of the listeners that go to the queue. */
