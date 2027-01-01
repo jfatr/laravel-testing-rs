@@ -37,9 +37,13 @@ def prepare(facts, folder):
     end = source.index('\n    });', start)
     body = source[start:end]
     verify = target/'runner/verify.php'
-    check = """
-        static $rows;
-        $rows ??= json_decode(file_get_contents($GLOBALS['argv'][3]), true, flags: JSON_THROW_ON_ERROR);
+    # New closure per cache miss, so store decoded records outside the closure.
+    load = """
+        $rows = $GLOBALS['benchRows'] ??= json_decode(
+            file_get_contents($GLOBALS['argv'][3]), true, flags: JSON_THROW_ON_ERROR
+        );
+"""
+    check = load + """
         $expected = (static function () use ($file, $parser) {
 """ + body + """
         })();
@@ -49,9 +53,7 @@ def prepare(facts, folder):
         }
         return $expected;"""
     verify.write_text(source[:start]+check+source[end:])
-    use = """
-        static $rows;
-        $rows ??= json_decode(file_get_contents($GLOBALS['argv'][3]), true, flags: JSON_THROW_ON_ERROR);
+    use = load + """
         if (isset($rows[$file])) return $rows[$file];
 """
     proto = target/'runner/prototype.php'
@@ -92,8 +94,9 @@ def benchmark(main, facts, autoload, folder):
         expected.append(outputs(out))
         shutil.rmtree(out)
 
-    for i, order in enumerate([('main', '63', 'prototype'), ('63', 'prototype', 'main'),
-                               ('prototype', 'main', '63')]):
+    orders = [('main', '63', 'prototype'), ('63', 'prototype', 'main'),
+              ('prototype', 'main', '63')]
+    for i, order in enumerate(orders + [order[::-1] for order in orders]):
         for key in order:
             out.mkdir()
             step = (main if key == 'main' else facts)/'migration/runner/factories.php'
