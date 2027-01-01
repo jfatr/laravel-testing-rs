@@ -1,7 +1,13 @@
 <?php
 
+use App\Console\Commands\QuietlyRetitlesAccount;
+use App\Console\Commands\RetitlesAccount;
+use App\Models\User;
 use App\Services\Renamer;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Artisan;
+
+uses(RefreshDatabase::class);
 
 it('answers for a command that a service runs', function () {
     Artisan::shouldReceive('call')->once()->with('accounts:rename', ['id' => 3, 'name' => 'Ada'])->andReturn(0);
@@ -38,4 +44,18 @@ it('expects that a service runs no command', function () {
     Artisan::shouldReceive('call')->never();
 
     expect((new Renamer)->rename(...))->toBeCallable();
+});
+
+it('runs a command by its class', function () {
+    $user = User::factory()->create(['name' => 'Ada']);
+
+    expect(Artisan::call(RetitlesAccount::class, ['id' => $user->id, 'name' => 'Bob']))->toBe(0)
+        ->and($user->fresh()->name)->toBe('Bob');
+});
+
+it('runs a command that the list hides by its class', function () {
+    $user = User::factory()->create(['name' => 'Ada']);
+
+    expect(Artisan::call(QuietlyRetitlesAccount::class, ['id' => $user->id, 'name' => 'Bob']))->toBe(0)
+        ->and($user->fresh()->name)->toBe('Bob');
 });

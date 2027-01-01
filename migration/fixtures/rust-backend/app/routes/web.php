@@ -151,7 +151,7 @@ Route::prefix('api')->group(function () {
     Route::post('/links/download', fn () => ['url' => Storage::temporaryUrl('notes/one two.txt', now()->addHour())]);
 
     // What a program of the application finds.
-    Route::get('/surroundings', fn () => ['said' => Process::run('echo "$APP_ENV ${DB_DATABASE%_test_*}"')->output()]);
+    Route::get('/surroundings', fn () => ['said' => Process::run('echo "$APP_ENV ${DB_DATABASE%_test_*} ${DB_URL-of .env}"')->output()]);
 
     Route::get('/said', fn () => ['said' => Process::run('echo real')->output()]);
 

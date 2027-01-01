@@ -318,6 +318,7 @@ uses(Tests\TestCase::class, RefreshDatabase::class, Tests\CountsHooks::class)->b
 })->in('Feature/Hooks');
 uses(Tests\LateSeedTestCase::class, RefreshDatabase::class)->in('Feature/LateSeed');
 uses(Tests\TestCase::class, RefreshDatabase::class)->beforeEach(fn () => Tests\Once::work())->in('Feature/Once');
+uses(Tests\TestCase::class, Illuminate\Foundation\Testing\DatabaseTransactions::class)->beforeEach(fn () => Tests\Once::work())->in('Feature/Kept');
 PHP
 # What a suite works out once for each process.
 cat > app/tests/Once.php <<'PHP'
@@ -333,15 +334,28 @@ final class Once
 
     private static ?object $app = null;
 
+    private static self $typed;
+
+    private object $own;
+
     public static function work(): void
     {
+        // A case in a process of its own is the first one that asks for it, whatever the pool did before.
+        if (getenv('ONCE_TYPED')) {
+            self::$typed ??= new self;
+            self::$typed->own ??= app();
+            if (self::$typed->own !== app()) {
+                throw new \LogicException('It has the application of another case');
+            }
+        }
         // One that keeps the application of an earlier case, as no suite should.
         self::$app ??= app();
         self::$app->make('config');
         if (self::$names === null) {
             file_put_contents(getenv('MIGRATIONS_LOG').'.once', "work\n", FILE_APPEND);
             if ($sql = getenv('ONCE_SQL')) {
-                DB::connection('other')->statement($sql);
+                $write = fn () => DB::connection('other')->statement($sql);
+                getenv('ONCE_COMMITS') ? DB::connection('other')->transaction($write) : $write();
             }
             if (getenv('ONCE_CONNECTION')) {
                 $GLOBALS['kept'] = new \PDO('pgsql:host='.config('database.connections.pgsql.host').';port='.config('database.connections.pgsql.port').';dbname=postgres', 'suite');
@@ -379,6 +393,14 @@ counts LazyAfter/SecondTest.php ''
 counts Order/ThirdTest.php ''
 counts ConnectedAfter/SecondTest.php ''
 counts Once/OnceTest.php ''
+mkdir -p app/tests/Feature/Kept
+cat > app/tests/Feature/Kept/KeptTest.php <<'PHP'
+<?php
+
+it('has what its setup writes once', function () {
+    expect(Illuminate\Support\Facades\DB::connection('other')->table('kept')->count())->toBe(0);
+});
+PHP
 for name in Path Reversed Recorded Config Listener Schema Before Connected OwnArtisan LateSeed Hooks; do counts "$name/${name}Test.php" ''; done
 cat > app/tests/Feature/Order/FirstTest.php <<'PHP'
 <?php
@@ -719,10 +741,20 @@ if grep -q '^NOTE each process' run.log; then cat run.log; exit 1; fi
 # The pool begins again when its slots cannot share what the setup leaves, and each of them works it out.
 sed 's/^OTHER_DATABASE.*/&\nONCE_SQL = "create table if not exists mark (id int)"/' once.toml > once-writes.toml
 sed 's/^OTHER_DATABASE.*/&\nONCE_CONNECTION = "1"/' once.toml > once-connects.toml
-for name in once-writes:'writes outside a transaction: create table' once-connects:'leaves a connection open'; do
+sed 's/^OTHER_DATABASE.*/&\nONCE_TYPED = "1"/' once.toml > once-typed.toml
+for name in once-writes:'writes outside a transaction: create table' once-connects:'leaves a connection open' once-typed:'leaves in Tests.Once::\$typed what'; do
     UNIT_WARM=1 "$bin" laravel-test suite test --config "${name%%:*}.toml" --workers 1 tests/Feature/Once > run.log 2>&1 || { cat run.log; exit 1; }
     grep -q "^NOTE each process of this run sets up its own statics: its setup ${name#*:}" run.log || { cat run.log; exit 1; }
     work 3
+done
+# Nothing of that empty case stays in the database, which these cases don't make again: the setup writes it once.
+sed 's/^OTHER_DATABASE.*/&\nONCE_SQL = "create table kept (id int)"/' once.toml > once-kept.toml
+sed 's/^ONCE_SQL.*/&\nONCE_COMMITS = "1"/' once-kept.toml > once-commits.toml
+for name in once-kept once-commits; do
+    psql -h 127.0.0.1 -p "$port" -U suite -d other_testing_test_1 -qc 'drop table if exists kept'
+    UNIT_WARM=1 "$bin" laravel-test suite test --config "$name.toml" --workers 1 tests/Feature/Kept > run.log 2>&1 || { cat run.log; exit 1; }
+    grep -q '^NOTE each process of this run sets up its own statics: its setup writes outside a transaction: create table kept' run.log || { cat run.log; exit 1; }
+    work 2
 done
 echo 'Verified that the pool hands its slots what a suite works out once for each process'
 expect broken 3 --workers 1 tests/Feature/Plain # The template and both cases.

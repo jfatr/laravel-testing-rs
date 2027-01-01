@@ -365,7 +365,7 @@ async fn said() -> laravel::Result<Json<Value>> {
 }
 
 async fn surroundings() -> laravel::Result<Json<Value>> {
-    let shown = "echo \"$APP_ENV ${DB_DATABASE%_test_*}\"";
+    let shown = "echo \"$APP_ENV ${DB_DATABASE%_test_*} ${DB_URL-of .env}\"";
     let result = laravel::process::Process::shell(shown).run().await?;
     Ok(Json(json!({ "said": result.output() })))
 }
@@ -431,6 +431,22 @@ async fn download_link() -> laravel::Result<Json<Value>> {
 
 #[command("accounts:rename")]
 async fn rename_account(id: i64, name: String) -> laravel::Result<()> {
+    let mut user = User::find_or_fail(id).await?;
+    update!(user { name }).await?;
+
+    Ok(())
+}
+
+#[command("accounts:retitle")]
+async fn retitle_account(id: i64, name: String) -> laravel::Result<()> {
+    let mut user = User::find_or_fail(id).await?;
+    update!(user { name }).await?;
+
+    Ok(())
+}
+
+#[command("accounts:quietly-retitle")]
+async fn quietly_retitle_account(id: i64, name: String) -> laravel::Result<()> {
     let mut user = User::find_or_fail(id).await?;
     update!(user { name }).await?;
 

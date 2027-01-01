@@ -135,10 +135,23 @@ pub fn element(file: &Value, key: &Value) -> Result<Option<Value>> {
     setting(file, &key)
 }
 
+/// A variable of the process, as the tests in PHP have it. `suite rust` gives these three their value for the programs of
+/// the application: in PHP the name of the database has the number of the process of the case.
+fn of_run(name: &str) -> Result<Option<String>> {
+    match name {
+        "DB_DATABASE" => Err("needs PHP (the DB_DATABASE of the process, which each process of the tests has for itself)".into()),
+        "DB_URL" | "DATABASE_URL" => started().map(|started| started.process.get(name).cloned()).ok_or_else(|| format!("needs PHP (the {name} that the tests in PHP have)").into()),
+        _ => Ok(std::env::var(name).ok()),
+    }
+}
+
 /// `getenv('NAME')`. What only the tests in PHP have, from phpunit.xml or a file of the application, is of PHP.
 fn of_process(name: &str) -> Result<Value> {
     let changed = bags(|bags| bags.0[PROCESS].iter().find(|(other, _)| other == name).map(|(_, value)| value.clone()));
-    let value = changed.unwrap_or_else(|| std::env::var(name).ok());
+    let value = match changed {
+        Some(value) => value,
+        None => of_run(name)?,
+    };
     if value.is_none() && crate::php_env::DEFINED.contains(&name) {
         return Err(format!("needs PHP (getenv('{name}'), which only the tests in PHP have)").into());
     }
@@ -156,7 +169,7 @@ fn of_application(name: &str, default: Option<&Value>) -> Result<Value> {
     // $_SERVER starts with what the process has, and what a file of the application says joins it.
     let first = match changed(0) {
         Some(value) => value,
-        None => match std::env::var(name).ok() {
+        None => match of_run(name)? {
             None if crate::php_env::DEFINED.contains(&name) => return Err(format!("needs PHP (env('{name}'), which only the tests in PHP have)").into()),
             value => value,
         },
@@ -235,18 +248,23 @@ struct Started {
     server: std::collections::BTreeSet<String>,
 }
 
-/// The environment of a program that the test starts, whole: what Symfony's Process takes from `$_ENV`, and else from
-/// the process when `$_SERVER` has the name. What `suite rust` runs in has neither APP_ENV nor the database of the
-/// tests: with that one, an artisan would use the database of the project's .env.
-pub fn of_program() -> Result<Vec<(String, String)>> {
+/// None when the application in PHP didn't say it.
+fn started() -> Option<&'static Started> {
     static STARTED: std::sync::OnceLock<Option<Started>> = std::sync::OnceLock::new();
-    let started = STARTED.get_or_init(|| {
+    let read = || {
         let said: serde_json::Value = serde_json::from_str(&std::env::var("LARAVEL_TESTING_RS_PROGRAM_ENV").ok()?).ok()?;
         let values = |place: &str| said[place].as_object()?.iter().map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned()))).collect::<Option<std::collections::BTreeMap<_, _>>>();
         let server = said["server"].as_array()?.iter().map(|name| Some(name.as_str()?.to_owned())).collect::<Option<_>>()?;
         Some(Started { env: values("env")?, process: values("process")?, server })
-    });
-    let started = started.as_ref().ok_or("needs PHP (a program, whose environment only the tests in PHP have here)")?;
+    };
+    STARTED.get_or_init(read).as_ref()
+}
+
+/// The environment of a program that the test starts, whole: what Symfony's Process takes from `$_ENV`, and else from
+/// the process when `$_SERVER` has the name. What `suite rust` runs in has neither APP_ENV nor the database of the
+/// tests: with that one, an artisan would use the database of the project's .env.
+pub fn of_program() -> Result<Vec<(String, String)>> {
+    let started = started().ok_or("needs PHP (a program, whose environment only the tests in PHP have here)")?;
     // An URL goes before the name of the database.
     let value = |name: &str| started.env.get(name).or_else(|| started.process.get(name)).filter(|value| !value.is_empty());
     let database = value("DB_DATABASE").filter(|_| value("APP_ENV").is_some_and(|name| name == "testing")).ok_or("needs PHP (a program without the APP_ENV and the database of the tests)")?;

@@ -1,5 +1,6 @@
 <?php
 
+use App\Jobs\RenameAccount;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Notifications\AnonymousNotifiable;
@@ -54,9 +55,9 @@ it('gives a program the environment of the tests', function () {
 });
 
 it('gives the programs of the application the environment of the tests', function () {
-    $this->getJson('/api/surroundings')->assertOk()->assertJsonPath('said', "testing port_testing\n");
+    $this->getJson('/api/surroundings')->assertOk()->assertJsonPath('said', "testing port_testing \n");
     Process::fake(['other*' => 'none']);
-    $this->getJson('/api/surroundings')->assertOk()->assertJsonPath('said', "testing port_testing\n");
+    $this->getJson('/api/surroundings')->assertOk()->assertJsonPath('said', "testing port_testing \n");
 });
 
 it('gets the exception of a program that fails', function () {
@@ -133,4 +134,12 @@ it('makes a closure of another one', function () {
 
     expect(Closure::fromCallable($twice))->toBe($twice)
         ->and(Closure::fromCallable($twice)(4))->toBe(8);
+});
+
+it('copies a job', function () {
+    $job = new RenameAccount(1, 'Ada');
+    $copy = clone $job;
+    $copy->name = 'Bob';
+
+    expect([$job->name, $copy->name, $copy->id])->toBe(['Ada', 'Bob', 1]);
 });

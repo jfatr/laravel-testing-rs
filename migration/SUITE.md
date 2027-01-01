@@ -728,8 +728,8 @@ pools' own boot.
 In a run of 30 seconds of cases or more, with its databases ready by `[template]` or the `prepare` hook, each pool first
 opens and closes an empty case of the test cases that the run uses most. The slots inherit what the suite works out once
 for each process, such as its compiled routes, and the plain data in the static properties of its own classes. When that
-setup fails, writes outside a transaction, leaves a connection open or loads a class that a test doubles with `overload:`
-or `alias:`, the pool begins again without it, and a `NOTE` says why. `UNIT_WARM=0` leaves it out.
+setup fails, writes outside a transaction, leaves a connection open, leaves an object in a typed static property without a
+value of its own (PHP can't empty it) or loads a class that a test doubles with `overload:` or `alias:`, the pool begins again without it, and a `NOTE` says why. `UNIT_WARM=0` leaves it out.
 
 When a binary has no more cases to start, it gives its PHP processes back and the next binary
 starts on them. A case's duration does not include the time that it waits for a process.

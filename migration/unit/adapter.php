@@ -52,8 +52,10 @@ final class Registry
         }
     }
 
-    public static function discard(object $value): void
+    /** What unset() does to an object that no other variable of the test has. $captured: a closure of the test has it. */
+    public static function discard(object $value, bool $captured = false): void
     {
+        if ($captured && self::$callbacks?->count()) return;
         if (self::releases($value)) unset(self::$objects[self::handle($value)]);
     }
 
