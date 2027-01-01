@@ -188,3 +188,13 @@ it('reads a variable as the configuration does', function () {
         ->and(env('NAME_OF_THIS_TEST', 'other'))->toBe('other')
         ->and(env('NAME_OF_THIS_TEST', fn () => 7))->toBe(7);
 });
+
+it('reads the URL of a database that only the programs get', function () {
+    expect(getenv('DB_URL'))->toBe('')
+        ->and(getenv('DATABASE_URL'))->toBeFalse()
+        ->and(env('DATABASE_URL', 'none'))->toBe('none');
+
+    putenv('DATABASE_URL=of the test');
+    expect(getenv('DATABASE_URL'))->toBe('of the test');
+    putenv('DATABASE_URL');
+});

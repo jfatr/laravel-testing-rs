@@ -611,3 +611,7 @@ it('copies a job whose parent says how', function () {
 
     expect((clone $job)->copies)->toBe(1);
 });
+
+it('reads the name of the database that its process has', function () {
+    expect(getenv('DB_DATABASE'))->not->toBe('port_testing');
+});
