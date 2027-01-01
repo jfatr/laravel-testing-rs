@@ -447,6 +447,7 @@ SOURCE);
 
 require __DIR__.'/unit/tidy-test.php';
 require __DIR__.'/unit/temporary-test.php';
+require __DIR__.'/compare-test.php';
 require __DIR__.'/unit/rust-data-test.php';
 check(proc_close(proc_open([PHP_BINARY,__DIR__.'/tenant-tables-test.php'],[], $pipes))===0,'the tables of a tenant');
 
