@@ -284,4 +284,16 @@ PHP
 translate Less
 if "$dest/Less/run" --test-threads=2 2>&1 | cat > "$dest/log"; then cat "$dest/log"; exit 1; fi
 grep -q '0 passed; 23 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
-for method in 'Box::fill' 'Box::each'; do count=$([ "$method" = 'Box::fill' ] && echo 7 || echo 2); test "$(grep -c "reference parameter of .*$method" "$dest/log")" -ge "$count" || { echo "missing: $method"; cat "$dest/log"; exit 1; }; done
+# The variables that PHP cannot fill from here are refused by their name, and an array is not a callable of the application.
+for refused in '3 reference parameter of Billing\Box::fill' '2 reference parameter of Billing\Box::each' '1 Expected an application callable'; do
+    test "$(grep -cF "  ${refused#* }  " "$dest/log")" -eq "${refused%% *}" || { echo "expected $refused"; cat "$dest/log"; exit 1; }
+done
+# The others are filled as in PHP, so they are not empty: the lines of these cases.
+for line in 22 25 26 27; do grep -qx "toBe at PHP line $line" "$dest/log" || { echo "missing: line $line"; cat "$dest/log"; exit 1; }; done
+{
+    echo '<?php'
+    grep -E "^test\('(nullsafe|partial mock|mock of an object|mock of a method beside the one) to fill'" "$dest/tests/LessTest.php" | sed "s/toBe(\[\])/toBe(['x'])/"
+} > "$dest/tests/FilledTest.php"
+translate Filled
+"$dest/Filled/run" --test-threads=2 2>&1 | cat > "$dest/log" || { cat "$dest/log"; exit 1; }
+grep -q '4 passed; 0 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
