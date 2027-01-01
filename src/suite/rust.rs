@@ -778,7 +778,10 @@ pub(super) fn run(
     }
     command
         .env("APP_ENV", "testing")
-        .env("DB_DATABASE", &suite.config.database);
+        .env("DB_DATABASE", &suite.config.database)
+        // An URL goes before that name, and the .env may have the one of the developer's database.
+        .env("DB_URL", "")
+        .env("DATABASE_URL", "");
     match program_env(suite) {
         Some(environment) => command.env("LARAVEL_TESTING_RS_PROGRAM_ENV", environment),
         None => command.env_remove("LARAVEL_TESTING_RS_PROGRAM_ENV"),

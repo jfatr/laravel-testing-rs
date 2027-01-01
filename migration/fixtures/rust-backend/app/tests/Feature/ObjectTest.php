@@ -55,9 +55,9 @@ it('gives a program the environment of the tests', function () {
 });
 
 it('gives the programs of the application the environment of the tests', function () {
-    $this->getJson('/api/surroundings')->assertOk()->assertJsonPath('said', "testing port_testing\n");
+    $this->getJson('/api/surroundings')->assertOk()->assertJsonPath('said', "testing port_testing \n");
     Process::fake(['other*' => 'none']);
-    $this->getJson('/api/surroundings')->assertOk()->assertJsonPath('said', "testing port_testing\n");
+    $this->getJson('/api/surroundings')->assertOk()->assertJsonPath('said', "testing port_testing \n");
 });
 
 it('gets the exception of a program that fails', function () {

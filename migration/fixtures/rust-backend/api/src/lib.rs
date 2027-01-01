@@ -365,7 +365,7 @@ async fn said() -> laravel::Result<Json<Value>> {
 }
 
 async fn surroundings() -> laravel::Result<Json<Value>> {
-    let shown = "echo \"$APP_ENV ${DB_DATABASE%_test_*}\"";
+    let shown = "echo \"$APP_ENV ${DB_DATABASE%_test_*} ${DB_URL-of .env}\"";
     let result = laravel::process::Process::shell(shown).run().await?;
     Ok(Json(json!({ "said": result.output() })))
 }
