@@ -2127,6 +2127,10 @@ PHP;
         } else {
             $captures = $outer;
         }
+        foreach (array_keys($captures) as $var) {
+            if (isset($this->fixtureReceivers['$'.$var]) && (new PhpParser\NodeFinder)->findFirst([$callback],static fn($node)=>$node instanceof E\Variable && $node->name===$var))
+                $this->fixtureReceivers['held:$'.$var] = true;
+        }
         $parameters = $arguments = $outputs = [];
         $name = '_callback_'.count($this->lines);
         $this->lines[] = "let $name = {";

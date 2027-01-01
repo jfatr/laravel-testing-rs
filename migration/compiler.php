@@ -3484,7 +3484,7 @@ final class PestCompiler
         }
         if ($target && $stmt instanceof T\Expression && ($key=$this->callbackKey($target))!==null) {
             $fn=$stmt->expr->expr;
-            unset($this->callbackOutputs[$key],$this->fixtureReceivers[$key],$this->fixtureReceivers['call:'.$key]);
+            unset($this->callbackOutputs[$key],$this->fixtureReceivers[$key],$this->fixtureReceivers['call:'.$key],$this->fixtureReceivers['held:'.$key]);
             if ($fn instanceof E\Closure || $fn instanceof E\ArrowFunction) $this->fixtureReceivers['call:'.$key]=$fn;
             if ($fn instanceof E\Array_ && count($fn->items)===2 && ($member=$fn->items[1]?->value) instanceof S\String_ &&
                 isset($this->referenceMethods()[strtolower($member->value)])) $this->callbackOutputs[$key]=new Identifier($member->value);
@@ -3688,9 +3688,17 @@ final class PestCompiler
                 if ($target instanceof E\Variable && is_string($target->name)) {
                     must(!isset($this->references[$target->name]),$target,'unset shared local');
                     // A fixture that restores state in its destructor has to run it here.
-                    if (isset($this->variables[$target->name],$this->fixtureReceivers['$'.$target->name]))
-                        $this->invoke('Registry::discard($args[0])',[$this->localValue($target->name)]);
-                    unset($this->variables[$target->name],$this->fixtureReceivers['$'.$target->name]);
+                    if (isset($this->variables[$target->name],$this->fixtureReceivers['$'.$target->name])) {
+                        $object = $this->localValue($target->name);
+                        $captured = isset($this->fixtureReceivers['held:$'.$target->name]) ? 'true' : 'false';
+                        // Not while another variable of the test has it. What PHP itself holds goes on there.
+                        $others = array_filter(array_keys($this->variables),fn($name) => (string)$name!==$target->name && !str_starts_with($this->variables[$name],'_promoted_'));
+                        $others = array_map(fn($name) => $this->localValue((string)$name),array_values($others));
+                        if ($others) $this->lines[] = 'if ![&'.implode(', &',$others)."].iter().any(|other| other.has_object(&$object)) {";
+                        $this->invoke('Registry::discard($args[0],'.$captured.')',[$object]);
+                        if ($others) $this->lines[] = '}';
+                    }
+                    unset($this->variables[$target->name],$this->fixtureReceivers['$'.$target->name],$this->fixtureReceivers['held:$'.$target->name]);
                 } elseif ($target instanceof E\ArrayDimFetch && $target->var instanceof E\Variable &&
                     in_array($target->var->name,['_SERVER','_ENV'],true) && $target->dim) {
                     $this->invoke('FixtureEnvironment::set("'.$target->var->name.'",$args[0],null)',[$this->value($target->dim)]);

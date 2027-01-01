@@ -276,6 +276,15 @@ impl Value {
         }
     }
 
+    /// Whether it is this object, or an array that has it.
+    pub fn has_object(&self, object: &Value) -> bool {
+        match self {
+            Object(_) => self == object,
+            Array(entries) => entries.iter().any(|(_, value)| value.has_object(object)),
+            _ => false,
+        }
+    }
+
     pub fn truthy(&self) -> bool {
         match self {
             Null | Bool(false) | Int(0) => false,

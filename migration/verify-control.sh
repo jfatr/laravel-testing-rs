@@ -57,6 +57,7 @@ namespace App;
 final class Holder {
     private array $held;
     public function __construct() { $this->held = [new Restore]; }
+    public function size(): int { return count($this->held); }
 }
 PHP
 cat "$dest/sample/app/Ledger.php" <(tail -n +3 "$dest/sample/app/Restore.php") <(tail -n +3 "$dest/sample/app/Holder.php") > "$dest/ledger.php"
@@ -91,6 +92,30 @@ test('unset runs a fixture destructor',function(){
     unset($restore);
     expect(Ledger::take())->toBe(['restored']);
     $holder=new Holder;
+    unset($holder);
+    expect(Ledger::take())->toBe(['restored']);
+});
+test('unset leaves an object that something else of the test has',function(){
+    $holder=new Holder;
+    $other=$holder;
+    unset($holder);
+    expect(Ledger::take())->toBe([])->and($other->size())->toBe(1);
+    $listed=new Holder;
+    $list=['in'=>[$listed]];
+    unset($listed);
+    expect(Ledger::take())->toBe([])->and($list['in'][0]->size())->toBe(1);
+    $captured=new Holder;
+    $size=function() use ($captured) { expect($captured->size())->toBe(1); };
+    unset($captured);
+    expect(Ledger::take())->toBe([]);
+    $size();
+    $captured=new Holder;
+    unset($captured);
+    expect(Ledger::take())->toBe(['restored']);
+});
+test('unset ends an object that only a closure that is gone had',function(){
+    $holder=new Holder;
+    array_map(function($size) use ($holder) { expect($holder->size())->toBe($size); },[1]);
     unset($holder);
     expect(Ledger::take())->toBe(['restored']);
 });
