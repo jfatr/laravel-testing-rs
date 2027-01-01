@@ -956,6 +956,12 @@ outside the catch so it cannot satisfy the exception expectation.
 
 ## Verification
 
+`bash migration/verify-all.sh` runs every `verify-*.sh` on a clean Linux machine and
+says which ones fail. It installs the Laravel project that some of them ask for.
+With names, such as `verify-all.sh sources page-bodies`, only those run. The checks that
+take a database run on each one: `browser-data` on SQLite, `browser-data-pgsql` and
+`browser-data-mysql` on servers of their own.
+
     bash migration/verify-string-transport.sh
     bash migration/verify-case-semantics.sh /absolute/path/to/vendor/autoload.php
     bash migration/verify-projections.sh

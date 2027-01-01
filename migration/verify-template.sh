@@ -16,18 +16,7 @@ cleanup() {
 trap cleanup EXIT
 port=$(php -r '$s=stream_socket_server("tcp://127.0.0.1:0"); echo substr(strrchr(stream_socket_get_name($s,false),":"),1);')
 
-skeleton() (
-    set -e
-    cd "$work"
-    composer create-project laravel/laravel:^13 app --no-interaction --prefer-dist --quiet
-    cd app
-    rm -rf tests/Unit/* tests/Feature/*
-    composer remove --dev phpunit/phpunit --no-interaction --quiet
-    composer config allow-plugins.pestphp/pest-plugin true
-    composer require laravel/octane:^2 --no-interaction --quiet
-    composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 -W --no-interaction --quiet
-)
-skeleton &
+bash migration/skeleton.sh "$work/app" laravel/octane:^2 -- pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 &
 skeleton=$!
 initdb -U suite -D "$work/pg" -A trust --no-locale -E UTF8 >/dev/null
 pg_ctl -D "$work/pg" -l "$work/pg.log" -o "-h 127.0.0.1 -k '' -p $port -c max_prepared_transactions=2" -w start >/dev/null || { cat "$work/pg.log"; exit 1; }

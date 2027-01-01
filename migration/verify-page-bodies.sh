@@ -108,7 +108,7 @@ if problems:
     raise SystemExit("\n".join(problems))
 print(f"{whole} of {total} tests are Rust whole")
 PYTHON
-cargo test --locked --no-run --message-format=json "${targets[@]}" > "$dest/built" 2> "$dest/log" || { cat "$dest/log"; exit 1; }
+cargo test --locked --no-run --message-format=json-render-diagnostics "${targets[@]}" > "$dest/built" 2> "$dest/log" || { cat "$dest/log"; exit 1; }
 python3 - "$dest" "$prefix" "${topics[@]}" <<'PYTHON'
 import hashlib, json, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor

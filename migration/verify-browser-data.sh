@@ -6,6 +6,7 @@
 # It needs PHP 8.4 or later with pdo_sqlite, Composer, Node with baseline's packages and browser, and cargo. It
 # uses SQLite; for another database give DB_CONNECTION (pgsql, mysql or mariadb), DB_HOST, DB_PORT, DB_USERNAME
 # and DB_PASSWORD of a user that creates databases. The first build takes some minutes. KEEP=1 keeps the folder, and WORK=/that/folder uses it again.
+# BUILD=folder keeps what cargo builds, for the runs on other databases.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -75,14 +76,9 @@ template_of() { grep -rhoE '^    pub const TEMPLATE: &str = "[^"]+' "$1/.laravel
 
 if [[ ! -d $work/app/vendor ]]; then
     (
-        cd "$work"
         export COMPOSER_ALLOW_SUPERUSER=1
-        composer create-project laravel/laravel:^13 app --no-interaction --prefer-dist --quiet
-        cd app
-        rm -rf tests/Unit/* tests/Feature/*
-        composer remove --dev phpunit/phpunit --no-interaction --quiet
-        composer config allow-plugins.pestphp/pest-plugin true
-        composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 pestphp/pest-plugin-browser:^5 -W --no-interaction --quiet
+        bash migration/skeleton.sh "$work/app" -- pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 pestphp/pest-plugin-browser:^5
+        cd "$work/app"
         perl -pi -e "s/'timezone' => .*/'timezone' => 'Europe\/Madrid',/" config/app.php
         perl -ni -e 'print unless /DB_CONNECTION|DB_DATABASE/' phpunit.xml
         ln -sfn "$root/baseline/node_modules" node_modules
@@ -91,7 +87,16 @@ if [[ ! -d $work/app/vendor ]]; then
 fi
 cp -R "$fixtures/app" "$fixtures/api" "$fixtures/laravel-testing.toml" "$work/"
 cd "$work"
-mkdir -p translated
+mkdir -p translated .cargo
+# The applications, the copy of step 5 and the runs on other databases compile the same dependencies, which are most of
+# the time of this script. They share one build of them, without optimization: no case asks how fast it runs.
+cat > .cargo/config.toml <<TOML
+[build]
+build-dir = "${BUILD:-$work/build}"
+
+[profile.dev.package."*"]
+opt-level = 0
+TOML
 perl -pi -e "s/^default = .*/default = [\"$feature\"]/" api/Cargo.toml
 cat > app/.env.testing <<ENV
 APP_ENV=testing

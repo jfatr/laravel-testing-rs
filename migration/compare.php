@@ -28,6 +28,7 @@ try {
     $server = $isolated ? ['--php-mode','isolated'] : ['--server','octane'];
     [$code, $text] = execute(['cargo', 'laravel-test', '--suite', $suite, ...$server,
         '--backend', 'both', '--workers', '2', '--report', "$work/run.json"], getcwd());
+    if (!is_file("$work/run.json")) throw new RuntimeException('The run left no report: '.trim(substr($text,-1200)));
     $run = json_decode(file_get_contents("$work/run.json"), true, flags: JSON_THROW_ON_ERROR);
     $passed = array_fill_keys($run['runs'][0]['passed_names'], true);
     $success = $manifest['review'] === 0 && !$pest && !$code && $run['success'] === true;
