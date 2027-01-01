@@ -174,10 +174,11 @@ grep -q "^didn't run\|^only " playwright.txt && die "$(cat playwright.log)"
 # No case that Pest fails passes here, and no other fails.
 { grep "^passes" playwright.txt | sed 's/^passes on both/passes/'; grep '^fails' playwright.txt | sed 's/^fails on both/fails/'; } | sort > ours.txt
 [[ -z $(comm -13 pest.txt ours.txt) ]] || die "Pest says otherwise of: $(comm -13 pest.txt ours.txt)"
-[[ $(grep -c '^passes' ours.txt) == 24 && $(grep -c '^fails' ours.txt) == 15 && $(grep -c "^can't" playwright.txt) == 8 ]] || die "$(cat playwright.txt)"
-# The port does not hear what the observer of Invoice does: its case says so, and the models of the application in PHP do it.
-grep -q 'needs_php.*Invoice runs PHP on created' "$home/results-rust.jsonl" || die "$(cat "$home/results-rust.jsonl")"
-grep -q '"case":"[^"]*_numbers_an_invoice_with_a_service","status":"passed"' "$home/results-php.jsonl" || die "$(cat "$home/results-php.jsonl")"
+[[ $(grep -c '^passes' ours.txt) == 25 && $(grep -c '^fails' ours.txt) == 15 && $(grep -c "^can't" playwright.txt) == 7 ]] || die "$(cat playwright.txt)"
+# The port has none of what the observer of Invoice does with a service: the PHP of both runs for the two of them.
+for side in php rust; do
+    grep -q '"case":"[^"]*_numbers_an_invoice_with_a_service","status":"passed"' "$home/results-$side.jsonl" || die "$(cat "$home/results-$side.jsonl")"
+done
 if grep '{closure' "$home/rust/app.rs"; then die "A method of Eloquent was taken for a relation of the model"; fi
 
 # The reported Pest name reruns the same failed case, alone on each side.
@@ -223,7 +224,7 @@ planted() {
     printf 'only PHP passes: %s\n' "$@" | sort > expected.txt
     grep '^only' "$name.txt" > found.txt || true
     same expected.txt found.txt "$name wasn't found in its cases"
-    [[ $(grep -c '^passes on both' "$name.txt") == $((9 - $#)) ]] || die "$(cat "$name.log")"
+    [[ $(grep -c '^passes on both' "$name.txt") == $((10 - $#)) ]] || die "$(cat "$name.log")"
 }
 planted text resources/views/me.html 'Hello' 'Hi' 'it signs a user in'
 planted observer src/models/project.rs 'self.reference = format!("PRJ-{}", self.name.to_string().to_ascii_uppercase());' '' 'it sees a change made after the visit' 'it renames with the effects of the observer'

@@ -35,6 +35,9 @@ use App\Models\SaidLetter;
 use App\Models\Ticket;
 use App\Models\User;
 use App\Models\Visit;
+use App\Models\Volumes\Closed;
+use App\Models\Volumes\Counted;
+use App\Models\Volumes\Timed;
 use App\Notifications\AccountOpened;
 use App\Notifications\Archive\AccountClosed;
 use App\Services\OwnerNames;
@@ -430,6 +433,24 @@ it('makes a row whose observer asks a service', function () {
     $chapter = Chapter::create(['name' => 'one']);
 
     expect($chapter->refresh()->pages)->toBe(7);
+});
+
+it('makes a row whose observer asks what the process counted', function () {
+    Counted::create(['name' => 'one']);
+
+    expect(DB::table('volumes')->value('number'))->toBe(7);
+});
+
+it('makes a row whose observer tells it to the application', function () {
+    Closed::create(['name' => 'one']);
+
+    expect(DB::table('series')->value('name'))->toBe('one');
+});
+
+it('makes a row whose observer writes an array with a date', function () {
+    Timed::create(['name' => 'one']);
+
+    expect(DB::table('volumes')->value('label'))->toBe('{"first":"2025-01-02T03:04:05.000000Z"}');
 });
 
 it('notifies one of two accounts with an address', function () {

@@ -965,7 +965,8 @@ fn plain(value: &Value) -> Result<Value> {
     Ok(match value {
         object @ Object(_) if model(object).is_some() => key(object)?,
         Array(_) => text(&json_text(value)?),
-        other => other.clone(),
+        // The driver binds an object with a text of its own as that text.
+        other => super::as_bound(super::language::stringable(other).unwrap_or_else(|| other.clone())),
     })
 }
 
@@ -1599,8 +1600,8 @@ pub fn cast_set(info: &ModelInfo, column: &str, value: Value, row: &[(String, Va
     let kind = cast.split(':').next().unwrap_or(cast);
     Ok(match kind.to_ascii_lowercase().as_str() {
         "encrypted" if cast == "encrypted" => text(&encrypt_string(&string(&value)?)?),
-        "encrypted" => text(&encrypt_string(&json_text(&value)?)?),
-        "array" | "json" | "object" | "collection" => text(&json_text(&value)?),
+        "encrypted" => text(&encrypt_string(&string(&column_json(info, column, &value)?)?)?),
+        "array" | "json" | "object" | "collection" => column_json(info, column, &value)?,
         "hashed" => {
             let plain = string(&value)?;
             if plain.starts_with("$2y$") || plain.starts_with("$argon2") { value } else { text(&hashed(&plain)?) }
@@ -1645,6 +1646,24 @@ pub fn cases_in(class: &str, value: Value) -> Result<Value> {
 /// Notes what a value that a cast gave is in PHP: a date, or a case of its enum.
 pub fn read_as(info: &ModelInfo, column: &str, value: &Value) {
     objects::read(cast_of(info, column), value);
+}
+
+/// The JSON that Laravel's Json::encode() gives to the column.
+fn column_json(info: &ModelInfo, column: &str, value: &Value) -> Result<Value> {
+    let shown = with_models(&super::language::jsonable(value)?)?;
+    if super::events::is_doubtful(&shown) {
+        return Err(format!("needs PHP (the JSON of {}->{column}, which has a moment that may be a date or its text)", short(info.class)).into());
+    }
+    super::function("json_encode", vec![shown])
+}
+
+/// The models of an array as json_encode() asks them for it.
+fn with_models(value: &Value) -> Result<Value> {
+    match value {
+        Array(items) => Ok(Array(items.iter().map(|(key, item)| Ok((key.clone(), with_models(item)?))).collect::<Result<_>>()?)),
+        row if model(row).is_some() => to_array(row),
+        other => Ok(other.clone()),
+    }
 }
 
 fn plain_model(value: Value) -> Result<Value> {

@@ -1188,7 +1188,14 @@ test application (`laravel::Application::scope`): a request step goes through
   `saveQuietly()`. The helper of an event, `Task::creating`, `Task::saving`, `Task::updating`
   (given the columns written and the model, and giving the columns back), `Task::created`,
   `Task::updated`, `Task::saved` (given the model), runs in place of all of them for that event. A
-  listener stops at a class of the application that has no Rust form, and one of the queue doesn't
+  listener reads the PHP of the classes of the application that it makes (`new Code(...)`, `Code::of(...)`) or asks the
+  container for (`app(SeriesNumbers::class)`), with what PHP makes of their values by the types of their properties and
+  methods, unless the project has a helper of the class, which goes first. Only a listener does: a test that asks for the
+  same class asks for the application in Rust. An event that it dispatches does nothing when nobody hears it. It stops at a class that
+  does more than its code says (a static property, `__get()`, a parameter by reference, a parent or a trait of a
+  package), one that the container has for everybody and that keeps something, one that a provider makes in its own way,
+  an event that the application hears, a job without one in Rust, and an array for a column of JSON when nothing says
+  whether a moment in it is a date. One of the queue doesn't
   run: a case that fails afterwards says `needs PHP (Task runs PHP on saving: TaskObserver@saving,
   which stops at ...); then it failed: ...`, and one that passes passes. A step whose
   row the model of the application in Rust writes runs its hooks and its listeners of `Created`,
@@ -1673,7 +1680,8 @@ a PHP process for each step.
 | `travelTo`, `freezeTime`, `travelBack` | PHP | the application's clock | the clock of both applications |
 | `config()`, `cache()`, `session()`, `app()`, a facade's `fake()` | PHP | what the section above lists | some |
 | An accessor, a state or a sequence with a closure, `make`, `recycle`, `afterCreating`, a date in a timezone whose clocks change | PHP | some | needs PHP |
-| A model whose observer calls a class of the application, or whose cast or factory has no Rust form | PHP | helper, or a note | needs PHP, with the listener's name |
+| A model whose observer calls a class of the application | PHP | its PHP when it can be read whole, a helper, or a note | needs PHP, with the listener's name |
+| A model whose cast or factory has no Rust form | PHP | helper, or a note | needs PHP |
 
 A database step doesn't wait, as in Pest: assert what the page shows after the click before asking the database.
 

@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Models\Visit;
 use App\Services\Greeter;
 use App\Services\LoudGreeter;
+use App\Services\PageNumbers;
 use App\Services\Sealer;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\ServiceProvider;
@@ -18,6 +19,7 @@ class AppServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->app->bind(Greeter::class, LoudGreeter::class);
+        $this->app->singleton(PageNumbers::class);
         // One that only the container knows how to make.
         $this->app->bind(Sealer::class, fn () => new class extends Sealer
         {

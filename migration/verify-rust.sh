@@ -97,7 +97,7 @@ done
 rm app/tests/Feature/SqliteRowsTest.php
 
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=344 rows=352
+cases=348 rows=356
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
@@ -162,7 +162,7 @@ cp fakes/*.php app/tests/Feature/
 suite translate
 suite contexts
 if suite pipeline --output fakes-out tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php > php-fakes.log 2>&1; then cat php-fakes.log; exit 1; fi
-grep -q '89 passed, 0 skipped, 30 failed of 119 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
+grep -q '92 passed, 0 skipped, 30 failed of 122 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
 
 # An application in Rust that keeps the language it answers in elsewhere leaves APP_LOCALE as it was: nobody chose that one.
 cp language/LanguageTest.php app/tests/Feature/
@@ -184,7 +184,7 @@ sed '/"Artisan::double"/d' helpers.rs > helpers.new && mv helpers.new helpers.rs
 # In one run, which compiles the four files once.
 if rust tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
 found() { [[ $(grep -cE "$2" fails.log) == "$1" ]] || { cat fails.log; echo "Expected $1 of: $2"; exit 1; }; }
-found 1 'test result: FAILED\. 0 passed; 120 failed; 0 ignored'
+found 1 'test result: FAILED\. 0 passed; 123 failed; 0 ignored'
 found 1 "^it .*: the PostgreSQL server closed the case's connection"
 found 25 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
 # What the page answered takes lines of its own between the name of the case and this.
@@ -193,7 +193,7 @@ found 1 '^it .*: Method critical\(\) should be called exactly 1 times but called
 found 1 "^it .*: the application in Rust lacks the class App.Support.Counter: register it in the project's helpers \(resolve\(Counter\)\)"
 found 1 "^it .*: the application in Rust lacks the method Till->total\(\): register it in the project's helpers"
 found 1 "^it expects no command .*: the application in Rust lacks the method Artisan::double: register it in the project's helpers \(Artisan::shouldReceive\)"
-found 1 '^Of 120 that failed, [0-9]+ need PHP, 3 lack a class of the application in Rust and [0-9]+ fail for another reason'
+found 1 '^Of 123 that failed, [0-9]+ need PHP, 3 lack a class of the application in Rust and [0-9]+ fail for another reason'
 found 1 '^it fails in what it leaves for the end: .*It ends badly'
 found 4 '^it .*: needs PHP \(.* with a callback'
 found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
@@ -223,7 +223,10 @@ found 1 '^it .*: needs PHP \(.*seal\(\)'
 found 1 '^it .*: needs PHP \(.*->named\(\) of a double that expects none'
 found 1 '^it .*: needs PHP \(the message of the rule boolean has more than its field'
 found 1 '^it .*: needs PHP \(a message of a validator for one field'
-found 1 '^it .*: needs PHP \(Chapter runs PHP on created: App\\Observers\\ChapterObserver@created, which stops at .*; then it failed: '
+found 1 '^it .*: needs PHP \(Chapter runs PHP on created: App\\Observers\\ChapterObserver@created, which stops at what the container gives for PageNumbers: the application has one of it for everybody, which keeps .asked\); then it failed: '
+found 1 '^it .*: needs PHP \(Counted runs PHP on creating: .*, which stops at the class App\\Support\\Tally, which has the static property .count, which other code may have changed\); then it failed: '
+found 1 '^it .*: needs PHP \(Closed runs PHP on creating: .*, which stops at the event VolumeClosed of a listener: a listener of the application hears it\); then it failed: '
+found 1 '^it .*: needs PHP \(Timed runs PHP on creating: .*, which stops at the JSON of an array with a moment, which may be a date or its text\); then it failed: '
 found 1 '^it .*: needs PHP \(the listener that the test gives to User::creating\(\) changes the model'
 found 1 '^it .*: needs PHP \(app\(\)->afterResolving\(\) of RenameRequest: the application in Rust locked and wrote nothing'
 found 1 '^it .*: needs PHP \(expectsDatabaseQueryCount\(\) of a case that makes queries of its own'

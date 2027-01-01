@@ -761,6 +761,13 @@ fn class_of(name: &str) -> Result<Option<Arc<Class>>> {
     if !["Tests\\", "Database\\"].iter().any(|own| name.starts_with(own)) && is_tested(name) {
         return Err(format!("needs PHP ({} is the class that the test is about)", short(name)).into());
     }
+    // One that only the listeners make is none of the test's.
+    let listened = if super::events::is_listened(name) {
+        let Some(source) = super::events::class_source(name)? else { return Ok(None) };
+        Some(source)
+    } else {
+        None
+    };
     if let Some(found) = CLASSES.with_borrow(|classes| classes.iter().find(|class| class.name == name).cloned()) {
         return Ok(Some(found));
     }
@@ -772,7 +779,7 @@ fn class_of(name: &str) -> Result<Option<Arc<Class>>> {
         return Ok(Some(class));
     }
     let source = crate::factories::TEST_CLASSES.iter().find(|(class, _)| *class == name).map(|(_, source)| (*source).to_owned());
-    let source = match source {
+    let source = match source.or(listened) {
         None => super::seeders::source(name)?,
         source => source,
     };
@@ -826,7 +833,107 @@ pub(super) fn set_entry(entries: &mut Vec<(String, Value)>, name: String, value:
 }
 
 fn own_values(class: &Class) -> Result<Vec<(String, Value)>> {
-    class.properties.iter().filter(|(_, shared, _)| !shared).filter_map(|(name, _, default)| default.as_ref().map(|default| Ok((name.clone(), Scope { locals: Vec::new() }.eval(default)?)))).collect()
+    class.properties.iter().filter(|(_, shared, _)| !shared).filter_map(|(name, _, default)| default.as_ref().map(|default| Ok((name.clone(), of_type(class, PROPERTIES, name, Scope { locals: Vec::new() }.eval(default)?)?)))).collect()
+}
+
+/// The constants in which factories.php writes the types of what a class of the application keeps and gives.
+const PROPERTIES: &str = "__properties";
+const RETURNS: &str = "__returns";
+/// Which properties an object shows, in PHP's order: `public`, `public?` when its type doesn't say how its JSON is, or none.
+const VISIBLE: &str = "__visible";
+/// Of which enum a property is, as a cast says it, or that it is a date.
+const KINDS: &str = "__kinds";
+/// The file has no strict types.
+const WEAK: &str = "__weak";
+
+/// What PHP makes of a value for this property or this method: an integer is a float for `float`. Any other change of a
+/// value needs PHP.
+fn of_type(class: &Class, of: &str, name: &str, value: Value) -> Result<Value> {
+    let Some((_, written)) = told_of(class, of).into_iter().find(|(own, _)| own == name) else { return Ok(value) };
+    let param = Param { name: format!("{}::{name}", short(&class.name)), kind: String::new(), written, default: None, variadic: false, by_reference: false };
+    super::rust_backend::typed(&param, value, class.constants.iter().any(|(own, _)| own == WEAK))
+}
+
+/// One of those constants: the names and what it says of each.
+fn told_of(class: &Class, of: &str) -> Vec<(String, String)> {
+    let Some((_, Expr::Array(entries))) = class.constants.iter().find(|(own, _)| own == of) else { return Vec::new() };
+    let told = |(key, said, _): &(Option<Expr>, Expr, bool)| match (key, said) {
+        (Some(Expr::Literal(Text(name))), Expr::Literal(Text(said))) => Some((String::from_utf8_lossy(name).into_owned(), String::from_utf8_lossy(said).into_owned())),
+        _ => None,
+    };
+    entries.iter().filter_map(told).collect()
+}
+
+/// The public properties of an object of a class that a listener made, as get_object_vars() gives them out of the class.
+/// None: another object.
+pub(super) fn shown_properties(target: &Value, in_json: bool) -> Result<Option<Vec<(String, Value)>>> {
+    let Some((name, properties)) = plain_object(target).filter(|(class, _)| super::events::is_listened(class)) else { return Ok(None) };
+    let Some(class) = class_of(&name)? else { return Ok(None) };
+    let mut shown = Vec::new();
+    for (property, how) in told_of(&class, VISIBLE) {
+        if how.is_empty() {
+            continue;
+        }
+        // One that the constructor left without a value is none of them.
+        let Some((_, value)) = properties.iter().find(|(own, _)| *own == property) else { continue };
+        if in_json && how != "public" && *value != Null {
+            return Err(format!("needs PHP (the JSON of {}->{property}, whose type doesn't say what it is)", short(&name)).into());
+        }
+        shown.push((property, value.clone()));
+    }
+    Ok(Some(shown))
+}
+
+/// What the evaluator notes of a property of such an object as it is read: of which enum its case is, or that it is a date.
+/// One that is not public is read in its own class alone.
+pub(super) fn read_property(class: &str, name: &str, value: &Value, in_class: bool) -> Result<()> {
+    if !super::events::is_listened(class) {
+        return Ok(());
+    }
+    let Some(found) = class_of(class)? else { return Ok(()) };
+    if !in_class && told_of(&found, VISIBLE).iter().any(|(own, how)| own == name && how.is_empty()) {
+        return Err(format!("needs PHP (->{name} of a {}, which only its own class reads)", short(class)).into());
+    }
+    #[cfg(rust_data)]
+    super::data::objects::read(told_of(&found, KINDS).iter().find(|(own, _)| own == name).map(|(_, kind)| kind.as_str()), value);
+    Ok(())
+}
+
+/// The text of an object that a listener made, by its __toString().
+pub(super) fn own_text(value: &Value) -> Result<Option<String>> {
+    let Some((class, _)) = plain_object(value).filter(|(class, _)| super::events::is_listened(class)) else { return Ok(None) };
+    if class_of(&class)?.is_none() || !overrides(value, "__toString")? {
+        return Ok(None);
+    }
+    method(value, "__toString", &[])?.map(|written| string(&written)).transpose()
+}
+
+/// What json_encode() writes of a value with objects of a listener in it, as arrays and objects with no class.
+pub(super) fn jsonable(value: &Value) -> Result<Value> {
+    match value {
+        Array(items) => Ok(Array(items.iter().map(|(key, item)| Ok((key.clone(), jsonable(item)?))).collect::<Result<_>>()?)),
+        object @ Object(_) => {
+            let Some((class, _)) = plain_object(object).filter(|(class, _)| super::events::is_listened(class)) else { return Ok(value.clone()) };
+            if is_kind(&class, "JsonSerializable") {
+                let given = method(object, "jsonSerialize", &[])?.ok_or_else(|| format!("needs PHP (->jsonSerialize() of {})", short(&class)))?;
+                return jsonable(&given);
+            }
+            // json_encode() doesn't ask it, and a collection that has it does.
+            if ["Arrayable", "Jsonable"].iter().any(|kind| kind_of(&class, &format!("Illuminate\\Contracts\\Support\\{kind}")) != Some(false)) {
+                return Err(format!("needs PHP (the JSON of a {}, which a collection asks for another)", short(&class)).into());
+            }
+            let Some(shown) = shown_properties(object, true)? else { return Ok(value.clone()) };
+            Ok(super::rust_backend::object("stdClass", shown.into_iter().map(|(name, value)| Ok((name, jsonable(&value)?))).collect::<Result<_>>()?))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+/// The value that a property of an object gets, by the type that its class declares.
+pub(super) fn property_of_type(target: &Value, name: &str, value: Value) -> Result<Value> {
+    let Some((class, _)) = plain_object(target).filter(|(class, _)| super::events::is_listened(class)) else { return Ok(value) };
+    let Some(class) = class_of(&class)? else { return Ok(value) };
+    lineage(&class)?.iter().try_fold(value, |value, class| of_type(class, PROPERTIES, name, value))
 }
 
 /// An object of a class of the tests.
@@ -910,6 +1017,7 @@ fn construct(class: &Class, this: &Value, args: Vec<Value>) -> Result<Value> {
             (None, Some(default)) => Scope { locals: Vec::new() }.eval(default)?,
             (None, None) => return Err(format!("{} needs ${}", short(&class.name), param.name).into()),
         };
+        let value = of_type(class, PROPERTIES, &param.name, value)?;
         set_property(this, &param.name, value);
     }
     bound(function, this, args)
@@ -1007,6 +1115,7 @@ pub(super) fn of_application(class: &str, args: &[Value]) -> Result<Option<Value
 /// and a service for each class. One of the application has only what the helpers of the project give it: anything
 /// else that is asked of it needs PHP.
 pub(super) fn injected(class: &str, given: &[(Value, Value)]) -> Result<Option<Value>> {
+    let class = &super::events::of_container(class)?;
     if class_of(class)?.is_none() {
         return Ok(None);
     }
@@ -1177,6 +1286,9 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
         return Ok(properties.into_iter().find(|(key, _)| key == property).map(|(_, value)| value));
     }
     let name_of = class;
+    if super::events::is_listened(&name_of) && super::events::has_own(&name_of, name) {
+        return Ok(None);
+    }
     let Some(class) = class_of(&name_of)? else { return super::seeders::method(target, &name_of, name, args) };
     let lineage = lineage(&class)?;
     for class in &lineage {
@@ -1184,7 +1296,7 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
             if shared {
                 return static_method(&class.name, name, args);
             }
-            let value = bound(function.clone(), target, args.to_vec())?;
+            let value = of_type(class, RETURNS, &name.to_ascii_lowercase(), bound(function.clone(), target, args.to_vec())?)?;
             #[cfg(rust_data)]
             super::data::objects::declares(name, &function.returns, &value);
             return Ok(Some(value));
@@ -1233,8 +1345,8 @@ pub(super) fn static_method(class: &str, name: &str, args: &[Value]) -> Result<O
         }
         return Ok(None);
     };
-    if let Some((_, function)) = lineage(&found)?.iter().find_map(|class| class.method(name).filter(|(shared, _)| *shared)) {
-        let value = invoke(&kept(function.clone()), args.to_vec())?;
+    if let Some((class, function)) = lineage(&found)?.iter().find_map(|class| class.method(name).filter(|(shared, _)| *shared).map(|(_, function)| (class, function))) {
+        let value = of_type(class, RETURNS, &name.to_ascii_lowercase(), invoke(&kept(function.clone()), args.to_vec())?)?;
         #[cfg(rust_data)]
         super::data::objects::declares(name, &function.returns, &value);
         return Ok(Some(value));
@@ -3504,6 +3616,10 @@ pub(super) fn of_values(name: &str, args: &[Value]) -> Result<Option<Value>> {
             // PHP's array turns the names that are whole numbers into integers.
             Some((class, properties)) if class == "stdClass" => Array(properties.into_iter().map(|(name, value)| Ok((array_key(&text(&name))?, value))).collect::<Result<_>>()?),
             // The properties of a data object are the public ones.
+            Some((class, _)) if super::events::is_listened(&class) => match shown_properties(value, false)? {
+                Some(shown) => Array(shown.into_iter().map(|(name, value)| (text(&name), value)).collect()),
+                None => return Ok(None),
+            },
             Some((class, properties)) if super::laravel_data::class_of(&class).is_some() => Array(properties.into_iter().map(|(name, value)| (text(&name), value)).collect()),
             _ => return Ok(None),
         },

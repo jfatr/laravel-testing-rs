@@ -51,6 +51,8 @@ pub struct Memory {
     context: Vec<(Value, Value)>,
     /// How many listeners of the application run now, one inside another.
     running: usize,
+    /// The arrays for a column that they wrote, whose texts of a moment are texts and no dates of PHP.
+    told_texts: Vec<Value>,
 }
 
 const OBSERVABLE: &[&str] =
@@ -131,7 +133,10 @@ fn run(info: &ModelInfo, event: &str, place: &'static str, value: &Value) -> Res
         let Some((_, properties, hears)) = crate::factories::OBSERVERS.iter().find(|(name, ..)| *name == class) else { return Ok(skipped(info, event, place, "")) };
         // The container makes the observer for each event, or gives what the test put in its place.
         let double = super::doubles::resolved(class);
-        let observer = double.clone().unwrap_or_else(|| given(class, properties, 0));
+        let observer = match &double {
+            Some(double) => double.clone(),
+            None => injected(class).map_or_else(|| Ok(given(class, properties, 0)), |made| made)?,
+        };
         match *hears {
             _ if double.is_some_and(|double| super::doubles::is_double(&double)) => super::doubles::call(&observer, method, std::slice::from_ref(value)).map(Some),
             "queue" => return Ok(skipped(info, event, place, "a listener of the queue")),
@@ -151,6 +156,17 @@ fn run(info: &ModelInfo, event: &str, place: &'static str, value: &Value) -> Res
         source.map(|(_, _, source)| listen(info.class, source, vec![value.clone()])).transpose()
     };
     settled(info, event, place, done)
+}
+
+/// The object that the container makes of a class whose PHP is here, whose constructor runs. None: nothing more is known of
+/// it than the table says. What stops in the constructor leaves the object to what only PHP knows.
+fn injected(class: &str) -> Option<Result<Value>> {
+    listened(class).filter(|(_, path, _, made)| !path.is_empty() && made.is_empty())?;
+    match asking(|| super::language::injected(class, &[])) {
+        Ok(made) => made.map(Ok),
+        Err(error) if thrown(&error) => Some(Err(error)),
+        Err(error) => Some(Ok(object(&format!("{ONLY_PHP}{class}: {}", cause(&error.to_string())), Vec::new()))),
+    }
 }
 
 /// A class whose object only PHP can make: nothing of it has a Rust form.
@@ -177,7 +193,10 @@ fn given(class: &str, properties: &[(&str, &str)], depth: usize) -> Value {
             _ => {}
         }
         // Two services that ask for each other, which Laravel can't make either.
-        known.filter(|_| depth < 8).map_or_else(|| object(kind, Vec::new()), |(_, properties)| given(kind, properties, depth + 1))
+        match known.filter(|_| depth < 8) {
+            Some((_, properties)) => given(kind, properties, depth + 1),
+            None => injected(kind).and_then(Result::ok).unwrap_or_else(|| object(kind, Vec::new())),
+        }
     };
     object(class, properties.iter().map(|(name, kind)| ((*name).to_owned(), of(kind))).collect())
 }
@@ -264,6 +283,92 @@ fn asked_source(class: &str, name: &str) -> Option<&'static str> {
     crate::factories::LISTENER_METHODS.iter().find(|(owner, method, _)| *owner == class && *method == name).map(|(.., source)| *source)
 }
 
+/// A class of the application that the listeners make, and that the project has no helper for: its PHP runs here too.
+fn listened(class: &str) -> Option<&'static (&'static str, &'static str, &'static str, &'static str)> {
+    type Own = HashMap<&'static str, &'static (&'static str, &'static str, &'static str, &'static str)>;
+    static OWN: std::sync::LazyLock<Own> = std::sync::LazyLock::new(|| {
+        let told: HashSet<&str> = super::rust_backend::helpers().iter().filter_map(|(name, _)| name.split_once("->").or_else(|| name.split_once("::")).map(|(class, _)| class)).collect();
+        let is_of_tests = |class: &str| crate::factories::TEST_CLASSES.iter().chain(crate::factories::SEEDERS).any(|(known, _)| *known == class);
+        crate::factories::LISTENER_CLASSES.iter().filter(|(class, ..)| !told.contains(short(class)) && !is_of_tests(class)).map(|known| (known.0, known)).collect()
+    });
+    OWN.get(class.trim_start_matches('\\')).copied()
+}
+
+pub fn is_listened(class: &str) -> bool {
+    listened(class).is_some()
+}
+
+/// The PHP of one of these classes, while a listener runs. A test that makes one itself asks for what the application in
+/// Rust does.
+pub fn class_source(class: &str) -> Result<Option<String>> {
+    let Some((class, path, ..)) = listened(class).filter(|(_, path, ..)| !path.is_empty() && memory(|memory| memory.running) > 0) else { return Ok(None) };
+    std::fs::read_to_string(path).map(Some).map_err(|error| format!("the class {class}: {path}: {error}").into())
+}
+
+/// Why a listener can't have an object of this class of the application.
+pub fn gap(class: &str) -> Option<String> {
+    let (class, _, gap, _) = listened(class).filter(|(_, path, ..)| path.is_empty() && memory(|memory| memory.running) > 0)?;
+    Some(format!("needs PHP (the class {class}, which has {gap})"))
+}
+
+pub fn listening() -> bool {
+    memory(|memory| memory.running > 0)
+}
+
+/// Whether an array has the text of a moment, which may be a date of PHP: the JSON of one is another text.
+pub fn may_have_dates(value: &Value) -> bool {
+    match value {
+        Array(items) => items.iter().any(|(_, item)| may_have_dates(item) || matches!(item, Text(written) if is_moment(written))),
+        _ => false,
+    }
+}
+
+pub fn is_moment(written: &[u8]) -> bool {
+    written.len() >= 19 && written[..19].iter().zip(b"0000-00-00 00:00:00").all(|(own, form)| if *form == b'0' { own.is_ascii_digit() } else { own == form })
+}
+
+/// Notes an array whose texts are none of those, as the code that made it says.
+pub fn tells_texts(value: &Value) {
+    memory(|memory| memory.told_texts.push(value.clone()));
+}
+
+/// An array that a listener gives to a column of JSON, when what made it doesn't say whether it has dates.
+pub fn is_doubtful(value: &Value) -> bool {
+    listening() && may_have_dates(value) && !memory(|memory| memory.told_texts.contains(value))
+}
+
+/// Whether a listener dispatches an event that nothing of the application hears: PHP does nothing with it. One that
+/// somebody hears, or that a fake of the test keeps, needs PHP.
+fn is_unheard(class: &str) -> Result<bool> {
+    let class = class.trim_start_matches('\\');
+    let Some((_, hears)) = crate::factories::LISTENER_EVENTS.iter().find(|(event, _)| listening() && *event == class && is_listened(class)) else { return Ok(false) };
+    let why = if memory(|memory| memory.faked || memory.kept) { "the test has a fake of the events" } else { *hears };
+    if why.is_empty() { Ok(true) } else { Err(format!("needs PHP (the event {} of a listener: {why})", short(class)).into()) }
+}
+
+pub fn hears_nobody(event: &Value) -> Result<bool> {
+    plain_object(event).map_or(Ok(false), |(class, _)| is_unheard(&class))
+}
+
+/// Whether an object of this class has the method in the tables of the listeners, which go first.
+pub fn has_own(class: &str, name: &str) -> bool {
+    method_source(class, name).or_else(|| asked_source(class, name)).is_some()
+}
+
+/// The class of the object that the container gives to a listener that asks for this one.
+pub fn of_container(class: &str) -> Result<String> {
+    let class = class.trim_start_matches('\\');
+    if memory(|memory| memory.running) == 0 || listened(class).is_none() {
+        return Ok(class.to_owned());
+    }
+    let bound = crate::factories::LISTENER_BINDINGS.iter().find(|(asked, _)| *asked == class).map_or(class, |(_, made)| *made);
+    let why = if bound.is_empty() { Some("what a provider of the application says of it") } else { listened(bound).map(|(.., made)| *made).filter(|made| !made.is_empty()) };
+    match why {
+        Some(why) => Err(format!("needs PHP (what the container gives for {}: {why})", short(class)).into()),
+        None => Ok(bound.to_owned()),
+    }
+}
+
 /// `$this->notify($issue)` of an observer. None: it has no such method, or one that the evaluator can't read.
 pub fn observer_method(class: &str, name: &str, observer: &Value, args: &[Value]) -> Result<Option<Value>> {
     let Some(source) = method_source(class, name).or_else(|| asked_source(class, name)) else { return Ok(None) };
@@ -318,7 +423,8 @@ fn committed(function: &Value) -> Result<()> {
     let part = |name: &str| parts.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone()).ok_or_else(|| format!("{class} without {name}"));
     let value = part("model")?;
     let found = model(&value).ok_or("expected a model")?;
-    let done = invoke(&part("function")?, vec![part("observer")?, value]).map(Some);
+    let (function, observer) = (part("function")?, part("observer")?);
+    let done = asking(|| invoke(&function, vec![observer, value])).map(Some);
     settled(info(&found.class)?, &string(&part("event")?)?, &string(&part("place")?)?, done).map(drop)
 }
 
@@ -1491,6 +1597,11 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             return static_call(class, event, std::slice::from_ref(function));
         }
         ("DB", "afterCommit", [function @ Callback(_)]) => return after_commit(function.clone()).map(|()| Some(Null)),
+        ("Event", "dispatch", [event]) if hears_nobody(event)? => return Ok(Some(Array(Vec::new()))),
+        (_, "dispatch", args) if is_unheard(class)? => {
+            super::language::new_of_test(class, args)?;
+            return Ok(Some(Array(Vec::new())));
+        }
         _ => {}
     }
     let owner = class.trim_start_matches('\\');

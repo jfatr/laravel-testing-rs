@@ -533,6 +533,8 @@ mod factories {
     )];
     pub static LISTENER_SERVICES: &[(&str, &[(&str, &str)])] = &[];
     pub static LISTENER_BINDINGS: &[(&str, &str)] = &[];
+    pub static LISTENER_CLASSES: &[(&str, &str, &str, &str)] = &[];
+    pub static LISTENER_EVENTS: &[(&str, &str)] = &[];
     pub static LISTENER_METHODS: &[(&str, &str, &str)] = &[
         (
             "App\\Support\\Label",
