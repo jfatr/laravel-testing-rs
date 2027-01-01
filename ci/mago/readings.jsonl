@@ -1,0 +1,45 @@
+{"label": "nikic", "jobs": 1, "run": 0, "files": 5411, "size": 25114261, "wall": 19.42449256799955, "cpu": 18.722958, "pss": 82.30078125}
+{"label": "mago", "jobs": 1, "run": 0, "files": 5411, "size": 25114261, "wall": 0.7943624070003352, "cpu": 0.7860610000000001, "pss": 28.8232421875}
+{"label": "mago", "jobs": 1, "run": 1, "files": 5411, "size": 25114261, "wall": 0.8500912589997824, "cpu": 0.8318080000000023, "pss": 29.2060546875}
+{"label": "nikic", "jobs": 1, "run": 1, "files": 5411, "size": 25114261, "wall": 17.746442044000105, "cpu": 17.632502, "pss": 82.404296875}
+{"label": "nikic", "jobs": 1, "run": 2, "files": 5411, "size": 25114261, "wall": 15.576066721999268, "cpu": 15.529055999999997, "pss": 82.373046875}
+{"label": "mago", "jobs": 1, "run": 2, "files": 5411, "size": 25114261, "wall": 1.1290252099997815, "cpu": 1.1158029999999997, "pss": 28.87890625}
+{"label": "mago", "jobs": 1, "run": 3, "files": 5411, "size": 25114261, "wall": 0.678978642000402, "cpu": 0.6769000000000034, "pss": 29.140625}
+{"label": "nikic", "jobs": 1, "run": 3, "files": 5411, "size": 25114261, "wall": 15.255840039999384, "cpu": 15.194261000000004, "pss": 82.384765625}
+{"label": "nikic", "jobs": 1, "run": 4, "files": 5411, "size": 25114261, "wall": 14.149596616999588, "cpu": 14.081114999999997, "pss": 82.474609375}
+{"label": "mago", "jobs": 1, "run": 4, "files": 5411, "size": 25114261, "wall": 0.6682706500005224, "cpu": 0.6366349999999983, "pss": 29.109375}
+{"label": "nikic", "jobs": 4, "run": 0, "files": 5411, "size": 25114261, "wall": 6.889316470000267, "cpu": 20.765882000000005, "pss": 192.1767578125}
+{"label": "mago", "jobs": 4, "run": 0, "files": 5411, "size": 25114261, "wall": 0.24687776300015685, "cpu": 0.7611259999999902, "pss": 51.478515625}
+{"label": "mago", "jobs": 4, "run": 1, "files": 5411, "size": 25114261, "wall": 0.17509335600061604, "cpu": 0.5800410000000085, "pss": 50.9921875}
+{"label": "nikic", "jobs": 4, "run": 1, "files": 5411, "size": 25114261, "wall": 6.120362112999828, "cpu": 19.305768999999998, "pss": 192.0634765625}
+{"label": "nikic", "jobs": 4, "run": 2, "files": 5411, "size": 25114261, "wall": 5.953761531000055, "cpu": 18.967645999999988, "pss": 192.3017578125}
+{"label": "mago", "jobs": 4, "run": 2, "files": 5411, "size": 25114261, "wall": 0.30794941400017706, "cpu": 0.9461039999999912, "pss": 50.685546875}
+{"label": "mago", "jobs": 4, "run": 3, "files": 5411, "size": 25114261, "wall": 0.37215068899968173, "cpu": 1.1180500000000393, "pss": 51.49609375}
+{"label": "nikic", "jobs": 4, "run": 3, "files": 5411, "size": 25114261, "wall": 6.635869378999814, "cpu": 20.459833999999972, "pss": 193.14453125}
+{"label": "nikic", "jobs": 4, "run": 4, "files": 5411, "size": 25114261, "wall": 7.831395755999438, "cpu": 25.074067000000014, "pss": 192.3603515625}
+{"label": "mago", "jobs": 4, "run": 4, "files": 5411, "size": 25114261, "wall": 0.3980057150001812, "cpu": 1.0515259999999955, "pss": 59.447265625}
+{"label": "tree-read", "run": 0, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 3.2793857079996087, "cpu": 3.1581879999999956, "pss": 24.720703125}
+{"label": "tree-encode", "run": 0, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 4.1716540590005025, "cpu": 4.145658999999995, "pss": 24.439453125}
+{"label": "tree-decode", "run": 0, "jobs": 1, "files": 1000, "size": 2441603, "stored": 123623569, "wall": 1.1995060429999285, "cpu": 1.1893850000000157, "pss": 22.560546875}
+{"label": "tree-encode-json", "run": 0, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 6.143130548000045, "cpu": 6.0715199999999925, "pss": 24.599609375}
+{"label": "tree-decode-json", "run": 0, "jobs": 1, "files": 1000, "size": 2441603, "stored": 85954429, "wall": 2.402958867000052, "cpu": 2.3695339999999874, "pss": 22.537109375}
+{"label": "tree-encode-json", "run": 1, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 3.8526921359998596, "cpu": 3.812794000000025, "pss": 24.630859375}
+{"label": "tree-decode-json", "run": 1, "jobs": 1, "files": 1000, "size": 2441603, "stored": 85954429, "wall": 3.3025749690004886, "cpu": 3.2664220000000057, "pss": 22.466796875}
+{"label": "tree-encode", "run": 1, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 5.109217746000468, "cpu": 5.037838999999991, "pss": 24.587890625}
+{"label": "tree-decode", "run": 1, "jobs": 1, "files": 1000, "size": 2441603, "stored": 123623569, "wall": 1.146050194000054, "cpu": 1.1399250000000052, "pss": 22.474609375}
+{"label": "tree-read", "run": 1, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 1.9982583290002367, "cpu": 1.9915210000000059, "pss": 24.466796875}
+{"label": "tree-read", "run": 2, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 3.035230147999755, "cpu": 3.0045889999999815, "pss": 24.439453125}
+{"label": "tree-encode", "run": 2, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 3.7360027679997074, "cpu": 3.6844979999999907, "pss": 24.595703125}
+{"label": "tree-decode", "run": 2, "jobs": 1, "files": 1000, "size": 2441603, "stored": 123623569, "wall": 0.9128454349993262, "cpu": 0.9079460000000097, "pss": 22.533203125}
+{"label": "tree-encode-json", "run": 2, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 3.546699075000106, "cpu": 3.516506000000021, "pss": 24.607421875}
+{"label": "tree-decode-json", "run": 2, "jobs": 1, "files": 1000, "size": 2441603, "stored": 85954429, "wall": 2.4368122260002565, "cpu": 2.4021729999999764, "pss": 22.525390625}
+{"label": "tree-encode-json", "run": 3, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 4.112392, "cpu": 4.058015999999981, "pss": 24.603515625}
+{"label": "tree-decode-json", "run": 3, "jobs": 1, "files": 1000, "size": 2441603, "stored": 85954429, "wall": 1.5985804749998351, "cpu": 1.5860600000000318, "pss": 22.525390625}
+{"label": "tree-encode", "run": 3, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 2.0659062340000673, "cpu": 2.043160999999998, "pss": 24.689453125}
+{"label": "tree-decode", "run": 3, "jobs": 1, "files": 1000, "size": 2441603, "stored": 123623569, "wall": 0.737282829999458, "cpu": 0.7279230000000041, "pss": 22.623046875}
+{"label": "tree-read", "run": 3, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 1.8450724690001152, "cpu": 1.8059369999999717, "pss": 24.646484375}
+{"label": "tree-read", "run": 4, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 1.8074342319996504, "cpu": 1.8012429999999995, "pss": 24.525390625}
+{"label": "tree-encode", "run": 4, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 2.6004994140002964, "cpu": 2.57473600000003, "pss": 24.560546875}
+{"label": "tree-decode", "run": 4, "jobs": 1, "files": 1000, "size": 2441603, "stored": 123623569, "wall": 0.9234475040002508, "cpu": 0.9117809999999906, "pss": 22.498046875}
+{"label": "tree-encode-json", "run": 4, "jobs": 1, "files": 1000, "size": 2441603, "stored": null, "wall": 3.1284418499999447, "cpu": 3.080744999999979, "pss": 24.677734375}
+{"label": "tree-decode-json", "run": 4, "jobs": 1, "files": 1000, "size": 2441603, "stored": 85954429, "wall": 1.8765180039999905, "cpu": 1.8577440000000252, "pss": 22.384765625}
