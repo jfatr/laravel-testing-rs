@@ -86,7 +86,11 @@ fn round_trip_every_byte() -> Result<()> {
         Text(changed).encode(&mut buffer);
         assert!(buffer.starts_with('s'));
     }
-    for invalid in ["p65536::", "p33554433::aa", "p65536:f:aa", "p65536::yy","p65536::aaa","s0", "sxx", "s12zz", "bzz1024", "bff1", "baa16777217"] {
+    // What is longer than the old limits arrives whole, up to the one of both sides.
+    for (word, byte, len) in [("baa16777217", 0xaa, 16_777_217), ("p33554433::bb", 0xbb, 33_554_433)] {
+        assert!(Value::decode(&mut word.split_ascii_whitespace(), 0)? == Text(vec![byte; len]));
+    }
+    for invalid in ["p65536::", "p268435457::aa", "p65536:f:aa", "p65536::yy","p65536::aaa","s0", "sxx", "s12zz", "bzz1024", "bff1", "baa268435457"] {
         assert!(Value::decode(&mut invalid.split_ascii_whitespace(), 0).is_err());
     }
     Ok(())
