@@ -161,8 +161,8 @@ function phpComment(Node $node): string
 }
 
 /**
- * What the text of each file gives by itself, kept by its content from one run to the next. What it means in the
- * application (a class, a constant, a table) is never here: that is asked again in every run.
+ * Keep syntax by content. For translated PHP, recheck every constant,
+ * trait and scope helper it read against the freshly booted application.
  */
 final class Kept
 {
@@ -282,10 +282,11 @@ final class Kept
                 ? $finder->findFirst($tree, static fn (Node $node) => $node instanceof T\Return_ && $node->expr instanceof E\New_ && $node->expr->class instanceof T\Class_)?->expr->class
                 : $finder->findFirst($tree, static fn (Node $node) => $node instanceof T\Class_ && $node->name && $node->namespacedName->toString() === $class);
             if (!$node) return null;
-            $node = withTraits($node, $root, $parser, $dependencies);
-            $body = $translator->classBody($node, $class);
+            // This tree belongs to just this seeder. Only members borrowed from
+            // a shared trait need copies before rewriting the class in place.
+            $node = withTraits($node, $root, $parser, $dependencies, copyMembers: true);
             $names = [];
-            foreach ($finder->findInstanceOf([$node], Node\Name\FullyQualified::class) as $name) $names[$name->toString()] = true;
+            $body = $translator->classBody($node, $class, $names);
             return [$body, array_keys($names), $node->extends?->toString()];
         });
     }
@@ -449,10 +450,16 @@ final class FactoryTranslator
     }
 
     /** What follows the name of a class of the tests, with its own name in place of `self` and `static`. */
-    public function classBody(T\Class_ $node, string $class): string
+    public function classBody(T\Class_ $node, string $class, ?array &$seederNames = null): string
     {
-        $visitor = new class ($this, $class, $node->extends?->toString()) extends PhpParser\NodeVisitorAbstract {
-            public function __construct(private FactoryTranslator $constants, private string $class, private ?string $parent) {}
+        $visitor = new class ($this, $class, $node->extends?->toString(), $seederNames) extends PhpParser\NodeVisitorAbstract {
+            public function __construct(private FactoryTranslator $constants, private string $class, private ?string $parent, private ?array &$names) {}
+
+            public function enterNode(Node $node)
+            {
+                if ($this->names !== null && $node instanceof Node\Name\FullyQualified) $this->names[$node->toString()] = true;
+                return null;
+            }
 
             public function leaveNode(Node $node)
             {
@@ -469,7 +476,8 @@ final class FactoryTranslator
                 return $node instanceof E\ClassConstFetch ? $this->constants->written($node) : null;
             }
         };
-        $node = (new NodeTraverser(new PhpParser\NodeVisitor\CloningVisitor, $visitor))->traverse([$node])[0];
+        $walk = $seederNames === null ? new NodeTraverser(new NodeVisitor\CloningVisitor, $visitor) : new NodeTraverser($visitor);
+        $node = $walk->traverse([$node])[0];
         // An abstract method has no code, and the class of a file that returns one has no name.
         $node->stmts = array_values(array_filter($node->stmts, static fn (Node $member) => !$member instanceof T\ClassMethod || $member->stmts !== null));
         $node->name ??= new Node\Identifier('Returned');
@@ -1307,7 +1315,7 @@ fwrite(STDOUT, sprintf("Wrote %d models, %d factories and %d enum cases and cons
  * A class with what the traits of the project give it, as its own. A trait of a package, or one with other names for
  * its methods, stays: the evaluator says that it has none.
  */
-function withTraits(T\Class_ $node, string $root, PhpParser\Parser $parser, array &$dependencies = []): T\Class_
+function withTraits(T\Class_ $node, string $root, PhpParser\Parser $parser, array &$dependencies = [], bool $copyMembers = false): T\Class_
 {
     $node = clone $node;
     $has = static fn (string $kind, string $name): bool => (bool) array_filter($node->stmts, static fn (Node $member): bool => match ($kind) {
@@ -1341,7 +1349,7 @@ function withTraits(T\Class_ $node, string $root, PhpParser\Parser $parser, arra
                     $member instanceof T\ClassConst => $has('constant', $member->consts[0]->name->toString()),
                     default => false,
                 };
-                if (!$own) $node->stmts[] = $member;
+                if (!$own) $node->stmts[] = $copyMembers ? (new NodeTraverser(new NodeVisitor\CloningVisitor))->traverse([$member])[0] : $member;
             }
         }
         if ($left) {
