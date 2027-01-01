@@ -117,6 +117,10 @@ class Dispatch { public function run() { Bus::batch([new \App\Jobs\Publish]); } 
 
     $edit('config/hashing.php', '"rounds" => 4', '"rounds" => 5');
     $same('the bcrypt cost', ['$2y$05$'], ['$2y$04$']);
+    $edit('config/hashing.php', '"rounds" => 5', '"rounds" => 12');
+    $salt = substr(strtr(base64_encode(hash('sha256', 'password', true)), '+', '.'), 0, 22);
+    $same('the default Laravel example', [crypt('password', '$2y$12$'.$salt)], ['$2y$05$']);
+    $edit('config/hashing.php', '"rounds" => 12', '"rounds" => 4');
     $edit('app/Status.php', 'const FIRST = "first two"; case Paid', 'case FIRST = "case one"; case Paid');
     $same('a constant that is now a case', ['\\\\App\\\\Status::FIRST'], ['first two']);
     $edit('app/Limits.php', '"most two"', '\App\Models\Base::KIND." of the limits"');

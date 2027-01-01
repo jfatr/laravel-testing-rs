@@ -198,6 +198,11 @@ final class Kept
      * plaintext or a fast digest of it as a lookup key. */
     public function examplePassword(string $setting): string
     {
+        // Laravel ships this public example in every starter. At the default
+        // cost its deterministic fixture value is known even on the first run.
+        if (CRYPT_BLOWFISH && $setting === '$2y$12$XohImNooBHFR0OVvjcYpJ3') {
+            return '$2y$12$XohImNooBHFR0OVvjcYpJu6Je5jELLhXmNkk2ocfOCyx3w5bs7Vne';
+        }
         $key = 'example '.$setting;
         $hash = $this->before[$key] ?? crypt('password', $setting);
         if (strlen($hash) === 60) $this->now[$key] = $hash;
