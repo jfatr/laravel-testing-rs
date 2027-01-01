@@ -76,9 +76,11 @@ def benchmark(main, facts, autoload, folder):
     # intermediate records. Never use speculative records on arbitrary PHP.
     snapshots = [original, original + b'\n// bench edit\n']
     expected = []
+    # Generated Rust embeds the absolute seeder path. Keep it identical
+    # across oracles and runs without modifying a single output byte.
+    out = folder/'result'
     for i, contents in enumerate(snapshots):
         file.write_bytes(contents)
-        out = folder/f'oracle{i}'
         out.mkdir()
         data = out/'facts.json'
         data.write_bytes(subprocess.check_output(extract))
@@ -88,11 +90,11 @@ def benchmark(main, facts, autoload, folder):
                        stdout=subprocess.DEVNULL, check=True)
         assert set((out/'checked').read_text().splitlines()) == set(records)
         expected.append(outputs(out))
+        shutil.rmtree(out)
 
     for i, order in enumerate([('main', '63', 'prototype'), ('63', 'prototype', 'main'),
                                ('prototype', 'main', '63')]):
         for key in order:
-            out = folder/f'{key}-{i}'
             out.mkdir()
             step = (main if key == 'main' else facts)/'migration/runner/factories.php'
             for edit, contents in enumerate(snapshots):
@@ -110,6 +112,7 @@ def benchmark(main, facts, autoload, folder):
                                       matches63=hashes == expected[edit],
                                       transfer=(out/'facts.json').stat().st_size if key == 'prototype' else 0,
                                       **{k: metrics[k] for k in ('wall', 'cpu', 'pss')})), flush=True)
+            shutil.rmtree(out)
 
 
 if __name__ == '__main__':
