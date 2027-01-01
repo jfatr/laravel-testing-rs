@@ -1100,6 +1100,13 @@ trait UnitHelpers
         return 'Null';
     }
 
+    // parent::seesTitle() in seesTitle() is the method of another class. $name: `Class::method` of the one that has the call.
+    private function callsParent(PhpParser\Node $node, string $name): bool
+    {
+        return $node instanceof E\MethodCall && $node->getAttribute('projectParent') && ($entry=$this->entryOf($node)) &&
+            $entry['class']!==explode('::',$name,2)[0];
+    }
+
     private function helper(E\FuncCall $call, string $name): string
     {
         if ($local=$call->getAttribute('pageClosure')) {
@@ -1119,9 +1126,7 @@ trait UnitHelpers
                 fn($node)=>$node instanceof E\FuncCall && $node->name instanceof Name &&
                     $node->name->isUnqualified() && (string)$node->name===$name ||
                     $own && $fn instanceof T\ClassMethod && ($node instanceof E\MethodCall && $node->var instanceof E\Variable && $node->var->name==='this' || $node instanceof E\StaticCall && $node->getAttribute('projectStatic')) &&
-                    $node->name instanceof Identifier && (string)$node->name===(string)$fn->name &&
-                    // parent::name() is another method.
-                    (!$node->getAttribute('projectParent') || !($entry=$this->entryOf($node)) || str_starts_with($name,$entry['class'].'::')))))
+                    $node->name instanceof Identifier && (string)$node->name===(string)$fn->name && !$this->callsParent($node,$name))))
             return $this->recursiveCall($call,$name,$fn);
         if ($slots = $call->getAttribute('discardRows')) $fn = $this->markTupleResults($fn,$slots,true);
         if ($slots = $call->getAttribute('discardSlots')) $fn = $this->markTupleResults($fn,$slots);
