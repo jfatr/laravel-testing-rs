@@ -70,7 +70,8 @@ for driver in "${drivers[@]}"; do
                 mariadbd --no-defaults --user="$(id -un)" --datadir="$work/mysql" --port="$port" --bind-address=127.0.0.1 --socket="$work/mysql.sock" > "$work/mysql.log" 2>&1 &
                 servers+=($!)
                 for _ in $(seq 60); do mariadb-admin --no-defaults --socket="$work/mysql.sock" -uroot ping > /dev/null 2>&1 && break; sleep 0.5; done
-                mariadb --no-defaults --socket="$work/mysql.sock" -uroot -e "create or replace user suite@'%' identified by 'suite'; grant all on *.* to suite@'%'"
+                # A new server has an anonymous user of localhost, which goes before the one of every host.
+                mariadb --no-defaults --socket="$work/mysql.sock" -uroot -e "create or replace user suite@'%' identified by 'suite', suite@localhost identified by 'suite'; grant all on *.* to suite@'%', suite@localhost"
                 MYSQL_SERVER=suite:suite@127.0.0.1:$port
             fi
             server=$MYSQL_SERVER
