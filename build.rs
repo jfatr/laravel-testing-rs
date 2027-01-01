@@ -28,7 +28,8 @@ const PARTS: &[(&str, &[&str])] = &[
     (
         "language.rs",
         &[
-            "Class", "CLASSES", "declare", "declared", "constant", "heredoc", "escape",
+            "Class", "Member", "UNSAID", "CLASSES", "declare", "declared", "constant", "heredoc",
+            "escape",
         ],
     ),
     ("steps.rs", &["constant"]),

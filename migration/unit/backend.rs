@@ -66,6 +66,12 @@ pub mod rust_backend {
         include!("xml.rs");
     }
 
+    /// The functions of the tests with `yield`.
+    pub mod generators {
+        use super::*;
+        include!("generators.rs");
+    }
+
     /// PHP's functions of OpenSSL.
     pub mod openssl {
         use super::*;
@@ -5094,6 +5100,9 @@ pub mod rust_backend {
 
     /// What `...$value` gives.
     fn spread_items(value: Value) -> Result<Vec<(Value, Value)>> {
+        if let Some(items) = generators::items(&value)? {
+            return Ok(items);
+        }
         if xml::is_simple(&value) { Err("needs PHP (...$xml of a SimpleXMLElement)".into()) } else { Ok(array_items(value)) }
     }
 
@@ -6735,6 +6744,7 @@ pub mod rust_backend {
     }
 
     fn run_function(name: &str, closure: Closure, args: Vec<Value>) -> Result<Value> {
+        IS_OWN.set(true);
         invoke(&keep_closure(closure), args).map_err(|error| -> Box<dyn std::error::Error> { if speaks_for_itself(&*error) { error } else { format!("needs PHP ({}(): {error})", short(name)).into() } })
     }
 
@@ -7273,6 +7283,21 @@ pub mod rust_backend {
                     static PLACES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                     Ok(Stmt::Static(PLACES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) | own, name, value))
                 }
+                "yield" => {
+                    self.at += 1;
+                    let parts = if self.eat(";") {
+                        return Ok(Stmt::Expr(Expr::Call("__yield".into(), vec![Expr::Literal(Null)])));
+                    } else if matches!(self.peek(), Some(Token::Name(word)) if word.eq_ignore_ascii_case("from")) {
+                        self.at += 1;
+                        Expr::Call("__yield_from".into(), vec![self.assignment()?])
+                    } else {
+                        let first = self.assignment()?;
+                        let second = if self.eat("=>") { Some(self.assignment()?) } else { None };
+                        Expr::Call("__yield".into(), std::iter::once(first).chain(second).collect())
+                    };
+                    self.expect(";")?;
+                    Ok(Stmt::Expr(parts))
+                }
                 "global" => {
                     self.at += 1;
                     let mut shared = Vec::new();
@@ -7292,6 +7317,18 @@ pub mod rust_backend {
                     Ok(Stmt::Expr(expression))
                 }
             }
+        }
+
+        /// Whether the statements of a function make it a generator.
+        fn yields(statements: &[Stmt]) -> bool {
+            statements.iter().any(|statement| match statement {
+                Stmt::Expr(Expr::Call(name, _)) => matches!(name.as_str(), "__yield" | "__yield_from"),
+                Stmt::Foreach(.., body) | Stmt::For(.., body) => Self::yields(body),
+                Stmt::If(branches, other) => branches.iter().any(|(_, body)| Self::yields(body)) || Self::yields(other),
+                Stmt::Switch(_, cases) => cases.iter().any(|(_, body)| Self::yields(body)),
+                Stmt::Try(body, catches, last) => Self::yields(body) || catches.iter().any(|(.., body)| Self::yields(body)) || Self::yields(last),
+                _ => false,
+            })
         }
 
         // function (Type $a) use ($b): Type { statements }, after `function`.
@@ -7328,7 +7365,17 @@ pub mod rust_backend {
             self.depth = if outside == 1 { 2 } else { 0 };
             let body = self.block();
             self.depth = outside;
-            let body = Expr::Block(body?);
+            let body = body?;
+            let body = if !Self::yields(&body) {
+                Expr::Block(body)
+            } else if params.iter().any(|param| param.by_reference) {
+                Expr::Call("__sent".into(), Vec::new())
+            } else {
+                // PHP runs a generator once somebody walks it, with the variables that its call gave it.
+                let body = Expr::Block(body);
+                let body = if kept.is_empty() { body } else { Expr::Keeping(kept.clone(), Box::new(body)) };
+                Expr::Block(vec![Stmt::Return(Some(Expr::Call("__generator".into(), vec![Expr::Lambda(Vec::new(), Box::new(body))])))])
+            };
             self.returns = if returns.len() == 1 { returns.remove(0) } else { String::new() };
             Ok(Expr::Lambda(params, Box::new(if kept.is_empty() { body } else { Expr::Keeping(kept, Box::new(body)) })))
         }
@@ -7756,6 +7803,19 @@ pub mod rust_backend {
                         };
                         Expr::NewDynamic(Box::new(named), if self.eat("(") { self.arguments()? } else { Vec::new() })
                     }
+                    // `$given = yield $item;`, which reads what who runs the generator sends.
+                    "yield" => {
+                        if matches!(self.peek(), Some(Token::Name(word)) if word.eq_ignore_ascii_case("from")) {
+                            self.at += 1;
+                        }
+                        if !matches!(self.peek(), Some(Token::Symbol(";" | ")" | "," | "]"))) {
+                            self.assignment()?;
+                            if self.eat("=>") {
+                                self.assignment()?;
+                            }
+                        }
+                        Expr::Call("__sent".into(), Vec::new())
+                    }
                     "require" | "require_once" | "include" | "include_once" => Expr::Call("require".into(), vec![self.unary()?]),
                     "match" if matches!(self.peek(), Some(Token::Symbol("("))) => {
                         self.at += 1;
@@ -7857,6 +7917,7 @@ pub mod rust_backend {
             }
             while !self.eat("}") {
                 let (mut shared, mut kind) = (false, String::new());
+                let (start, mut member) = (self.at, language::Member::default());
                 // The modifiers and the type of the member, which the evaluator doesn't check.
                 loop {
                     match self.peek().cloned() {
@@ -7901,16 +7962,24 @@ pub mod rust_backend {
                                     self.at += 1;
                                     // The properties that a constructor declares are its parameters with a modifier.
                                     let promoted = if method.eq_ignore_ascii_case("__construct") { self.promoted() } else { Vec::new() };
+                                    class.declared.extend(promoted.iter().cloned());
+                                    let promoted = promoted.into_iter().map(|member| member.name);
                                     let Expr::Lambda(params, body) = self.function()? else { unreachable!() };
                                     class.promoted.extend(promoted);
                                     class.methods.push((method, shared, Closure { params, body: *body, captured: Vec::new(), returns: std::mem::take(&mut self.returns) }));
                                     break;
                                 }
+                                "public" | "protected" | "private" | "readonly" | "var" | "final" | "abstract" => {}
                                 _ => kind = word,
                             }
                         }
                         Some(Token::Symbol("?" | "|" | "&" | "(" | ")")) => self.at += 1,
                         Some(Token::Variable(property)) => {
+                            member.name.clone_from(&property);
+                            self.tokens[start..self.at].iter().for_each(|token| member.says(token));
+                            if !shared {
+                                class.declared.push(member);
+                            }
                             self.at += 1;
                             let default = if self.eat("=") { Some(self.ternary()?) } else if kind.is_empty() { Some(Expr::Literal(Null)) } else { None };
                             self.expect(";")?;
@@ -7924,8 +7993,9 @@ pub mod rust_backend {
             Ok(class)
         }
 
-        fn promoted(&self) -> Vec<String> {
+        fn promoted(&self) -> Vec<language::Member> {
             let (mut depth, mut marked, mut names) = (0, false, Vec::new());
+            let mut member = language::Member::default();
             for token in &self.tokens[self.at..] {
                 match token {
                     Token::Symbol("(" | "[") => depth += 1,
@@ -7935,12 +8005,19 @@ pub mod rust_backend {
                             break;
                         }
                     }
-                    Token::Symbol(",") if depth == 1 => marked = false,
-                    Token::Name(word) if depth == 1 && matches!(word.to_ascii_lowercase().as_str(), "public" | "protected" | "private" | "readonly") => marked = true,
+                    Token::Symbol(",") if depth == 1 => {
+                        marked = false;
+                        member = language::Member::default();
+                    }
+                    Token::Name(word) if depth == 1 && matches!(word.to_ascii_lowercase().as_str(), "public" | "protected" | "private" | "readonly") => {
+                        marked = true;
+                        member.says(token);
+                    }
                     Token::Variable(name) if marked => {
-                        names.push(name.clone());
+                        names.push(language::Member { name: name.clone(), ..std::mem::take(&mut member) });
                         marked = false;
                     }
+                    token if marked => member.says(token),
                     _ => {}
                 }
             }
@@ -9491,6 +9568,10 @@ pub mod rust_backend {
                 let dates = self.numbered(&name, of_test);
                 STATE.with_borrow_mut(|state| dates.iter().filter(|(own, _)| keys.is_empty() && !own.is_empty()).for_each(|(_, id)| state.dates[*id].shared = true));
             }
+            #[cfg(rust_data)]
+            if let Expr::Variable(name) = target {
+                data::objects::wrote(name);
+            }
             match target {
                 Expr::Variable(name) if name != "this" => {
                     self.keep_numbers(name, false, &[]);
@@ -10028,7 +10109,10 @@ pub mod rust_backend {
                         // One that changes after the object is made: the helper `Client->$requests`.
                         return match helper(&format!("{}->${name}", short(&class))) {
                             Some(read) => read(vec![object]),
-                            None => Self::declared(&class, name).ok_or_else(|| format!("->{name} of {} is not set", short(&class)).into()),
+                            None => match language::of_outlined(&class, &format!("${name}"))? {
+                                Some(why) => Err(why.into()),
+                                None => Self::declared(&class, name).ok_or_else(|| format!("->{name} of {} is not set", short(&class)).into()),
+                            },
                         };
                     }
                     if response_of(&object).is_some() {
@@ -10260,7 +10344,15 @@ pub mod rust_backend {
                     }
                     #[cfg(rust_data)]
                     data::objects::hand(&sources, &args);
-                    let value = with_dates(dates, texts, || method(&read, object, name, args))?;
+                    // A method that the tests write: no other one is called first with these.
+                    if plain_object(&target).is_some_and(|(class, _)| language::parameters(&class, name).is_some()) {
+                        #[cfg(rust_data)]
+                        data::objects::passing(&sources, &args, |arg| self.is_text(arg));
+                        IS_OWN.set(true);
+                    }
+                    let value = with_dates(dates, texts, || method(&read, object, name, args));
+                    IS_OWN.set(false);
+                    let value = value?;
                     // The text of another timezone has no fraction.
                     if matches!(&value, Text(date) if told_with_offset(date)) && self.to_the_end(object, target.clone()) != target {
                         return Err(format!("needs PHP (->{name}() of the last moment of a unit, to another timezone)").into());
@@ -10350,7 +10442,10 @@ pub mod rust_backend {
                         _ => args,
                     };
                     if let Some((_, this)) = self.locals.iter().find(|(local, _)| local == "this") {
-                        if let Some(value) = language::of_parent(this, class, name, &args)? {
+                        // A class without a name keeps the word: whose code it is says whose parent.
+                        let within = self.locals.iter().find(|(local, _)| local == language::WITHIN).filter(|_| class == "parent");
+                        let parent = within.map(|(_, class)| string(class)).transpose()?.and_then(|class| language::parent_of(&class));
+                        if let Some(value) = language::of_parent(this, parent.as_deref().unwrap_or(class), name, &args)? {
                             return Ok(value);
                         }
                     }
@@ -10366,7 +10461,10 @@ pub mod rust_backend {
                             return Ok(value);
                         }
                     }
-                    static_call(class, name, args)?
+                    IS_OWN.set(language::parameters(class, name).is_some());
+                    let value = static_call(class, name, args);
+                    IS_OWN.set(false);
+                    value?
                 }
                 // isset(...): each value set and not null; reading what is missing is not set.
                 Expr::Call(name, args) if name == "isset" => {
@@ -10623,6 +10721,27 @@ pub mod rust_backend {
                     }
                     result
                 }
+                // A case of an enum is its value here: the class is what it says.
+                #[cfg(rust_data)]
+                Expr::Call(name, args) if name.trim_start_matches('\\') == "method_exists" && matches!(args.as_slice(), [Expr::Constant(class, case), _] if case != "class" && data::objects::is_enum(class)) => {
+                    let [Expr::Constant(class, _), method] = args.as_slice() else { return Err("a case of an enum".into()) };
+                    function(name, vec![text(class.trim_start_matches('\\')), self.eval(method)?])?
+                }
+                Expr::Call(name, args) if name.starts_with("__yield") || matches!(name.as_str(), "__generator" | "__sent") => generators::step(name, args, |part| self.eval(part))?,
+                // Whose code asks says which properties it reads.
+                Expr::Call(name, args) if name.trim_start_matches('\\') == "get_object_vars" && args.len() == 1 && helper("get_object_vars").is_none() => {
+                    let value = self.eval(&args[0])?;
+                    let within = self.locals.iter().find(|(name, _)| name == language::WITHIN).map(|(_, class)| string(class)).transpose()?;
+                    match language::object_vars(&value, within.as_deref())? {
+                        Some(found) => found,
+                        None => function(name, vec![value.clone()]).map_err(|error| -> Box<dyn std::error::Error> {
+                            match plain_object(&value) {
+                                Some((class, _)) if !speaks_for_itself(&*error) => format!("needs PHP (get_object_vars() of a {}, whose properties only PHP has: a helper `get_object_vars` gets the object)", short(&class)).into(),
+                                _ => error,
+                            }
+                        })?,
+                    }
+                }
                 Expr::Call(name, args) => {
                     let sources = args;
                     let written = if helper(name).is_none() { php_function(name)? } else { None };
@@ -10644,6 +10763,8 @@ pub mod rust_backend {
                         Some(closure) => {
                             #[cfg(rust_data)]
                             let returns = closure.returns.clone();
+                            #[cfg(rust_data)]
+                            data::objects::passing(sources, &args, |arg| self.is_text(arg));
                             let value = run_function(name, closure, args)?;
                             #[cfg(rust_data)]
                             data::objects::declares(name, &returns, &value);
@@ -10909,7 +11030,13 @@ pub mod rust_backend {
                     }
                     let lends = closure.as_ref().map_or(Ok(false), |closure| self.lends(closure, args, &values))?;
                     GIVES_BACK.set(lends);
+                    #[cfg(rust_data)]
+                    data::objects::passing(args, &values, |arg| self.is_text(arg));
+                    IS_OWN.set(true);
                     let value = language::call(&function, values);
+                    IS_OWN.set(false);
+                    #[cfg(rust_data)]
+                    data::objects::passed();
                     GIVES_BACK.set(false);
                     STATE.with_borrow_mut(|state| state.passed = None);
                     let written = WRITTEN.take();
@@ -11143,10 +11270,10 @@ pub mod rust_backend {
         value
     }
 
-    /// What a parameter of the types of PHP gets: an integer is a float for `float`. PHP changes other values too, or
-    /// throws for them, as the file declares strict types or not, which the step doesn't say. A call of Laravel's own
-    /// files, which declare none, `is_weak`.
-    fn typed(param: &Param, value: Value, is_weak: bool) -> Result<Value> {
+    /// What a parameter of the types of PHP gets: an integer is a float for `float`. Of other values PHP makes one of the
+    /// type, or throws for them, as the file of who calls declares strict types or not. A call of Laravel's own files,
+    /// which declare none, `is_weak`; None is a call whose file nobody knows.
+    fn typed(param: &Param, value: Value, is_weak: Option<bool>) -> Result<Value> {
         let types: Vec<&str> = param.written.split('|').collect();
         if !types.iter().all(|kind| matches!(*kind, "null" | "int" | "float" | "string" | "bool" | "array")) {
             return Ok(value);
@@ -11163,35 +11290,98 @@ pub mod rust_backend {
         if types.contains(&own) || value == Null && matches!(param.default, Some(Expr::Literal(Null))) {
             return Ok(value);
         }
-        match value {
-            Int(number) if types.contains(&"float") => Ok(Float(number as f64)),
-            value if is_weak && weakly(&types, &value).is_some() => Ok(weakly(&types, &value).unwrap_or(Null)),
-            // Strict types or not, null is of none of them.
-            Null => Err(exception_of("TypeError", &format!("Argument (${}) must be of type {}, null given", param.name, param.written))),
-            value => Err(format!("needs PHP (${} gets {}, and it is of type {})", param.name, shown(&value), param.written).into()),
+        let refused = |value: &Value| {
+            let given = match value {
+                Null => "null",
+                Bool(true) => "true",
+                Bool(false) => "false",
+                _ => own,
+            };
+            Err(exception_of("TypeError", &format!("Argument (${}) must be of type {}, {given} given", param.name, param.written)))
+        };
+        match (value, is_weak) {
+            (Int(number), _) if types.contains(&"float") => Ok(Float(number as f64)),
+            // Strict types or not, null and an array are of none of them.
+            (value @ (Null | Array(_)), _) | (value, Some(false)) => refused(&value),
+            (value, Some(true)) => match weakly(&types, &value) {
+                Weak::Made(made) => Ok(made),
+                Weak::Refused => refused(&value),
+                Weak::Unsaid => Err(format!("needs PHP (${} gets {}, and it is of type {}: PHP warns of what it loses)", param.name, shown(&value), param.written).into()),
+            },
+            (value, None) => {
+                let why = if crate::factories::STRICT_TYPES.is_none() { ", and not all the files of tests/ declare the same strict_types" } else { "" };
+                Err(format!("needs PHP (${} gets {}, and it is of type {}{why})", param.name, shown(&value), param.written).into())
+            }
         }
     }
 
-    /// What PHP makes of a value for a parameter of one type, in a call of a file without strict types. `None` for what
-    /// it throws for or warns of, and for a union, which has rules of its own.
-    fn weakly(types: &[&str], value: &Value) -> Option<Value> {
+    /// What a function of the tests gives, which declares one of the types of PHP: as a parameter of its own file gets it.
+    fn given_as(kind: &str, value: Value) -> Result<Value> {
+        let kind = kind.to_ascii_lowercase();
+        if !matches!(kind.as_str(), "int" | "float" | "string" | "bool") || !matches!(value, Bool(_) | Int(_) | Float(_) | Text(_)) {
+            return Ok(value);
+        }
+        let param = Param { name: "what it returns".to_owned(), kind: String::new(), written: kind, default: None, variadic: false, by_reference: false };
+        typed(&param, value, crate::factories::STRICT_TYPES.map(|strict| !strict))
+    }
+
+    /// What a property of this type gets, as `typed()` says it of a parameter.
+    pub(super) fn of_type(name: &str, kind: &str, value: Value) -> Result<Value> {
+        let written = kind.strip_prefix('?').map_or_else(|| kind.to_ascii_lowercase(), |kind| format!("null|{}", kind.to_ascii_lowercase()));
+        if written.is_empty() {
+            return Ok(value);
+        }
+        typed(&Param { name: name.to_owned(), kind: String::new(), written, default: None, variadic: false, by_reference: false }, value, None)
+    }
+
+    /// What PHP makes of a value for a parameter of another type, in a call of a file without strict types.
+    enum Weak {
+        Made(Value),
+        Refused,
+        /// It changes the value and warns, or the type is a union, which has rules of its own.
+        Unsaid,
+    }
+
+    fn weakly(types: &[&str], value: &Value) -> Weak {
         let mut own = types.iter().filter(|kind| **kind != "null");
-        let (Some(kind), None) = (own.next(), own.next()) else { return None };
-        // A number alone: PHP warns of one with something after it, and takes more forms than these.
-        let digits = match value {
-            Text(written) => std::str::from_utf8(written).ok().filter(|written| {
-                written.starts_with(|first: char| first.is_ascii_digit() || first == '-') && written.ends_with(|last: char| last.is_ascii_digit())
-            }),
-            _ => None,
+        let (Some(kind), None) = (own.next(), own.next()) else { return Weak::Unsaid };
+        let whole = |number: f64| {
+            if number.is_nan() || !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&number) {
+                Weak::Refused
+            } else if number.fract() == 0.0 {
+                Weak::Made(Int(number as i64))
+            } else {
+                Weak::Unsaid
+            }
         };
         match (*kind, value) {
-            ("string", Bool(_) | Int(_) | Float(_)) => string(value).ok().map(|written| text(&written)),
-            ("int", Bool(is)) => Some(Int(i64::from(*is))),
-            ("int", Text(_)) => digits?.parse().ok().map(Int),
-            ("float", Bool(is)) => Some(Float(f64::from(u8::from(*is)))),
-            ("float", Text(_)) => digits?.parse().ok().map(Float),
-            ("bool", Int(_) | Float(_) | Text(_)) => Some(Bool(value.truthy())),
-            _ => None,
+            (_, Float(number)) if number.is_nan() => Weak::Unsaid,
+            ("string", Bool(_) | Int(_) | Float(_)) => string(value).map_or(Weak::Unsaid, |written| Weak::Made(text(&written))),
+            ("int", Bool(is)) => Weak::Made(Int(i64::from(*is))),
+            ("int", Float(number)) => whole(*number),
+            ("float", Bool(is)) => Weak::Made(Float(f64::from(u8::from(*is)))),
+            ("int" | "float", Text(written)) => match numeric(written) {
+                None => Weak::Refused,
+                Some(Int(number)) if *kind == "float" => Weak::Made(Float(number as f64)),
+                Some(Float(number)) if *kind == "int" => whole(number),
+                Some(number) => Weak::Made(number),
+            },
+            ("bool", Int(_) | Float(_) | Text(_)) => Weak::Made(Bool(value.truthy())),
+            _ => Weak::Refused,
+        }
+    }
+
+    /// The number that a text is for PHP, which lets white space be around it. None for another text.
+    fn numeric(written: &[u8]) -> Option<Value> {
+        let written = std::str::from_utf8(written).ok()?.trim_matches([' ', '\t', '\n', '\r', '\u{b}', '\u{c}']);
+        let digits = written.strip_prefix(['+', '-']).unwrap_or(written);
+        // Rust reads `inf` and `nan` too.
+        if !digits.starts_with(|first: char| first.is_ascii_digit() || first == '.') {
+            return None;
+        }
+        match written.parse() {
+            Ok(number) => Some(Int(number)),
+            Err(_) => written.parse().ok().map(Float),
         }
     }
 
@@ -11255,6 +11445,8 @@ pub mod rust_backend {
         static GIVES_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Whether Laravel calls the next function itself, from a file without strict types.
         static IS_WEAK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Whether the code of the tests calls the next function, whose file says what its arguments may be.
+        static IS_OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// The first argument after a call: as it was, unless the function takes it by reference.
@@ -11273,8 +11465,11 @@ pub mod rust_backend {
     fn invoke_seen(function: &Value, args: Vec<Value>) -> Result<(Value, Option<Value>)> {
         let takes_back = TAKES_BACK.replace(false);
         let gives_back = GIVES_BACK.replace(false);
-        let is_weak = IS_WEAK.replace(false);
+        let is_own = IS_OWN.replace(false);
+        let is_weak = if IS_WEAK.replace(false) { Some(true) } else { crate::factories::STRICT_TYPES.map(|strict| !strict).filter(|_| is_own) };
         let passed = STATE.with_borrow_mut(|state| state.passed.take()).unwrap_or_default();
+        #[cfg(rust_data)]
+        let said = data::objects::passed();
         let Callback(id) = function else { return Err(format!("a call of {}", shown(function)).into()) };
         let args: Vec<Value> = args.into_iter().map(as_object).collect();
         // Below the closures' range: a callback of the case's Rust (`app.register(...)`).
@@ -11361,7 +11556,13 @@ pub mod rust_backend {
         #[cfg(rust_data)]
         let taken: Vec<String> = taken.into_iter().filter(|local| !closure.params.iter().any(|param| param.name == *local)).collect();
         #[cfg(rust_data)]
-        let value = data::objects::in_function(|name| taken.iter().any(|local| local == name), || scope.signed(&closure.body));
+        let value = {
+            let mut writes = Vec::new();
+            assigned_variables(&closure.body, &mut writes);
+            let params = closure.params.iter().zip(said).filter(|(param, _)| !param.variadic && !param.by_reference && !writes.contains(&param.name));
+            let params = params.filter_map(|(param, said)| Some((param.name.clone(), said?))).collect();
+            data::objects::in_function(|name| taken.iter().any(|local| local == name), params, || scope.signed(&closure.body))
+        };
         #[cfg(not(rust_data))]
         let value = scope.signed(&closure.body);
         STATE.with_borrow_mut(|state| state.of_collections = of_collections);
@@ -11389,7 +11590,7 @@ pub mod rust_backend {
                 return Err(format!("needs PHP (a function that changes ${}, which it takes by reference)", param.name).into());
             }
         }
-        let value = value?;
+        let value = given_as(&closure.returns, value?)?;
         #[cfg(rust_data)]
         data::objects::answered(Some(&closure.body), &value);
         let first = closure.params.first().and_then(|param| scope.locals.iter().find(|(name, _)| *name == param.name)).map(|(_, value)| in_cell(value));
@@ -11654,12 +11855,26 @@ pub mod rust_backend {
         WRITTEN.with_borrow_mut(|written| written.push((position, value)));
     }
 
-    pub(crate) fn helper(name: &str) -> Option<Helper> {
+    /// The helper of this name, for what the case gives it: see `language::unplaced()`.
+    pub(crate) fn helper(name: &str) -> Option<impl Fn(Vec<Value>) -> Result<Value> + Copy + use<>> {
+        let (name, found) = named_helper(name)?;
+        Some(move |args: Vec<Value>| match language::unplaced(name, &args) {
+            Some(why) => Err(why.into()),
+            None => found(args),
+        })
+    }
+
+    /// The same as it is, for what says where the application takes an object of the test.
+    pub(crate) fn place_of(name: &str) -> Option<Helper> {
+        named_helper(name).map(|(_, helper)| helper)
+    }
+
+    fn named_helper(name: &str) -> Option<(&'static str, Helper)> {
         let base = helper_name(name);
         static KNOWN: std::sync::OnceLock<HashMap<&'static str, Helper>> = std::sync::OnceLock::new();
         // The first of a name wins.
         let known = KNOWN.get_or_init(|| helpers().iter().rev().copied().collect());
-        let found = known.get(base).copied();
+        let found = known.get_key_value(base).map(|(name, helper)| (*name, *helper));
         #[cfg(rust_data)]
         if found.is_some() {
             logs::worked();
@@ -11688,7 +11903,7 @@ pub mod rust_backend {
         if data::quiet() {
             return None;
         }
-        helper(&format!("{}::{event}", short(info.class))).filter(|_| !events::is_muted(event))
+        place_of(&format!("{}::{event}", short(info.class))).filter(|_| !events::is_muted(event))
     }
 
     /// An event before a write (`saving`, `creating`, `updating`), wherever the write comes from
@@ -11768,6 +11983,7 @@ pub mod rust_backend {
         if let Some(value) = tenancy::function(name, &args)? {
             return Ok(value);
         }
+        let args = generators::opened(name, args)?;
         #[cfg(rust_data)]
         if let Some(value) = environment::function(name, &args)? {
             return Ok(value);
@@ -12825,10 +13041,8 @@ pub mod rust_backend {
     }
 
     pub fn static_call(class: &str, name: &str, args: Vec<Value>) -> Result<Value> {
-        if let ("PestRustUnit\\Suite", "row", [_, Text(row), _]) = (class.trim_start_matches('\\'), name, args.as_slice()) {
-            if let Some(row) = language::row(&String::from_utf8_lossy(row)) {
-                return Ok(row);
-            }
+        if let ("PestRustUnit\\Suite", "row", [Text(test), Text(row), Int(count)]) = (class.trim_start_matches('\\'), name, args.as_slice()) {
+            return language::computed_row(test, row, *count);
         }
         #[cfg(rust_data)]
         bindings::unread(&format!("{}::{name}()", short(class)), &args.iter().collect::<Vec<_>>())?;
@@ -15634,6 +15848,9 @@ pub mod rust_backend {
 
     impl Walk {
         fn over(items: Value) -> Result<Self> {
+            if let Some(items) = generators::walked(&items)? {
+                return Ok(Self::Listed(items.into_iter()));
+            }
             match items {
                 Array(items) => Ok(Self::Listed(items.into_iter())),
                 other => Self::of_iterator(&other).ok_or_else(|| format!("foreach over {}", shown(&other)).into()),

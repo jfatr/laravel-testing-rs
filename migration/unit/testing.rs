@@ -1927,6 +1927,11 @@ impl Value {
         if matcher == "toContain" && matches!(self, Array(_)) && rust_backend::data::objects::is_case(want) {
             return rust_backend::data::objects::opened(self).check(matcher, &rust_backend::data::objects::opened(want));
         }
+        // The settings of a file that the environment changes: an array, of which a helper of the project says each part.
+        #[cfg(rust_data)]
+        if rust_backend::environment::is_file(self) && matcher != "toHaveKey" {
+            return if matcher == "toBeArray" { Ok(true) } else { Err(format!("needs PHP ({matcher} of a whole file of config/, which reads the environment: a helper says one setting, `config.app.name`)").into()) };
+        }
         let in_php = match matcher {
             "toContain" => matches!((self, want), (Object(_), _) | (Text(_), Null | Bool(_) | Int(_) | Float(_) | Array(_) | Object(_))),
             "toHaveKey" if !matches!(self, Array(_)) => {
@@ -1989,7 +1994,8 @@ impl Value {
     pub fn entries(&self) -> impl Iterator<Item = (Value, Value)> + use<> {
         #[cfg(rust_data)]
         let opened = rust_backend::data::objects::collection(self)
-            .or_else(|| rust_backend::xml::is_simple(self).then(|| Array(rust_backend::xml::walked(self).or_raise())));
+            .or_else(|| rust_backend::xml::is_simple(self).then(|| Array(rust_backend::xml::walked(self).or_raise())))
+            .or_else(|| rust_backend::generators::for_the_test(self).or_raise().map(Array));
         #[cfg(rust_data)]
         let this = opened.as_ref().unwrap_or(self);
         #[cfg(not(rust_data))]

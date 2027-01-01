@@ -74,7 +74,7 @@ fn answering(class: &Value, spy: bool, answers: &Value, configure: Option<&Value
 /// The helper that puts the double of a class in the application: `Mailer::double`, or `Mailer::instance` for the
 /// project that tells the application to answer as the object does.
 pub fn place(class: &str) -> Option<Helper> {
-    let of_the_project = ["double", "instance"].iter().find_map(|place| helper(&format!("{}::{place}", short(class))));
+    let of_the_project = ["double", "instance"].iter().find_map(|place| place_of(&format!("{}::{place}", short(class))));
     #[cfg(rust_data)]
     let of_the_project = of_the_project.or_else(|| queue::CLASSES.contains(&class.trim_start_matches('\\')).then_some(queue::place as Helper));
     #[cfg(rust_data)]
@@ -113,7 +113,7 @@ fn bind(class: &Value, double: &Value) -> Result<()> {
 }
 
 fn lacks_helper(class: &str) -> Option<Helper> {
-    helper(&format!("{}::lacks", short(class)))
+    place_of(&format!("{}::lacks", short(class)))
 }
 
 /// What the application would need to take what the test bound, as the project says: `Charger::lacks` gets the object,
@@ -218,7 +218,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             }
         };
         // The place of a facade may be of some of its methods: the test would take the others for what happened.
-        if let (Some(takes), [Text(asked)]) = (helper(&format!("{}::takes", short(class))), args) {
+        if let (Some(takes), [Text(asked)]) = (place_of(&format!("{}::takes", short(class))), args) {
             if !array_items(takes(Vec::new())?).iter().any(|(_, known)| *known == Text(asked.clone())) {
                 return Err(format!("needs PHP ({}::{name}('{}'): the application in Rust has no place for it)", short(class), String::from_utf8_lossy(asked)).into());
             }

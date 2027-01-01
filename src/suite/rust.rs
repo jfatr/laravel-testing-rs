@@ -572,6 +572,7 @@ pub(super) fn run(
         "pdfs.rs",
         "validators.rs",
         "xml.rs",
+        "generators.rs",
         "openssl.rs",
     ] {
         write_if_changed(
@@ -737,6 +738,7 @@ pub(super) fn run(
         command
     };
     times.written = lap(&mut clock);
+    let rows = computed_rows(suite, &home, &plan)?;
     let program = project.fit(super::browser::Side::Rust, &home.join("typed.rs"), &|| {
         Ok(cargo())
     })?;
@@ -779,6 +781,14 @@ pub(super) fn run(
     command
         .env("APP_ENV", "testing")
         .env("DB_DATABASE", &suite.config.database);
+    match rows {
+        Some((mut php, rows)) => {
+            // What it couldn't give, the cases say.
+            php.wait()?;
+            command.env("LARAVEL_TESTING_RS_ROWS", rows)
+        }
+        None => command.env_remove("LARAVEL_TESTING_RS_ROWS"),
+    };
     match program_env(suite) {
         Some(environment) => command.env("LARAVEL_TESTING_RS_PROGRAM_ENV", environment),
         None => command.env_remove("LARAVEL_TESTING_RS_PROGRAM_ENV"),
@@ -1865,6 +1875,44 @@ fn quotes(line: &str, open: &mut Option<String>) {
         }
         at += 1;
     }
+}
+
+/// The rows of the data sets that only PHP can compute, which it writes while the cases compile: at each run, since a
+/// row may be of the day or of chance. None when no case has one.
+fn computed_rows(
+    suite: &Suite,
+    home: &Path,
+    plan: &[FileCases],
+) -> Result<Option<(std::process::Child, PathBuf)>> {
+    let mut files = Vec::new();
+    for file in plan.iter().filter(|file| !file.chosen.is_empty()) {
+        if fs::read_to_string(source::rust_path(&suite.tests, file.path)?)?.contains("Suite::row(")
+        {
+            files.push(file.path);
+        }
+    }
+    let (list, rows) = (home.join("rows.files"), home.join("rows.json"));
+    let _ = fs::remove_file(&rows);
+    if files.is_empty() {
+        return Ok(None);
+    }
+    fs::write(&list, serde_json::to_vec(&files)?)?;
+    let null = std::process::Stdio::null;
+    let php = Command::new("php")
+        .current_dir(&suite.root)
+        .envs(suite.variables())
+        .envs(&suite.config.env)
+        .env("APP_ENV", "testing")
+        .env("UNIT_JOBS", suite.config.workers.min(workers()).to_string())
+        .args(["-d", "memory_limit=2G"])
+        .arg(suite.asset("runner/datasets.php"))
+        .args([&rows, &list])
+        .arg("values")
+        .stdin(null())
+        .stdout(null())
+        .spawn()
+        .context("Cannot start php")?;
+    Ok(Some((php, rows)))
 }
 
 /// What a program that a test starts has in its environment, as PHP says it when the suite starts it. Without an answer
