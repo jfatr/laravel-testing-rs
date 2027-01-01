@@ -13,12 +13,15 @@ use App\Mail\OldWelcome;
 use App\Mail\Welcome;
 use App\Models\Dial;
 use App\Models\Meter;
+use App\Models\Owner;
 use App\Models\Probe;
 use App\Models\Reading;
+use App\Models\SaidLetter;
 use App\Models\User;
 use App\Models\Visit;
 use App\Notifications\AccountOpened;
 use App\Notifications\Archive\AccountClosed;
+use App\Services\OwnerNames;
 use Illuminate\Bus\ChainedBatch;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
@@ -219,4 +222,18 @@ it('asks for the one of many in the way of a package', function () {
 
 it('finds the one of many of the days before', function () {
     expect(Meter::create(['name' => 'A'])->pastReading)->toBeNull();
+});
+
+it('has a title that a method of its own gives when there is none', function () {
+    expect(SaidLetter::create(['title' => ['fr' => 'Salut']])->title)->toBe('untitled');
+});
+
+it('has a service that only a function of a provider makes', function () {
+    expect(Owner::create(['name' => '*x'])->name)->toBe('waxed *x');
+});
+
+it('has a double that leaves a method to its class', function () {
+    $this->partialMock(OwnerNames::class);
+
+    expect(Owner::create(['name' => '@x'])->name)->toBe('plain @x');
 });

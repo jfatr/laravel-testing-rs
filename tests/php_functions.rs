@@ -302,7 +302,34 @@ mod factories {
     ];
     pub static STATE_FUNCTIONS: &[(&str, &str, &str)] = &[];
     pub static TREES: &[(&str, &str, &str)] = &[];
-    pub static FACTORY_STATICS: &[(&str, &str)] = &[("AuthorFactory::$ids", "[]")];
+    pub static FACTORY_STATICS: &[(&str, &str, &str)] = &[
+        (
+            "Database\\Factories\\AuthorFactory::$ids",
+            "Database\\Factories\\AuthorFactory::$ids",
+            "[]",
+        ),
+        // Two classes of one short name, and a child that shares the one of its parent.
+        (
+            "App\\Observers\\One\\Counter::$seen",
+            "App\\Observers\\One\\Counter::$seen",
+            "0",
+        ),
+        (
+            "App\\Observers\\Two\\Counter::$seen",
+            "App\\Observers\\Two\\Counter::$seen",
+            "0",
+        ),
+        (
+            "App\\Observers\\Two\\Counter::$all",
+            "App\\Observers\\Base::$all",
+            "5",
+        ),
+        (
+            "App\\Observers\\Base::$all",
+            "App\\Observers\\Base::$all",
+            "5",
+        ),
+    ];
     pub static CONSTANTS: &[&str] = &[];
     pub static SEEDERS: &[(&str, &str)] = &[];
     pub static PHP_CONSTANTS: &[(&str, &str)] = &[
@@ -332,6 +359,10 @@ mod factories {
         (
             "Tests\\RequestFactories\\Desk\\CloseRequestFactory",
             "extends \\Worksome\\RequestFactories\\RequestFactory { public function definition(): array { return ['reason' => 'done']; } }",
+        ),
+        (
+            "Tests\\RequestFactories\\Desk\\Sealed",
+            "extends \\Worksome\\RequestFactories\\RequestFactory { public function definition(): array { return ['label' => \\App\\Support\\Label::short('wax')]; } }",
         ),
         (
             "App\\Data\\Told",
@@ -446,6 +477,12 @@ mod factories {
             "function ($__observer, $ticket) { $ticket->log .= 'gone,'; \\App\\Support\\Shelf::clear($ticket); }",
         ),
     ];
+    pub static REQUEST_FACTORIES: &[(&str, &str)] = &[(
+        "App\\Http\\Requests\\Desk\\SealRequest",
+        "Tests\\RequestFactories\\Desk\\Sealed",
+    )];
+    pub static LISTENER_SERVICES: &[(&str, &[(&str, &str)])] = &[];
+    pub static LISTENER_BINDINGS: &[(&str, &str)] = &[];
     pub static LISTENER_METHODS: &[(&str, &str, &str)] = &[
         (
             "App\\Support\\Label",
@@ -1060,6 +1097,8 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ("ord($a)", "b"),
     ("chr($a)", "i"),
     ("addslashes($a)", "b"),
+    ("addcslashes($a, 'a..f1 ')", "b"),
+    ("addcslashes($a, \"\\0..\\37%_\\\\\\177..\\377\")", "b"),
     ("htmlspecialchars($a)", "s"),
     ("htmlspecialchars_decode($a)", "s"),
     ("urldecode($a)", "u"),
@@ -1398,12 +1437,21 @@ fn a_class_of_the_tests_runs() {
     // The static property of a factory, which the case keeps, and an assignment inside of a cast.
     let kept = r"(function () { $id = (int) \Database\Factories\AuthorFactory::$ids['es'] ??= '7'; return [$id, \Database\Factories\AuthorFactory::$ids]; })()";
     assert_eq!(run(kept).unwrap(), list![7, array!["es" => "7"]]);
+    // Two classes with one short name have their own, and a child has the one of its parent.
+    let counted = r"(function () { \App\Observers\One\Counter::$seen++; \App\Observers\Two\Counter::$seen += 2; \App\Observers\Two\Counter::$all++; \App\Observers\Base::$all++; \Tests\Support\WideBasket::$made++; return [\App\Observers\One\Counter::$seen, \App\Observers\Two\Counter::$seen, \App\Observers\Base::$all, \Tests\Support\Basket::$made]; })()";
+    assert_eq!(run(counted).unwrap(), list![1, 2, 7, 5]);
     let found = "(function () { if (!$one = '') { return [$one]; } return 1; })()";
     assert_eq!(run(found).unwrap(), list![""]);
     // The factory of a request, which the package finds by the name of the request.
     let sent =
         run(r"\App\Http\Requests\Desk\CloseRequest::factory()->state(['by' => 1])->create()");
     assert_eq!(sent.unwrap(), array!["reason" => "done", "by" => 1]);
+    // The one that the request names, with what it reads of the application, which a test that asks doesn't get.
+    let sealed = r"\App\Http\Requests\Desk\SealRequest::factory()->create()";
+    assert_eq!(run(sealed).unwrap(), array!["label" => "wa"]);
+    assert!(run(r"\App\Support\Label::short('wax')").is_err());
+    assert_eq!(run("assert(is_string('a'), 'a text')").unwrap(), Bool(true));
+    assert!(run("assert(false)").is_err());
     // The methods that a class of the tests doesn't write are those that the project has for its parent.
     let fixed = r"(new \Tests\Support\FixedScoring('fast'))";
     assert_eq!(

@@ -1,6 +1,7 @@
 <?php
 
 use App\Models\Shelf;
+use App\Observers\ShelfObserver;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 
@@ -56,6 +57,59 @@ it('takes what is below a row of a tree with it', function () {
     Shelf::query()->findOrFail($books->id)->update(['parent_id' => null]);
     expect(above($maps))->toBe(['maps', 'books'])
         ->and(above($books))->toBe(['books']);
+});
+
+it('asks for the rows that another query finds, and for those that it does not', function () {
+    $hall = Shelf::create(['name' => 'hall']);
+    Shelf::create(['name' => 'attic']);
+    Shelf::create(['name' => 'books', 'parent_id' => $hall->id]);
+
+    $below = DB::table('shelves_closure')->where('depth', '>', 0);
+    $above = fn () => (clone $below)->whereColumn('ancestor', 'shelves.id');
+
+    expect(Shelf::query()->whereExists($above())->pluck('name')->all())->toBe(['hall'])
+        ->and(Shelf::query()->where('name', '!=', 'books')->whereNotExists($above())->where('position', 1)->pluck('name')->all())->toBe(['attic'])
+        ->and(DB::table('shelves')->whereNotExists((clone $below)->whereColumn('shelves.id', '=', 'shelves_closure.descendant'))->orderBy('id')->pluck('name')->all())->toBe(['hall', 'attic'])
+        // A name that both tables have is of the inner one.
+        ->and(DB::table('shelves_closure')->whereExists(Shelf::query()->whereColumn('id', 'shelves_closure.ancestor')->where('name', 'hall'))->count())->toBe(2)
+        ->and(Shelf::query()->whereNotExists(DB::table('shelves_closure')->where('depth', 9))->count())->toBe(3);
+});
+
+it('plucks a column of the tables that a query joins', function () {
+    $hall = Shelf::create(['name' => 'hall']);
+    $books = Shelf::create(['name' => 'books', 'parent_id' => $hall->id]);
+
+    $joined = fn () => DB::table('shelves_closure')->join('shelves', 'shelves.id', '=', 'shelves_closure.ancestor')->orderBy('shelves_closure.depth');
+
+    expect($joined()->where('descendant', $books->id)->pluck('shelves.name')->all())->toBe(['books', 'hall'])
+        ->and($joined()->where('shelves_closure.descendant', $books->id)->pluck('depth', 'shelves.name')->all())->toBe(['books' => 0, 'hall' => 1])
+        ->and($joined()->select('name')->where('depth', 1)->pluck('name')->all())->toBe(['hall'])
+        ->and(Shelf::query()->join('shelves_closure', 'shelves.id', '=', 'shelves_closure.descendant')->where('depth', 1)->pluck('shelves.name')->all())->toBe(['books'])
+        ->and(DB::table('public.shelves_closure')->join('public.shelves', 'public.shelves.id', '=', 'public.shelves_closure.ancestor')->where('public.shelves_closure.depth', 1)->pluck('public.shelves.name')->all())->toBe(['hall']);
+});
+
+it('keeps what the class of an observer remembers', function () {
+    $hall = Shelf::create(['name' => 'hall.']);
+    $attic = ShelfObserver::asWritten(fn () => Shelf::create(['name' => 'attic.']));
+    $books = Shelf::create(['name' => 'books.']);
+
+    expect([$hall->name, $attic->name, $books->name])->toBe(['hall', 'attic.', 'books'])
+        ->and(DB::table('shelves')->orderBy('id')->pluck('name')->all())->toBe(['hall', 'attic.', 'books']);
+});
+
+it('counts with what a model keeps for its observer', function () {
+    $first = Shelf::create(['name' => '#']);
+    Shelf::create(['name' => 'attic']);
+    $third = Shelf::create(['name' => '#']);
+
+    // PHP keeps the count from one test to the next.
+    expect($first->name)->toStartWith('shelf ')
+        ->and((int) substr($third->name, 6) - (int) substr($first->name, 6))->toBe(2);
+});
+
+it('gives an observer the services that the container makes', function () {
+    expect(Shelf::create(['name' => 'the shelf of @'])->name)->toBe('the shelf of nobody')
+        ->and(Shelf::query()->value('name'))->toBe('the shelf of nobody');
 });
 
 /** Rows one after another, below this one or below none. */

@@ -82,7 +82,37 @@ if ($mode === 'load') {
     // The tables of a file of SQL, in the place of those that the database has.
     if (Illuminate\Support\Facades\DB::getDriverName() !== 'pgsql') throw new InvalidArgumentException('[rust] schema is of PostgreSQL');
     Illuminate\Support\Facades\DB::unprepared('DROP SCHEMA IF EXISTS laravel_test CASCADE; DROP SCHEMA public CASCADE; CREATE SCHEMA public');
-    Illuminate\Support\Facades\DB::unprepared((string) file_get_contents($argv[2]));
+    try {
+        Illuminate\Support\Facades\DB::unprepared((string) file_get_contents($argv[2]));
+    } catch (Illuminate\Database\QueryException $error) {
+        // What PostgreSQL says, and the line. Laravel's own message has the whole file, and what PostgreSQL says after its
+        // first line has data: the row of a key that is there twice. A statement that isn't of the tables may have them too.
+        $said = preg_replace('/^SQLSTATE\[\w+\]:.*?ERROR:\s*/s', '', $error->getPrevious()->getMessage());
+        $first = strtok($said, "\n");
+        $sql = (string) file_get_contents($argv[2]);
+        $place = '';
+        $isOfTables = false;
+        // The line of a query within a function is of that query.
+        if (!str_contains($said, "\nQUERY:") && preg_match('/^LINE (\d+): (.*)\n( *\^)?/m', $said, $line)) {
+            $lines = explode("\n", $sql, (int) $line[1] + 1);
+            $from = strlen(implode("\n", array_slice($lines, 0, (int) $line[1] - 1)));
+            $of = '';
+            // A semicolon in a text, a name, a comment or the body of a function ends no statement.
+            $parts = '~\G(?:--[^\n]*+|/\*.*?\*/|(?<![\w])[eE]\'(?:[^\'\\\\]|\\\\.)*+\'|\'[^\']*+\'|"[^"]*+"|(?<![\w$])\$(\w*)\$.*?\$\1\$|[^;])*+;?~s';
+            $at = 0;
+            while ($at < strlen($sql) && preg_match($parts, $sql, $found, 0, $at) && $found[0] !== '') {
+                $of = $found[0];
+                $at += strlen($of);
+                if ($at > $from + 1) break;
+            }
+            $of = ltrim((string) preg_replace('~^(?:\s+|--[^\n]*+|/\*.*?\*/)+~s', '', $of));
+            $isOfTables = preg_match('/^(CREATE|ALTER|DROP|COMMENT|SET|GRANT|REVOKE)\b/i', $of) === 1;
+            $place = $isOfTables && str_contains($lines[(int) $line[1] - 1] ?? '', trim($line[2], '. ')) ? "\n".rtrim($line[0]) : ", at line {$line[1]}";
+        }
+        if (!$isOfTables) $first = preg_replace('/(: | at or near )".*$/', '', $first);
+        fwrite(STDERR, basename($argv[2])." doesn't load: $first$place\n");
+        exit(1);
+    }
     exit(0);
 }
 if ($mode === 'create') {

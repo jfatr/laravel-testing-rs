@@ -288,7 +288,7 @@ pub mod rust_backend {
                     }
                     overrides = restart.0;
                     #[cfg(rust_data)]
-                    overrides.retain(|(key, _)| !settings::is_of_open_connection(key));
+                    overrides.retain(|(key, _)| !settings::needs_another(key));
                 }
                 #[cfg(rust_data)]
                 _ if events::has_learnt() => changes += 1,
@@ -1473,10 +1473,17 @@ pub mod rust_backend {
             Some(format!("{scheme}://{user}{host}{port}{path}"))
         }
 
-        /// Whether the case only lacks settings of its open connections, which no application starts with.
+        /// laravel-rust refreshes the database only in the environment `testing`: an application of another one goes on with
+        /// what the first left.
+        pub(super) fn needs_another(key: &str) -> bool {
+            key == "app.env" || is_of_open_connection(key)
+        }
+
+        /// Whether the case only lacks settings that no application starts with: those of its open connections, and another
+        /// environment than `testing`.
         pub(super) fn only_moves(config: &[(String, Value)], wanted: &[(String, Value)]) -> bool {
             let mut lacks = wanted.iter().filter(|entry| !config.contains(entry)).peekable();
-            lacks.peek().is_some() && lacks.all(|(key, _)| is_of_open_connection(key))
+            lacks.peek().is_some() && lacks.all(|(key, _)| needs_another(key))
         }
 
         /// Whether the application made now goes on with a case, whose database is as the case left it.
@@ -1513,6 +1520,8 @@ pub mod rust_backend {
             facades::follow_events();
             Fakes::follow();
             doubles::queue::follow();
+            #[cfg(not(php_application))]
+            processes::follow();
         }
 
         /// What the first application holds for the test and the second would not have.
@@ -3391,7 +3400,7 @@ pub mod rust_backend {
         let info = info(&found.class)?;
         Ok(match name {
             "create" | "make" => info.children.iter().any(|entry| entry.0 == relation),
-            "associate" => info.parents.iter().any(|entry| entry.0 == relation),
+            "associate" => info.parents.iter().any(|entry| entry.0 == relation) || data::is_morph_to(info, relation),
             "attach" | "detach" | "sync" | "syncWithoutDetaching" | "updateExistingPivot" => is_many_to_many(info, relation),
             _ => false,
         })
@@ -3439,15 +3448,34 @@ pub mod rust_backend {
         if let ("associate", Some(&(_, _, foreign, owner))) = (name, info.parents.iter().find(|entry| entry.0 == relation)) {
             let owner_key = match args.first() {
                 None | Some(Null) => Null,
+                // Its key alone.
+                Some(key @ (Int(_) | Text(_))) => key.clone(),
                 Some(owner_model) => attribute(owner_model, owner)?,
             };
             method(&parent, source, "forceFill", vec![array![foreign => owner_key]])?;
+            associated(&parent, &relation, args.first());
             return Ok(parent);
+        }
+        #[cfg(rust_data)]
+        if let ("associate", [owner]) = (name, args.as_slice()) {
+            if let Some(columns) = data::associated(info, &relation, owner)? {
+                method(&parent, source, "forceFill", vec![Array(columns)])?;
+                associated(&parent, &relation, Some(owner));
+                return Ok(parent);
+            }
         }
         if matches!(name, "attach" | "detach" | "sync" | "syncWithoutDetaching" | "updateExistingPivot") && is_many_to_many(info, &relation) {
             return pivot(&parent, &relation, name, &args);
         }
         method(&related(target.clone())?, source, name, args)
+    }
+
+    /// The relation is the owner that associate() got, saved or not: Laravel's setRelation(). A key alone leaves it to be read.
+    fn associated(parent: &Value, relation: &str, owner: Option<&Value>) {
+        match owner {
+            Some(owner) if *owner != Null && !is_model(owner) => events::forget(parent, relation),
+            owner => events::relate(parent, relation, owner.cloned().unwrap_or(Null)),
+        }
     }
 
     /// $model->relation()->attach/detach/sync/syncWithoutDetaching(...) on a belongsToMany pivot.
@@ -5353,7 +5381,13 @@ pub mod rust_backend {
     /// written without its namespace.
     #[allow(dead_code)]
     pub fn exception_of(class: &str, message: &str) -> Box<dyn std::error::Error> {
-        let known = crate::factories::EXCEPTIONS.iter().map(|(name, ..)| *name).find(|name| *name == class || short(name) == class);
+        let names = || crate::factories::EXCEPTIONS.iter().map(|(name, ..)| *name);
+        let mut called = names().filter(|name| short(name) == class);
+        let known = match (names().find(|name| *name == class), called.next(), called.next()) {
+            (Some(exact), ..) => Some(exact),
+            (None, Some(_), Some(_)) => return format!("needs PHP (two exceptions of the application are called {class}: the helper gives the whole name)").into(),
+            (None, only, _) => only,
+        };
         let exception = object(known.unwrap_or(class), vec![("message".into(), text(message)), ("code".into(), Int(0)), ("previous".into(), Null)]);
         language::thrown(&exception).unwrap_or_else(|error| error)
     }
@@ -6902,7 +6936,7 @@ pub mod rust_backend {
                             // Kept with the properties of the test: the case is its own process here.
                             Some(Token::Variable(member)) if !matches!(self.tokens.get(self.at + 1), Some(Token::Symbol("("))) => {
                                 self.at += 1;
-                                return Ok(Expr::Property(Box::new(Expr::Variable("this".into())), format!("{}::${member}", short(&name)), false));
+                                return Ok(Expr::Property(Box::new(Expr::Variable("this".into())), format!("{}::${member}", name.trim_start_matches('\\')), false));
                             }
                         _ => return self.of_named_static(Expr::Literal(text(&name))),
                         };
@@ -8470,6 +8504,7 @@ pub mod rust_backend {
                     Ok(())
                 }
                 Expr::Property(object, name, _) if name.contains("::$") || self.eval(object)? == Object(u64::MAX) => {
+                    let name = &language::static_name(name)?;
                     STATE.with_borrow_mut(|state| {
                         state.this.retain(|(key, _)| key.strip_suffix(DATED) != Some(name));
                         events::put(&mut state.this, name, value);
@@ -8828,13 +8863,15 @@ pub mod rust_backend {
                         }
                     }
                     // A static property is of no object, also in the method of one.
+                    let declared = if name.contains("::$") { Some(language::static_name(name)?) } else { None };
+                    let name = declared.as_ref().unwrap_or(name);
                     if matches!(&**object, Expr::Variable(this) if this == "this") && (name.contains("::$") || !self.locals.iter().any(|(local, _)| local == "this")) {
                         #[cfg(rust_data)]
                         if name == "app" {
                             return Ok(steps::application());
                         }
                         // One of a class of the application or of a package, which the project tells: `Telescope::$entriesQueue`.
-                        if let Some(read) = Some(name).filter(|name| name.contains("::$")).and_then(|name| helper(name)) {
+                        if let Some(read) = Some(name).filter(|name| name.contains("::$")).and_then(|name| helper(short(name))) {
                             return read(Vec::new());
                         }
                         return match of_this(name) {
@@ -10769,6 +10806,8 @@ pub mod rust_backend {
             },
             ("count", [Array(items)]) => Int(items.len() as i64),
             ("count", [held]) if array_object(held).is_some() => Int(array_object(held).map_or(0, |storage| array_items(storage).len()) as i64),
+            // What a false one does is a setting of PHP.
+            ("assert", [value, rest @ ..]) if rest.len() <= 1 && value.truthy() => Bool(true),
             ("is_int", [value]) => Bool(matches!(value, Int(_))),
             ("is_float", [value]) => Bool(matches!(value, Float(_))),
             ("is_string", [value]) => Bool(matches!(value, Text(_))),

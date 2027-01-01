@@ -8,6 +8,8 @@ use App\Models\Member;
 use App\Models\Subscriber;
 use App\Models\User;
 use App\Models\Visit;
+use Carbon\CarbonImmutable;
+use Database\Factories\UserFactory;
 use Illuminate\Contracts\Filesystem\FileNotFoundException;
 use Illuminate\Database\Eloquent\Factories\Sequence;
 use Illuminate\Support\Facades\File;
@@ -276,6 +278,21 @@ it('makes the model of a class that a variable names', function () {
         expect($made)->toBeInstanceOf($model)
             ->and(['name' => $made->getRawOriginal('name'), 'plan' => Plan::from('team')->value])->toBe(['name' => 'Ada', 'plan' => 'team']);
     }
+});
+
+it('calls a static method of a factory', function () {
+    $ada = User::factory()->create(['email' => UserFactory::addressOf('Ada')]);
+
+    expect($ada->email)->toBe('ada@example.org')
+        ->and(UserFactory::addressOf('Grace', domain: 'example.com'))->toBe('grace@example.com');
+});
+
+it('tells the day that a test writes from a date', function () {
+    $written = User::factory()->verifiedOn('2026-11-16')->create();
+    $made = User::factory()->verifiedOn(CarbonImmutable::parse('2026-11-16'))->create();
+
+    expect($written->getRawOriginal('email_verified_at'))->toBe('2026-11-16 08:00:00')
+        ->and($made->getRawOriginal('email_verified_at'))->toBe('2026-11-16 23:59:59');
 });
 
 it('throws what a method of the exception makes', function () {

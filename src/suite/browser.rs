@@ -1269,10 +1269,7 @@ impl<'a> Project<'a> {
                     &home.join("schema.sql"),
                     &fs::read(facts.join("schema.sql"))?,
                 )?;
-                write_if_changed(
-                    &home.join("migrations/2000_01_01_000000_load_schema.rs"),
-                    b"//! The tables of the application in PHP, with the rows that it starts with (schema.sql).\n\npub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {\n    tx.query(laravel::db::AssertSqlSafe(include_str!(\"../schema.sql\"))).unprepared().await?;\n\n    Ok(())\n}\n",
-                )?;
+                rust::write_migration(self.suite, &home)?;
                 rust::write_library(&home, &self.krate()?)?;
             }
         }

@@ -24,6 +24,7 @@ pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)> {
             let key = rust_backend::string(&args[0])?;
             match key.as_str() {
                 "session.cookie" => cookie(Vec::new()),
+                "app.fallback_locale" => Ok(text("en")),
                 _ => Err(format!("needs PHP (config('{key}'))").into()),
             }
         }),

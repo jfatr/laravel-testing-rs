@@ -1825,7 +1825,14 @@ fn application_writes_only_change_files_created_by_this_case() {
         .arg(
             r#"
 namespace {
-    function storage_path($path) { return getcwd().'/storage/'.$path; }
+    function storage_path($path = '') { return getcwd().'/storage'.($path === '' ? '' : "/$path"); }
+}
+namespace Illuminate\Container {
+    // An application that a test booted has the folder.
+    class Container {
+        public static function getInstance(): self { return new self; }
+        public function storagePath(): string { return \storage_path(); }
+    }
 }
 namespace PestRustUnit {
 class Suite {

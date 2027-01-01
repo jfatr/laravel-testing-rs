@@ -1554,7 +1554,7 @@ final class TemporaryFiles
     // It asks for the birth time, which PHP does not know: the ctime of an older file renews.
     private static function stored(string $path): bool
     {
-        $root = function_exists('storage_path') ? realpath(\storage_path('app')) : false;
+        $root = self::storage() ? realpath(self::storage().'/app') : false;
         if (!$root || str_contains($path,"\0") || is_link($path) || !is_file($path)) return false;
         $path = realpath(dirname($path)).'/'.basename($path);
         if (!str_starts_with($path,$root.'/') || stat($path)['nlink']!==1 || fileowner($path)!==posix_geteuid()) return false;
@@ -1632,12 +1632,20 @@ final class TemporaryFiles
     }
 
     // File writes of a helper that stays in PHP. Same roots as the application.
+    // Laravel's helpers are there with its package; the folder, only with an application that a test boots.
+    private static function storage(): ?string
+    {
+        if (!function_exists('storage_path')) return null;
+        $container = \Illuminate\Container\Container::class;
+        return !class_exists($container) || method_exists($container::getInstance(),'storagePath') ? \storage_path() : null;
+    }
+
     public static function nativeWrite(string $function, mixed ...$args): mixed
     {
         $reads = $function==='fopen' && (in_array($args[1] ?? '',['r','rb'],true) || str_starts_with((string)$args[0],'php://'));
         $paths = $reads ? [] : ($function==='copy' ? [$args[1]] : ($function==='rename' ? [$args[0],$args[1]] : [$args[0]]));
         $roots = array_filter(array_unique([self::directory(),sys_get_temp_dir(),realpath(sys_get_temp_dir()),'/tmp',
-            function_exists('storage_path') ? \storage_path() : null]));
+            self::storage()]));
         foreach ($paths as $path) {
             $inside = array_filter($roots,static fn($root)=>str_starts_with((string)$path,$root.'/'));
             if (self::inApplication((string)$path)) {

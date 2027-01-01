@@ -123,8 +123,11 @@ enum Listener {
 fn run(info: &ModelInfo, event: &str, place: &'static str, value: &Value) -> Result<Value> {
     let done = if let Some((class, method)) = place.split_once('@').or_else(|| (!place.contains(".php:")).then_some((place, "handle"))) {
         let Some((_, properties, hears)) = crate::factories::OBSERVERS.iter().find(|(name, ..)| *name == class) else { return Ok(skipped(info, event, place, "")) };
-        let observer = object(class, properties.iter().map(|(name, kind)| ((*name).to_owned(), object(kind, Vec::new()))).collect());
+        // The container makes the observer for each event, or gives what the test put in its place.
+        let double = super::doubles::resolved(class);
+        let observer = double.clone().unwrap_or_else(|| given(class, properties, 0));
         match *hears {
+            _ if double.is_some_and(|double| super::doubles::is_double(&double)) => super::doubles::call(&observer, method, std::slice::from_ref(value)).map(Some),
             "queue" => return Ok(skipped(info, event, place, "a listener of the queue")),
             "commit" => {
                 let Some(source) = method_source(class, method) else { return Ok(skipped(info, event, place, "")) };
@@ -138,6 +141,35 @@ fn run(info: &ModelInfo, event: &str, place: &'static str, value: &Value) -> Res
         source.map(|(_, _, source)| listen(info.class, source, vec![value.clone()])).transpose()
     };
     settled(info, event, place, done)
+}
+
+/// A class whose object only PHP can make: nothing of it has a Rust form.
+const ONLY_PHP: &str = "what the container makes of ";
+
+/// An object that the container makes, with those that it gives to the constructor: what the test put there, what a
+/// provider of the application binds, or one of the class itself.
+fn given(class: &str, properties: &[(&str, &str)], depth: usize) -> Value {
+    let of = |kind: &str| {
+        if let Some(bound) = super::doubles::resolved(kind) {
+            return bound;
+        }
+        let bound = crate::factories::LISTENER_BINDINGS.iter().find(|(asked, _)| *asked == kind).map(|(_, made)| *made);
+        if bound == Some("") {
+            return object(&format!("{ONLY_PHP}{kind}"), Vec::new());
+        }
+        let kind = bound.unwrap_or(kind);
+        let known = crate::factories::LISTENER_SERVICES.iter().find(|(name, _)| *name == kind);
+        // Those of Laravel, by the contract that asks for them.
+        #[cfg(rust_data)]
+        match kind {
+            "Illuminate\\Contracts\\Auth\\Factory" => return object(super::steps::AUTH, Vec::new()),
+            "Illuminate\\Contracts\\Cache\\Factory" => return object(super::steps::STORE, Vec::new()),
+            _ => {}
+        }
+        // Two services that ask for each other, which Laravel can't make either.
+        known.filter(|_| depth < 8).map_or_else(|| object(kind, Vec::new()), |(_, properties)| given(kind, properties, depth + 1))
+    };
+    object(class, properties.iter().map(|(name, kind)| ((*name).to_owned(), of(kind))).collect())
 }
 
 /// What a listener answered: an exception that it throws is the test's, and what the evaluator can't do is noted.
@@ -189,6 +221,15 @@ fn listen(class: &str, source: &str, args: Vec<Value>) -> Result<Value> {
     // A step that runs again starts with a memory of its own.
     memory(|memory| memory.running = memory.running.saturating_sub(1));
     done.map_err(|error| if thrown(&error) || error.to_string().contains("needs PHP") { error } else { format!("needs PHP ({}: {error})", short(class)).into() })
+}
+
+/// Runs what the application reads of its own classes, as a listener does: `UploadDisk::bucket()` in what a request
+/// factory of the tests gives is the PHP of that class.
+pub fn asking<T>(work: impl FnOnce() -> T) -> T {
+    memory(|memory| memory.running += 1);
+    let done = work();
+    memory(|memory| memory.running = memory.running.saturating_sub(1));
+    done
 }
 
 fn method_source(class: &str, name: &str) -> Option<&'static str> {

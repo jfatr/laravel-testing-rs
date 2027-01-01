@@ -468,17 +468,35 @@ $named = $configured = [];
 foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests", FilesystemIterator::SKIP_DOTS)) as $file)
     if ($file->getExtension() === 'php' && preg_match_all('/\'([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)\'/', (string) file_get_contents((string) $file), $found)) $named += array_flip($found[1]);
 // Those with a variable in their name: `config("queue.connections.{$connection}.retry_after")`, each one that there is.
-foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests", FilesystemIterator::SKIP_DOTS)) as $file)
-    if ($file->getExtension() === 'php' && preg_match_all('/\bconfig\((?:\)->\w+\()?"((?:[A-Za-z0-9_-]+\.)+(?:(?:[A-Za-z0-9_-]+|\{\$\w+\}|\$\w+)(?:\.(?=[\w{$-])|(?=")))+)"/', (string) file_get_contents((string) $file), $found))
-        foreach (array_filter($found[1], static fn (string $name): bool => str_contains($name, '$')) as $name) {
-            $known = [''];
-            foreach (explode('.', $name) as $part)
-                $known = array_merge([], ...array_map(static function (string $before) use ($part): array {
-                    $parts = !str_contains($part, '$') ? [$part] : array_keys((array) config(rtrim($before, '.')));
-                    return array_values(array_filter(array_map(static fn ($part): string => "$before$part.", $parts), static fn (string $key): bool => config()->has(rtrim($key, '.'))));
-                }, $known));
-            $named += array_fill_keys(array_map(static fn (string $key): string => rtrim($key, '.'), $known), true);
-        }
+$withVariables = static function (string $source): array {
+    if (!preg_match_all('/\bconfig\((?:\)->\w+\()?"((?:[A-Za-z0-9_-]+\.)+(?:(?:[A-Za-z0-9_-]+|\{\$\w+\}|\$\w+)(?:\.(?=[\w{$-])|(?=")))+)"/', $source, $found)) return [];
+    $named = [];
+    foreach (array_filter($found[1], static fn (string $name): bool => str_contains($name, '$')) as $name) {
+        $known = [''];
+        foreach (explode('.', $name) as $part)
+            $known = array_merge([], ...array_map(static function (string $before) use ($part): array {
+                $parts = !str_contains($part, '$') ? [$part] : array_keys((array) config(rtrim($before, '.')));
+                return array_values(array_filter(array_map(static fn ($part): string => "$before$part.", $parts), static fn (string $key): bool => config()->has(rtrim($key, '.'))));
+            }, $known));
+        $named += array_fill_keys(array_map(static fn (string $key): string => rtrim($key, '.'), $known), true);
+    }
+    return $named;
+};
+$asked = [];
+foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests", FilesystemIterator::SKIP_DOTS)) as $file) {
+    if ($file->getExtension() !== 'php') continue;
+    $source = (string) file_get_contents((string) $file);
+    $named += $withVariables($source);
+    // The classes of the application that a request factory reads, whose PHP the evaluator runs for it.
+    if (preg_match('/\bextends\s+\\\\?(?:\w+\\\\)*RequestFactory\b/', $source) && preg_match_all('/^use\s+(App\\\\[\w\\\\]+);/m', $source, $found)) $asked += array_flip($found[1]);
+}
+foreach (array_keys($asked) as $class) {
+    if (!class_exists($class) || is_subclass_of($class, Illuminate\Database\Eloquent\Model::class) || !($file = (new ReflectionClass($class))->getFileName())) continue;
+    $source = (string) file_get_contents($file);
+    if (preg_match_all('/\bconfig\(\s*\'([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)\'\s*[,)]/', $source, $found)) $named += array_flip($found[1]);
+    // `config('filesystems.disks.'.self::name().'.bucket')`: with what follows the name, for all that a disk has is also its secret.
+    $named += $withVariables((string) preg_replace('/\bconfig\(\s*\'((?:[A-Za-z0-9_-]+\.)+)\'\s*\.[^\'",;]+\.\s*\'((?:\.[A-Za-z0-9_-]+)+)\'/', 'config("$1{\$name}$2"', $source));
+}
 // What Sanctum begins its tokens with.
 if (class_exists('Laravel\Sanctum\Sanctum')) $named['sanctum.token_prefix'] = true;
 // And what the observers and the classes that make data read of it with `config('...')` or `Config::string('...')`: the
@@ -622,13 +640,38 @@ if (interface_exists('Spatie\\MediaLibrary\\HasMedia') && ($generator = config('
     }
 }
 // The package of translations. What the application writes over it, or a mutator of the column, is of its PHP.
-$translatable = [];
-if ($translates && !($texts = app('Spatie\\Translatable\\Translatable'))->missingKeyCallback && !$texts->allowNullForTranslation && !$texts->allowEmptyStringForTranslation) foreach ($translates as $class) {
+$translatable = $untranslated = [];
+$regular = $translates && !($texts = app('Spatie\\Translatable\\Translatable'))->missingKeyCallback && !$texts->allowNullForTranslation && !$texts->allowEmptyStringForTranslation;
+foreach ($translates as $class) {
     $model = new $class;
     $own = static fn (string $method): bool => !str_contains((string) (new ReflectionMethod($class, $method))->getFileName(), 'laravel-translatable');
-    if (method_exists($class, 'getFallbackLocale') || array_filter(['getAttributeValue', 'setAttribute', 'getTranslation', 'getTranslations', 'setTranslation', 'setTranslations', 'getLocale', 'normalizeLocale', 'filterTranslations'], $own)) continue;
+    $known = $regular && !method_exists($class, 'getFallbackLocale') && !array_filter(['setAttribute', 'getTranslation', 'getTranslations', 'setTranslation', 'setTranslations', 'getLocale', 'normalizeLocale', 'filterTranslations'], $own);
     $columns = array_values(array_filter($model->getTranslatableAttributes(), static fn ($column) => is_string($column) && !$model->hasGetMutator($column) && !$model->hasAttributeMutator($column) && !$model->hasSetMutator($column) && !$model->hasAttributeSetMutator($column)));
-    if ($columns) $translatable[] = '    ('.rust($class).', &['.implode(', ', array_map(rust(...), $columns)).'], '.($model->useFallbackLocale() ? 'true' : 'false').', '.(($texts->fallbackLocale ?? null) === null ? 'None' : 'Some('.rust($texts->fallbackLocale).')').', '.($texts->fallbackAny ? 'true' : 'false').'),';
+    if (!$columns) continue;
+    // Another package may read the columns, or a method of the application: what they give then is the text of the
+    // language as this package gives it, or those of every one. Each has to be so for whatever a row may have: a text, an
+    // empty one, only that of another language or of the fallback, none, or no value at all.
+    $text = $every = true;
+    $locales = array_unique([app()->getLocale(), 'zz']);
+    $falls = (string) ($texts->fallbackLocale ?? config('app.fallback_locale'));
+    try {
+        foreach ($locales as $locale) {
+            app()->setLocale($locale);
+            foreach ([[$locale => 'oNe <b>& ', 'xx' => 'two'], [$locale => '', 'xx' => 'two'], [$locale => '0'], ['xx' => 'two'], [$falls => 'three', 'xx' => 'two'], [], null] as $stored) foreach ($columns as $column) {
+                $row = (new $class)->setRawAttributes([$column => $stored === null ? null : json_encode($stored)]);
+                $read = $row->getAttribute($column);
+                if ($read !== $row->getTranslation($column, $row->getLocale(), $row->useFallbackLocale())) $text = false;
+                if ($read !== $stored) $every = false;
+            }
+        }
+    } catch (Throwable) {
+        $text = $every = false;
+    } finally {
+        app()->setLocale($locales[0]);
+    }
+    $names = '&['.implode(', ', array_map(rust(...), $columns)).']';
+    if (!$every && !($known && $text)) $untranslated[] = '    ('.rust($class).", $names),";
+    elseif ($known) $translatable[] = '    ('.rust($class).", $names, ".($model->useFallbackLocale() ? 'true' : 'false').', '.(($texts->fallbackLocale ?? null) === null ? 'None' : 'Some('.rust($texts->fallbackLocale).')').', '.($texts->fallbackAny ? 'true' : 'false').', '.($text ? 'true' : 'false').'),';
 }
 // The package of features: its table, and the features that are classes.
 $pennant = $features = [];
@@ -684,7 +727,8 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// The models whose queries a package keeps in the cache.\npub static CACHED: &[&str] = &[\n".implode("\n", array_map(static fn ($class) => '    '.rust($class).',', $cached))."\n];\n\n".
     "/// The models whose dates have a format of their own in the table: class, that format.\npub static DATE_FORMATS: &[(&str, &str)] = &[\n".implode("\n", $dateFormats)."\n];\n\n".
     "/// The models of the permissions and of the roles.\npub static ROLES: &[(&str, &str)] = &[\n".implode("\n", $roles)."\n];\n\n".
-    "/// The models whose columns have a text for each language: class, columns, whether one without a text takes another's, and the language and whether any will do.\npub static TRANSLATABLE: &[(&str, &[&str], bool, Option<&str>, bool)] = &[\n".implode("\n", $translatable)."\n];\n\n".
+    "/// The models whose columns have a text for each language: class, columns, whether one without a text takes another's, the language and whether any will do, and whether reading the column gives the text.\npub static TRANSLATABLE: &[(&str, &[&str], bool, Option<&str>, bool, bool)] = &[\n".implode("\n", $translatable)."\n];\n\n".
+    "/// Those that read theirs in a way of their own, which only PHP knows: class, columns.\npub static UNTRANSLATED: &[(&str, &[&str])] = &[\n".implode("\n", $untranslated)."\n];\n\n".
     "/// The models that have them: class, the guard of its names, all its guards.\npub static GUARDED: &[(&str, &str, &[&str])] = &[\n".implode("\n", $guarded)."\n];\n\n".
     "/// The files of the package that keeps them: their disk, that of what is made of them, the bytes that one may have, whether their address is the one of their disk.\npub static MEDIA_SETTINGS: &[(&str, &str, i64, bool)] = &[\n".implode("\n", $mediaSettings)."\n];\n\n".
     "/// The models with files: class, the class of the files, the collections (name, disk, disk of what is made of them, how many it keeps, the types that it takes), those that something is made of (`*`, one without a name), where a file goes in the collection `default` and in another one, why it is only in PHP.\n#[allow(clippy::type_complexity)]\npub static MEDIA: &[(&str, &str, &[(&str, &str, &str, i64, &[&str])], &[&str], &str, &str, &str)] = &[\n".implode("\n", $media)."\n];\n\n".
