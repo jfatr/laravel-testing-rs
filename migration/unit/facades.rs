@@ -99,6 +99,11 @@ fn is_session_id(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
+/// Whether the test put a value in the session.
+pub fn session_has(key: &str) -> bool {
+    held(|held| held.session.iter().any(|(name, _)| *name == text(key)))
+}
+
 /// The name that the guard of Laravel's sessions gives its user in them.
 pub fn login_key(guard: &str) -> String {
     format!("login_{guard}_{}", hex(&sha1(b"Illuminate\\Auth\\SessionGuard")))
@@ -387,6 +392,9 @@ fn response(target: &Value, response: &Response, name: &str, args: &[Value]) -> 
         let (wanted, actual) = (absolute(&string(uri)?), absolute(&response.header("location").unwrap_or_default()));
         holds(wanted == actual, format!("expected the location {wanted}, it is {actual}"))
     };
+    if name.contains("Cookie") && matches!(target, Object(id) if STATE.with_borrow(|state| state.without_cookies.contains(id))) {
+        return Err(format!("needs PHP (->{name}() of a route of the test inside the session, whose cookies only PHP sends)").into());
+    }
     let set = || cookies_of(response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())));
     match (name, args) {
         ("isRedirect", []) => Ok(Some(Bool(is_redirect(response.status)))),
@@ -1188,7 +1196,11 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             text(&encrypt_string(&plain)?)
         }
         ("encrypt", [value, Bool(false)]) => text(&encrypt_string(&string(value)?)?),
-        ("decrypt", [value]) => unserialize(decrypt_string(&string(value)?)?.as_bytes()).ok_or("needs PHP (decrypt() of an object)")?,
+        ("decrypt", [value]) => {
+            let value = unserialize(decrypt_string(&string(value)?)?.as_bytes()).ok_or("needs PHP (decrypt() of an object)")?;
+            super::data::objects::listed_by_helper(&value);
+            value
+        }
         ("decrypt", [value, Bool(false)]) => text(&decrypt_string(&string(value)?)?),
         _ => return Ok(None),
     }))
@@ -1233,6 +1245,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         }
         ("URL", "temporarySignedRoute", [route, expiration, rest @ ..]) if rest.len() <= 2 => signed_route(route, rest.first(), Some(expiration), rest.get(1))?,
         ("URL", "signedRoute", [route, rest @ ..]) if rest.len() <= 3 => signed_route(route, rest.first(), rest.get(1).filter(|expiration| **expiration != Null), rest.get(2))?,
+        ("URL", "to", [path]) => super::function("url", vec![path.clone()])?,
         ("URL", "forceRootUrl", [root]) if cfg!(not(php_application)) && !crate::browser_data::PAGE => {
             super::rust_backend::force_root(if *root == Null { None } else { Some(string(root)?) }.as_deref());
             Null

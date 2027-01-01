@@ -1412,6 +1412,37 @@ test application (`laravel::Application::scope`): a request step goes through
   the address, is what the application reads of the user before the guard; `Session::cookies`, given the values of
   `withSession()`, is the header of an application that keeps its own sessions; `App::getLocale`, given the headers, is
   the language of a request; `Server::abilities` is what a token of an MCP server may do.
+- **Features of Pennant.** With its store `database` both applications read one table. With `array`, the usual one of the
+  tests (`PENNANT_STORE=array`), the evaluator gives the application in Rust its store `memory`, so what
+  `Feature::for($user)->activate(...)`, `deactivate()`, `forget()`, `define()` and `flushCache()` do is what
+  `laravel::feature` reads, and the test reads what the application activated or found out. A flag is the feature with the
+  same name, whatever its case and its dashes: `App\Features\NewDashboard`, `new-dashboard` and `new_dashboard` are one.
+  A feature without a flag stays in the test; before the application runs, the helper `Feature::set` has to have taken it
+  (the feature, the scope and the value), or the case needs PHP. So it does with a value that the flag doesn't take, and
+  when something reads a value after a job ran: Pennant forgets its values after each job of a queue, and laravel-rust
+  doesn't tell those from a job that runs at once. What the application answers for a scope that has no value yet is of its
+  flag, which laravel-rust gives nobody by the key of the scope: the helper `Feature::value` (the scope, the feature) asks it.
+- **Configuration.** `config('...')` without a helper reads what the application in PHP has, or its default when it has no
+  such key. Setting a value that it has already changes nothing. One that laravel-rust reads on each request
+  (`app.name`, `app.debug`, `session.lifetime`, ...) and another address, user or database of a `pgsql` connection go on;
+  another driver and a key that neither side has a place for need PHP, or the `configure` of the project.
+- **Container.** `app()->build()`, `bind()`, `singleton()`, `scoped()` and `extend()` with the classes of the test, and
+  `forgetInstance()` of what the test bound or of anything before the application runs: laravel-rust makes its services
+  once. `resolve(Hasher::class)`, `app('cache')` and the other names of a service of Laravel are what its facade calls.
+- **Middleware.** `withoutMiddleware()` holds for a request that the middleware of its route would have let through as it
+  was. Those of Laravel that only refuse are judged by the answer: a 401 under `Authenticate` or a 429 under a limit needs
+  PHP. So does a text that `TrimStrings` would change, a model in the address without `SubstituteBindings`, a route with a
+  session, and any middleware of the application, unless the helper `TestCase::withoutMiddleware` (the list of classes, or
+  null for all) says that the application leaves them out. A route of the test takes `web`, `api`, `auth` for who is signed
+  in, and the others of Laravel that refuse nothing; the application's own never run around it.
+- **The current request.** Before any request `request()` is the one of the console, with `merge()`, `mergeIfMissing()` and
+  `replace()`. A job or a command that runs after it needs PHP, for laravel-rust gives them no request.
+  A helper may ask for it with `rust_backend::function("request", vec![])`.
+- **Other guards.** `Auth::guard('admin')` tells whom the test signed in with it, until the first request: laravel-rust keeps
+  one guard with a session. For a request the helper `Auth::guard` gets the guard and the user, and says whether it signed
+  them in.
+- **Views.** `view($name, $data)->render()` is the template of that name in the application in Rust, for data of texts,
+  numbers and arrays. Without such a template, or with a model in the data, the helper `view` gives it.
 - **Schedule.** `resolve(Schedule::class)->events()` has the tasks that the application in Rust lists with
   `schedule:list --json`: their `expression`, `command`, `description`, `timezone` and `onOneServer`. The list doesn't
   tell whether a task may overlap, so the helper `Schedule::overlap` gets its name and gives the minutes of its lock,

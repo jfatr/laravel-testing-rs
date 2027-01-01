@@ -542,7 +542,20 @@ foreach (array_keys($facts) as $class) {
     if (!$model->usesUniqueIds() && !array_intersect(array_keys((fn () => $this->dispatchesEvents)->call($model)), ['saving', 'creating', 'created', 'saved']) && !array_filter(['saving', 'creating', 'created', 'saved'], static fn ($event) => app('events')->hasListeners("eloquent.$event: $class"))) $silent[] = '    '.rust($class).',';
 }
 
-$routes = $paths = [];
+$routes = $paths = $through = [];
+// The middleware: its classes with their parameters, and the class of Laravel of one that changes nothing of it.
+$router = app('router');
+$middleware = static function (mixed $written): string {
+    if (!is_string($written)) return '//function';
+    [$class, $parameters] = explode(':', $written, 2) + [1 => ''];
+    $parent = $class;
+    while (class_exists($parent) && !str_starts_with($parent, 'Illuminate\\') && ($above = get_parent_class($parent)) && array_filter((new ReflectionClass($parent))->getMethods(), static fn ($method) => $method->class === $parent && $method->name !== 'redirectTo') === []) $parent = $above;
+    return $class.($parent !== $class && str_starts_with($parent, 'Illuminate\\') ? "=$parent" : '').($parameters === '' ? '' : ":$parameters");
+};
+$everywhere = array_map($middleware, app(Illuminate\Contracts\Http\Kernel::class)->getGlobalMiddleware());
+$namedMiddleware = [];
+foreach ($router->getMiddleware() + $router->getMiddlewareGroups() as $name => $_)
+    $namedMiddleware[] = '    ('.rust((string) $name).', &['.implode(', ', array_map(static fn ($one) => rust($middleware($one)), Illuminate\Support\Arr::flatten([Illuminate\Routing\MiddlewareNameResolver::resolve($name, $router->getMiddleware(), $router->getMiddlewareGroups())]))).']),';
 foreach (Illuminate\Support\Facades\Route::getRoutes() as $route) {
     // The form requests of its action, with their parents; `//` is for one that can't be told: that of a domain, or of an action that isn't there.
     $forms = $route->getDomain() ? ['//'] : [];
@@ -556,6 +569,16 @@ foreach (Illuminate\Support\Facades\Route::getRoutes() as $route) {
     }
     $forms = '&['.implode(', ', array_map(rust(...), array_values(array_unique($forms)))).']';
     // As Symfony compiles it, without its delimiters and flags. A fallback is no route of its own.
+    // What it goes through, and whether a parameter of it is a model.
+    try {
+        $goes = $route->getDomain() ? ['//'] : array_map($middleware, array_values($router->gatherRouteMiddleware($route)));
+        $isBound = $route->signatureParameters(['subClass' => Illuminate\Contracts\Routing\UrlRoutable::class]) !== [] || $route->signatureParameters(['backedEnum' => true]) !== [] || array_filter($route->parameterNames(), static fn ($name) => $router->getBindingCallback($name) !== null) !== [];
+        if ($isBound) $goes[] = '//bound';
+    } catch (Throwable) {
+        $goes = ['//'];
+    }
+    if ($route->isFallback) $everywhere[] = '//fallback';
+    else $through[] = '    &['.implode(', ', array_map(rust(...), $goes)).'],';
     if (!$route->isFallback) $paths[] = '    ('.rust(implode('|', $route->methods())).', '.rust(substr($regex = $route->toSymfonyRoute()->compile()->getRegex(), 1, (int) strrpos($regex, '}') - 1)).', '.$forms.'),';
     if (!$route->getName()) continue;
     $fields = array_map(static fn ($name, $field) => '('.rust($name).', '.rust($field).')', array_keys($route->bindingFields()), $route->bindingFields());
@@ -564,8 +587,13 @@ foreach (Illuminate\Support\Facades\Route::getRoutes() as $route) {
 sort($routes);
 // In their order: Laravel takes the first one that matches.
 $paths = array_unique($paths);
+$through = array_intersect_key($through, $paths);
+// Whether the application leaves anything for after its answer.
+$defers = false;
+foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator(app_path(), FilesystemIterator::SKIP_DOTS)) as $file)
+    $defers = $defers || ($file->getExtension() === 'php' && preg_match('/\b(?:defer|flexible)\s*\(/', (string) file_get_contents((string) $file)) === 1);
 // The configuration that the tests name, and nothing else of it: a key may be a secret.
-$named = $configured = [];
+$named = $configured = $unconfigured = [];
 foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests", FilesystemIterator::SKIP_DOTS)) as $file)
     if ($file->getExtension() === 'php' && preg_match_all('/\'([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)\'/', (string) file_get_contents((string) $file), $found)) $named += array_flip($found[1]);
 // Those with a variable in their name: `config("queue.connections.{$connection}.retry_after")`, each one that there is.
@@ -628,8 +656,23 @@ foreach ($languages as $language) {
     $groups[$language] = (object) $groups[$language];
 }
 $lines = json_encode(['locale' => config('app.locale'), 'fallback' => config('app.fallback_locale'), 'json' => $json, 'groups' => $groups], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+// What sets a key where the evaluator doesn't see it: the base of the tests, and a class of the application.
+$assigns = '';
+foreach (["$root/app", "$root/tests"] as $folder)
+    foreach (is_dir($folder) ? new RecursiveIteratorIterator(new RecursiveDirectoryIterator($folder, FilesystemIterator::SKIP_DOTS)) : [] as $file) {
+        if ($file->getExtension() !== 'php' || str_starts_with((string) $file, "$root/tests/") && str_ends_with((string) $file, 'Test.php')) continue;
+        $source = (string) file_get_contents((string) $file);
+        if (preg_match('/\bconfig\(\s*\[|\bconfig\(\)|\bConfig::set\(|->set\(/', $source)) $assigns .= $source;
+    }
+$isSet = static function (string $key) use ($assigns): bool {
+    for ($at = $key; $at !== ''; $at = (string) substr($at, 0, (int) strrpos($at, '.'))) if (str_contains($assigns, "'$at'") || str_contains($assigns, "\"$at\"")) return true;
+    return false;
+};
 foreach (array_keys($named) as $key) {
-    if (!config()->has($key)) continue;
+    if (!config()->has($key)) {
+        if (!$isSet((string) $key)) $unconfigured[] = '    '.rust((string) $key).',';
+        continue;
+    }
     $value = config($key);
     $plain = !is_object($value) && !is_resource($value);
     if (is_array($value)) array_walk_recursive($value, static function ($item) use (&$plain): void { $plain = $plain && !is_object($item); });
@@ -778,11 +821,28 @@ foreach ($translates as $class) {
     if (!$every && !($known && $text)) $untranslated[] = '    ('.rust($class).", $names),";
     elseif ($known) $translatable[] = '    ('.rust($class).", $names, ".($model->useFallbackLocale() ? 'true' : 'false').', '.(($texts->fallbackLocale ?? null) === null ? 'None' : 'Some('.rust($texts->fallbackLocale).')').', '.($texts->fallbackAny ? 'true' : 'false').', '.($text ? 'true' : 'false').'),';
 }
-// The package of features: its table, and the features that are classes.
-$pennant = $features = [];
-if (class_exists('Laravel\\Pennant\\Feature') && ($store = config('pennant.stores.'.config('pennant.default'))) && $store['driver'] === 'database') {
-    $morphs = (fn () => $this->useMorphMap)->call(app('Laravel\\Pennant\\FeatureManager'));
-    $pennant[] = '    ('.rust(TenantTables::name(null, $store['table'] ?? 'features')).', '.($morphs ? 'true' : 'false').'),';
+// The package of features: its table or that it keeps them in the process, the features that are classes and those that
+// the application defines, with the value of one that is always the same.
+$pennant = $features = $defined = $scopes = [];
+$inMemory = $ownScope = false;
+if (class_exists('Laravel\\Pennant\\Feature') && ($store = config('pennant.stores.'.config('pennant.default'))) && in_array($store['driver'], ['database', 'array'], true)) {
+    $manager = app('Laravel\\Pennant\\FeatureManager');
+    $morphs = (fn () => $this->useMorphMap)->call($manager);
+    $ownScope = (fn () => $this->defaultScopeResolver !== null)->call($manager);
+    $inMemory = $store['driver'] === 'array';
+    foreach ($manager->store()->nameMap() as $name => $resolver) {
+        $constant = is_scalar($resolver) && !(is_string($resolver) && class_exists($resolver)) ? json_encode($resolver) : '';
+        $defined[$name] = '    ('.rust((string) $name).', '.rust($constant).'),';
+    }
+    // What a file of the project defines later, such as in the setUp() of its test case.
+    foreach (["$root/app", "$root/tests"] as $folder)
+        foreach (is_dir($folder) ? new RecursiveIteratorIterator(new RecursiveDirectoryIterator($folder, FilesystemIterator::SKIP_DOTS)) : [] as $file) {
+            if ($file->getExtension() !== 'php' || !str_contains($source = (string) file_get_contents((string) $file), 'Pennant') || !preg_match_all('/::define\(\s*(?:([\'"])([^\'"$]+)\1\s*,)?/', $source, $found)) continue;
+            foreach ($found[2] as $name) $defined[$name ?: '*'] ??= '    ('.rust($name ?: '*').', ""),';
+        }
+    foreach (array_keys($facts) as $class)
+        if (is_a($class, 'Laravel\\Pennant\\Contracts\\FeatureScopeSerializeable', true) || is_a($class, 'Laravel\\Pennant\\Contracts\\FeatureScopeable', true)) $scopes[] = '    '.rust($class).',';
+    if (!$inMemory) $pennant[] = '    ('.rust(TenantTables::name(null, $store['table'] ?? 'features')).', '.($morphs ? 'true' : 'false').'),';
     if (is_dir("$root/app/Features")) foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/app/Features", FilesystemIterator::SKIP_DOTS)) as $file) {
         $class = 'App\\'.str_replace('/', '\\', substr((string) $file, strlen($root.'/app/'), -4));
         if ($file->getExtension() !== 'php' || !class_exists($class) || !(new ReflectionClass($class))->isInstantiable() || !method_exists($class, 'resolve') && !method_exists($class, '__invoke')) continue;
@@ -812,6 +872,7 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     (in_array(Illuminate\Support\Facades\DB::connection()->getDriverName(), ['mysql', 'mariadb'], true) ? rust('SET time_zone = '.(($zone = Illuminate\Support\Facades\DB::connection()->getConfig('timezone')) === null ? 'DEFAULT' : "'$zone'")) : '')."];\n\n".
     'pub static TIMEZONE: &str = '.rust(config('app.timezone')).";\n\n/// The casts of each model: class, column, cast.\npub static CASTS: &[(&str, &str, &str)] = &[\n".implode("\n", $casts)."\n];\n\n".
     "/// The configuration that the tests name: key, JSON.\npub static CONFIG: &[(&str, &str)] = &[\n".implode("\n", $configured)."\n];\n\n".
+    "/// Those that they name and it hasn't.\npub static UNCONFIGURED: &[&str] = &[\n".implode("\n", $unconfigured)."\n];\n\n".
     "/// The connections that models name, with their schemas.\npub static CONNECTIONS: &[(&str, &[&str])] = &[\n".implode("\n", $places)."\n];\n\n".
     "/// The lines of the project in each language, as JSON.\npub static LINES: &str = ".rust($lines).";\n\n".
     "/// The columns whose mutators have no Rust form.\npub static SETTERS: &[(&str, &str)] = &[\n".implode("\n", $setters)."\n];\n\n".
@@ -819,6 +880,11 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// The models whose saves nothing of the application hears.\npub static SILENT: &[&str] = &[\n".implode("\n", $silent)."\n];\n\n".
     "/// The named routes: name, URI and the columns that bind its parameters.\npub static ROUTES: &[(&str, &str, &[(&str, &str)])] = &[\n".implode("\n", $routes)."\n];\n\n".
     "/// Every route, in their order: its methods, the pattern of its path and its form requests.\npub static PATHS: &[(&str, &str, &[&str])] = &[\n".implode("\n", $paths)."\n];\n\n".
+    "/// The middleware of each of those, `//bound` for one that takes a model, and `//` for one that can't be told.\npub static THROUGH: &[&[&str]] = &[\n".implode("\n", $through)."\n];\n\n".
+    "/// That of every request.\npub static EVERYWHERE: &[&str] = &[".implode(', ', array_map(rust(...), array_values(array_unique($everywhere))))."];\n\n".
+    "/// What the names of a middleware and of a group of them stand for.\npub static MIDDLEWARE: &[(&str, &[&str])] = &[\n".implode("\n", $namedMiddleware)."\n];\n\n".
+    "/// Whether the application leaves anything for after its answer.\npub static DEFERS: bool = ".($defers ? 'true' : 'false').";\n\n".
+    "/// The guards and their drivers.\npub static GUARDS: &[(&str, &str)] = &[".implode(', ', array_map(static fn ($name, $guard) => '('.rust((string) $name).', '.rust((string) ($guard['driver'] ?? '')).')', array_keys((array) config('auth.guards')), (array) config('auth.guards')))."];\n\n".
     "/// The relations: class, name, the class that they give.\npub static RELATED: &[(&str, &str, &str)] = &[\n".implode("\n", $related)."\n];\n\n".
     "/// Those that give one model.\npub static ONE: &[(&str, &str)] = &[\n".implode("\n", $one)."\n];\n\n".
     "/// What a relation of one gives when it finds no model: class, name, the column that gets the key of its owner and that of the owner, and its attributes as JSON, or nothing when only PHP can make it.\npub static FALLBACKS: &[(&str, &str, &str, &str, &str)] = &[\n".implode("\n", $fallbacks)."\n];\n\n".
@@ -841,6 +907,10 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// The files of the package that keeps them: their disk, that of what is made of them, the bytes that one may have, whether their address is the one of their disk.\npub static MEDIA_SETTINGS: &[(&str, &str, i64, bool)] = &[\n".implode("\n", $mediaSettings)."\n];\n\n".
     "/// The models with files: class, the class of the files, the collections (name, disk, disk of what is made of them, how many it keeps, the types that it takes), those that something is made of (`*`, one without a name), where a file goes in the collection `default` and in another one, why it is only in PHP.\n#[allow(clippy::type_complexity)]\npub static MEDIA: &[(&str, &str, &[(&str, &str, &str, i64, &[&str])], &[&str], &str, &str, &str)] = &[\n".implode("\n", $media)."\n];\n\n".
     "/// The table of the features, and whether it names a model by the morph map.\npub static PENNANT: &[(&str, bool)] = &[\n".implode("\n", $pennant)."\n];\n\n".
+    "/// Whether it keeps them in the process, with no table.\npub static PENNANT_ARRAY: bool = ".($inMemory ? 'true' : 'false').";\n\n".
+    "/// Whether the application says who a feature without a scope is for.\npub static OWN_SCOPE: bool = ".($ownScope ? 'true' : 'false').";\n\n".
+    "/// The features that something defines: name, the JSON of a value that is always the same. `*`: others, whose name isn't written.\npub static DEFINED_FEATURES: &[(&str, &str)] = &[\n".implode("\n", $defined)."\n];\n\n".
+    "/// The models that say themselves how a feature names them.\npub static SCOPES: &[&str] = &[\n".implode("\n", $scopes)."\n];\n\n".
     "/// The features that are classes: class, name, whether it has a before().\npub static FEATURES: &[(&str, &str, bool)] = &[\n".implode("\n", $features)."\n];\n\n".
     "/// What the pivot of a relation of many to many has: class, relation, the name of the pivot, its columns and its class when it has one.\npub static PIVOTS: &[(&str, &str, &str, &[&str], &str)] = &[\n".implode("\n", $pivots)."\n];\n\n".
     "/// The key that the class of a pivot gives to its rows, an ordered uuid: class, relation, column.\npub static PIVOT_KEYS: &[(&str, &str, &str)] = &[\n".implode("\n", $pivotKeys)."\n];\n\n".

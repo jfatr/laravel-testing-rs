@@ -4,6 +4,9 @@
 // on PHP and need it on Rust.
 use App\Enums\Mood;
 use App\Exceptions\SeatTaken;
+use App\Features\NewDashboard;
+use App\Features\OldReports;
+use App\Http\Middleware\CountVisits;
 use App\Http\Requests\RenameRequest;
 use App\Jobs\AccountJob;
 use App\Jobs\Archive\CloseAccount;
@@ -37,9 +40,13 @@ use App\Models\User;
 use App\Models\Visit;
 use App\Notifications\AccountOpened;
 use App\Notifications\Archive\AccountClosed;
+use App\Services\Greeter;
 use App\Services\OwnerNames;
 use App\Support\Counter;
 use App\Support\Till;
+use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Auth\Middleware\Authenticate;
 use Illuminate\Bus\ChainedBatch;
 use Illuminate\Database\MultipleRecordsFoundException;
 use Illuminate\Support\Collection;
@@ -55,6 +62,7 @@ use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
+use Laravel\Pennant\Feature;
 use LaravelJsonApi\Testing\MakesJsonApiRequests;
 
 uses(MakesJsonApiRequests::class);
@@ -603,4 +611,113 @@ it('sends the email of a notification, which is a mailable', function () {
     $user = User::factory()->create();
     $this->postJson('/api/accounts/'.$user->id.'/take')->assertOk();
     Mail::assertNotSent(Welcome::class);
+});
+
+it('activates a feature that the application has no flag for', function () {
+    $user = User::factory()->create();
+    Feature::for($user)->activate(OldReports::class);
+    $this->getJson("/api/accounts/{$user->id}/features")->assertOk();
+});
+
+it('reads a feature after a job, when Pennant forgot it', function () {
+    $user = User::factory()->create();
+    Feature::for($user)->activate('beta-search');
+    $this->postJson("/api/accounts/{$user->id}/rename")->assertOk();
+    $this->getJson("/api/accounts/{$user->id}/features")->assertJson(['search' => false]);
+});
+
+it('gives a flag a value that it does not take', function () {
+    $user = User::factory()->create();
+    Feature::for($user)->activate('beta-search', 'green');
+    $this->getJson("/api/accounts/{$user->id}/features")->assertJson(['search' => true]);
+});
+
+it('asks a class of the application what it answers', function () {
+    expect(Feature::for(User::factory()->create(['email' => 'staff@example.com']))->active(NewDashboard::class))->toBeTrue();
+});
+
+it('sets a key that the application has no place for', function () {
+    config(['services.shop.key' => 'x']);
+    $this->getJson('/api/accounts')->assertOk();
+});
+
+it('asks a connection of another driver', function () {
+    config(['database.connections.archive' => ['driver' => 'sqlite', 'database' => ':memory:']]);
+    expect(DB::connection('archive')->scalar('select 1 + 1'))->toBe(2);
+});
+
+it('asks a connection with a prefix', function () {
+    config(['database.connections.archive' => array_merge(config('database.connections.pgsql'), ['prefix' => 'old_'])]);
+    expect(DB::connection('archive')->scalar('select 1 + 1'))->toBe(2);
+});
+
+it('forgets a service that the application may have made', function () {
+    $this->getJson('/api/accounts')->assertOk();
+    app()->forgetInstance(Greeter::class);
+    $this->getJson('/api/accounts')->assertOk();
+});
+
+it('forgets what a function made', function () {
+    app()->singleton('greeting', fn () => ['hello' => 1]);
+    app()->forgetInstance('greeting');
+    expect(app('greeting'))->toBe(['hello' => 1]);
+});
+
+it('leaves out a middleware of the application', function () {
+    $this->withoutMiddleware(CountVisits::class)->getJson('/api/open/counted')->assertOk();
+});
+
+it('leaves out the one that refuses the request', function () {
+    $this->withoutMiddleware(Authenticate::class)->getJson('/api/open/me')->assertOk();
+});
+
+it('leaves out the one that gives the model', function () {
+    $id = User::factory()->create()->id;
+    $this->withoutMiddleware()->getJson("/api/open/accounts/$id")->assertOk()->assertExactJson(['name' => null]);
+});
+
+it('leaves out the one that trims a text', function () {
+    $this->withoutMiddleware()->getJson('/api/open/team?team=%20red')->assertJson(['team' => ' red']);
+});
+
+it('leaves out the session of a route', function () {
+    $this->withoutMiddleware()->getJson('/api/team')->assertOk();
+});
+
+it('gives a middleware of the application to a route of its own', function () {
+    Route::get('/own', fn () => 'mine')->middleware(CountVisits::class);
+    $this->get('/own')->assertOk();
+});
+
+it('reads the cookies of a route of its own in the session', function () {
+    Route::get('/own', fn () => 'mine')->middleware('web');
+    $this->get('/own')->assertCookie('XSRF-TOKEN');
+});
+
+it('runs a command with what it wrote in the request', function () {
+    request()->merge(['team' => 'red']);
+    $this->artisan('accounts:rename', ['id' => User::factory()->create()->id, 'name' => 'Joan'])->assertExitCode(0);
+    expect(request('team'))->toBe('red');
+});
+
+it('reads the request after another', function () {
+    $this->getJson('/api/open/team?team=red')->assertOk();
+    expect(request('team'))->toBe('red');
+});
+
+it('asks for a page with another guard', function () {
+    Auth::guard('external')->login(User::factory()->create());
+    $this->getJson('/api/open/team')->assertOk();
+});
+
+it('asks a guard that reads the request', function () {
+    expect(Auth::guard('keys')->check())->toBeFalse();
+});
+
+it('renders a view that the application in Rust lacks', function () {
+    expect(view('welcome')->render())->toContain('</html>');
+});
+
+it('renders a view with a model', function () {
+    expect(view('accounts.card', ['name' => User::factory()->make(), 'seats' => ['free' => 1], 'links' => []])->render())->toContain('seats');
 });

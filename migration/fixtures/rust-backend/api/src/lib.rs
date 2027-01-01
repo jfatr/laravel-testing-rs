@@ -9,6 +9,7 @@ use laravel::axum::body::Bytes;
 use laravel::axum::http::Uri;
 use laravel::cache;
 use laravel::event::{Event, listener};
+use laravel::feature::{self, HasFeatures, ScopeKey, flag};
 use laravel::foundation::ApplicationBuilder;
 use laravel::http::{HeaderMap, StatusCode, client};
 use laravel::mail::{self, Address, Mailable, Message};
@@ -29,6 +30,49 @@ pub struct User {
     pub password: String,
     pub created_at: laravel::time::Timestamp,
     pub updated_at: laravel::time::Timestamp,
+}
+
+impl HasFeatures for User {
+    fn feature_key(&self) -> ScopeKey {
+        ScopeKey::new("User", self.id)
+    }
+}
+
+/// The flag of `App\\Features\\NewDashboard`.
+#[flag]
+pub fn new_dashboard(user: &User) -> bool {
+    user.email.starts_with("staff")
+}
+
+#[flag]
+pub fn beta_search(_user: Option<&User>) -> bool {
+    false
+}
+
+#[flag(name = "plan-color")]
+pub fn plan_color(_user: &User) -> Option<String> {
+    Some("blue".into())
+}
+
+async fn features_of(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
+    let user = User::find_or_fail(id).await?;
+    let features = user.features();
+    Ok(Json(json!({
+        "dashboard": features.active(new_dashboard).await?,
+        "search": features.active(beta_search).await?,
+        "color": features.value(plan_color).await?,
+    })))
+}
+
+async fn change_features(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
+    let user = User::find_or_fail(id).await?;
+    user.features().activate(beta_search).await?;
+    user.features().deactivate(new_dashboard).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn features_of_nobody() -> laravel::Result<Json<Value>> {
+    Ok(Json(json!({ "search": feature::guest::<User>().active(beta_search).await? })))
 }
 
 #[model(table = "stamps")]
@@ -446,6 +490,32 @@ async fn plates() -> laravel::Result<Json<Value>> {
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn name() -> Json<Value> {
+    let config = laravel::config();
+    let minutes = std::time::Duration::from(config.session.lifetime).as_secs() / 60;
+    Json(json!({ "name": config.app.name, "minutes": minutes }))
+}
+
+async fn open_team(uri: Uri) -> Json<Value> {
+    let team = uri.query().and_then(|query| query.strip_prefix("team="));
+    Json(json!({ "team": team.map(|team| team.replace("%20", " ").trim().to_owned()) }))
+}
+
+/// Nobody can sign in here.
+async fn open_me() -> (StatusCode, Json<Value>) {
+    let message = json!({ "message": "Unauthenticated." });
+    (StatusCode::UNAUTHORIZED, Json(message))
+}
+
+async fn open_ok() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}
+
+async fn open_account(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
+    let user = User::find_or_fail(id).await?;
+    Ok(Json(json!({ "name": user.name })))
+}
+
 /// The team that the request says.
 async fn team(headers: HeaderMap) -> Json<Value> {
     let team = headers.get("x-team").and_then(|team| team.to_str().ok());
@@ -480,6 +550,12 @@ pub fn configure() -> ApplicationBuilder {
     });
     application.with_routing(|routing, _| {
         routing.api(|route: &mut Router| {
+            route.get("/open/team", open_team);
+            route.get("/open/me", open_me);
+            route.get("/open/limited", open_ok);
+            route.get("/open/counted", open_ok);
+            route.get("/open/night", open_ok);
+            route.get("/open/accounts/{user}", open_account);
             route.get("/accounts", index);
             route.post("/accounts", store);
             route.put("/accounts/{user}", rename);
@@ -513,6 +589,10 @@ pub fn configure() -> ApplicationBuilder {
             route.get("/ip", ip);
             route.post("/bytes", bytes);
             route.get("/team", team);
+            route.get("/name", name);
+            route.get("/features", features_of_nobody);
+            route.get("/accounts/{user}/features", features_of);
+            route.post("/accounts/{user}/features", change_features);
             route.post("/plates", plates);
         });
     })

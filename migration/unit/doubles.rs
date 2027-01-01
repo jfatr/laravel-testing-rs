@@ -82,6 +82,13 @@ pub fn place(class: &str) -> Option<Helper> {
     of_the_project
 }
 
+/// Binds what a function or a class made, and not an object of the test.
+fn rebind(class: &Value, made: &Value) -> Result<()> {
+    let name = string(class)?.trim_start_matches('\\').to_owned();
+    STATE.with_borrow_mut(|state| state.rebound.push(name));
+    bind(class, made)
+}
+
 fn bind(class: &Value, double: &Value) -> Result<()> {
     let name = string(class)?;
     STATE.with_borrow_mut(|state| state.bound.push((name.trim_start_matches('\\').to_owned(), double.clone())));
@@ -130,7 +137,41 @@ pub fn lacking() -> Option<String> {
 
 /// `resolve(X::class)` of what the test bound as X.
 pub fn resolved(class: &str) -> Option<Value> {
-    STATE.with_borrow(|state| state.bound.iter().rev().find(|(bound, _)| bound == class.trim_start_matches('\\')).map(|(_, value)| value.clone()))
+    let bound = STATE.with_borrow(|state| state.bound.iter().rev().find(|(bound, _)| bound == class.trim_start_matches('\\')).map(|(_, value)| value.clone()))?;
+    // It made one when it was bound, so it makes another.
+    Some(another(&bound).unwrap_or(bound))
+}
+
+/// What is bound to a class of the test that the container makes again each time: the class, and the functions of
+/// `extend()` that change what it makes.
+const MAKER: &str = "\0maker";
+
+/// What the container makes now of what is bound.
+fn another(bound: &Value) -> Result<Value> {
+    let Some((_, properties)) = plain_object(bound).filter(|(class, _)| class == MAKER) else { return Ok(bound.clone()) };
+    let class = string(&property(&properties, "class"))?;
+    let bound_to = if property(&properties, "other").truthy() { resolved(&class) } else { None };
+    let mut made = match bound_to {
+        Some(made) => made,
+        None => language::injected(&class, &[])?.ok_or_else(|| format!("{class} is not a class of the test"))?,
+    };
+    for (_, change) in array_items(property(&properties, "changes")) {
+        made = invoke(&change, vec![made, object("Illuminate\\Foundation\\Application", Vec::new())])?;
+    }
+    Ok(made)
+}
+
+/// Binds a class of the test, or one that extends what was bound before.
+fn bind_maker(class: &str, concrete: &str, changes: Vec<Value>) -> Result<()> {
+    let changes = Array(changes.into_iter().enumerate().map(|(at, change)| (Int(at as i64), change)).collect());
+    let maker = object(MAKER, vec![("class".into(), text(concrete)), ("other".into(), Bool(class != concrete)), ("changes".into(), changes)]);
+    // What it can't make needs PHP here, and not where it is asked for.
+    another(&maker)?;
+    STATE.with_borrow_mut(|state| state.bound.push((class.to_owned(), maker)));
+    if !language::is_written(class) && lacks_helper(class).is_none() {
+        STATE.with_borrow_mut(|state| state.doubles.push(class.to_owned()));
+    }
+    Ok(())
 }
 
 pub fn is_double(value: &Value) -> bool {
@@ -162,7 +203,12 @@ pub fn hand(services: &[Value]) -> Result<bool> {
 /// Before anything enters the application: it has no place for what the test bound. A case that asks what a double was
 /// not called for can't be told; any other goes on without it, and one that then fails is one that needs PHP.
 pub fn unbound() -> Result<()> {
-    let (bound, asks) = STATE.with_borrow(|state| (state.doubles.first().cloned(), state.asks_doubles));
+    #[cfg(all(rust_data, not(php_application)))]
+    super::features::entered()?;
+    let (bound, asks) = STATE.with_borrow_mut(|state| {
+        state.entered = true;
+        (state.doubles.first().cloned(), state.asks_doubles)
+    });
     if let Some(reason) = lacking().filter(|_| asks) {
         return Err(reason.into());
     }
@@ -313,6 +359,32 @@ fn of_the_database(name: &str, args: &[Value]) -> Result<Option<Value>> {
     }))
 }
 
+/// Whether `bind($class, $concrete)` is of a class of the test that the application has no place for.
+fn is_of_test(class: &Value, concrete: &[Value]) -> Result<bool> {
+    let concrete = match concrete {
+        [] | [Null] => class,
+        [concrete @ Text(_)] => concrete,
+        _ => return Ok(false),
+    };
+    Ok(language::is_written(string(concrete)?.trim_start_matches('\\')) && place(&string(class)?).is_none())
+}
+
+/// Whether the container makes a class of the test each time that something asks for it.
+fn is_remade(class: &Value) -> Result<bool> {
+    let name = string(class)?;
+    let name = name.trim_start_matches('\\');
+    let bound = STATE.with_borrow(|state| state.bound.iter().rev().find(|(bound, _)| bound == name).map(|(_, value)| value.clone()));
+    Ok(match bound {
+        Some(bound) => plain_object(&bound).is_some_and(|(class, _)| class == MAKER),
+        None => language::is_written(name) && place(name).is_none(),
+    })
+}
+
+/// Whether the test put something in the container for a class.
+pub fn is_bound(class: &str) -> bool {
+    STATE.with_borrow(|state| state.bound.iter().any(|(bound, _)| bound == class.trim_start_matches('\\')))
+}
+
 /// `$this->mock(X::class, fn)`, `$this->instance()` and the same of the container.
 pub fn bound(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let test = *target == Object(u64::MAX);
@@ -338,7 +410,50 @@ pub fn bound(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>
         // Without a place, what the application is then asked goes on or needs PHP as with any other double.
         ("bind" | "singleton" | "scoped", [class @ Text(_), make @ Callback(_)]) if !test => {
             let value = invoke(make, vec![target.clone()])?;
-            bind(class, &value)?;
+            rebind(class, &value)?;
+            Null
+        }
+        // A class of the test: one for everybody, or another each time.
+        ("bind" | "singleton" | "scoped", [class @ Text(_), rest @ ..]) if !test && is_of_test(class, rest)? => {
+            let (class, concrete) = (string(class)?, string(rest.first().filter(|concrete| **concrete != Null).unwrap_or(class))?);
+            let (class, concrete) = (class.trim_start_matches('\\'), concrete.trim_start_matches('\\'));
+            if name == "bind" {
+                bind_maker(class, concrete, Vec::new())?;
+            } else {
+                let value = if class == concrete { None } else { resolved(concrete) };
+                let value = match value {
+                    Some(value) => value,
+                    None => language::injected(concrete, &[])?.ok_or("a class of the test")?,
+                };
+                rebind(&text(class), &value)?;
+            }
+            Null
+        }
+        // A class that stands for another one: what the container then makes of it, once.
+        ("bind" | "singleton" | "scoped", [class @ Text(_), concrete @ Text(_)]) if !test && class != concrete => {
+            let value = function("resolve", vec![concrete.clone()])?;
+            rebind(class, &value)?;
+            Null
+        }
+        // The container makes the class anyway. What another bound in its place would go.
+        ("bind" | "singleton" | "scoped", [class @ Text(_), rest @ ..]) if !test && (rest.is_empty() || rest == [Null] || rest == [class.clone()]) && !is_bound(&string(class)?) => Null,
+        ("extend", [class @ Text(_), change @ Callback(_)]) if !test && is_remade(class)? => {
+            let name = string(class)?;
+            let name = name.trim_start_matches('\\');
+            let maker = STATE.with_borrow(|state| state.bound.iter().rev().find(|(bound, _)| bound == name).map(|(_, maker)| maker.clone()));
+            let (concrete, mut changes) = match maker.as_ref().and_then(plain_object) {
+                Some((_, properties)) => (string(&property(&properties, "class"))?, array_items(property(&properties, "changes")).into_iter().map(|(_, change)| change).collect()),
+                None => (name.to_owned(), Vec::new()),
+            };
+            changes.push(change.clone());
+            bind_maker(name, &concrete, changes)?;
+            Null
+        }
+        // What the function makes of the one that there is.
+        ("extend", [class @ Text(_), change @ Callback(_)]) if !test => {
+            let before = function("resolve", vec![class.clone()])?;
+            let after = invoke(change, vec![before, target.clone()])?;
+            rebind(class, &after)?;
             Null
         }
         #[cfg(all(rust_data, not(php_application)))]
@@ -354,10 +469,25 @@ pub fn bound(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>
         // The place gets nothing, and puts back who the application has.
         ("forgetInstance", [class @ Text(_)]) => {
             let name = string(class)?;
-            STATE.with_borrow_mut(|state| state.bound.retain(|(bound, _)| bound != name.trim_start_matches('\\')));
+            let was_bound = is_bound(&name);
+            if place(&name).is_none() && STATE.with_borrow(|state| state.rebound.iter().any(|bound| bound == name.trim_start_matches('\\'))) {
+                return Err(format!("needs PHP (app()->forgetInstance({}) of what a function or a singleton of the test made, which the container makes again)", short(&name)).into());
+            }
+            // What the container makes each time is no instance.
+            let is_maker = |value: &Value| plain_object(value).is_some_and(|(class, _)| class == MAKER);
+            let mut kept = STATE.with_borrow(|state| state.bound.clone());
+            kept.retain(|(bound, value)| bound != name.trim_start_matches('\\') || is_maker(value));
+            STATE.with_borrow_mut(|state| state.bound = kept);
             match place(&name) {
                 Some(place) => place(vec![Null])?,
-                None => return Ok(None),
+                // The application never had it.
+                None if was_bound => {
+                    STATE.with_borrow_mut(|state| state.doubles.retain(|bound| bound.trim_start_matches('\\') != name.trim_start_matches('\\')));
+                    Null
+                }
+                // It made no service yet that it could keep.
+                None if !STATE.with_borrow(|state| state.entered) => Null,
+                None => return Err(format!("needs PHP (app()->forgetInstance({}) once the application ran: laravel-rust makes no service again)", short(&name)).into()),
             }
         }
         _ => return Ok(None),
@@ -996,6 +1126,8 @@ pub mod queue {
     }
 
     pub fn register(app: &mut laravel::container::Registrar) {
+        #[cfg(not(php_application))]
+        features::register(app);
         app.queue().extend(SETTING, |_, _| std::future::ready(Ok(Asked)));
         app.queue().extend(HEARD, |_, _| std::future::ready(Ok(Told)));
         app.queue().extend(UNDEFINED, |_, connection| {

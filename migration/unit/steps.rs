@@ -8,6 +8,9 @@ const FILES: &str = "Illuminate\\Http\\Testing\\FileFactory";
 const IMAGE: &str = "GdImage";
 pub const APPLICATION: &str = "Illuminate\\Foundation\\Application";
 pub const AUTH: &str = "Illuminate\\Auth\\AuthManager";
+include!("services.rs");
+/// The facade that stands for a service of Laravel, in the object that the container gave.
+const FACADE: &str = "\0facade";
 const COMMAND: &str = "Illuminate\\Testing\\PendingCommand";
 
 pub fn failed<T>(why: impl Into<String>) -> Result<T> {
@@ -219,7 +222,16 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             Bool(found.map(|value| equal(&value, wanted)).transpose()?.unwrap_or(false))
         }
         ("app", []) => application(),
-        ("auth", rest) if rest.len() <= 1 => object(AUTH, Vec::new()),
+        #[cfg(not(php_application))]
+        ("view", [name @ Text(_), rest @ ..]) if rest.len() <= 2 && !crate::browser_data::PAGE && helper("view").is_none() => {
+            let mut data = list![];
+            // view($view, $data, $mergeData): the first has the last word.
+            for (key, value) in rest.iter().rev().cloned().flat_map(array_items) {
+                data.put(key, value)?;
+            }
+            object(VIEW, vec![("name".into(), name.clone()), ("data".into(), data)])
+        }
+        ("auth", rest) if rest.len() <= 1 => who("guard", rest)?,
         ("cache", []) => object(STORE, Vec::new()),
         // cache('key'), and cache(['key' => $value], $seconds).
         ("cache", [Array(items), rest @ ..]) if items.len() == 1 => {
@@ -719,6 +731,126 @@ fn environment() -> Value {
     STATE.with_borrow(|state| state.config_set.iter().find(|(key, _)| key == "app.env").map_or_else(|| text("testing"), |(_, name)| name.clone()))
 }
 
+/// `resolve(Hasher::class)`: what the facade Hash calls.
+pub fn service(name: &str) -> Result<Option<Value>> {
+    let Some((_, facade)) = SERVICES.iter().find(|(known, _)| *known == name) else { return Ok(None) };
+    Ok(Some(match *facade {
+        "auth" => object(AUTH, Vec::new()),
+        "config" => super::rust_backend::function("config", Vec::new())?,
+        facade => object(name, vec![(FACADE.into(), text(facade))]),
+    }))
+}
+
+/// The facade that answers for a service that the container gave.
+pub fn facade_of(properties: &[(String, Value)]) -> Option<String> {
+    properties.iter().find(|(name, _)| name == FACADE).and_then(|(_, facade)| string(facade).ok())
+}
+
+/// `app()->build($concrete)`: a new one, whatever is bound in the place of the class itself.
+fn build(target: &Value, concrete: &Value) -> Result<Value> {
+    if let Callback(_) = concrete {
+        return invoke(concrete, vec![target.clone(), list![]]);
+    }
+    let class = string(concrete)?;
+    let name = class.trim_start_matches('\\');
+    if !super::doubles::is_bound(name) {
+        return super::rust_backend::function("resolve", vec![text(name)]);
+    }
+    super::doubles::unbound()?;
+    match super::language::of_application(name, &[])? {
+        Some(made) => Ok(made),
+        None => super::language::injected(name, &[])?.ok_or_else(|| format!("needs PHP (app()->build({}) with another one bound in its place)", short(name)).into()),
+    }
+}
+
+const VIEW: &str = "Illuminate\\View\\View";
+
+/// `view($name, $data)->render()`: the application in Rust renders its own template of that name.
+#[cfg(not(php_application))]
+fn rendered(name: &str, data: &Value) -> Result<Value> {
+    fn has_objects(value: &Value) -> bool {
+        match value {
+            Array(items) => items.iter().any(|(_, item)| has_objects(item)),
+            value => matches!(value, Object(_) | Callback(_)),
+        }
+    }
+    for (key, value) in array_items(data.clone()) {
+        if has_objects(&value) {
+            return Err(format!("needs PHP (view(\"{name}\") with an object in ${}: the template of the application in Rust takes what its own type gives)", string(&key)?).into());
+        }
+    }
+    super::events::unheard()?;
+    app()?;
+    if !here(|| laravel::view::exists(name)) {
+        return Err(format!("needs PHP (view(\"{name}\"): the application in Rust has no view of that name, nor the helper `view`)").into());
+    }
+    let mut values = std::collections::BTreeMap::new();
+    for (key, value) in array_items(data.clone()) {
+        values.insert(string(&key)?, serde_json::from_str::<serde_json::Value>(&super::rust_backend::json_text(&value)?)?);
+    }
+    here(|| laravel::view::view(name, values).render()).map(|html| text(html.as_str())).map_err(|error| Box::new(Failed(format!("view(\"{name}\") in Rust: {error}"))).into())
+}
+
+/// `Auth::guard($guard)` of one that isn't the default. laravel-rust keeps one guard with a session, so who is signed in
+/// with another is known only until the application answers a request.
+#[cfg(not(php_application))]
+fn guard(target: &Value, guard: &str, name: &str, args: &[Value]) -> Result<Value> {
+    let signed = STATE.with_borrow(|state| state.guards.iter().find(|(known, _)| known == guard).map(|(_, user)| user.clone()));
+    let has_session = crate::app_facts::GUARDS.iter().any(|(known, driver)| *known == guard && *driver == "session");
+    let forget = || STATE.with_borrow_mut(|state| state.guards.retain(|(known, _)| known != guard));
+    let why = |why: &str| -> Result<Value> { Err(format!("needs PHP (Auth::guard(\"{guard}\")->{name}(){why})").into()) };
+    let is_told = !STATE.with_borrow(|state| state.served);
+    Ok(match (name, args) {
+        ("setUser", [user]) | ("login", [user]) if is_model(user) && (name == "setUser" || has_session) => {
+            forget();
+            STATE.with_borrow_mut(|state| state.guards.push((guard.to_owned(), user.clone())));
+            if name == "login" { Null } else { target.clone() }
+        }
+        ("forgetUser", []) if is_told => {
+            // The session still has who signed in.
+            if has_session && signed.is_some() {
+                return why(" of a guard with a session");
+            }
+            forget();
+            target.clone()
+        }
+        ("logout", []) if has_session && is_told => {
+            forget();
+            Null
+        }
+        ("user" | "id" | "check" | "guest" | "hasUser", []) => {
+            if !is_told {
+                return why(" after a request: laravel-rust keeps one guard with a session, which is the default one");
+            }
+            let key = super::facades::login_key(guard);
+            if signed.is_none() && (!has_session || super::facades::session_has(&key)) {
+                return why(": who signs in with it is not the test");
+            }
+            match name {
+                "user" => signed.unwrap_or(Null),
+                "id" => signed.as_ref().map(self::key).transpose()?.unwrap_or(Null),
+                "guest" => Bool(signed.is_none()),
+                _ => Bool(signed.is_some()),
+            }
+        }
+        _ => return why(""),
+    })
+}
+
+/// Before a request: who is signed in with another guard than the default one, as the project puts them in it.
+#[cfg(not(php_application))]
+pub fn guarded() -> Result<()> {
+    for (guard, user) in STATE.with_borrow(|state| state.guards.clone()) {
+        let Some(helper) = helper("Auth::guard") else {
+            return Err(format!("needs PHP (a request of who is signed in with Auth::guard(\"{guard}\"): laravel-rust's tests sign in the default guard, and a helper `Auth::guard` can sign in another)").into());
+        };
+        if !helper(vec![text(&guard), user])?.truthy() {
+            return Err(format!("needs PHP (a request of who is signed in with Auth::guard(\"{guard}\"), which the helper `Auth::guard` doesn't sign in)").into());
+        }
+    }
+    Ok(())
+}
+
 fn who(name: &str, args: &[Value]) -> Result<Value> {
     let actor = match STATE.with_borrow(|state| state.actor.as_ref().map(|(user, _)| user.clone())) {
         None if matches!(name, "user" | "id" | "check" | "guest") => super::facades::remembered()?.filter(|user| *user != Null),
@@ -738,6 +870,8 @@ fn who(name: &str, args: &[Value]) -> Result<Value> {
         ("guard", [] | [Null]) => object(AUTH, Vec::new()),
         // The user of the test is the one of these: of another guard, only PHP knows.
         ("guard", [guard]) if matches!(string(guard)?.as_str(), "web" | "sanctum") || read_config("auth.defaults.guard", None).is_ok_and(|default| default == *guard) => object(AUTH, Vec::new()),
+        #[cfg(not(php_application))]
+        ("guard", [Text(guard)]) if !crate::browser_data::PAGE && crate::app_facts::GUARDS.iter().any(|(name, _)| name.as_bytes() == guard) => object(AUTH, vec![("guard".into(), Text(guard.clone()))]),
         ("guard", [guard]) => return Err(format!("needs PHP (Auth::guard({}))", shown(guard)).into()),
         ("shouldUse", [_]) => Null,
         ("forgetGuards" | "forgetUser", []) => {
@@ -1585,6 +1719,7 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             }
         }
         APPLICATION => match (name, args) {
+            ("build", [concrete]) => build(target, concrete)?,
             ("make" | "get", [class]) => super::rust_backend::function("resolve", vec![class.clone()])?,
             ("make" | "makeWith", [class, given]) => super::rust_backend::function("resolve", vec![class.clone(), given.clone()])?,
             // What the application in Rust or the test has for it is bound. What neither has may be so in PHP alone.
@@ -1624,7 +1759,25 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
                 },
             },
         },
+        #[cfg(not(php_application))]
+        AUTH if !properties.is_empty() => guard(target, &string(property(properties, "guard"))?, name, args)?,
         AUTH => who(name, args)?,
+        #[cfg(not(php_application))]
+        VIEW => match (name, args) {
+            ("name" | "getName", []) => property(properties, "name").clone(),
+            ("getData", []) => property(properties, "data").clone(),
+            ("with", [key, value @ ..]) if value.len() <= 1 => {
+                let mut data = property(properties, "data").clone();
+                let given = if let Array(all) = key { all.clone() } else { vec![(key.clone(), value.first().cloned().unwrap_or(Null))] };
+                for (key, value) in given {
+                    data.put(key, value)?;
+                }
+                set_property(target, "data", data);
+                target.clone()
+            }
+            ("render" | "toHtml" | "__toString", []) => rendered(&string(property(properties, "name"))?, property(properties, "data"))?,
+            _ => return Err(format!("needs PHP (view()->{name}())").into()),
+        },
         STORE => match static_call_of("Illuminate\\Support\\Facades\\Cache", name, args)? {
             Some(value) => value,
             None => return Err(format!("needs PHP (Cache::store()->{name}())").into()),

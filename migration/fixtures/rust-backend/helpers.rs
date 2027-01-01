@@ -29,6 +29,19 @@ pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)> {
             Ok(text(&rust_backend::format_time(time)))
         }),
         ("closeConnection", close_connection),
+        // The application never closes in its tests.
+        ("TestCase::withoutMiddleware", |args| {
+            rust_backend::php(
+                r"$classes === ['App\\Http\\Middleware\\CloseAtNight']",
+                vec![args[0].clone()],
+            )
+        }),
+        // No route of it asks for who has a key.
+        ("Auth::guard", |args| {
+            Ok(Bool(rust_backend::string(&args[0])? == "keys"))
+        }),
+        // Only the routes of a test ask who is signed in.
+        ("TestCase::signIn", |_| Ok(Bool(true))),
         // A command that the application has otherwise.
         ("artisan accounts:greet", |_| Ok(Int(0))),
         // One job in Rust for two of PHP.

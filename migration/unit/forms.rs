@@ -66,7 +66,21 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             Ok(if class.contains('\\') && has_helpers(&class) && helper(&format!("{}::resolve", short(&class))).is_none() { construct(&class, &[])? } else { None })
         }
         // The one that the test put in the container.
-        ("request", []) => Ok(super::doubles::resolved("request")),
+        ("request", []) => current_request(),
+        ("request", [keys @ Array(_)]) => current_request()?.map(|request| super::rust_backend::method(&request, &Expr::Literal(Null), "only", vec![keys.clone()])).transpose(),
+        ("request", [key @ Text(_), rest @ ..]) if rest.len() <= 1 => {
+            let Some(request) = current_request()? else { return Ok(None) };
+            let of = |name: &str| super::rust_backend::method(&request, &Expr::Literal(Null), name, vec![key.clone()]);
+            let found = match of("input")? {
+                Null => of("route")?,
+                found => found,
+            };
+            Ok(Some(match (found, rest) {
+                (Null, [default @ Callback(_)]) => invoke(default, Vec::new())?,
+                (Null, [default]) => default.clone(),
+                (found, _) => found,
+            }))
+        }
         // The adapters of the steps, which only name the type of what they are given.
         ("filesystemAdapter", [disk]) => Ok(Some(disk.clone())),
         ("readLocalFile", [path]) => super::rust_backend::function("file_get_contents", vec![path.clone()]).map(Some),
@@ -530,6 +544,47 @@ fn said(rule: &str, field: &str, given: &[(&str, &str)]) -> Result<Option<String
 
 // --- Requests that no one sends ---------------------------------------------------------
 
+/// `request()`: the one that the test put in the container, or the one that Laravel makes of `app.url` for what no
+/// request runs. None: that of the last answer, which only a helper of the project could tell.
+fn current_request() -> Result<Option<Value>> {
+    let bound = super::doubles::resolved("request").or_else(|| super::doubles::resolved(HANDLED));
+    if bound.is_some() || cfg!(php_application) || crate::browser_data::PAGE || helper("request").is_some() {
+        return Ok(bound);
+    }
+    if STATE.with_borrow(|state| state.served) {
+        return Err("needs PHP (request() after a request: the application in Rust gave its own to its action, and keeps none)".into());
+    }
+    if let Some(made) = STATE.with_borrow(|state| state.console.0.clone()) {
+        return Ok(Some(made));
+    }
+    let url = crate::app_facts::URL.trim_end_matches('/');
+    if url.split_once("://").is_none_or(|(_, rest)| rest.contains('/')) {
+        return Err(format!("needs PHP (request() of an application whose address is {url})").into());
+    }
+    let made = request(&[text(url)])?;
+    STATE.with_borrow_mut(|state| state.console.0 = Some(made.clone()));
+    Ok(Some(made))
+}
+
+/// `$request->merge([...])` and `$request->replace([...])`, for the input that the request reads.
+fn write_input(target: &Value, properties: &[(String, Value)], values: Vec<(Value, Value)>, is_whole: bool) -> Result<()> {
+    if is_json(properties) {
+        return Err("needs PHP (what a test writes in the input of a JSON request)".into());
+    }
+    let reads = matches!(property(properties, "method"), Text(method) if matches!(method.as_slice(), b"GET" | b"HEAD"));
+    let source = if reads { "query" } else { "sent" };
+    let mut input = if is_whole { list![] } else { property(properties, source).clone() };
+    for (name, value) in values {
+        if !is_whole && string(&name)?.contains('.') {
+            return Err("needs PHP (->merge() of a request with a key that has a dot)".into());
+        }
+        input.put(name, value)?;
+    }
+    set_property(target, source, input);
+    STATE.with_borrow_mut(|state| state.console.1 |= state.console.0.as_ref() == Some(target));
+    Ok(())
+}
+
 /// `Request::create($uri, $method, $parameters, $cookies, $files, $server, $content)`.
 pub fn request(args: &[Value]) -> Result<Value> {
     let given = |at: usize| args.get(at).cloned().unwrap_or(Null);
@@ -714,10 +769,14 @@ pub fn request_method(target: &Value, properties: &[(String, Value)], name: &str
         return Ok(None);
     }
     let input = || -> Result<Value> {
-        // The body comes before the query.
-        let mut all = property(properties, "query").clone();
-        if is_json(properties) || !matches!(property(properties, "method"), Text(method) if matches!(method.as_slice(), b"GET" | b"HEAD")) {
-            for (key, value) in array_items(body_of(properties)?) {
+        let query = property(properties, "query").clone();
+        if !is_json(properties) && matches!(property(properties, "method"), Text(method) if matches!(method.as_slice(), b"GET" | b"HEAD")) {
+            return Ok(query);
+        }
+        // The body comes before the query, and keeps its own of a name that both have.
+        let mut all = body_of(properties)?;
+        for (key, value) in array_items(query) {
+            if all.plain_entry(&key).is_none() {
                 all.put(key, value)?;
             }
         }
@@ -726,6 +785,34 @@ pub fn request_method(target: &Value, properties: &[(String, Value)], name: &str
     // The default is for what is missing: a null that is there stays.
     let or_default = |found: Option<Value>, rest: &[Value]| found.unwrap_or_else(|| rest.first().cloned().unwrap_or(Null));
     Ok(Some(match (name, args) {
+        ("merge" | "replace", [Array(values)]) => {
+            write_input(target, properties, values.clone(), name == "replace")?;
+            target.clone()
+        }
+        ("only" | "except", [_, ..]) => {
+            let keys = args.iter().flat_map(|given| if let Array(keys) = given { keys.iter().map(|(_, key)| key.clone()).collect() } else { vec![given.clone()] }).map(|key| string(&key)).collect::<Result<Vec<_>>>()?;
+            if keys.iter().any(|key| key.contains('.')) {
+                return Err(format!("needs PHP (->{name}() of a request with a key that has a dot)").into());
+            }
+            let all = input()?;
+            if name == "only" {
+                let mut some = list![];
+                for key in &keys {
+                    if let Some(found) = found_at(&all, key) {
+                        some.put(text(key), found)?;
+                    }
+                }
+                some
+            } else {
+                Array(array_items(all).into_iter().filter(|(key, _)| !string(key).is_ok_and(|key| keys.contains(&key))).collect())
+            }
+        }
+        ("mergeIfMissing", [Array(values)]) => {
+            let there = input()?;
+            let missing = values.iter().filter(|(key, _)| string(key).is_ok_and(|key| found_at(&there, &key).is_none())).cloned().collect();
+            write_input(target, properties, missing, false)?;
+            target.clone()
+        }
         ("setUserResolver", [resolver @ Callback(_)]) => {
             set_property(target, "resolver", resolver.clone());
             target.clone()
