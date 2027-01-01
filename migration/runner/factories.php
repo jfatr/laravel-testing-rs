@@ -1612,7 +1612,7 @@ function tree(string $file, PhpParser\Parser $parser): array
  * What a file names, without what any of it is: its names, its constants, and what it reads or calls that testUses()
  * looks for, each once. Null for one that PHP can't read.
  *
- * @return ?array{names: list<string>, constants: list<T\Const_>, reads: list<Node>}
+ * @return ?array{names: list<string>, constants: list<T\Const_>, reads: list<Node>, functions: bool}
  */
 function said(string $file, PhpParser\Parser $parser, Kept $kept): ?array
 {
@@ -1625,7 +1625,8 @@ function said(string $file, PhpParser\Parser $parser, Kept $kept): ?array
         $finder = new PhpParser\NodeFinder;
         $dumper = new PhpParser\NodeDumper;
         $names = $constants = $reads = [];
-        foreach ($finder->find($tree, static fn (Node $node) => $node instanceof Node\Name || $node instanceof T\Const_ ||
+        $functions = false;
+        foreach ($finder->find($tree, static fn (Node $node) => $node instanceof Node\Name || $node instanceof T\Const_ || $node instanceof T\Function_ ||
             $node instanceof E\ConstFetch || $node instanceof E\ClassConstFetch || $node instanceof E\PropertyFetch && $node->var instanceof E\FuncCall ||
             $node instanceof E\CallLike || $node instanceof T\Catch_) as $node) {
             if ($node instanceof Node\Name) {
@@ -1633,6 +1634,10 @@ function said(string $file, PhpParser\Parser $parser, Kept $kept): ?array
                 $name = $node->toString();
                 unset($names[$name]);
                 $names[$name] = true;
+                continue;
+            }
+            if ($node instanceof T\Function_) {
+                $functions = true;
                 continue;
             }
             if ($node instanceof T\Const_) {
@@ -1648,7 +1653,7 @@ function said(string $file, PhpParser\Parser $parser, Kept $kept): ?array
             };
             if ($node) $reads[$dumper->dump($node)] ??= $node;
         }
-        return ['names' => array_map(strval(...), array_keys($names)), 'constants' => $constants, 'reads' => array_values($reads)];
+        return ['names' => array_map(strval(...), array_keys($names)), 'constants' => $constants, 'reads' => array_values($reads), 'functions' => $functions];
     });
 }
 
@@ -2026,23 +2031,36 @@ function testUses(string $root, array $testClasses, array $possibleClasses, arra
     foreach ($files as $file) {
         $said = said($file->getPathname(), $parser, $kept);
         if ($said === null) continue;
-        // The functions of the files that the tests share. Those of a test's own file come with its cases.
-        if (!str_ends_with($file->getFilename(), 'Test.php')) foreach ($finder->findInstanceOf(parsed($file->getPathname(), $parser), T\Function_::class) as $function) {
-            $source = $translator->portable('', $function->params, $function->stmts, null, true);
-            if ($source !== null) $found['functions'][$function->namespacedName->toString()] ??= $source;
-        }
-        // A class that a test's file declares for its cases, by what its code says: only running the file loads it.
-        elseif (isset($possibleClasses[$file->getPathname()])) foreach ($finder->findInstanceOf(parsed($file->getPathname(), $parser), T\Class_::class) as $class) {
-            $name = $class->namespacedName?->toString();
-            if ($name === null || str_ends_with((string) $class->extends?->toString(), 'TestCase')) continue;
-            try {
-                $source = $translator->classBody(withTraits($class, $root, $parser), $name);
-            } catch (Throwable) {
-                continue;
+        $path = $file->getPathname();
+        // Shared functions and classes local to test files are translated in
+        // sorted file order, before defining the constants of this file.
+        if (!str_ends_with($file->getFilename(), 'Test.php')) {
+            if ($said['functions']) $found['functions'] += $kept->translated('functions', $path, $translator, static function () use ($finder, $path, $parser, $translator) {
+                $functions = [];
+                foreach ($finder->findInstanceOf(parsed($path, $parser), T\Function_::class) as $function) {
+                    $source = $translator->portable('', $function->params, $function->stmts, null, true);
+                    if ($source !== null) $functions[$function->namespacedName->toString()] ??= $source;
+                }
+                return $functions;
+            });
+        } elseif (isset($possibleClasses[$path])) {
+            $local = $kept->translated('local classes', $path, $translator, static function (array &$dependencies) use ($finder, $path, $parser, $translator, $root) {
+                $local = [];
+                foreach ($finder->findInstanceOf(parsed($path, $parser), T\Class_::class) as $class) {
+                    $name = $class->namespacedName?->toString();
+                    if ($name === null || str_ends_with((string) $class->extends?->toString(), 'TestCase')) continue;
+                    try {
+                        $local[] = [$name, $translator->classBody(withTraits($class, $root, $parser, $dependencies), $name)];
+                    } catch (Throwable) {
+                        continue;
+                    }
+                }
+                return $local;
+            });
+            foreach ($local as [$name, $source]) {
+                if (isset($declared[$name]) && $declared[$name] !== $source) $twice[$name] = true;
+                $declared[$name] = $source;
             }
-            // Two files that call theirs the same: the evaluator doesn't know which is of its case.
-            if (isset($declared[$name]) && $declared[$name] !== $source) $twice[$name] = true;
-            $declared[$name] = $source;
         }
         // const LIMIT = 5; of a test's file, which PHP would define when it runs it.
         foreach ($said['constants'] as $constants) foreach ($constants->consts as $constant) {
@@ -2095,15 +2113,18 @@ function testUses(string $root, array $testClasses, array $possibleClasses, arra
     }
     $found['classes'] = array_diff_key($declared, $twice);
     foreach ([...$testClasses, ...$makers] as $class => $path) {
-        // A seeder already loaded by seeders() cannot contribute a test class.
-        if (class_exists($class, false) && is_subclass_of($class, Illuminate\Database\Seeder::class)) continue;
         try {
-            $node = $finder->findFirst(parsed($path, $parser), static fn (Node $node) => $node instanceof T\Class_ && $node->name && $node->namespacedName->toString() === $class);
-            if (!$node || !class_exists($class) || is_subclass_of($class, 'PHPUnit\Framework\TestCase') || is_subclass_of($class, Illuminate\Database\Seeder::class)) continue;
+            // Do not autoload a class merely suggested by a textual match.
+            if (!class_exists($class, false)) {
+                $declares = $kept->of('declares '.$class, $path, static fn () => $finder->findFirst(parsed($path, $parser), static fn (Node $node) => $node instanceof T\Class_ && $node->name && $node->namespacedName->toString() === $class) !== null);
+                if (!$declares || !class_exists($class)) continue;
+            }
+            if (is_subclass_of($class, 'PHPUnit\Framework\TestCase') || is_subclass_of($class, Illuminate\Database\Seeder::class)) continue;
         } catch (Throwable) {
             continue;
         }
-        $found['classes'][$class] = $translator->classBody(withTraits($node, $root, $parser), $class);
+        $result = $kept->seeder($class, $path, $translator, $root, $parser);
+        if ($result) $found['classes'][$class] = $result[0];
     }
     ksort($found['constants']);
     ksort($found['signatures']);
