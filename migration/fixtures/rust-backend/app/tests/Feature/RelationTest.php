@@ -67,6 +67,19 @@ it('leaves the limit of a relation out of what counts it', function () {
         ->and(Reading::query()->limit(3)->count())->toBe(7);
 });
 
+it('asks for a relation by another column of its model', function () {
+    $gauge = gauge('a', 3);
+    gauge('b', 2);
+    Reading::query()->where('label', '!=', 'b2')->update(['label' => 'a']);
+    Reading::query()->where('score', 7)->update(['kind' => 'void']);
+
+    expect($gauge->namedReadings()->pluck('score')->all())->toBe([8, 9])
+        ->and($gauge->namedReadings()->where('score', '>', 8)->count())->toBe(1)
+        ->and(Gauge::find($gauge->id + 1)->namedReadings()->exists())->toBeFalse();
+    $gauge->name = 'b2';
+    expect($gauge->namedReadings()->count())->toBe(0);
+});
+
 it('gives a relation the clock that another method reads', function () {
     $gauge = gauge('a', 4);
 

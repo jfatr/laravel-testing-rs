@@ -1264,7 +1264,10 @@ test application (`laravel::Application::scope`): a request step goes through
   database: `where` (`=`, `!=`, arrays of columns), `whereKey`, `whereNull`, `whereIn`, `orderBy`,
   `latest`, `limit`, then `count`, `exists`, `max`/`min`/`sum`/`avg`, `value`, `pluck`, `first`,
   `get`, `update`, `delete`, `create`, `firstOrCreate`, `insert` and `insertGetId`; `toBase()`
-  updates without `updated_at`. `DB::select($sql, $values)` gives rows without dates or decimals. A duplicate key throws `UniqueConstraintViolationException`, a
+  updates without `updated_at`. `getQuery()` of a query of models gives the query of its rows, which shares its later changes, and
+  of a relation that of its models; one that joins two tables needs PHP. A relation that compares a column
+  with one of its own model (`->where('kind', $this->kind)`) is read where the test calls it, `$gauge->readings()`:
+  for `with()` and `has()` Eloquent makes it without the values of the model, so those need PHP. `DB::select($sql, $values)` gives rows without dates or decimals. A duplicate key throws `UniqueConstraintViolationException`, a
   `QueryException`. `$model->delete()` sets `deleted_at` under `SoftDeletes` and removes the row
   otherwise (`forceDelete()` always removes it); its `deleting` and `deleted` listeners run as the
   helpers `Model::deleting` and `Model::deleted`, or need PHP. `Schema::hasIndex()` reads the

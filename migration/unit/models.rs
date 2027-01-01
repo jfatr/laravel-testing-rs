@@ -2474,7 +2474,7 @@ fn scoped(info: &ModelInfo, scope: &str, query: &Value, args: &[Value]) -> Resul
     if let Some(answer) = scope.strip_prefix("scope:").and_then(|name| helper(&format!("{}::scope{}{}", short(info.class), name[..1].to_ascii_uppercase(), &name[1..]))) {
         return answer(given).map(Some);
     }
-    let made = code_of(source).and_then(|function| invoke(&function, given)).map_err(|error| -> Box<dyn std::error::Error> {
+    let made = past_relation(&query, || code_of(source).and_then(|function| invoke(&function, given))).map_err(|error| -> Box<dyn std::error::Error> {
         if is_refusal(&error.to_string()) { error } else { format!("needs PHP (the scope {scope} of {}: {error})", short(info.class)).into() }
     })?;
     // A scope that gives nothing left its conditions in the query.
@@ -2905,7 +2905,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             let condition = &super::asked(condition, &query)?;
             let chosen = if condition.truthy() == (name == "when") { Some(function) } else { rest.first() };
             let Some(chosen) = chosen.filter(|chosen| **chosen != Null) else { return Ok(query) };
-            let made = invoke(chosen, vec![query.clone(), condition.clone()])?;
+            let made = past_relation(&query, || invoke(chosen, vec![query.clone(), condition.clone()]))?;
             return Ok(if made == Null { query } else { made });
         }
         ("where", [column @ Text(_), value]) => conditions.push(condition_of(column, "=", value.clone())),
@@ -3104,8 +3104,10 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         // The test has one connection, for reading and for writing.
         // Of a relation it is the query of its models, and of a query of models one that knows neither them nor their
         // scopes. Only some relations say that they are one.
-        ("getQuery", []) if model_info.is_none() || gives_a_place(&conditions) => {}
-        ("getQuery", []) => return Err("needs PHP (->getQuery() of a query of models, which may be of a relation)".into()),
+        ("getQuery", []) => match model_info {
+            Some(info) => return inner_query(info, conditions, orders, limit),
+            None => {}
+        },
         // Of the query builder, newQuery() has not even the table.
         ("newQuery", []) if model_info.is_some() => {}
         ("clone" | "lockForUpdate" | "sharedLock" | "withoutEagerLoads" | "query" | "useWritePdo", []) => {}
@@ -3552,7 +3554,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         }
         // Relations are read when the test asks for them.
         ("load", given) if relations_named(given).iter().all(|(_, function)| *function == Null) => {}
-        ("tap", [function @ Callback(_)]) => return invoke_on(function, query.clone()),
+        ("tap", [function @ Callback(_)]) => return past_relation(query, || invoke_on(function, query.clone())),
         _ => {
             if let Some(info) = model_info {
                 let scope = format!("scope:{name}");
@@ -3631,8 +3633,10 @@ const ALIAS: &str = "calls its table";
 const OFFSET: &str = "leaves out the first";
 /// A relation of many to many with a row attached twice, which its keys find once.
 const REPEATED: &str = "has a row attached twice";
+/// The query is a relation itself, and not yet the query of its models: whether it reads only their table.
+const RELATED: &str = "is the relation";
 /// Those that say nothing of which rows.
-const NOTES: [&str; 13] = [PIVOT, PIVOT_ASKED, COUNTS, COLUMNS, SELECT, LOADS, OWNED, JOIN, DISTINCT, THROUGH, ALIAS, OFFSET, REPEATED];
+const NOTES: [&str; 14] = [RELATED, PIVOT, PIVOT_ASKED, COUNTS, COLUMNS, SELECT, LOADS, OWNED, JOIN, DISTINCT, THROUGH, ALIAS, OFFSET, REPEATED];
 
 /// The name of a query's own table inside it.
 fn called(table: &str, conditions: &[Value]) -> String {
@@ -4711,6 +4715,7 @@ pub fn own_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
         }
         ("hasManyThrough", _) => return has_many_through(target, args).map(Some),
         ("getKeyType", []) => return Ok(Some(text(if info(&found.class)?.key_type == "int" { "int" } else { "string" }))),
+        ("getIncrementing", []) if !has_own(info(&found.class)?, name) => return Ok(Some(Bool(crate::factories::INCREMENTING.contains(&found.class.as_str())))),
         ("getMorphClass", []) => return Ok(Some(text(morph_name(&found.class)?))),
         _ => {}
     }
@@ -5063,7 +5068,57 @@ pub fn relation_query(value: &Value, name: &str) -> Result<Option<Value>> {
     let Some(query) = keyed_query(value, name)? else { return Ok(None) };
     let class = model(value).ok_or("expected a model")?.class;
     let query = unscoped(&class, name, shaped(&class, name, query, true)?)?;
-    Ok(Some(through_pivot(value, name, query)?))
+    let reads_two = joined(info(&class)?, name).is_some() || crate::app_facts::NESTED.iter().any(|(owner, relation, ..)| *owner == class && *relation == name);
+    as_relation(through_pivot(value, name, query)?, !reads_two).map(Some)
+}
+
+/// The same where the test calls it, `$gauge->sameKind()`: only there do the conditions of a relation have the columns
+/// of its model. Eloquent makes that of with() and has() on a model without any.
+pub fn called_relation(value: &Value, name: &str) -> Result<Option<Value>> {
+    let class = model(value).ok_or("expected a model")?.class;
+    let Some(found) = crate::app_facts::OF_MODEL.iter().find(|(owner, relation, ..)| *owner == class && *relation == name) else {
+        return relation_query(value, name);
+    };
+    as_relation(unscoped(&class, name, nested_query(value, found)?)?, false).map(Some)
+}
+
+/// The query as the relation that it is, which may read only the table of its models.
+pub fn as_relation(query: Value, is_plain: bool) -> Result<Value> {
+    let (class, table, mut conditions, orders, limit) = query_parts(&query)?;
+    conditions.push(list![Bool(is_plain), RELATED, Null]);
+    Ok(query_with(class, &table, conditions, orders, limit))
+}
+
+/// Runs a function that Laravel gives the query of the models of a relation, and not the relation.
+fn past_relation<T>(query: &Value, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let is_related = !notes_of(&query_parts(query)?.2, RELATED).is_empty();
+    PAST_RELATION.set(PAST_RELATION.get() + usize::from(is_related));
+    let done = work();
+    PAST_RELATION.set(PAST_RELATION.get() - usize::from(is_related));
+    done
+}
+
+thread_local! {
+    static PAST_RELATION: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `getQuery()`: of a relation it is the query of its models, and of that one the query of its rows, which knows neither
+/// the models nor their scopes.
+fn inner_query(info: &ModelInfo, conditions: Vec<Value>, orders: Vec<Value>, limit: Value) -> Result<Value> {
+    let Some(is_plain) = conditions.iter().find_map(|condition| note_of(condition, RELATED)) else {
+        let trashed = hides_trashed(info);
+        let scope = conditions.iter().position(|condition| scope_of(condition).is_none() && !is_note(condition)).filter(|at| Some(&conditions[*at]) == trashed.as_ref());
+        let kept = conditions.into_iter().enumerate().filter(|(at, condition)| Some(*at) != scope && scope_of(condition).is_none() && note_of(condition, LOADS).is_none());
+        return Ok(query_with(Null, info.table, kept.map(|(_, condition)| condition).collect(), orders, limit));
+    };
+    if PAST_RELATION.get() > 0 {
+        return Err("needs PHP (->getQuery() of the query that a scope or a function of a relation gets)".into());
+    }
+    if is_plain != Bool(true) || !notes_of(&conditions, THROUGH).is_empty() {
+        return Err(format!("needs PHP (->getQuery() of a relation of {} that reads the columns of two tables)", short(info.class)).into());
+    }
+    let kept = conditions.into_iter().filter(|condition| note_of(condition, RELATED).is_none() && note_of(condition, OWNED).is_none());
+    Ok(query_with(text(info.class), info.table, kept.collect(), orders, limit))
 }
 
 /// A query with the conditions that a relation has of its own, and with its orders or without them.
@@ -5111,20 +5166,32 @@ fn morph(class: &str, name: &str) -> Option<&'static (&'static str, &'static str
     crate::app_facts::MORPHS.iter().find(|entry| entry.0 == class && entry.1 == name)
 }
 
+/// A relation that SQL says, of a model.
+#[allow(clippy::type_complexity)]
+fn nested_query(value: &Value, (class, name, key, sql, values, orders, limit): &(&str, &str, &str, &str, &[&str], &[(&str, &str)], Option<i64>)) -> Result<Value> {
+    let own = info(class)?;
+    // A null is another condition, and a date or a boolean another text on each database.
+    let of_model = |value: &Value, column: &str| match attribute(value, column)? {
+        value @ (Int(_) | Text(_)) => Ok(value),
+        _ => Err(format!("needs PHP (the relation {name} of {} compares a column with ->{column}, which is no number or text)", short(class)).into()),
+    };
+    let related = info(related_class(own, name)?)?;
+    let parent = attribute(value, key)?;
+    // PDO sends a number without its type, and the database gives it that of the column, which may be a text.
+    let untyped = |value: Value| if matches!(value, Int(_) | Float(_)) { string(&value).map(|value| text(&value)) } else { Ok(value) };
+    let values = values.iter().map(|json| if *json == "parent" { untyped(parent.clone()) } else if let Some(column) = json.strip_prefix("column ") { of_model(value, column).and_then(untyped) } else if *json == "now" { Ok(text(&now())) } else { untyped(parse_json(json.as_bytes()).ok_or("a value of a relation")?) }).collect::<std::result::Result<Vec<_>, _>>()?;
+    let sql = format!("t.{} IN ({sql})", quote(key_name(related)?)?);
+    let (of, table, mut conditions, ..) = query_parts(&query_of(related)?)?;
+    conditions.push(list![sql, RAW, make_list(values)]);
+    let orders = orders.iter().map(|(column, direction)| list![*column, *direction]).collect();
+    Ok(query_with(of, &table, conditions, orders, limit.map_or(Null, Int)))
+}
+
 fn keyed_query(value: &Value, name: &str) -> Result<Option<Value>> {
     let found = model(value).ok_or("expected a model")?;
     let own = info(&found.class)?;
-    if let Some((_, _, key, sql, values, orders, limit)) = crate::app_facts::NESTED.iter().find(|(owner, relation, ..)| *owner == own.class && *relation == name) {
-        let related = info(related_class(own, name)?)?;
-        let parent = attribute(value, key)?;
-        // PDO sends a number without its type, and the database gives it that of the column, which may be a text.
-        let untyped = |value: Value| if matches!(value, Int(_) | Float(_)) { string(&value).map(|value| text(&value)) } else { Ok(value) };
-        let values = values.iter().map(|json| if *json == "parent" { untyped(parent.clone()) } else if *json == "now" { Ok(text(&now())) } else { untyped(parse_json(json.as_bytes()).ok_or("a value of a relation")?) }).collect::<std::result::Result<Vec<_>, _>>()?;
-        let sql = format!("t.{} IN ({sql})", quote(key_name(related)?)?);
-        let (of, table, mut conditions, ..) = query_parts(&query_of(related)?)?;
-        conditions.push(list![sql, RAW, make_list(values)]);
-        let orders = orders.iter().map(|(column, direction)| list![*column, *direction]).collect();
-        return Ok(Some(query_with(of, &table, conditions, orders, limit.map_or(Null, Int))));
+    if let Some(nested) = crate::app_facts::NESTED.iter().find(|(owner, relation, ..)| *owner == own.class && *relation == name) {
+        return nested_query(value, nested).map(Some);
     }
     if let Some((.., path, owner)) = crate::app_facts::JSON_KEYS.iter().find(|(class, relation, ..)| *class == own.class && *relation == name) {
         return query_method(&query_of(info(related_class(own, name)?)?)?, "whereIn", &[text(owner), keys_in_json(value, path)?]).map(Some);
@@ -5200,7 +5267,7 @@ fn has_many_through(value: &Value, args: &[Value]) -> Result<Value> {
     }
     let (class, table, mut conditions, orders, limit) = query_parts(&query)?;
     conditions.push(list![key, THROUGH, Null]);
-    Ok(query_with(class, &table, conditions, orders, limit))
+    as_relation(query_with(class, &table, conditions, orders, limit), false)
 }
 
 /// The columns of a `morphTo()`: that of the class and that of the key.

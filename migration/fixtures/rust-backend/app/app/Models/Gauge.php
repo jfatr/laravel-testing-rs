@@ -46,6 +46,18 @@ class Gauge extends Model
         return $this->hasMany(Reading::class, 'meter_id')->join('probes', 'probes.id', '=', 'readings.probe_id');
     }
 
+    /** Those with its own name, which only the model that is asked says. */
+    public function namedReadings(): HasMany
+    {
+        return $this->hasMany(Reading::class, 'meter_id')->where('label', $this->name)->where('kind', '!=', 'void')->orderByDesc('id');
+    }
+
+    /** The name is read for something else than a condition. */
+    public function longReadings(): HasMany
+    {
+        return $this->hasMany(Reading::class, 'meter_id')->where('score', '>', strlen($this->name));
+    }
+
     /** The clock is read by another method. */
     public function pastReadings(): HasMany
     {

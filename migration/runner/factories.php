@@ -1016,6 +1016,7 @@ foreach ($classes as $class) {
         'route_key' => (new ReflectionMethod($model,'getRouteKey'))->getDeclaringClass()->getName()===Illuminate\Database\Eloquent\Model::class
             ? $model->getRouteKeyName() : null,
         'key_type' => $keyType,
+        'incrementing' => $model->getIncrementing(),
         // What Model::replicate() leaves out, and whether the model makes the value by itself.
         'replicated_without' => array_fill_keys(array_filter([$model->getKeyName(), $model->getCreatedAtColumn(), $model->getUpdatedAtColumn(), 'laravel_through_key']), false)
             + array_fill_keys(array_filter([...(method_exists($model, 'uniqueIds') ? $model->uniqueIds() : []), ...(property_exists($model, 'refreshes') ? (fn () => $this->refreshes)->call($model) : [])]), true),
@@ -1294,6 +1295,8 @@ foreach (array_keys($models) as $class) foreach (modelProperties($class) as $nam
 $rust .= "];\n\n/// The casts of the application that may give something for a column without a value.\npub static CASTS_OF_NULL: &[&str] = &[\n";
 foreach (array_unique(array_merge(...array_map(static fn (array $model): array => array_values($model['php_casts']), array_values($models)))) as $cast)
     if (readsNull($class = explode(':', $cast)[0])) $rust .= '    '.rustString($class).",\n";
+$rust .= "];\n\n/// The models whose `getIncrementing()` is true.\npub static INCREMENTING: &[&str] = &[\n";
+foreach ($models as $class => $info) if ($info['incrementing']) $rust .= '    '.rustString($class).",\n";
 $rust .= "];\n\n/// What a model's `\$with` loads with every query of it: class and relation.\npub static EAGER: &[(&str, &str)] = &[\n";
 foreach (array_keys($models) as $class) foreach ((new ReflectionClass($class))->getDefaultProperties()['with'] ?? [] as $name => $relation)
     $rust .= '    '.rustTuple($class, preg_split('/[.:]/', is_string($name) ? $name : (string) $relation)[0]).",\n";

@@ -397,7 +397,7 @@ it('reads a relation with more than a key', function (string $relation) {
     $gauge = Gauge::create(['name' => 'A']);
 
     expect($gauge->{$relation}()->count())->toBe(0);
-})->with(['laterReadings', 'firstProbed', 'joinedReadings', 'readingsOfLanguage']);
+})->with(['laterReadings', 'firstProbed', 'joinedReadings', 'readingsOfLanguage', 'longReadings']);
 
 it('reads what a function gives for none', function () {
     expect(Gauge::create(['name' => 'A'])->computedReading->label)->toBe('computed');
@@ -624,4 +624,33 @@ it('sends the email of a notification, which is a mailable', function () {
     $user = User::factory()->create();
     $this->postJson('/api/accounts/'.$user->id.'/take')->assertOk();
     Mail::assertNotSent(Welcome::class);
+});
+
+it('asks a relation of two tables for the query of its models', function () {
+    $draft = Draft::create(['name' => 'one', 'pages' => 3]);
+
+    expect($draft->labels()->getQuery()->count())->toBe(0);
+});
+
+it('asks for the query in the function of a relation', function () {
+    $draft = Draft::create(['name' => 'one', 'pages' => 3]);
+
+    expect($draft->remarks()->when(true, fn ($query) => $query->getQuery()->where('text', 'first'))->count())->toBe(0);
+});
+
+it('makes a model that says its own key', function () {
+    $draft = new Draft(['name' => 'one', 'pages' => 3]);
+    $draft->incrementing = false;
+
+    expect($draft->getIncrementing())->toBeFalse();
+});
+
+it('loads a relation by another column of its model', function () {
+    Gauge::create(['name' => 'A']);
+
+    expect(Gauge::with('namedReadings')->first()->namedReadings)->toHaveCount(0);
+});
+
+it('asks for a relation by a column that is null', function () {
+    expect((new Gauge)->forceFill(['id' => 1, 'name' => null])->namedReadings()->count())->toBe(0);
 });

@@ -97,7 +97,7 @@ done
 rm app/tests/Feature/SqliteRowsTest.php
 
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=348 rows=356
+cases=355 rows=363
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
@@ -162,7 +162,7 @@ cp fakes/*.php app/tests/Feature/
 suite translate
 suite contexts
 if suite pipeline --output fakes-out tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php > php-fakes.log 2>&1; then cat php-fakes.log; exit 1; fi
-grep -q '92 passed, 0 skipped, 30 failed of 122 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
+grep -q '98 passed, 0 skipped, 30 failed of 128 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
 
 # An application in Rust that keeps the language it answers in elsewhere leaves APP_LOCALE as it was: nobody chose that one.
 cp language/LanguageTest.php app/tests/Feature/
@@ -184,7 +184,7 @@ sed '/"Artisan::double"/d' helpers.rs > helpers.new && mv helpers.new helpers.rs
 # In one run, which compiles the four files once.
 if rust tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
 found() { [[ $(grep -cE "$2" fails.log) == "$1" ]] || { cat fails.log; echo "Expected $1 of: $2"; exit 1; }; }
-found 1 'test result: FAILED\. 0 passed; 123 failed; 0 ignored'
+found 1 'test result: FAILED\. 0 passed; 129 failed; 0 ignored'
 found 1 "^it .*: the PostgreSQL server closed the case's connection"
 found 25 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
 # What the page answered takes lines of its own between the name of the case and this.
@@ -193,7 +193,7 @@ found 1 '^it .*: Method critical\(\) should be called exactly 1 times but called
 found 1 "^it .*: the application in Rust lacks the class App.Support.Counter: register it in the project's helpers \(resolve\(Counter\)\)"
 found 1 "^it .*: the application in Rust lacks the method Till->total\(\): register it in the project's helpers"
 found 1 "^it expects no command .*: the application in Rust lacks the method Artisan::double: register it in the project's helpers \(Artisan::shouldReceive\)"
-found 1 '^Of 123 that failed, [0-9]+ need PHP, 3 lack a class of the application in Rust and [0-9]+ fail for another reason'
+found 1 '^Of 129 that failed, [0-9]+ need PHP, 3 lack a class of the application in Rust and [0-9]+ fail for another reason'
 found 1 '^it fails in what it leaves for the end: .*It ends badly'
 found 4 '^it .*: needs PHP \(.* with a callback'
 found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
@@ -240,7 +240,11 @@ found 2 '^it reads a collection .*: needs PHP \(an array or a collection that th
 found 1 '^it reads a case .*: needs PHP \(a text, a date or a case of an enum that the application wrote in the cache'
 found 1 '^it keeps a date: .*needs PHP \(Cache::put\(\) of'
 found 1 '^it reads what the constructor .*: needs PHP \(->seat of SeatTaken is not set'
-found 4 '^it .*: needs PHP \(the relation .* of Gauge has conditions or an order'
+found 1 '^it asks a relation of two tables .*: needs PHP \(->getQuery\(\) of a relation of Label that reads the columns of two tables'
+found 1 '^it asks for the query in the function .*: needs PHP \(->getQuery\(\) of the query that a scope or a function of a relation gets'
+found 1 '^it makes a model that says its own key: needs PHP \(->incrementing of Draft, which says how it gets its key'
+found 6 '^it .*: needs PHP \(the relation .* of Gauge has conditions or an order'
+found 1 '^it asks for a relation by a column that is null: needs PHP \(the relation namedReadings of Gauge compares a column with ->name'
 found 1 '^it .*: needs PHP \(the default of the relation computedReading of Gauge'
 found 1 '^it runs a method that begins as a relation: '
 found 1 '^it .*: needs PHP \(Notification::assertNotSentTo\(\): several rows of users have the mail address'

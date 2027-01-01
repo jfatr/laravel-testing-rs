@@ -1873,6 +1873,7 @@ pub fn property(target: &Value, name: &str) -> Result<Option<Value>> {
         return Ok(Some(Bool(memory(|memory| memory.created.contains(&id)))));
     }
     let Some(found) = model(target) else { return Ok(None) };
+    counts_its_key(&found, name)?;
     let Some(json) = declared(&found.class, name) else { return Ok(None) };
     if json.is_empty() {
         return Err(format!("needs PHP (->{name} of {}, which its own setAttribute() changes)", short(&found.class)).into());
@@ -1880,9 +1881,15 @@ pub fn property(target: &Value, name: &str) -> Result<Option<Value>> {
     Ok(Some(memory(|memory| memory.properties.get(&(id, name.to_owned())).cloned()).unwrap_or_else(|| parse_json(json.as_bytes()).unwrap_or(Null))))
 }
 
+/// Laravel's own `$incrementing`, which says how a new row gets its key.
+fn counts_its_key(found: &Model, name: &str) -> Result<()> {
+    if name == "incrementing" { Err(format!("needs PHP (->incrementing of {}, which says how it gets its key)", short(&found.class)).into()) } else { Ok(()) }
+}
+
 /// Sets one of those, which is no column. False: the class declares none with that name.
 pub fn set_property(target: &Value, name: &str, value: Value) -> Result<bool> {
     let Some(found) = model(target) else { return Ok(false) };
+    counts_its_key(&found, name)?;
     let Some(first) = declared(&found.class, name) else { return Ok(false) };
     // A class that has its dates off doesn't say which columns they would be.
     if name == "timestamps" && value != Bool(false) && (first == "false" || value != Bool(true)) {

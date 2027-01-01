@@ -3821,7 +3821,7 @@ pub mod rust_backend {
         match helper(&format!("{}->{relation}", short(&class))) {
             Some(helper) => helper(vec![parent]),
             #[cfg(rust_data)]
-            None => data::relation_query(&parent, &relation)?.ok_or_else(|| format!("->{relation}() of {class}").into()),
+            None => data::called_relation(&parent, &relation)?.ok_or_else(|| format!("->{relation}() of {class}").into()),
             #[cfg(not(rust_data))]
             None => Err(format!("->{relation}() of {class}").into()),
         }
@@ -4190,6 +4190,15 @@ pub mod rust_backend {
         }
         let changed = changed.clone();
         if name == "clone" {
+            return Ok(as_object(changed));
+        }
+        // Of a query of models, the one of its rows is the same unless it has scopes; PHP shares the conditions all the same.
+        #[cfg(rust_data)]
+        if name == "getQuery" && !is_base && query_parts(&query)?.0 != Null {
+            if query_parts(&changed)?.0 == Null && !data::has_scopes(&query)? {
+                return Ok(array!["__query" => list![Int(at as i64)]]);
+            }
+            write_query(at, text("needs PHP (a query after ->getQuery(), which changes with the one that it gave)"));
             return Ok(as_object(changed));
         }
         // Without scopes toBase() gives the query that the model's has inside; with them, that of a copy.
@@ -15894,7 +15903,7 @@ pub mod rust_backend {
             let mut found = helper(with_target(target, args))?;
             // $customer->products() of the project's own: its query, which attach() and sync() ask whose it is.
             if relation && found.plain_entry(&text("__query")).is_some() {
-                found = as_object(data::through_pivot(target, name, found)?);
+                found = as_object(data::as_relation(data::through_pivot(target, name, found)?, false)?);
                 STATE.with_borrow_mut(|state| state.relations.push((found.clone(), target.clone(), name.to_owned())));
             }
             return Ok(found);
@@ -16490,7 +16499,7 @@ pub mod rust_backend {
                     // A relation of a kind that has no writes here: that of `morphTo()`, whose columns say the class.
                     #[cfg(rust_data)]
                     if args.is_empty() {
-                        if let Some(query) = data::relation_query(target, name)? {
+                        if let Some(query) = data::called_relation(target, name)? {
                             return Ok(query);
                         }
                     }
