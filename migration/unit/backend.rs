@@ -1695,7 +1695,7 @@ pub mod rust_backend {
         /// `database.connections.pgsql.host`: where a connection that is open already would go. The case keeps the one that
         /// it has, as PHP does, so only what the application reads of its configuration changes.
         pub(super) fn is_of_open_connection(key: &str) -> bool {
-            key.strip_prefix("database.connections.").and_then(|rest| rest.split_once('.')).is_some_and(|(_, field)| matches!(field, "host" | "port" | "url"))
+            key.strip_prefix("database.connections.").and_then(|rest| rest.split_once('.')).is_some_and(|(_, field)| matches!(field, "host" | "port" | "url" | "username" | "password"))
         }
 
         /// What laravel-rust has a place for, in a project whose helpers have none. False: neither has it.
@@ -1717,6 +1717,13 @@ pub mod rust_backend {
                 }
                 return Ok(has);
             }
+            if is_read_by_requests(config, key, value)? {
+                return Ok(true);
+            }
+            // What PHP's application has already changes nothing of it.
+            if crate::app_facts::CONFIG.iter().any(|(name, json)| *name == key && parse_json(json.as_bytes()).as_ref() == Some(value)) {
+                return Ok(true);
+            }
             let Some((name, field)) = key.strip_prefix("database.connections.").and_then(|rest| rest.split_once('.')) else { return Ok(false) };
             let Some(connection) = config.database.connections.get_mut(name) else { return Ok(false) };
             let given = string(value)?;
@@ -1730,25 +1737,60 @@ pub mod rust_backend {
             Ok(is_known)
         }
 
+        /// The settings that both frameworks read again with each request, and mean the same in both.
+        fn is_read_by_requests(config: &mut laravel::config::Config, key: &str, value: &Value) -> Result<bool> {
+            let session = &mut config.session;
+            match (key, value) {
+                ("app.name", Text(_)) => config.app.name = string(value)?,
+                ("app.debug", Bool(on)) => config.app.debug = *on,
+                ("session.lifetime", Int(minutes)) if *minutes > 0 => session.lifetime = laravel::time::SignedDuration::from_mins(*minutes).into(),
+                ("session.expire_on_close", Bool(on)) => session.expire_on_close = *on,
+                ("session.path", Text(_)) => session.path = string(value)?,
+                ("session.domain", Text(_) | Null) => session.domain = if *value == Null { None } else { Some(string(value)?) },
+                ("session.secure", Bool(on)) => session.secure = Some(*on),
+                ("session.http_only", Bool(on)) => session.http_only = *on,
+                _ => return Ok(false),
+            }
+            Ok(true)
+        }
+
         /// An address as laravel-rust reads it: Laravel also knows PostgreSQL by the name of its own driver.
         fn postgres(url: &str) -> String {
             url.strip_prefix("pgsql://").map_or_else(|| url.to_owned(), |rest| format!("postgres://{rest}"))
         }
 
-        /// `postgres://user:secret@localhost:5432/app` at another host or port.
-        fn moved(url: &str, field: &str, given: &str) -> Option<String> {
+        /// `postgres://user:secret@localhost:5432/app` at another host or port, for another user or to another database.
+        pub(super) fn moved(url: &str, field: &str, given: &str) -> Option<String> {
             let (scheme, rest) = url.split_once("://")?;
             let (place, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
             let (user, place) = place.rsplit_once('@').map_or((None, place), |(user, place)| (Some(user), place));
             let (host, port) = place.rsplit_once(':').filter(|(_, port)| port.chars().all(|digit| digit.is_ascii_digit())).map_or((place, None), |(host, port)| (host, Some(port)));
-            let (host, port) = match field {
-                "host" => (given, port),
-                "port" => (host, Some(given)),
+            let (name, secret) = user.map_or(("", None), |user| user.split_once(':').map_or((user, None), |(name, secret)| (name, Some(secret))));
+            let encoded = escaped(given);
+            let (name, secret) = match field {
+                "username" => (encoded.as_str(), secret),
+                "password" => (name, Some(encoded.as_str())),
+                _ => (name, secret),
+            };
+            let options = path.split_once('?').map(|(_, options)| format!("?{options}")).unwrap_or_default();
+            let (host, port, path) = match field {
+                "host" => (given, port, path.to_owned()),
+                "port" => (host, Some(given), path.to_owned()),
+                "database" => (host, port, format!("/{encoded}{options}")),
+                "username" | "password" => (host, port, path.to_owned()),
                 _ => return None,
             };
-            let user = user.map(|user| format!("{user}@")).unwrap_or_default();
+            let user = match secret.filter(|secret| !secret.is_empty()) {
+                Some(secret) => format!("{name}:{secret}@"),
+                None if name.is_empty() => String::new(),
+                None => format!("{name}@"),
+            };
             let port = port.map(|port| format!(":{port}")).unwrap_or_default();
             Some(format!("{scheme}://{user}{host}{port}{path}"))
+        }
+
+        fn escaped(part: &str) -> String {
+            part.bytes().map(|byte| if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) { char::from(byte).to_string() } else { format!("%{byte:02X}") }).collect()
         }
 
         /// laravel-rust refreshes the database only in the environment `testing`: an application of another one goes on with
@@ -12451,6 +12493,21 @@ pub mod rust_backend {
         })
     }
 
+    /// What the application in PHP has for a key that the tests name, which may be that it has none.
+    #[cfg(rust_data)]
+    fn configured_in_php(key: &str, default: Option<&Value>) -> Result<Option<Value>> {
+        if let Some((_, json)) = crate::app_facts::CONFIG.iter().find(|(name, _)| *name == key) {
+            return parse_json(json.as_bytes()).map(Some).ok_or_else(|| format!("the value of {key}").into());
+        }
+        if !crate::app_facts::UNCONFIGURED.contains(&key) {
+            return Ok(None);
+        }
+        match default {
+            Some(default @ Callback(_)) => invoke(default, Vec::new()).map(Some),
+            default => Ok(Some(default.cloned().unwrap_or(Null))),
+        }
+    }
+
     /// What the application has for a key that the case didn't set. `in_part`: the case set something inside it.
     fn original_config(key: &str, default: Option<&Value>, in_part: bool) -> Result<Value> {
         #[cfg(rust_data)]
@@ -12480,7 +12537,12 @@ pub mod rust_backend {
             _ => match helper("config") {
                 // The [rust] helpers may read the application's configuration: config(key).
                 Some(read) => {
-                    let value = read(vec![text(key), default.cloned().unwrap_or(Null)])?;
+                    let value = match read(vec![text(key), default.cloned().unwrap_or(Null)]) {
+                        // The project lets PHP say it, which did when it told of its configuration.
+                        #[cfg(rust_data)]
+                        Err(error) if error.to_string().starts_with("needs PHP") => return configured_in_php(key, default)?.ok_or(error),
+                        value => value?,
+                    };
                     if in_part && value == Null {
                         return Err(format!("needs PHP (config('{key}'), of which the test set a part)").into());
                     }
@@ -12489,8 +12551,8 @@ pub mod rust_backend {
                 // The keys that the tests name, as the application in PHP has them.
                 None => {
                     #[cfg(rust_data)]
-                    if let Some((_, json)) = crate::app_facts::CONFIG.iter().find(|(name, _)| *name == key) {
-                        return parse_json(json.as_bytes()).ok_or_else(|| format!("the value of {key}").into());
+                    if let Some(value) = configured_in_php(key, default)? {
+                        return Ok(value);
                     }
                     return Err(format!("needs PHP (config('{key}') reads the application's configuration)").into());
                 }

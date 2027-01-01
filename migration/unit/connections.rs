@@ -89,13 +89,21 @@ pub fn on(name: &str, work: impl FnOnce() -> Result<Value>) -> Result<Value> {
     Ok(if of(&table).is_some() { value } else { query_with(class, &marked(name, &table), conditions, orders, limit) })
 }
 
-/// `config(['database.connections.legacy' => [...]])`: the default connection with another path of schemas, which is
-/// what a test can say of a database of its own. Whether it was one of these.
+/// What a connection of PostgreSQL has in Laravel when nobody says another thing.
+const USUAL: [(&str, &str); 5] = [("charset", "\"utf8\""), ("prefix", "\"\""), ("prefix_indexes", "true"), ("sslmode", "\"prefer\""), ("url", "null")];
+
+/// `config(['database.connections.legacy' => [...]])`: the default connection with another path of schemas, or of another
+/// server, user or database, which is what a test can say of a database of its own. Whether it was one of these.
 pub fn configure(key: &str, value: &Value) -> Result<bool> {
     let Some(name) = key.strip_prefix(SETTING).filter(|name| !name.contains('.')) else { return Ok(false) };
     let Array(settings) = value else { return Ok(false) };
     let base = read_config(&format!("{SETTING}pgsql"), None)?;
+    let driver = value.plain_entry(&text("driver")).unwrap_or(&Null);
+    if *driver != text("pgsql") {
+        return Err(format!("needs PHP (config('{key}') with the driver {}, which the connection of the application in Rust doesn't have)", shown(driver)).into());
+    }
     let mut path = Vec::new();
+    let mut moves = Vec::new();
     for (setting, value) in settings {
         if *setting == text("search_path") {
             path = match value {
@@ -103,11 +111,23 @@ pub fn configure(key: &str, value: &Value) -> Result<bool> {
                 names => string(names)?.split(',').map(|name| name.trim().trim_matches('"').to_owned()).collect(),
             };
         } else if base.plain_entry(setting) != Some(value) {
-            return Err(format!("needs PHP (config('{key}') of another server or with another {})", string(setting)?).into());
+            let setting = string(setting)?;
+            let is_usual = base.plain_entry(&text(&setting)).is_none() && USUAL.iter().any(|(name, json)| *name == setting && parse_json(json.as_bytes()).as_ref() == Some(value));
+            match setting.as_str() {
+                "host" | "port" | "username" | "password" | "database" => moves.push((setting, string(value)?)),
+                _ if is_usual => {}
+                _ => return Err(format!("needs PHP (config('{key}') with another {setting} than the connection of the tests, which laravel-rust has no place for)").into()),
+            }
         }
     }
     let path: Vec<String> = path.iter().map(|schema| format!("\"{}\"", schema.replace('"', "\"\""))).collect();
     let mut connection = own()?;
+    for (field, given) in moves {
+        let laravel::config::database::Source::Url(url) = &mut connection.source else {
+            return Err(format!("needs PHP (config('{key}') of another {field}, when the application in Rust has no address of its connection)").into());
+        };
+        *url = settings::moved(url, &field, &given).ok_or("the address of a connection")?;
+    }
     if !path.is_empty() {
         connection = connection.initialize(laravel::db::AssertSqlSafe(format!("set search_path to {}", path.join(", "))));
     }

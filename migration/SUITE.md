@@ -1422,6 +1422,10 @@ test application (`laravel::Application::scope`): a request step goes through
   when something reads a value after a job ran: Pennant forgets its values after each job of a queue, and laravel-rust
   doesn't tell those from a job that runs at once. What the application answers for a scope that has no value yet is of its
   flag, which laravel-rust gives nobody by the key of the scope: the helper `Feature::value` (the scope, the feature) asks it.
+- **Configuration.** `config('...')` without a helper reads what the application in PHP has, or its default when it has no
+  such key. Setting a value that it has already changes nothing. One that laravel-rust reads on each request
+  (`app.name`, `app.debug`, `session.lifetime`, ...) and another address, user or database of a `pgsql` connection go on;
+  another driver and a key that neither side has a place for need PHP, or the `configure` of the project.
 - **Schedule.** `resolve(Schedule::class)->events()` has the tasks that the application in Rust lists with
   `schedule:list --json`: their `expression`, `command`, `description`, `timezone` and `onOneServer`. The list doesn't
   tell whether a task may overlap, so the helper `Schedule::overlap` gets its name and gives the minutes of its lock,

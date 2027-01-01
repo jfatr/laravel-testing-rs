@@ -565,7 +565,7 @@ sort($routes);
 // In their order: Laravel takes the first one that matches.
 $paths = array_unique($paths);
 // The configuration that the tests name, and nothing else of it: a key may be a secret.
-$named = $configured = [];
+$named = $configured = $unconfigured = [];
 foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests", FilesystemIterator::SKIP_DOTS)) as $file)
     if ($file->getExtension() === 'php' && preg_match_all('/\'([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)\'/', (string) file_get_contents((string) $file), $found)) $named += array_flip($found[1]);
 // Those with a variable in their name: `config("queue.connections.{$connection}.retry_after")`, each one that there is.
@@ -628,8 +628,23 @@ foreach ($languages as $language) {
     $groups[$language] = (object) $groups[$language];
 }
 $lines = json_encode(['locale' => config('app.locale'), 'fallback' => config('app.fallback_locale'), 'json' => $json, 'groups' => $groups], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+// What sets a key where the evaluator doesn't see it: the base of the tests, and a class of the application.
+$assigns = '';
+foreach (["$root/app", "$root/tests"] as $folder)
+    foreach (is_dir($folder) ? new RecursiveIteratorIterator(new RecursiveDirectoryIterator($folder, FilesystemIterator::SKIP_DOTS)) : [] as $file) {
+        if ($file->getExtension() !== 'php' || str_starts_with((string) $file, "$root/tests/") && str_ends_with((string) $file, 'Test.php')) continue;
+        $source = (string) file_get_contents((string) $file);
+        if (preg_match('/\bconfig\(\s*\[|\bconfig\(\)|\bConfig::set\(|->set\(/', $source)) $assigns .= $source;
+    }
+$isSet = static function (string $key) use ($assigns): bool {
+    for ($at = $key; $at !== ''; $at = (string) substr($at, 0, (int) strrpos($at, '.'))) if (str_contains($assigns, "'$at'") || str_contains($assigns, "\"$at\"")) return true;
+    return false;
+};
 foreach (array_keys($named) as $key) {
-    if (!config()->has($key)) continue;
+    if (!config()->has($key)) {
+        if (!$isSet((string) $key)) $unconfigured[] = '    '.rust((string) $key).',';
+        continue;
+    }
     $value = config($key);
     $plain = !is_object($value) && !is_resource($value);
     if (is_array($value)) array_walk_recursive($value, static function ($item) use (&$plain): void { $plain = $plain && !is_object($item); });
@@ -829,6 +844,7 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     (in_array(Illuminate\Support\Facades\DB::connection()->getDriverName(), ['mysql', 'mariadb'], true) ? rust('SET time_zone = '.(($zone = Illuminate\Support\Facades\DB::connection()->getConfig('timezone')) === null ? 'DEFAULT' : "'$zone'")) : '')."];\n\n".
     'pub static TIMEZONE: &str = '.rust(config('app.timezone')).";\n\n/// The casts of each model: class, column, cast.\npub static CASTS: &[(&str, &str, &str)] = &[\n".implode("\n", $casts)."\n];\n\n".
     "/// The configuration that the tests name: key, JSON.\npub static CONFIG: &[(&str, &str)] = &[\n".implode("\n", $configured)."\n];\n\n".
+    "/// Those that they name and it hasn't.\npub static UNCONFIGURED: &[&str] = &[\n".implode("\n", $unconfigured)."\n];\n\n".
     "/// The connections that models name, with their schemas.\npub static CONNECTIONS: &[(&str, &[&str])] = &[\n".implode("\n", $places)."\n];\n\n".
     "/// The lines of the project in each language, as JSON.\npub static LINES: &str = ".rust($lines).";\n\n".
     "/// The columns whose mutators have no Rust form.\npub static SETTERS: &[(&str, &str)] = &[\n".implode("\n", $setters)."\n];\n\n".

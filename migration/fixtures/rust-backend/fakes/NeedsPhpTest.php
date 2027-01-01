@@ -631,3 +631,18 @@ it('gives a flag a value that it does not take', function () {
 it('asks a class of the application what it answers', function () {
     expect(Feature::for(User::factory()->create(['email' => 'staff@example.com']))->active(NewDashboard::class))->toBeTrue();
 });
+
+it('sets a key that the application has no place for', function () {
+    config(['services.shop.key' => 'x']);
+    $this->getJson('/api/accounts')->assertOk();
+});
+
+it('asks a connection of another driver', function () {
+    config(['database.connections.archive' => ['driver' => 'sqlite', 'database' => ':memory:']]);
+    expect(DB::connection('archive')->scalar('select 1 + 1'))->toBe(2);
+});
+
+it('asks a connection with a prefix', function () {
+    config(['database.connections.archive' => array_merge(config('database.connections.pgsql'), ['prefix' => 'old_'])]);
+    expect(DB::connection('archive')->scalar('select 1 + 1'))->toBe(2);
+});
