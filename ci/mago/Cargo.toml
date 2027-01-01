@@ -1,0 +1,15 @@
+[package]
+name = "mago-study"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+mago-allocator = "=1.74.1"
+mago-database = "=1.74.1"
+mago-syntax = "=1.74.1"
+mago-span = "=1.74.1"
+mago-names = "=1.74.1"
+serde_json = "1"

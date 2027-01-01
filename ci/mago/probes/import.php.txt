@@ -1,0 +1,5 @@
+<?php
+namespace Tests;
+use App\Models\User as Model;
+use App\Models\Team as Model;
+it('uses a model', fn () => expect(Model::class)->toBe('App\\Models\\User'));

@@ -1,0 +1,13 @@
+<?php
+namespace Example;
+use Vendor\Package\Item as Alias;
+#[\Attribute] class A {
+    public string $label { get => "a\x2c"; }
+}
+enum Status: int { case Yes = 0b1; }
+const LENGTH = static function (string $x): int { return strlen($x); };
+test('pipe', fn() => expect("ok" |> strlen(...))->toBe(2));
+$value = <<<TXT
+    \x41\101\u{1F34E} $x
+    TXT;
+/* UTF-8 • */ $a = [Alias::class, 0x7fff_ffff_ffff_ffff, 9223372036854775808, 0o755, 1_2.3e-4, "\400", "\xFF", '\\'];
