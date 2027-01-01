@@ -28,4 +28,4 @@ foreach (['central','tenant'] as $name) {
     }
 }
 ksort($rows);
-echo json_encode($rows, JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES), "\n";
+echo json_encode($rows, JSON_THROW_ON_ERROR|JSON_PRETTY_PRINT|JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES), "\n";

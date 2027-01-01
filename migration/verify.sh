@@ -8,7 +8,12 @@ test ! -e "tests/$suite.rs"
 test ! -e "tests/$suite.rs.json"
 trap 'rm -rf -- "$dest"; rm -f -- "tests/$suite.rs" "tests/$suite.rs.json"' EXIT
 php migration/test.php
-cargo laravel-test migrate baseline/tests/ParityTest.php "tests/$suite.rs"
+# The command writes a file that stands alone. The one of the repository includes the runtimes, and has the same cases.
+cargo laravel-test migrate baseline/tests/ParityTest.php "$dest/command.rs"
+php migration/migrate.php baseline/tests/ParityTest.php "$dest/alone.rs" > /dev/null
+cmp "$dest/command.rs" "$dest/alone.rs"
+cmp "$dest/command.rs.json" "$dest/alone.rs.json"
+php migration/migrate.php baseline/tests/ParityTest.php "tests/$suite.rs"
 bash ci/check-example.sh "tests/$suite.rs"
 mkdir -p results8
 cargo laravel-test compare baseline baseline/tests/ParityTest.php migrated "$dest/check.json"

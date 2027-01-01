@@ -16,18 +16,7 @@ trap cleanup EXIT
 fixtures=$PWD/migration/fixtures/rust-backend
 port=$(php -r '$s=stream_socket_server("tcp://127.0.0.1:0"); echo substr(strrchr(stream_socket_get_name($s,false),":"),1);')
 
-skeleton() (
-    set -e
-    cd "$work"
-    composer create-project laravel/laravel:^13 app --no-interaction --prefer-dist --quiet
-    cd app
-    rm -rf tests/Unit/* tests/Feature/*
-    composer remove --dev phpunit/phpunit --no-interaction --quiet
-    composer config allow-plugins.pestphp/pest-plugin true
-    composer require laravel/octane:^2 staudenmeir/eloquent-json-relations franzose/closure-table spatie/laravel-translatable --no-interaction --quiet
-    composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 -W --no-interaction --quiet
-)
-skeleton &
+bash migration/skeleton.sh "$work/app" laravel/octane:^2 staudenmeir/eloquent-json-relations franzose/closure-table spatie/laravel-translatable -- pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 &
 skeleton=$!
 initdb -U suite -D "$work/pg" -A trust --no-locale -E UTF8 >/dev/null
 pg_ctl -D "$work/pg" -l "$work/pg.log" -o "-h 127.0.0.1 -k '' -p $port" -w start >/dev/null || { cat "$work/pg.log"; exit 1; }
@@ -37,7 +26,16 @@ wait "$skeleton"
 
 cd "$work"
 cp -R "$fixtures/." .
-mkdir translated
+mkdir translated .cargo
+# The crate of the cases and the one of the rows take most of their time to compile the same dependencies, each with an
+# optimization of its own. Here they share one build of them, without any: no case asks how fast it runs.
+cat > .cargo/config.toml <<TOML
+[build]
+build-dir = "$work/build"
+
+[profile.dev.package."*"]
+opt-level = 0
+TOML
 # The runner and `suite rust` read the connection here; the tests' process gets it from [env].
 cat >> app/.env <<ENV
 

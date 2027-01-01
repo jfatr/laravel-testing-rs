@@ -41,6 +41,18 @@ try {
         $row=json_decode((string)@file_get_contents("$dir/shop$i.rs.json"),true)['cases'][0] ?? [];
         check(($row['status'] ?? null)==='generated' && !isset($row['page']),"the code of the project that takes the page: $file ".json_encode($row));
     }
+    // A method that calls the one of its parent with its own name doesn't call itself, and the page stays in Rust.
+    mkdir("$dir/shop/tests/Sale");
+    file_put_contents("$dir/shop/tests/SaleCase.php","<?php\nnamespace Tests;"."\n".'abstract class SaleCase extends ShopCase { protected function seeTotal($page, string $total): void { parent::seeTotal($page, "Sale"); $page->assertSee($total); } }');
+    file_put_contents("$dir/shop/tests/Pest.php",'<?php uses(Tests\SaleCase::class)->in("Sale");');
+    file_put_contents("$dir/shop/tests/Sale/SaleTest.php",'<?php it("sees the total of the sale",function(){$this->seeTotal(visit("/"),"10");});');
+    $proc=proc_open([PHP_BINARY,__DIR__.'/migrate.php','tests/Sale/SaleTest.php',"$dir/sale.rs"],[1=>['file','/dev/null','w'],2=>['file',"$dir/errors",'w']],$pipes,"$dir/shop",
+        ['LARAVEL_TEST_BROWSER_SERVER'=>'case','LARAVEL_TEST_BROWSER_HELPERS'=>'tests/Pest.php']+getenv());
+    proc_close($proc);
+    $row=json_decode((string)@file_get_contents("$dir/sale.rs.json"),true)['cases'][0] ?? [];
+    check(($row['status'] ?? null)==='generated' && !isset($row['page']),'a method that calls the one of its parent: '.json_encode($row));
+    $sale=(string)file_get_contents("$dir/sale.rs");
+    check(str_contains($sale,'"Sale"') && str_contains($sale,'"10"'),'both methods see their total');
     require_once __DIR__.'/junit.php';
     require_once __DIR__.'/rows.php';
     require_once __DIR__.'/outline.php';
@@ -425,7 +437,7 @@ SOURCE);
         foreach (glob("$dir/$folder/*") as $file) unlink($file);
         if (is_dir("$dir/$folder")) rmdir("$dir/$folder");
     }
-    foreach (['app','tests/Browser','tests',''] as $folder) {
+    foreach (['app','tests/Browser','tests/Sale','tests',''] as $folder) {
         foreach (glob("$dir/shop/$folder/*") as $file) if (is_file($file)) unlink($file);
         if (is_dir("$dir/shop/$folder")) rmdir("$dir/shop/$folder");
     }
@@ -434,6 +446,8 @@ SOURCE);
 }
 
 require __DIR__.'/unit/tidy-test.php';
+require __DIR__.'/unit/temporary-test.php';
+require __DIR__.'/compare-test.php';
 require __DIR__.'/unit/rust-data-test.php';
 check(proc_close(proc_open([PHP_BINARY,__DIR__.'/tenant-tables-test.php'],[], $pipes))===0,'the tables of a tenant');
 

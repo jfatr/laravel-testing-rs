@@ -14,18 +14,14 @@ fail() { echo "$1"; cat "$work/log" 2>/dev/null; exit 1; }
 
 cargo build --locked --bin cargo-laravel-test
 bin=$(cargo metadata --no-deps --format-version 1 | php -r 'echo json_decode(stream_get_contents(STDIN))->target_directory;')/debug/cargo-laravel-test
+bash migration/skeleton.sh "$work/app" -- pestphp/pest:^5 pestphp/pest-plugin-laravel:^5
 cd "$work"
-composer create-project laravel/laravel:^13 app --no-interaction --prefer-dist --quiet
 initdb -U suite -D "$work/pg" -A trust --no-locale -E UTF8 >/dev/null
 pg_ctl -D "$work/pg" -l "$work/pg.log" -o "-h '' -k $work" -w start >/dev/null
 export DB_HOST="$work" DB_PORT=5432 DB_USERNAME=suite DB_CONNECTION=pgsql DB_DATABASE=new_project_testing
 createdb -h "$work" -U suite new_project_testing
 cd app
 sed -i.bak -e 's/name="DB_CONNECTION" value="sqlite"/name="DB_CONNECTION" value="pgsql"/' -e 's/name="DB_DATABASE" value=":memory:"/name="DB_DATABASE" value="new_project_testing"/' phpunit.xml
-rm -rf tests/Unit/* tests/Feature/*
-composer remove --dev phpunit/phpunit --no-interaction --quiet
-composer config allow-plugins.pestphp/pest-plugin true
-composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 -W --no-interaction --quiet
 
 # Without Octane, what is missing has a name.
 if "$bin" laravel-test suite test > ../log 2>&1; then fail 'It ran without a configuration'; fi

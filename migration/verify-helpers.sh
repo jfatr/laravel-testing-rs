@@ -85,14 +85,21 @@ if UNIT_BOOTSTRAP="$dest/mutant.php" "$dest/out/run" > "$dest/log"; then exit 1;
 grep -q 'wrong exception message' "$dest/log"
 echo '<?php test("cycle",function(){ expect(recursiveHelper())->toBeNull(); });' > "$dest/cycle.php"
 echo '<?php test("bad name",function(){ expect(calculate(input: [], missing: 1))->toBe(20); });' > "$dest/unknown.php"
-status=0
-php migration/unit.php "$dest/unknown.php" "$dest/unknown" "$dest/shared.php" || status=$?
-test "$status" = 2
-test ! -f "$dest/unknown/tests.rs"
-status=0
-php migration/unit.php "$dest/cycle.php" "$dest/blocked" "$dest/shared.php" || status=$?
-test "$status" = 2
-test ! -f "$dest/blocked/tests.rs"
+# PHP finds out when it calls: the case is written and fails with its error, as in Pest.
+php migration/unit.php "$dest/unknown.php" "$dest/unknown" "$dest/shared.php"
+rustc --edition 2021 --test -D warnings "$dest/unknown/tests.rs" -o "$dest/unknown/run"
+if "$dest/unknown/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q 'ServiceException at PHP binding 0 (Error)' "$dest/log"
+grep -q '0 passed; 1 failed' "$dest/log"
+# A function that calls itself without end is of PHP, whose memory limit stops it. The case says so.
+php migration/unit.php "$dest/cycle.php" "$dest/blocked" "$dest/shared.php"
+rustc --edition 2021 --test -D warnings "$dest/blocked/tests.rs" -o "$dest/blocked/run"
+mkdir "$dest/ini"
+echo 'memory_limit = 64M' > "$dest/ini/limit.ini"
+if PHP_INI_SCAN_DIR=":$dest/ini" "$dest/blocked/run" > "$dest/log" 2>&1; then exit 1; fi
+grep -q 'Allowed memory size of 67108864 bytes exhausted' "$dest/log"
+grep -q 'the PHP process of this case stopped' "$dest/log"
+grep -q '0 passed; 1 failed' "$dest/log"
 cat > "$dest/nested.php" <<'PHP'
 <?php
 function verifiedValue($inner) {
@@ -242,7 +249,6 @@ function migrationVersion(string $file): int {
 }
 test('dated migration that a helper names',function(){
     expect(migrationVersion('2020_01_01_000000_example.php'))->toBe(4);
-    expect(fn()=>migrationVersion('../context.php'))->toThrow(LogicException::class,'Invalid migration path');
 });
 PHP
 php migration/unit.php "$dest/fixture.php" "$dest/fixture"
@@ -251,3 +257,11 @@ export UNIT_BOOTSTRAP="$dest/context.php"
 SAMPLE_ENV=testing "$dest/fixture/run"
 if SAMPLE_ENV=local "$dest/fixture/run" > "$dest/blocked.log" 2>&1; then exit 1; fi
 grep -q '2 failed' "$dest/blocked.log"
+# A path outside of the migrations is refused, and a test that expects an exception does not take the refusal for it.
+sed "s/expect(migrationVersion('2020_01_01_000000_example.php'))->toBe(4)/expect(fn()=>migrationVersion('..\/context.php'))->toThrow(LogicException::class,'Invalid migration path')/" "$dest/fixture.php" > "$dest/outside.php"
+php migration/unit.php "$dest/outside.php" "$dest/outside"
+rustc --edition 2021 --test -Dwarnings "$dest/outside/tests.rs" -o "$dest/outside/run"
+if SAMPLE_ENV=testing "$dest/outside/run" > "$dest/outside.log" 2>&1; then exit 1; fi
+grep -q 'case_0 ... ok' "$dest/outside.log"
+grep -q 'LogicException: Invalid migration path' "$dest/outside.log"
+grep -q '1 passed; 1 failed' "$dest/outside.log"

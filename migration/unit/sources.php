@@ -362,6 +362,24 @@ trait UnitSources
         return !$refs;
     }
 
+    // A function that stays in PHP calls `fn() => expect(…)` and drops what it gives, so Rust can keep the check.
+    private function discardingChecks(T\ClassMethod|T\Function_ $fn, E\FuncCall $call): E\FuncCall
+    {
+        $args = $call->args;
+        foreach ($args as $i=>$arg) {
+            if (!$arg instanceof PhpParser\Node\Arg || $arg->unpack || !$arg->value instanceof E\ArrowFunction || $arg->value->returnType) continue;
+            $param = array_find($fn->params,static fn($param,$at)=>$arg->name ? $param->var->name===(string)$arg->name : $at===$i);
+            if (!$param || $param->variadic || !$this->discardedCallback($fn,$param->var->name)) continue;
+            $args[$i] = clone $arg;
+            $args[$i]->value = clone $arg->value;
+            $args[$i]->value->setAttribute('discardExpectation',true);
+        }
+        if ($args===$call->args) return $call;
+        $call = clone $call;
+        $call->args = $args;
+        return $call;
+    }
+
     // A closure supplied by a dataset can be an assertion callback.
     // Only discard the expectation object when both the test and the
     // indexed trait prove that nobody consumes the callback's result.

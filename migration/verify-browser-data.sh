@@ -21,14 +21,9 @@ case $driver in pgsql) feature=postgres ;; mysql | mariadb) feature=mysql ;; *) 
 
 if [[ ! -d $work/app/vendor ]]; then
     (
-        cd "$work"
         export COMPOSER_ALLOW_SUPERUSER=1
-        composer create-project laravel/laravel:^13 app --no-interaction --prefer-dist --quiet
-        cd app
-        rm -rf tests/Unit/* tests/Feature/*
-        composer remove --dev phpunit/phpunit --no-interaction --quiet
-        composer config allow-plugins.pestphp/pest-plugin true
-        composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 pestphp/pest-plugin-browser:^5 -W --no-interaction --quiet
+        bash migration/skeleton.sh "$work/app" -- pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 pestphp/pest-plugin-browser:^5
+        cd "$work/app"
         perl -pi -e "s/'timezone' => .*/'timezone' => 'Europe\/Madrid',/" config/app.php
         perl -ni -e 'print unless /DB_CONNECTION|DB_DATABASE/' phpunit.xml
         ln -sfn "$root/baseline/node_modules" node_modules

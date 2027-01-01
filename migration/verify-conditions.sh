@@ -7,15 +7,9 @@ cargo build --locked --bin cargo-laravel-test
 bin=$(cargo metadata --no-deps --format-version 1 | php -r 'echo json_decode(stream_get_contents(STDIN))->target_directory;')/debug/cargo-laravel-test
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-cd "$work"
 version=${1:-^5}
-composer create-project laravel/laravel:^13 app --no-interaction --prefer-dist --quiet
-cd app
-composer remove --dev phpunit/phpunit --no-interaction --quiet
-composer config allow-plugins.pestphp/pest-plugin true
-composer require laravel/octane:^2 --no-interaction --quiet
-composer require --dev "pestphp/pest:$version" pestphp/pest-plugin-laravel -W --no-interaction --quiet
-rm -f tests/Feature/ExampleTest.php tests/Unit/ExampleTest.php
+bash migration/skeleton.sh "$work/app" laravel/octane:^2 -- "pestphp/pest:$version" pestphp/pest-plugin-laravel
+cd "$work/app"
 mkdir -p translated tests/Feature
 touch local_testing local_testing_test_1
 cat >laravel-testing.toml <<EOF
