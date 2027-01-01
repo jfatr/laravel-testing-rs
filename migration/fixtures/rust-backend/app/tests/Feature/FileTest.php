@@ -145,3 +145,18 @@ it('reads the permissions of a file', function () {
     expect(Programs::mode(0640))->toBe('100640')
         ->and(Programs::kind(base_path('tests')))->toBe('4');
 });
+
+it('reads what the size of an image tells', function (string $image, $told) {
+    $units = PHP_VERSION_ID >= 80500 && $told ? ['width_unit' => 'px', 'height_unit' => 'px'] : [];
+
+    expect(getimagesizefromstring(base64_decode($image)))->toBe($told ? $told + $units : false);
+})->with([
+    'a PNG' => ['iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', [1, 1, 3, 'width="1" height="1"', 'bits' => 8, 'mime' => 'image/png']],
+    'a JPEG' => ['/9j/wAALCAACAAMBAREA', [3, 2, 2, 'width="3" height="2"', 'bits' => 8, 'channels' => 1, 'mime' => 'image/jpeg']],
+    'a TIFF of signed shorts' => ['SUkqAAgAAAACAAABCAABAAAABQAAAAEBCAABAAAABwAAAAAAAAA=', [5, 7, 7, 'width="5" height="7"', 'mime' => 'image/tiff']],
+    'a TIFF with a side below nothing' => ['SUkqAAgAAAACAAABCAABAAAA//8AAAEBCAABAAAABwAAAAAAAAA=', [4294967295, 7, 7, 'width="-1" height="7"', 'mime' => 'image/tiff']],
+    'a TIFF of signed longs' => ['TU0AKgAAAAgAAgEAAAkAAAABAAAABQEBAAkAAAABAAAABwAAAAA=', [5, 7, 8, 'width="5" height="7"', 'mime' => 'image/tiff']],
+    'a TIFF with a signed byte' => ['SUkqAAgAAAACAAABBgABAAAABQAAAAEBBAABAAAABwAAAAAAAAA=', [5, 7, 7, 'width="5" height="7"', 'mime' => 'image/tiff']],
+    'a TIFF with another type' => ['SUkqAAgAAAACAAABBQABAAAABQAAAAEBBAABAAAABwAAAAAAAAA=', false],
+    'a TIFF whose list is cut' => ['SUkqAAgAAAACAAABBAABAAAABQAAAAEBBAABAAAABwAAAA==', false],
+]);

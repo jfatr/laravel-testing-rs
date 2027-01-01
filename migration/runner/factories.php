@@ -1114,6 +1114,7 @@ foreach (dataClasses(array_values(array_unique([...$dataCasts, ...$imported[1], 
 }
 $rust .= "];\n\n";
 $tokens = class_exists(Laravel\Sanctum\Sanctum::class) ? ltrim(Laravel\Sanctum\Sanctum::$personalAccessTokenModel, '\\') : 'Laravel\\Sanctum\\PersonalAccessToken';
+$rust .= "/// The PHP that wrote this, as its `PHP_VERSION_ID`.\npub static PHP_VERSION_ID: i64 = ".PHP_VERSION_ID.";\n\n";
 $rust .= "/// The model of Sanctum's personal access tokens, for actingAs.\npub static TOKEN_MODEL: &str = ".rustString($tokens).";\n\n";
 $rust .= "/// The model of the users that sign in with a session.\npub static AUTH_MODEL: &str = ".rustString(ltrim((string) config('auth.providers.'.config('auth.guards.web.provider').'.model'), '\\')).";\n\n";
 $rust .= "/// The types that PHP gives to a key or a certificate by its first line, which aren't the same in every version.\npub static PEM_TYPES: &[(&str, &str)] = &[\n";

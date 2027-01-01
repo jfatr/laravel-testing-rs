@@ -83,19 +83,27 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
     }))
 }
 
-/// The size of a PNG, of a JPEG or of a TIFF and its kind, as `getimagesizefromstring()` begins; `false` of what is neither.
+/// What `getimagesizefromstring()` tells of a PNG, of a JPEG or of a TIFF; `false` of what is neither.
 pub(crate) fn image_size(bytes: &[u8]) -> Result<Value> {
     const JPEG: i64 = 2;
     const PNG: i64 = 3;
-    let size = |width: i64, height: i64, kind: i64, mime: &str| {
-        array![0 => width, 1 => height, 2 => kind, 3 => format!("width=\"{width}\" height=\"{height}\""), "mime" => mime]
+    let size = |width: i64, height: i64, kind: i64, depth: &[(&str, u8)], mime: &str| {
+        // PHP writes the sides in the text as 32 bits with a sign.
+        let mut told = array_items(array![0 => width, 1 => height, 2 => kind, 3 => format!("width=\"{}\" height=\"{}\"", width as i32, height as i32)]);
+        told.extend(depth.iter().map(|(name, count)| (text(name), Int(i64::from(*count)))));
+        told.push((text("mime"), text(mime)));
+        #[cfg(rust_data)]
+        if crate::factories::PHP_VERSION_ID >= 80500 {
+            told.extend(["width_unit", "height_unit"].map(|name| (text(name), text("px"))));
+        }
+        Array(told)
     };
-    if let Some(header) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n").and_then(|chunks| chunks.get(8..16)) {
+    if let Some(header) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n").and_then(|chunks| chunks.get(8..17)) {
         let side = |at: usize| i64::from(u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]));
-        return Ok(size(side(0), side(4), PNG, "image/png"));
+        return Ok(size(side(0), side(4), PNG, &[("bits", header[8])], "image/png"));
     }
     if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
-        return Ok(tiff_size(bytes).map_or(Bool(false), |(width, height, kind)| size(width, height, kind, "image/tiff")));
+        return Ok(tiff_size(bytes).map_or(Bool(false), |(width, height, kind)| size(width, height, kind, &[], "image/tiff")));
     }
     let Some(mut rest) = bytes.strip_prefix(b"\xFF\xD8") else {
         return if bytes.starts_with(b"GIF8") || bytes.starts_with(b"RIFF") { Err("the size of an image that is no PNG or JPEG".into()) } else { Ok(Bool(false)) };
@@ -103,9 +111,9 @@ pub(crate) fn image_size(bytes: &[u8]) -> Result<Value> {
     // The segments, up to the one that starts the frame.
     while let [0xFF, marker, high, low, segment @ ..] = rest {
         if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
-            let [_, height_high, height_low, width_high, width_low, ..] = segment else { break };
+            let [bits, height_high, height_low, width_high, width_low, channels, ..] = segment else { break };
             let side = |high: &u8, low: &u8| i64::from(u16::from_be_bytes([*high, *low]));
-            return Ok(size(side(width_high, width_low), side(height_high, height_low), JPEG, "image/jpeg"));
+            return Ok(size(side(width_high, width_low), side(height_high, height_low), JPEG, &[("bits", *bits), ("channels", *channels)], "image/jpeg"));
         }
         let length = usize::from(u16::from_be_bytes([*high, *low]));
         rest = rest.get(length + 2..).unwrap_or(&[]);
@@ -122,19 +130,23 @@ fn tiff_size(bytes: &[u8]) -> Option<(i64, i64, i64)> {
         Some(if is_little { digits.rev().fold(0, join) } else { digits.fold(0, join) })
     };
     let list = usize::try_from(number(4, 4)?).ok()?;
+    let count = usize::try_from(number(list, 2)?).ok()?;
+    // PHP reads the whole list, with the place of the next one.
+    bytes.get(list..list + 2 + count * 12 + 4)?;
     let (mut width, mut height) = (0, 0);
-    for entry in 0..usize::try_from(number(list, 2)?).ok()? {
+    for entry in 0..count {
         let at = list + 2 + entry * 12;
         let side = match number(at, 2)? {
             0x100 => &mut width,
             0x101 => &mut height,
             _ => continue,
         };
-        // One byte, two or four; PHP skips any other.
+        // One byte, two or four, and those with a sign, which PHP keeps as 32 bits without it; it skips any other.
         match number(at + 2, 2)? {
-            1 => *side = number(at + 8, 1)?,
+            1 | 6 => *side = number(at + 8, 1)?,
             3 => *side = number(at + 8, 2)?,
-            4 => *side = number(at + 8, 4)?,
+            8 => *side = i64::from(number(at + 8, 2)? as u16 as i16 as u32),
+            4 | 9 => *side = number(at + 8, 4)?,
             _ => {}
         }
     }
