@@ -97,7 +97,7 @@ done
 rm app/tests/Feature/SqliteRowsTest.php
 
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=352 rows=360
+cases=354 rows=362
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log

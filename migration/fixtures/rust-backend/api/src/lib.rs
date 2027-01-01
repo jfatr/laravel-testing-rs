@@ -437,6 +437,22 @@ async fn rename_account(id: i64, name: String) -> laravel::Result<()> {
     Ok(())
 }
 
+#[command("accounts:retitle")]
+async fn retitle_account(id: i64, name: String) -> laravel::Result<()> {
+    let mut user = User::find_or_fail(id).await?;
+    update!(user { name }).await?;
+
+    Ok(())
+}
+
+#[command("accounts:quietly-retitle")]
+async fn quietly_retitle_account(id: i64, name: String) -> laravel::Result<()> {
+    let mut user = User::find_or_fail(id).await?;
+    update!(user { name }).await?;
+
+    Ok(())
+}
+
 /// Writes in the cache what the PHP has as a collection and as a case of an enum.
 async fn plates() -> laravel::Result<Json<Value>> {
     let minute = laravel::time::SignedDuration::from_secs(60);

@@ -2282,6 +2282,8 @@ function commandNames(): array
     $artisan = (fn () => $this->getArtisan())->call($kernel);
     $built = Closure::bind(fn (): array => $this->commands, $artisan, Symfony\Component\Console\Application::class)();
     $lazy = Closure::bind(fn (): array => $this->commandMap, $artisan, Illuminate\Console\Application::class)();
+    // Symfony writes the name of a hidden one as `|name`: Laravel keeps it by the nothing before it too.
+    unset($lazy['']);
     $names = [];
     foreach ($built as $command) $names[(string) $command->getName()] = $command::class;
     return $names + array_map(static fn (string|object $command): string => is_object($command) ? $command::class : $command, $lazy);
