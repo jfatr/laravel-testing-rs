@@ -4,8 +4,9 @@ declare(strict_types=1);
 namespace PestRustUnit;
 
 use Illuminate\Container\Container;
-use Illuminate\Database\Events\QueryExecuted;
-use Illuminate\Database\Events\TransactionCommitted;
+use Illuminate\Database\Connection;
+use Illuminate\Database\Events\ConnectionEstablished;
+use Illuminate\Database\Events\TransactionCommitting;
 use Illuminate\Database\Events\TransactionRolledBack;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Testing\CachedState;
@@ -77,8 +78,8 @@ final class WarmStart
             [,$_ENV,$_SERVER] = $environment;
         }
         gc_collect_cycles();
-        if ($error!==null) return $error;
         if (self::$wrote!==null) return 'its setup writes outside a transaction: '.self::$wrote;
+        if ($error!==null) return $error;
         if ($kept!==null) return "its setup leaves in $kept what is only its own";
         // `overload:` and `alias:` of Mockery need that nobody loaded the class.
         if ($double = KeptClasses::double(array_slice(get_declared_classes(),count($loaded)),Suite::root(),$files)) return "a test doubles $double";
@@ -86,22 +87,33 @@ final class WarmStart
         return self::descriptors()>$sockets ? 'its setup leaves a connection open' : null;
     }
 
-    /** What an application of these cases does with its databases. */
+    /**
+     * What an application of these cases does with its databases. What would stay in them stops before it is there: the
+     * first slot keeps this database, and would find what its own setup has yet to write.
+     */
     public static function watch(Application $app): void
     {
         if (!self::$watching) return;
         $open = [];
-        $name = static fn(object $event): string => (string)$event->connectionName;
-        $app['events']->listen(QueryExecuted::class,static function (QueryExecuted $event) use (&$open,$name): void {
-            if (!preg_match('/^\s*(?:insert|update|delete|create|alter|drop|truncate|merge|replace|copy|call|do|comment|grant|revoke|with\b.*\b(?:insert|update|delete))\b/is',$event->sql)) return;
-            if ($event->connection->transactionLevel()===0) self::$wrote ??= substr($event->sql,0,80);
-            else $open[$name($event)] = substr($event->sql,0,80);
+        $name = static fn(object $connection): string => (string)$connection->getName();
+        $stop = static function (string $sql): never {
+            self::$wrote ??= $sql;
+            throw new \RuntimeException('The pool keeps no rows of its empty case');
+        };
+        $check = static function (string $sql, array $bindings, Connection $connection) use (&$open,$name,$stop): void {
+            if ($connection->pretending() || !preg_match('/^\s*(?:insert|update|delete|create|alter|drop|truncate|merge|replace|copy|call|do|comment|grant|revoke|with\b.*\b(?:insert|update|delete))\b/is',$sql)) return;
+            if ($connection->transactionLevel()===0) $stop(substr($sql,0,80));
+            $open[$name($connection)] = substr($sql,0,80);
+        };
+        foreach ($app['db']->getConnections() as $connection) $connection->beforeExecuting($check);
+        $app['events']->listen(ConnectionEstablished::class,static function (ConnectionEstablished $event) use ($check): void {
+            $event->connection->beforeExecuting($check);
         });
-        $app['events']->listen(TransactionCommitted::class,static function (TransactionCommitted $event) use (&$open,$name): void {
-            if ($event->connection->transactionLevel()===0) self::$wrote ??= $open[$name($event)] ?? null;
+        $app['events']->listen(TransactionCommitting::class,static function (TransactionCommitting $event) use (&$open,$name,$stop): void {
+            if (isset($open[$name($event->connection)])) $stop($open[$name($event->connection)]);
         });
         $app['events']->listen(TransactionRolledBack::class,static function (TransactionRolledBack $event) use (&$open,$name): void {
-            if ($event->connection->transactionLevel()===0) unset($open[$name($event)]);
+            if ($event->connection->transactionLevel()===0) unset($open[$name($event->connection)]);
         });
     }
 
