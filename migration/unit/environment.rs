@@ -42,14 +42,25 @@ fn read(changes: &Value) -> Result<Changes> {
     array_items(changes.clone()).iter().map(|(name, value)| Ok((string(name)?, if *value == Null { None } else { Some(string(value)?) }))).collect()
 }
 
-/// The variables that an application made now has in another way, as its settings.
+/// The variables that an application made now has in another way, as its settings. env() takes the first place that has
+/// the variable, and one that the tests start with is in all of them: a change of a later place says nothing.
 fn settings_now() -> Vec<(String, Value)> {
     bags(|bags| {
         let mut names: Vec<&String> = bags.0.iter().flatten().map(|(name, _)| name).collect();
         names.sort_unstable();
         names.dedup();
-        let value = |name: &String| bags.0.iter().flatten().find(|(other, value)| other == name && value.is_some()).and_then(|(_, value)| value.as_deref());
-        names.iter().map(|name| (format!("{VARIABLE}{name}"), value(name).map_or(Null, text))).collect()
+        let value = |name: &String| {
+            let is_defined = crate::php_env::DEFINED.contains(&name.as_str());
+            for changes in &bags.0 {
+                match changes.iter().find(|(other, _)| other == name) {
+                    Some((_, Some(value))) => return Some(text(value)),
+                    None if is_defined => return None,
+                    _ => {}
+                }
+            }
+            Some(Null)
+        };
+        names.iter().filter_map(|name| Some((format!("{VARIABLE}{name}"), value(name)?))).collect()
     })
 }
 
@@ -124,15 +135,77 @@ pub fn element(file: &Value, key: &Value) -> Result<Option<Value>> {
     setting(file, &key)
 }
 
+/// `getenv('NAME')`. What only the tests in PHP have, from phpunit.xml or a file of the application, is of PHP.
+fn of_process(name: &str) -> Result<Value> {
+    let changed = bags(|bags| bags.0[PROCESS].iter().find(|(other, _)| other == name).map(|(_, value)| value.clone()));
+    let value = changed.unwrap_or_else(|| std::env::var(name).ok());
+    if value.is_none() && crate::php_env::DEFINED.contains(&name) {
+        return Err(format!("needs PHP (getenv('{name}'), which only the tests in PHP have)").into());
+    }
+    Ok(value.map_or(Bool(false), |value| text(&value)))
+}
+
+/// Where the tests of PHP run, for a path that their code begins with `__DIR__`.
+pub fn folder() -> std::io::Result<std::path::PathBuf> {
+    Ok(crate::app_facts::ROOT.into())
+}
+
+/// `env('NAME', $default)`, which looks in $_SERVER, $_ENV and the process, in this order.
+fn of_application(name: &str, default: Option<&Value>) -> Result<Value> {
+    let changed = |place: usize| bags(|bags| bags.0[place].iter().find(|(other, _)| other == name).map(|(_, value)| value.clone()));
+    // $_SERVER starts with what the process has, and what a file of the application says joins it.
+    let first = match changed(0) {
+        Some(value) => value,
+        None => match std::env::var(name).ok() {
+            None if crate::php_env::DEFINED.contains(&name) => return Err(format!("needs PHP (env('{name}'), which only the tests in PHP have)").into()),
+            value => value,
+        },
+    };
+    let Some(value) = first.or_else(|| changed(1).flatten()).or_else(|| changed(PROCESS).flatten()) else {
+        return match default {
+            Some(function @ Callback(_)) => invoke(function, Vec::new()),
+            default => Ok(default.cloned().unwrap_or(Null)),
+        };
+    };
+    Ok(match value.to_ascii_lowercase().as_str() {
+        "true" | "(true)" => Bool(true),
+        "false" | "(false)" => Bool(false),
+        "empty" | "(empty)" => text(""),
+        "null" | "(null)" => Null,
+        _ => {
+            let within = |quote: char| value.strip_prefix(quote)?.strip_suffix(quote).filter(|within| !within.contains('\n'));
+            text(within('"').or_else(|| within('\'')).unwrap_or(&value))
+        }
+    })
+}
+
+pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    Ok(Some(match (name, args) {
+        ("env", [name @ Text(_), default @ ..]) if default.len() < 2 => of_application(&string(name)?, default.first())?,
+        ("getenv", [name @ Text(_)] | [name @ Text(_), Bool(_)]) => of_process(&string(name)?)?,
+        ("putenv", [setting @ Text(_)]) => {
+            let setting = string(setting)?;
+            if setting.is_empty() || setting.starts_with('=') {
+                return Err("needs PHP (putenv() without a name, which throws)".into());
+            }
+            put(&setting)
+        }
+        _ => return Ok(None),
+    }))
+}
+
 pub fn static_call(name: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (name, args) {
-        ("read", [name]) => {
-            let name = string(name)?;
-            let changed = bags(|bags| bags.0[PROCESS].iter().find(|(other, _)| *other == name).map(|(_, value)| value.clone()));
-            changed.unwrap_or_else(|| std::env::var(&name).ok()).map_or(Bool(false), |value| text(&value))
+        ("read", [name]) => of_process(&string(name)?)?,
+        // `chmod($file, 0755)`
+        ("executable", [file]) => {
+            if fixtures::function("chmod", &[file.clone(), Int(0o755)])? != Some(Bool(true)) {
+                return Err(format!("chmod() of {}", shown(file)).into());
+            }
+            Bool(true)
         }
         ("put", [setting]) => put(&string(setting)?),
-        ("set", [bag, name, value]) => {
+        ("set" | "literalFixture", [bag, name, value]) => {
             change(place(&string(bag)?)?, &string(name)?, if *value == Null { None } else { Some(string(value)?) });
             Null
         }

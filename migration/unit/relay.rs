@@ -64,7 +64,7 @@ pub fn take_lost(database: &str) -> bool {
 /// Note the session of this startup message as lost: its `database`, or else its `user`.
 fn note_lost(startup: &[u8]) {
     let fields: Vec<&[u8]> = startup.get(8..).unwrap_or_default().split(|byte| *byte == 0).collect();
-    let field = |name: &[u8]| fields.chunks_exact(2).find(|pair| pair[0] == name).map(|pair| String::from_utf8_lossy(pair[1]).into_owned());
+    let field = |name: &[u8]| fields.as_chunks::<2>().0.iter().find(|pair| pair[0] == name).map(|pair| String::from_utf8_lossy(pair[1]).into_owned());
     if let Some(database) = field(b"database").or_else(|| field(b"user")) {
         locked(&LOST).push(database);
     }
@@ -81,6 +81,22 @@ pub fn url(runtime: &Runtime, url: &str) -> String {
     fronted(url, |target| start(runtime, target))
 }
 
+/// Whether the driver may reach this server without TLS. The relay reads what passes, so it can't stand before the others:
+/// the driver gets the URL as it is, and says what is wrong with one that it refuses.
+fn may_be_plain(url: &str) -> bool {
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    let query = query.split('#').next().unwrap_or(query);
+    query.split('&').all(|pair| {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = value.to_ascii_lowercase();
+        match name.to_ascii_lowercase().as_str() {
+            "sslmode" | "ssl-mode" => matches!(value.as_str(), "disable" | "disabled" | "allow" | "prefer" | "preferred"),
+            "sslrootcert" => value != "system",
+            name => !name.contains('%'),
+        }
+    })
+}
+
 /// The same, for the connections of one application, which share a session.
 #[cfg(rust_data)]
 pub fn shared_url(runtime: &Runtime, url: &str) -> String {
@@ -94,8 +110,8 @@ fn fronted(url: &str, start: impl Fn(&str) -> std::io::Result<u16>) -> String {
         Some((login, host)) => (Some(login), host),
         None => (None, authority),
     };
-    // A socket path, several hosts or a bare IPv6 address: left as they are.
-    if host.is_empty() || host.contains(',') || host.starts_with('[') || host.starts_with('%') {
+    // A socket path, several hosts, a bare IPv6 address or a server that must have TLS: left as they are.
+    if host.is_empty() || host.contains(',') || host.starts_with('[') || host.starts_with('%') || !may_be_plain(url) {
         return url.to_owned();
     }
     let target = if host.contains(':') { host.to_owned() } else { format!("{host}:5432") };
@@ -239,12 +255,13 @@ async fn serve(mut client: TcpStream, target: String) -> std::io::Result<()> {
                     }
                     #[cfg(rust_data)]
                     let message = wire::allowed(wire.process(), message);
-                    match checkout.asked(&message, &mut asked) {
-                        Some(answer) => answers.extend(answer),
-                        None => {
-                            #[cfg(rust_data)]
-                            wire.sent(&message);
-                        }
+                    let answer = checkout.asked(&message, &mut asked);
+                    #[cfg(rust_data)]
+                    if answer.is_none() {
+                        wire.sent(&message);
+                    }
+                    if let Some(answer) = answer {
+                        answers.extend(answer);
                     }
                     next = client.ready();
                 }

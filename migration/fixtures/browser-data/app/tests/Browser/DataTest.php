@@ -9,6 +9,7 @@ use App\Models\Tag;
 use App\Models\Task;
 use App\Models\User;
 use App\Models\Workspace;
+use Illuminate\Support\Facades\DB;
 
 it('makes a sequence for a parent', function () {
     $project = Project::factory()->create();
@@ -72,6 +73,57 @@ it('travels in time', function () {
     expect(Task::firstWhere('title', 'Later')->created_at->format('Y-m-d'))->toBe('2027-02-03');
 });
 
+it('travels to a part of a second', function () {
+    $this->travelTo('2027-02-03 00:15:00.654321');
+
+    visit('/clock')->assertSeeIn('#micros', '654321');
+});
+
+it('asks for one of a list in JSON', function () {
+    Workspace::factory()->create();
+
+    visit('/')->assertSee('Projects');
+
+    $this->assertDatabaseHas('workspaces', ['settings->week[0]' => 1]);
+    $this->assertDatabaseMissing('workspaces', ['settings->week[0]' => 5]);
+});
+
+// What the two leave is compared with Pest's.
+it('leaves the dates that it wrote by hand', function () {
+    $project = Project::factory()->create();
+    DB::table('tasks')->insert(['project_id' => $project->id, 'title' => 'By hand', 'done' => false, 'created_at' => '2026-01-02T03:04:05.987']);
+    Task::factory()->create(['title' => 'By its factory']);
+
+    visit('/login')->assertPathIs('/login');
+
+    expect(Task::count())->toBe(2);
+});
+
+it('sums as the database does', function () {
+    Task::factory()->count(2)->create();
+
+    visit('/login')->assertPathIs('/login');
+
+    expect(is_float(Task::sum('estimate')))->toBe(DB::getDriverName() === 'sqlite')
+        ->and((float) Task::sum('estimate'))->toBe(3.0);
+});
+
+it('asks for the rows of relations', function () {
+    $project = Project::factory()->has(Task::factory()->count(2)->sequence(['title' => 'One'], ['title' => 'Two']))->create(['name' => 'Rocket']);
+    $project->tags()->attach(Tag::factory()->create(['name' => 'urgent']));
+    Project::factory()->has(Task::factory()->state(['title' => 'One']))->create(['name' => 'Boat']);
+
+    visit('/login')->assertPathIs('/login');
+
+    expect(Project::has('tasks', '>=', 2)->pluck('name')->all())->toBe(['Rocket'])
+        ->and(Project::whereHas('tags', fn ($query) => $query->where('name', 'urgent'))->pluck('name')->all())->toBe(['Rocket'])
+        ->and(Project::doesntHave('tags')->pluck('name')->all())->toBe(['Boat'])
+        ->and(Task::whereHas('project.tags')->count())->toBe(2)
+        ->and(Task::distinct()->count('title'))->toBe(2)
+        ->and(Task::distinct()->orderBy('title')->pluck('title')->all())->toBe(['One', 'Two'])
+        ->and(Task::distinct()->pluck('due_at'))->toHaveCount(1);
+});
+
 it('changes many rows with a query', function () {
     $project = Project::factory()->has(Task::factory()->count(2))->create();
     Task::where('project_id', $project->id)->update(['title' => 'Same']);
@@ -100,6 +152,16 @@ it('leaves', function () {
     $this->actingAs(User::factory()->create(['name' => 'Ada']));
 
     visit('/me')->assertSee('Hello Ada')->press('Leave')->assertPathIs('/login')->navigate('/me')->assertPathIs('/login');
+});
+
+it('enters again after it left', function () {
+    $grace = User::factory()->create(['name' => 'Grace']);
+    $this->actingAs(User::factory()->create(['name' => 'Ada']));
+    $page = visit('/me')->assertSee('Hello Ada')->press('Leave')->assertPathIs('/login');
+
+    $this->actingAs($grace);
+
+    $page->navigate('/me')->assertSee('Hello Grace');
 });
 
 it('enters as somebody else', function () {

@@ -137,6 +137,16 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout /dev/null -days 1 -subj /CN=co
     cat "$dest/public.pem"
     printf "PEM;\n    expect(openssl_x509_parse(\$pem.\"\\\\n\")['subject']['CN'])->toBe('committed.invalid');\n});\n"
 } >> "$dest/specs/fixtures.php"
+# A bundle that the test did not make, and bytes that are not one.
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$dest/bundle.key" -days 1 -subj /CN=bundle.invalid -out "$dest/bundle.pem" 2> /dev/null
+openssl pkcs12 -export -inkey "$dest/bundle.key" -in "$dest/bundle.pem" -passout pass:fixture -out "$dest/bundle.p12"
+cat >> "$dest/specs/fixtures.php" <<PHP
+test('a certificate bundle from elsewhere',function(){
+    expect(openssl_pkcs12_read(base64_decode('$(base64 < "$dest/bundle.p12" | tr -d '\n')'),\$parts,'fixture'))->toBeTrue();
+    expect(openssl_x509_parse(\$parts['cert'])['subject']['CN'])->toBe('bundle.invalid');
+    expect(openssl_pkcs12_read('outside',\$none,'fixture'))->toBeFalse();
+});
+PHP
 # A private key written in the test, and one that a function of the test returns.
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$dest/private.pem" 2> /dev/null
 {
@@ -175,9 +185,6 @@ test('unregistered object',function(){
 test('unregistered pair',function(){
     expect(sodium_crypto_sign_publickey('outside'))->toBeString();
 });
-test('unregistered certificate bundle',function(){
-    expect(openssl_pkcs12_read('outside',$parts,'fixture'))->toBeFalse();
-});
 test('certificate by its path',function(){
     expect(openssl_x509_parse('file:///outside.pem'))->toBeFalse();
 });
@@ -194,11 +201,10 @@ test('unregistered protocol',function(){
 PHP
 compile_fixture reject
 if sample_api_token=host "$dest/reject/run" > "$dest/errors" 2>&1; then exit 1; fi
-grep -q '0 passed; 7 failed' "$dest/errors"
+grep -q '0 passed; 6 failed' "$dest/errors"
 test "$(grep -c 'Expected a certificate fixture from this case' "$dest/errors")" -ge 2
 
 grep -q 'Expected a local signing pair' "$dest/errors"
-grep -q 'Expected a local test bundle' "$dest/errors"
 grep -q 'Expected a case-local certificate' "$dest/errors"
 grep -q 'Not a fixture protocol' "$dest/errors"
 grep -q 'Expected a test variable' "$dest/errors"

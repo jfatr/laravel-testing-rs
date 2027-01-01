@@ -21,6 +21,9 @@ test('browser operations', function () {
     $page->assertSchemeIs('http')->assertHostIsNot('example.org')->assertSourceHas('id="lang"');
     $page->assertNoBrokenImages();
     $page->assertPathIsNot('/')->assertQueryStringHas('tab', 'a b')->assertQueryStringMissing('absent');
+    $nothing = $page->script('() => null');
+    $tab = $page->script('() => "a b"');
+    $page->assertQueryStringHas('tab', $nothing)->assertQueryStringHas('tab', $tab);
     expect($page->script('window.innerWidth'))->toBe(860);
     expect($page->script('[innerHeight,devicePixelRatio]'))->toBe([580,2]);
     $data = $page->script('({flag: true, rows: [1, null, "two"]})');
@@ -37,6 +40,8 @@ test('browser operations', function () {
     $driver = $page->page();
     $labels = $driver->locator('div')->locator('b');
     expect($labels->allInnerTexts())->toBe(['A','B']);
+    expect($driver->evaluate('({ids}) => Array.isArray(ids)',['ids'=>[]]))->toBeFalse();
+    expect($driver->evaluate('({ids}) => Array.isArray(ids)',['ids'=>[1]]))->toBeTrue();
     expect($labels->count())->toBe(2);
     expect($labels->nth(1)->innerText())->toBe('B');
     expect($labels->last()->textContent())->toBe('B');

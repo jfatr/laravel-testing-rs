@@ -4,6 +4,7 @@ use App\Models\Item;
 use App\Models\Letter;
 use App\Models\Notice;
 use App\Models\Owner;
+use App\Models\Parcel;
 use App\Models\Shelf;
 use App\Models\Stamp;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -81,4 +82,19 @@ it('has the owner that it was given, saved or not', function () {
     $item->owner()->associate($bob->id);
     expect($item->relationLoaded('owner'))->toBeFalse()
         ->and($item->owner->name)->toBe('bob');
+});
+
+it('has nothing of $with loaded in a model that no query gave', function () {
+    $ann = Owner::create(['name' => 'ann']);
+    $new = new Parcel(['name' => 'one', 'owner_id' => $ann->id]);
+
+    expect($new->relationLoaded('owner'))->toBeFalse()
+        ->and($new->toArray())->not->toHaveKey('owner');
+    $new->save();
+    expect($new->relationLoaded('owner'))->toBeFalse()
+        ->and(Parcel::create(['name' => 'two', 'owner_id' => $ann->id])->relationLoaded('owner'))->toBeFalse()
+        ->and($new->replicate()->relationLoaded('owner'))->toBeFalse()
+        ->and($new->owner->name)->toBe('ann')
+        ->and($new->relationLoaded('owner'))->toBeTrue()
+        ->and($new->toArray())->toHaveKey('owner');
 });

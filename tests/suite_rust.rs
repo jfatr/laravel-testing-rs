@@ -11,10 +11,17 @@ for last; do :; done
 while [ "$1" = -d ]; do shift 2; done
 [ -n "$CALLS" ] && echo "${1##*/}" >> "$CALLS"
 case "$1" in
+    -r) printf "$IDENTITY" ;;
     *factories.php) : > "$last" ;;
     *browser-app.php) mkdir -p "$last" && : > "$last/app.rs" && : > "$last/typed.rs" ;;
     *models.php) mkdir -p "$last" ;;
     *databases.php) printf "$DATABASES" ;;
+    *browser-schema.php)
+        # An application can ask its database as it boots: a file has to be there.
+        case "$DB_DATABASE" in */*) [ -e "$DB_DATABASE" ] || { echo "no database" >&2; exit 1; } ;; esac
+        [ "$2" = check ] && [ -n "$REFUSED" ] && exit 1
+        exit 0
+        ;;
 esac
 "#;
 
@@ -31,7 +38,13 @@ while [ $# -gt 0 ] && [ "$1" != --exact ]; do shift; done
 for name; do
     grep -q "fn $name()" tests/suite.rs || { echo "$name is not in the crate"; exit 1; }
     echo "ran $name"
+    if [ -n "$SKIP" ]; then
+        printf 'skip\t%s\t%s\n' "$name" "$SKIP" >> "$LARAVEL_TESTING_RS_RUST_FAILURES"
+    fi
+    echo "test $name ... ok"
+    if [ -n "$LEFT" ]; then sleep 20 2> /dev/null & fi
 done
+echo "test result: ok. ${RAN:-1} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
 "#;
 
 fn write(path: &Path, text: &str) {
@@ -84,6 +97,8 @@ fn suite_rust(base: &Path, file: &str) -> Command {
         .env_remove("WAIT_FOR")
         .env_remove("CALLS")
         .env_remove("DATABASES")
+        .env_remove("IDENTITY")
+        .env_remove("REFUSED")
         .args(["suite", "rust", file])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -165,6 +180,132 @@ fn the_crate_has_the_rows_and_the_dependencies_of_the_configuration() {
         Some(true)
     );
     assert_eq!(manifest["dependencies"]["serde_json"].as_str(), Some("1"));
+}
+
+/// `--check` says what each case lacks, all of it, without compiling anything.
+#[test]
+fn check_tells_whose_work_each_case_waits_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    write(
+        &base.join("app/tests/Alpha.php"),
+        r#"<?php
+
+it('has every step', function () {
+    expect(strtoupper('a'))->toBe('A');
+    $this->getJson('/v1/orders/7')->assertOk();
+});
+
+it('waits for the port', function () {
+    $this->getJson('/v1/invoices')->assertOk();
+    $this->postJson('/v1/invoices')->assertCreated();
+});
+
+it('lacks a class', function () {
+    expect(resolve(App\Pricing::class)->of(7))->toBe(70);
+});
+
+it('has a function that the evaluator lacks', function () {
+    $this->getJson('/v1/invoices')->assertOk();
+    expect(no_such_function('a'))->toBe('b');
+});
+
+it('is about the source', function () {
+    expect((new ReflectionClass(Order::class))->getMethods())->not->toBeEmpty();
+});
+
+it('depends on a value', function () {
+    $order = json_decode($this->getJson('/v1/orders')->getContent());
+    expect($order['total']->inWords())->toBe('one');
+});
+
+it('has the rows of a generator', function (string $word) {
+    expect(strtoupper($word))->soundsWell();
+})->with(function () {
+    yield 'one' => ['a'];
+});
+"#,
+    );
+    write(
+        &base.join("app/tests/Pest.php"),
+        "<?php\nexpect()->extend('soundsWell', fn () => $this->toBe('A'));\n",
+    );
+    write(
+        &base.join("translated/Alpha.rs"),
+        "// has every step (Alpha.php:3)\npub fn ready() {}\n// waits for the port (Alpha.php:8)\npub fn port() {}\n// lacks a class (Alpha.php:13)\npub fn class() {}\n// has a function that the evaluator lacks (Alpha.php:17)\npub fn translator() {}\n// is about the source (Alpha.php:22)\npub fn php() {}\n// depends on a value (Alpha.php:26)\npub fn unknown() {}\n// has the rows of a generator (Alpha.php:31)\npub fn yielded() {}\n",
+    );
+    write(
+        &base.join("translated/manifest.json"),
+        r#"{"tests/Alpha.php": {"cases": [["ready", "has every step"], ["port", "waits for the port"], ["class", "lacks a class"], ["translator", "has a function"], ["php", "is about the source"], ["unknown", "depends on a value"], ["yielded", "has the rows of a generator"]]}}"#,
+    );
+    write(
+        &base.join("api/src/routes.rs"),
+        "pub fn routes(route: &mut Router) {\n    route.prefix(\"/v1/orders\").group(|route| {\n        route.get(\"/\", index);\n        route.get(\"/{order}\", show);\n    });\n}\n",
+    );
+
+    let output = suite_rust(base, "tests/Alpha.php")
+        .args(["--check", "--report", "check.jsonl"])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows = std::fs::read_to_string(base.join("check.jsonl")).unwrap();
+    let mut verdicts = Vec::new();
+    for row in rows.lines() {
+        let row: serde_json::Value = serde_json::from_str(row).unwrap();
+        let reasons: Vec<String> = row["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|reason| reason["what"].as_str().unwrap().to_owned())
+            .collect();
+        verdicts.push((
+            row["test"].as_str().unwrap().to_owned(),
+            row["verdict"].as_str().unwrap().to_owned(),
+            reasons.join("; "),
+        ));
+    }
+    let expected = [
+        ("Alpha__ready", "ready", ""),
+        (
+            "Alpha__port",
+            "port",
+            "the route GET /v1/invoices; the route POST /v1/invoices",
+        ),
+        (
+            "Alpha__class",
+            "class",
+            "Pricing->of(); the service Pricing",
+        ),
+        (
+            "Alpha__translator",
+            "translator",
+            "the route GET /v1/invoices; no_such_function()",
+        ),
+        ("Alpha__php", "php", "->getMethods() of ReflectionClass"),
+        (
+            "Alpha__unknown",
+            "unknown",
+            "->inWords() of a value that only a run says",
+        ),
+        ("Alpha__yielded", "ready", ""),
+    ];
+    assert_eq!(
+        verdicts,
+        expected.map(|(test, verdict, reasons)| (test.into(), verdict.into(), reasons.into()))
+    );
+    assert!(
+        stdout.contains("7 cases")
+            && stdout.contains("Ready: 2 cases, and 3 with those that lack only a class"),
+        "{stdout}"
+    );
+    assert!(!base.join(".laravel-test/rust/tests/suite.rs").exists());
 }
 
 /// The facts of the application come from its tests and languages too, so a change of one reads them again.
@@ -309,6 +450,40 @@ fn cases_that_do_not_apply_to_rust_are_told_and_do_not_run() {
     }
 }
 
+/// libtest counts a skipped case as one that passed: here it is told apart, and the run ends well all the same.
+#[test]
+fn a_skipped_case_is_told_apart_with_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let started = Instant::now();
+    // What a case left running holds the output, and the run doesn't wait for it.
+    let output = suite_rust(base, "tests/Alpha.php")
+        .env("SKIP", "no service here")
+        .env("LEFT", "1")
+        .output()
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(15));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    for line in [
+        "test Alpha__it_works ... skipped\n",
+        "test result: ok. 0 passed; 1 skipped; 0 failed; 0 ignored;",
+        "Rust backend: 0 passed, 1 skipped, 0 failed of 1 cases in ",
+        "Tests that were skipped: 1\n- tests/Alpha.php: it works: no service here\n",
+    ] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+
+    let output = suite_rust(base, "tests/Alpha.php").output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Rust backend: 1 passed, 0 skipped, 0 failed of 1 cases in ")
+            && !stdout.contains("Tests that were skipped"),
+        "{stdout}"
+    );
+}
+
 /// Of a server, the database of the models is made again when it is gone, and what a run wrote stays when it is there.
 #[test]
 fn a_database_of_the_models_that_is_gone_is_made_again() {
@@ -347,10 +522,86 @@ fn a_database_of_the_models_that_is_gone_is_made_again() {
     assert!(!run("there\n").1);
     let (said, made) = run("missing\n");
     assert!(
-        made && said.contains("its database app_testing_models is gone"),
+        made && said.contains("its database app_testing_models_") && said.contains(" is gone"),
         "{said}"
     );
     assert!(!run("there\n").1);
+}
+
+/// A database that the application would not use stops the run before anything writes on it, and no later run takes what
+/// that one left.
+#[test]
+fn a_database_that_is_refused_is_asked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let calls = base.join("calls");
+    let run = |refused: &str| {
+        let _ = std::fs::remove_file(&calls);
+        let output = suite_rust(base, "tests/Alpha.php")
+            .env("CALLS", &calls)
+            .env("REFUSED", refused)
+            .output()
+            .unwrap();
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        (output.status.success(), calls)
+    };
+
+    let (passed, calls) = run("1");
+    assert!(!passed && !calls.contains("models.php"), "{calls}");
+    assert_eq!(calls.matches("browser-schema.php").count(), 1, "{calls}");
+    let (passed, calls) = run("");
+    assert!(passed && calls.contains("models.php"), "{calls}");
+    assert!(calls.matches("browser-schema.php").count() > 1, "{calls}");
+}
+
+/// What only the models come from leaves the database as it is, and the PHP that makes its rows does not.
+#[test]
+fn the_database_of_the_models_is_made_again_only_for_what_it_comes_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let config = base.join("laravel-testing.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let calls = base.join("calls");
+    let run = |tests: &str, data: &str, seeder: &str, php: &str| {
+        let text = text.replace(
+            "tests = [\"tests\"]\n",
+            &format!("tests = {tests}\ndata = {data}\n"),
+        );
+        write(
+            &config,
+            &format!("{text}\n[template]\nseeder = \"{seeder}\"\n"),
+        );
+        let _ = std::fs::remove_file(&calls);
+        let output = suite_rust(base, "tests/Alpha.php")
+            .env("CALLS", &calls)
+            .env("IDENTITY", php)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        (
+            calls.contains("browser-schema.php"),
+            calls.contains("browser-app.php"),
+        )
+    };
+    let (one, two) = (r#"["tests"]"#, r#"["tests", "tests/Beta.php"]"#);
+
+    assert_eq!(run(two, "[]", "Shop", "8.4"), (true, true));
+    assert_eq!(run(two, "[]", "Shop", "8.4"), (false, false));
+    let other = r#"["tests/Beta.php", "tests"]"#;
+    assert_eq!(run(other, "[]", "Shop", "8.4"), (false, false));
+    assert_eq!(run(one, "[]", "Shop", "8.4"), (false, true));
+    assert_eq!(run(one, r#"["Made"]"#, "Shop", "8.4"), (false, true));
+    assert_eq!(run(one, r#"["Made"]"#, "Market", "8.4"), (true, true));
+    assert_eq!(run(one, r#"["Made"]"#, "Market", "8.5"), (true, true));
+    assert_eq!(run(one, r#"["Made"]"#, "Market", "8.5"), (false, false));
 }
 
 /// Without `[rust] schema` the tables come from the suite's database: one without any is told, with how to fill it.

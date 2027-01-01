@@ -37,6 +37,8 @@ struct Rules {
     /// The programs that PHP doesn't run, since an extension of its own does their work: `Process::extensions`.
     extensions: Vec<String>,
     prevents_strays: bool,
+    /// Whether the test faked the processes: without it none is a stray.
+    recording: bool,
     ran: Vec<Invocation>,
 }
 
@@ -90,7 +92,7 @@ pub fn follow() {
 /// The commands that fit the pattern are answered by the function, before any fake of the test: PHP asks the double, and
 /// runs nothing. The last double of a program is the one that counts.
 pub fn double(pattern: &str, function: &Value) -> Result<()> {
-    let answer = handler(function)?;
+    let answer = handler(function, false)?;
     change(|rules| {
         rules.doubles.retain(|(known, _)| known != pattern);
         rules.doubles.push((pattern.to_owned(), answer));
@@ -102,7 +104,7 @@ fn answer(rules: &Shared, invocation: &Invocation) -> std::result::Result<FakeRe
     let (double, given, prevents, is_an_extension) = {
         let rules = locked(rules);
         let is_an_extension = rules.extensions.iter().any(|name| invocation.program() == name.as_str());
-        (fits(&rules.doubles), fits(&rules.given), rules.prevents_strays, is_an_extension)
+        (fits(&rules.doubles), fits(&rules.given), rules.prevents_strays && rules.recording, is_an_extension)
     };
     // Outside the lock: what answers may run another process.
     Ok(match (double, given) {
@@ -131,36 +133,8 @@ fn really(invocation: &Invocation) -> std::result::Result<FakeResult, String> {
             None => command.env_remove(&name),
         };
     }
-    let mut ran = || -> std::io::Result<Option<std::process::Output>> {
-        use std::io::{Read, Write};
-        use std::process::Stdio;
-        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-        let (stdin, input) = (child.stdin.take(), invocation.input().unwrap_or_default().to_vec());
-        // One that ends without reading all of it is no error.
-        std::thread::spawn(move || stdin.map(|mut stdin| stdin.write_all(&input)));
-        fn read(from: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
-            std::thread::spawn(move || {
-                let mut read = Vec::new();
-                let _ = from.map(|mut from| from.read_to_end(&mut read));
-                read
-            })
-        }
-        let (stdout, stderr) = (read(child.stdout.take()), read(child.stderr.take()));
-        let ends = invocation.timeout().map(|timeout| std::time::Instant::now() + *timeout);
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if ends.is_some_and(|ends| std::time::Instant::now() > ends) {
-                child.kill()?;
-                child.wait()?;
-                return Ok(None);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        };
-        Ok(Some(std::process::Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() }))
-    };
-    Ok(match ran() {
+    let input = invocation.input().unwrap_or_default().to_vec();
+    Ok(match super::support::finish(&mut command, input, invocation.timeout().map(|timeout| *timeout)) {
         // One that a signal ended has no code, which a fake can't say.
         Ok(Some(output)) => process::result().output(output.stdout).error_output(output.stderr).exit_code(output.status.code().unwrap_or(137)),
         Ok(None) => process::result().timed_out(),
@@ -195,26 +169,28 @@ fn output(given: &Value) -> Result<Vec<u8>> {
 }
 
 /// What a function answers: a double may leave the process as it is.
-fn answered(given: &Value, invocation: &Invocation) -> Result<FakeResult> {
+fn answered(given: &Value, invocation: &Invocation, faked: bool) -> Result<FakeResult> {
     match plain_object(given) {
         Some((class, _)) if class == REALLY => Ok(really(invocation)?),
         Some((class, _)) if class == TIMED_OUT => Ok(process::result().timed_out()),
         Some((class, _)) if class == MISSING => Ok(process::result().failed_to_start(std::io::ErrorKind::NotFound)),
-        _ => result_of(given),
+        _ => result_of(given, faked),
     }
 }
 
-fn result_of(given: &Value) -> Result<FakeResult> {
+/// PHP makes the output of a result again when a process that is faked ends with it.
+fn result_of(given: &Value, faked: bool) -> Result<FakeResult> {
+    let ended = |said: Vec<u8>| if faked { output(&Text(said)) } else { Ok(said) };
     if let Some((class, properties)) = plain_object(given) {
         if class != RESULT {
             return Err(format!("needs PHP ({class} as the result of a process)").into());
         }
         let of = |name: &str| property(&properties, name);
-        return Ok(process::result().output(bytes_of(of("output"))?).error_output(bytes_of(of("errorOutput"))?).exit_code(int_of(of("exitCode"))? as i32));
+        return Ok(process::result().output(ended(bytes_of(of("output"))?)?).error_output(ended(bytes_of(of("errorOutput"))?)?).exit_code(int_of(of("exitCode"))? as i32));
     }
     Ok(match given {
         Int(code) => process::result().exit_code(*code as i32),
-        _ => process::result().output(output(given)?),
+        _ => process::result().output(ended(output(given)?)?),
     })
 }
 
@@ -231,23 +207,23 @@ fn next(sequence: &Sequence) -> FakeResult {
     next.unwrap_or_else(|| process::result().failed_to_start(std::io::ErrorKind::Other))
 }
 
-fn handler(given: &Value) -> Result<Answer> {
+fn handler(given: &Value, faked: bool) -> Result<Answer> {
     if let Some(sequence) = sequence_of(given) {
         return Ok(Arc::new(move |_: &Invocation| next(&sequence)));
     }
     // A function of the test runs in the thread of the case, where its PHP is.
     let Callback(id) = given else {
-        let result = result_of(given)?;
+        let result = result_of(given, faked)?;
         return Ok(Arc::new(move |_: &Invocation| result.clone()));
     };
     let (id, home) = (*id, asks::Home::here());
     Ok(Arc::new(move |invocation: &Invocation| {
         let invocation = invocation.clone();
         let work = move || {
-            let given = invoke(&Callback(id), vec![pending(&invocation)]).map_err(|error| if error.to_string().contains("needs PHP") { error.to_string() } else { format!("needs PHP (Process::fake() with a function that throws: {error})") })?;
+            let given = invoke(&Callback(id), vec![pending(&invocation)]).map_err(|error| if is_refusal(&error.to_string()) { error.to_string() } else { format!("needs PHP (Process::fake() with a function that throws: {error})") })?;
             match sequence_of(&given) {
                 Some(sequence) => Ok(next(&sequence)),
-                None => answered(&given, &invocation).map_err(|error| error.to_string()),
+                None => answered(&given, &invocation, faked).map_err(|error| error.to_string()),
             }
         };
         home.run("Process::fake() with a function", work).unwrap_or_else(|why| {
@@ -294,19 +270,23 @@ pub fn facade(name: &str, args: &[Value]) -> Result<Value> {
     let count = |asked: &Value| ran()?.iter().try_fold(0, |found, process| Ok::<_, Box<dyn std::error::Error>>(found + i64::from(is_asked(asked, process)?)));
     match (name, args) {
         ("fake", [] | [Null]) => {
-            let handler = handler(&text(""))?;
-            change(|rules| rules.given.push(("*".to_owned(), handler)))?;
+            let handler = handler(&text(""), true)?;
+            change(|rules| (rules.given, rules.recording) = (vec![("*".to_owned(), handler)], true))?;
         }
         ("fake", [function @ Callback(_)]) => {
-            let handler = handler(function)?;
-            change(|rules| rules.given.push(("*".to_owned(), handler)))?;
+            let handler = handler(function, true)?;
+            change(|rules| (rules.given, rules.recording) = (vec![("*".to_owned(), handler)], true))?;
         }
         ("fake", [Array(handlers)]) => {
-            change(|_| ())?;
+            change(|rules| rules.recording = true)?;
             for (pattern, given) in handlers {
                 let pattern = if let Int(_) = pattern { "*".to_owned() } else { string(pattern)? };
-                let handler = handler(given)?;
-                change(|rules| rules.given.push((pattern, handler)))?;
+                let handler = handler(given, true)?;
+                // The key of PHP's array: a pattern that it has keeps its place.
+                change(|rules| match rules.given.iter_mut().find(|(known, _)| *known == pattern) {
+                    Some((_, known)) => *known = handler,
+                    None => rules.given.push((pattern, handler)),
+                })?;
             }
         }
         ("result", given) if given.len() <= 3 => {
@@ -316,7 +296,7 @@ pub fn facade(name: &str, args: &[Value]) -> Result<Value> {
         }
         ("sequence", [] | [Array(_)]) => {
             let left = args.first().map(|given| array_items(given.clone())).unwrap_or_default();
-            let left = left.iter().map(|(_, given)| result_of(given)).collect::<Result<_>>()?;
+            let left = left.iter().map(|(_, given)| result_of(given, true)).collect::<Result<_>>()?;
             let index = SEQUENCES.with_borrow_mut(|all| {
                 all.push(Arc::new(Mutex::new(Results { left, empty: None })));
                 all.len() - 1
@@ -366,8 +346,8 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     let Some(sequence) = sequence_of(target) else { return Ok(None) };
     let mut results = locked(&sequence);
     match (name, args) {
-        ("push", [given]) => results.left.push_back(result_of(given)?),
-        ("whenEmpty", [given]) => results.empty = Some(result_of(given)?),
+        ("push", [given]) => results.left.push_back(result_of(given, true)?),
+        ("whenEmpty", [given]) => results.empty = Some(result_of(given, true)?),
         ("dontFailWhenEmpty", []) => results.empty = Some(process::result()),
         ("isEmpty", []) => return Ok(Some(Bool(results.left.is_empty()))),
         _ => return Err(format!("needs PHP (->{name}() of Process::sequence())").into()),

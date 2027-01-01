@@ -182,8 +182,21 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
         }
         return Ok(Some(match (name, args) {
             ("for", scopes) => object(SCOPED, vec![("scope".into(), list_of(scopes.to_vec()))]),
-            ("flushCache", _) => forget_answers()?,
-            ("useMorphMap", _) => Null,
+            // What a scope has in the table stays: only a scope without a value asks a definition again.
+            ("flushCache", _) => {
+                STATE.with_borrow_mut(|state| state.asked_features = false);
+                Null
+            }
+            // The next one has the features that are classes, and none that the test defined before.
+            ("forgetDrivers", []) => {
+                STATE.with_borrow_mut(|state| {
+                    state.asked_features = false;
+                    state.features.clear();
+                });
+                Null
+            }
+            ("useMorphMap", [] | [Bool(_)]) if crate::app_facts::PENNANT.first().is_some_and(|(_, by_map)| args.first().is_none_or(Value::truthy) == *by_map) => Null,
+            ("useMorphMap", _) => return Err("needs PHP (Feature::useMorphMap() that the application in Rust doesn't have)".into()),
             // The class answers for itself, as it does without this.
             ("define", [feature]) if definition(&string(feature)?).is_none() => Null,
             ("define", [feature, resolver]) => define(&string(feature)?, resolver)?,
@@ -241,7 +254,7 @@ fn permissions(target: &Value, guards: &(&'static str, &'static str, &'static [&
             if value == Null || value == text("") {
                 continue;
             }
-            let found = one_of(class, class == permission, &value, &guard)?;
+            let found = one_of(class, class == permission, None, &value, &guard)?;
             let id = key(&found)?;
             if keys.contains(&id) {
                 continue;
@@ -286,7 +299,7 @@ fn permissions(target: &Value, guards: &(&'static str, &'static str, &'static [&
         Ok(all)
     };
     let holds = |value: &Value, guard: &str, roles: bool| -> Result<bool> {
-        let id = key(&one_of(permission, true, value, guard)?)?;
+        let id = key(&one_of(permission, true, None, value, guard)?)?;
         let mut has = direct()?;
         if roles {
             has.extend(through_roles()?);
@@ -366,20 +379,27 @@ fn sorted(models: Vec<Value>) -> Result<Value> {
     Ok(list_of(keyed.into_iter().map(|(_, one)| one)))
 }
 
-/// The role or the permission that a name, a key, an enum or the model itself is.
-fn one_of(class: &'static str, permission: bool, value: &Value, guard: &str) -> Result<Value> {
+/// `PermissionRegistrar::isUid()`: a UUID or a ULID.
+fn is_uid(name: &str) -> bool {
+    let of_hex = |lengths: &[usize]| name.split('-').map(str::len).eq(lengths.iter().copied()) && name.bytes().all(|byte| byte == b'-' || byte.is_ascii_hexdigit());
+    of_hex(&[8, 4, 4, 4, 12]) || name.len() == 26 && name.as_bytes()[0] <= b'7' && name.bytes().all(|byte| byte.is_ascii_alphanumeric() && !matches!(byte.to_ascii_uppercase(), b'I' | b'L' | b'O' | b'U'))
+}
+
+/// The role or the permission that a name, a key, an enum or the model itself is. Without a column, the look of the
+/// value tells which one it is.
+fn one_of(class: &'static str, permission: bool, column: Option<&str>, value: &Value, guard: &str) -> Result<Value> {
     if let Some(found) = model(value) {
         // The package takes any model of its contract, and its own reads the same table.
         let of_the_package = if permission { "Spatie\\Permission\\Models\\Permission" } else { "Spatie\\Permission\\Models\\Role" };
         let same = found.class == class || found.class == of_the_package && info(of_the_package)?.table == info(class)?.table;
         return if same { Ok(value.clone()) } else { Err(format!("needs PHP ({} in the place of {})", short(&found.class), short(class)).into()) };
     }
-    let uid = |name: &str| name.len() == 36 && name.matches('-').count() == 4 || name.len() == 26 && name.bytes().all(|byte| byte.is_ascii_alphanumeric());
     let (column, given) = match value {
+        Int(_) | Text(_) if column.is_some() => (column.unwrap_or_default(), string(value)?),
         Int(id) => (info(class)?.key, id.to_string()),
         Text(_) => {
             let name = string(value)?;
-            (if uid(&name) { info(class)?.key } else { "name" }, name)
+            (if is_uid(&name) { info(class)?.key } else { "name" }, name)
         }
         other => return Err(format!("needs PHP (a role or a permission that is {})", shown(other)).into()),
     };
@@ -410,7 +430,8 @@ fn catalogue(class: &'static str, permission: bool, name: &str, args: &[Value]) 
         Some(guard) => string(guard)?,
     };
     Ok(Some(match (name, args) {
-        ("findByName" | "findById", [value, ..]) => one_of(class, permission, value, &guard)?,
+        ("findByName", [value, ..]) => one_of(class, permission, Some("name"), value, &guard)?,
+        ("findById", [value, ..]) => one_of(class, permission, Some(info(class)?.key), value, &guard)?,
         ("findOrCreate", [value, ..]) => match named(class, "name", value, &guard)? {
             Null => static_call(class, "forceCreate", vec![array!["name" => value.clone(), "guard_name" => guard.as_str()]])?,
             found => found,
@@ -479,8 +500,6 @@ pub fn is_feature(class: &str) -> bool {
 pub struct Defined {
     name: String,
     resolver: Value,
-    /// The scopes that it answered for, whose values Pennant keeps.
-    answered: Vec<String>,
 }
 
 fn definition(feature: &str) -> Option<Defined> {
@@ -496,10 +515,9 @@ fn define(feature: &str, resolver: &Value) -> Result<Value> {
         return Err(format!("needs PHP (Feature::define() of {} after a request, which may have its value already)", short(feature)).into());
     }
     let name = name_of(feature);
-    let answered = definition(feature).map(|defined| defined.answered).unwrap_or_default();
     STATE.with_borrow_mut(|state| {
         state.features.retain(|defined| defined.name != name);
-        state.features.push(Defined { name, resolver: resolver.clone(), answered });
+        state.features.push(Defined { name, resolver: resolver.clone() });
     });
     Ok(Null)
 }
@@ -507,30 +525,7 @@ fn define(feature: &str, resolver: &Value) -> Result<Value> {
 /// The answer of a definition for a scope, kept as Pennant keeps it unless the scope has a value.
 fn defined_answer(defined: &Defined, scope: &Value) -> Result<Option<Value>> {
     let answer = |scope: &Value| if matches!(defined.resolver, Callback(_)) { invoke(&defined.resolver, vec![scope.clone()]) } else { Ok(defined.resolver.clone()) };
-    let kept = keep(&defined.name, scope, &|| answer(scope))?;
-    if kept.is_some() {
-        let scope = scope_name(scope)?;
-        STATE.with_borrow_mut(|state| {
-            if let Some(defined) = state.features.iter_mut().find(|known| known.name == defined.name) {
-                defined.answered.push(scope);
-            }
-        });
-    }
-    Ok(kept)
-}
-
-/// `Feature::flushCache()` of a test: the definitions are asked again.
-fn forget_answers() -> Result<Value> {
-    let answered = STATE.with_borrow_mut(|state| {
-        state.asked_features = false;
-        state.features.iter_mut().map(|defined| (defined.name.clone(), std::mem::take(&mut defined.answered))).collect::<Vec<_>>()
-    });
-    for (name, scopes) in answered {
-        for scope in scopes {
-            delete_rows(crate::app_facts::PENNANT[0].0, &[list!["name", "=", text(&name)], list!["scope", "=", text(&scope)]])?;
-        }
-    }
-    Ok(Null)
+    keep(&defined.name, scope, &|| answer(scope))
 }
 
 /// `app()->instance(Beta::class, new BetaForEveryone)`: Pennant asks that object, the first time that the application

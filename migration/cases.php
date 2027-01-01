@@ -233,7 +233,13 @@ trait PestCasePlanning
             if ($this instanceof UnitCompiler && count($tables)===1 &&
                 ($fn=$case->args[1]->value ?? null) instanceof E\Closure)
                 $signature=array_map(static fn($p)=>$p->var->name,$fn->params);
-            $options = $this->datasetRows($table,$signature);
+            try {
+                $options = $this->datasetRows($table,$signature);
+            } catch (DomainException $unnamed) {
+                // One written whole whose rows have names that only Pest gives.
+                if ($this instanceof UnitCompiler && ($known=$this->pestRows($case,$exception))) return $known;
+                throw $unnamed;
+            }
             $next = [];
             foreach ($rows as [, $prefix,$params]) {
                 foreach ($options as [$label,$values]) {

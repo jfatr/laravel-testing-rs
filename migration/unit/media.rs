@@ -187,11 +187,22 @@ fn of_file(file: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("getCustomProperty", [property]) => php("Arr::get($file->custom_properties, $property)", vec![file.clone(), property.clone()])?,
         ("getCustomProperty", [property, default]) => php("Arr::get($file->custom_properties, $property, $default)", vec![file.clone(), property.clone(), default.clone()])?,
         ("hasCustomProperty", [property]) => php("Arr::has($file->custom_properties, $property)", vec![file.clone(), property.clone()])?,
-        // Its file goes with its row, which the evaluator deletes next.
+        // Its file goes with its row, which the evaluator deletes next: one that is only marked as deleted keeps it.
+        ("delete", []) if super::data::soft_deletes(info(&model(file).ok_or("expected a model")?.class)?) => return Ok(None),
         ("delete" | "forceDelete", []) => {
             let place = place(file)?;
             let folder = place.rsplit_once('/').map(|(folder, _)| folder).ok_or("needs PHP (a file without a folder of its own)")?;
-            php("Storage::disk($disk)->deleteDirectory($folder)", vec![disk()?, text(folder)])?;
+            // The folder may have the files of others.
+            let named = attribute(file, "file_name")?;
+            let files = || php("Storage::disk($disk)->allFiles($folder)", vec![disk()?, text(folder)]).map(array_items);
+            for (_, path) in files()? {
+                if string(&path)?.rsplit('/').next() == Some(string(&named)?.as_str()) {
+                    php("Storage::disk($disk)->delete($path)", vec![disk()?, path])?;
+                }
+            }
+            if files()?.is_empty() {
+                php("Storage::disk($disk)->deleteDirectory($folder)", vec![disk()?, text(folder)])?;
+            }
             return Ok(None);
         }
         ("getPathRelativeToRoot" | "getPath" | "getUrl" | "getFullUrl" | "getTemporaryUrl" | "stream" | "copy" | "move", _) => return Err(format!("needs PHP (->{name}() of a file)").into()),
@@ -226,6 +237,20 @@ fn safe(name: &str) -> Result<String> {
     Ok(name)
 }
 
+/// Whether these are lines of plain words with a semicolon between them, as many in each one: PHP knows a CSV only by its
+/// commas. The first word is none of the marks that a format begins with.
+fn is_table(words: &str) -> bool {
+    let fields = |line: &str| line.split(';').count();
+    let mut lines = words.lines().peekable();
+    let Some(first) = lines.peek().copied() else { return false };
+    let begins = first.split(';').next().unwrap_or_default();
+    begins.chars().count() > 3
+        && begins.chars().all(char::is_alphanumeric)
+        && begins.starts_with(char::is_alphabetic)
+        && fields(first) > 1
+        && lines.all(|line| fields(line) == fields(first) && line.split(';').all(|field| !field.is_empty() && field.chars().all(|letter| letter.is_alphanumeric() || " .-".contains(letter))))
+}
+
 /// What PHP says that these bytes are, for those of which there is no doubt.
 fn kind_of(content: &[u8]) -> Result<&'static str> {
     let starts = |start: &[u8]| content.starts_with(start);
@@ -246,6 +271,7 @@ fn kind_of(content: &[u8]) -> Result<&'static str> {
             let known = crate::factories::PEM_TYPES.iter().find(|(line, kind)| *line == first && !kind.is_empty());
             known.ok_or("needs PHP (the type of what is in a file)")?.1
         }
+        Ok(words) if is_table(words) => "text/plain",
         // Lines with commas may be a CSV, which one line never is.
         Ok(words) if words.starts_with(|letter: char| letter.is_alphanumeric()) && !words.contains(['<', '{', '\0', ';']) && !(words.contains(',') && words.trim_end().contains('\n')) => "text/plain",
         _ => return Err("needs PHP (the type of what is in a file)".into()),

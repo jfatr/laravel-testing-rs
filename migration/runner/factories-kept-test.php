@@ -7,7 +7,11 @@ declare(strict_types=1);
  *
  * usage: php factories-kept-test.php AUTOLOAD, of a project with Laravel and nikic/php-parser
  */
-$autoload = realpath($argv[1] ?? '') ?: exit("usage: php factories-kept-test.php AUTOLOAD\n");
+$autoload = realpath($argv[1] ?? '');
+if (!$autoload) {
+    fwrite(STDERR, "usage: php factories-kept-test.php AUTOLOAD\n");
+    exit(2);
+}
 $dir = sys_get_temp_dir().'/factories-kept-'.bin2hex(random_bytes(6));
 $put = static function (string $file, string $code) use ($dir): void {
     if (!is_dir(dirname("$dir/$file"))) mkdir(dirname("$dir/$file"), 0700, true);
@@ -73,6 +77,19 @@ try {
     $same('a constant that reads another', ['kind two of the limits'], ['most two']);
     $edit('app/Models/Base.php', 'kind two', 'kind three');
     $same('the constant that it reads', ['kind three of the limits'], ['kind two']);
+    $edit('app/Models/Order.php', 'public function own()', '
+        public function save(array $options = []) { $this->title = "saved one"; return parent::save($options); }
+        public function purge() { return $this->hasMany(self::class)->where("most", "purged one")->delete(); }
+        public function news() { return $this->hasMany(self::class)->where("most", "news one")->latest(); }
+        public function own()');
+    $same('a method that does something of a relation, and one that is a relation', ['parent_save', 'saved one', 'purged one'], ['news one']);
+    $edit('app/Models/Base.php', 'public function inherited()', 'public function save(array $options = []) { return parent::save($options); } public function inherited()');
+    $same('a parent class that now has the method', ['("App\\\\Models\\\\Order", "save", "")'], ['parent_save']);
+    // It writes the seeders beside what it was asked for, where an application may have its own.
+    $put('database/seeders/DatabaseSeeder.php', '<?php namespace Database\Seeders; class DatabaseSeeder extends \Illuminate\Database\Seeder { public function run(): void {} }');
+    $run('database/factories.rs');
+    if (!is_file("$dir/database/seeders/DatabaseSeeder.php")) throw new RuntimeException('a run took away the seeders of the application');
+    echo "ok the seeders of the application\n";
     $edit('app/Models/Order.php', 'use Named, ', 'use ');
     $same('a trait that the model has no more', [], ['named two']);
     $put('tests/Feature/OtherTest.php', '<?php const OTHER = "other one"; it("reads", fn () => expect(OTHER)->toBe(PHP_INT_SIZE));');

@@ -125,35 +125,6 @@ final class FixtureCertificates
 
     private static array $pairs = [];
     private static array $signers = [];
-    private static array $bundles = [];
-
-    public static function build(string $method,object $service,mixed $cert,mixed $key,string $password,string $format): mixed
-    {
-        $bundle=$service->$method($cert,$key,$password,$format);
-        if (is_string($bundle) && is_string($cert) && is_string($key) &&
-            isset(self::$certificates[hash('sha256',$cert)],self::$exports[hash('sha256',$key)]))
-            self::$bundles[hash('sha256',$bundle)]=true;
-        return $bundle;
-    }
-
-    public static function fromFake(array $local,object $store,string $identifier): array
-    {
-        $class=$store::class;
-        // A local disk fixture can also exercise rejection of a foreign identifier.
-        if (in_array($class,$local,true) &&
-            \app()->environment('testing') && !$store->supportsIdentifier($identifier)) {
-            testDiskPath(\Illuminate\Support\Facades\Storage::disk('local')->path('.guard'));
-            $store->retrieve($identifier);
-            throw new \Error('Local fixture unexpectedly accepted a foreign identifier');
-        }
-        if (!str_starts_with($class,'Tests\\Support\\Fakes\\') || !str_ends_with($class,'\\FakeSecretStore'))
-            throw new \Error('Expected the local test store');
-        $fixture=$store->retrieve($identifier);
-        if (isset($fixture['certificate']) && ($fixture['format'] ?? null)==='PKCS12' &&
-            ($bytes=base64_decode($fixture['certificate'],true))!==false)
-            self::$bundles[hash('sha256',$bytes)]=true;
-        return $fixture;
-    }
 
     private static function options(array $options): array
     {
@@ -197,7 +168,7 @@ final class FixtureCertificates
                 if (!isset(self::$signers[hash('sha256',$args[1])])) throw new \Error('Expected a local signing fixture');
                 return sodium_crypto_sign_detached($args[0],$args[1]);
             case 'openssl_pkcs12_read':
-                if (!isset(self::$bundles[hash('sha256',$args[0])])) throw new \Error('Expected a local test bundle');
+                // It takes the bytes of the bundle, never a path.
                 $ok=openssl_pkcs12_read($args[0],$output,$args[1]);
                 if ($ok) {
                     self::$certificates[hash('sha256',$output['cert'])]=true;
@@ -260,7 +231,6 @@ final class FixtureCertificates
                 if (!is_string($key) || !isset(self::$exports[hash('sha256',$key)]))
                     $key=self::owned($key,\OpenSSLAsymmetricKey::class);
                 $ok=openssl_pkcs12_export($cert,$output,$key,$password);
-                if ($ok) self::$bundles[hash('sha256',$output)]=true;
                 return [$ok,$output];
             default:
                 throw new \Error('Unknown certificate fixture operation');
@@ -272,7 +242,7 @@ final class FixtureCertificates
     public static function clear(): void
     {
         self::$owned = null;
-        self::$pairs = self::$signers = self::$bundles = [];
+        self::$pairs = self::$signers = [];
         self::$exports = self::$certificates = self::$publicKeys = [];
     }
 }
@@ -2340,8 +2310,6 @@ function rowsMade(string $code, array $args, bool $strict, \Closure $php): mixed
     if ($code[0]==="\1") {
         if (!$kept = RustData::kept($code,$args)) return $php();
         [$code,$args] = $kept;
-        $made = RustData::create($code,$args,$strict);
-        return $made!==null ? $made[0] : $php();
     }
     $step = $code;
     $made = RustData::create($code,$args,$strict);
@@ -2964,6 +2932,17 @@ function applicationPath(string $url, ?string $server = null): string
             return '/'.ltrim(substr($url,strlen($origin)),'/');
     }
     throw new \LogicException("Expected a URL of the application: $url");
+}
+
+// Where the browser goes for a URL that the application generates: after a request by another host of this case's
+// server, the whole URL of that host; a path is of the server's own.
+function applicationAddress(string $url, ?string $server = null): string
+{
+    $of = parse_url((string)($server ?? Registry::$server?->url));
+    $origin = function_exists('url') && \app()->bound('url') ? rtrim(\url('/'),'/') : '';
+    $last = parse_url($origin);
+    $isOther = isset($of['port'],$last['port'],$last['host']) && $last['port']===$of['port'] && $last['host']!==($of['host'] ?? null);
+    return $isOther && ($url===$origin || str_starts_with($url,$origin.'/') || str_starts_with($url,$origin.'?')) ? $url : applicationPath($url,$server);
 }
 
 function mockExpectations(): int

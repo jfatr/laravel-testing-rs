@@ -17,6 +17,10 @@ mod helpers {
     }
 }
 
+pub(crate) fn title() -> &'static str {
+    "h1"
+}
+
 struct Panel<'a> {
     tab: &'a Tab,
     menu: Locator,

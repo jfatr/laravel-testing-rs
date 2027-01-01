@@ -5,10 +5,12 @@ use App\Enums\Seat;
 use App\Exceptions\NotEnoughSeats;
 use App\Models\Stamp;
 use App\Models\Member;
+use App\Models\Bundle;
 use App\Models\Subscriber;
 use App\Models\User;
 use App\Models\Visit;
 use Carbon\CarbonImmutable;
+use Database\Factories\MemberFactory;
 use Database\Factories\UserFactory;
 use Illuminate\Contracts\Filesystem\FileNotFoundException;
 use Illuminate\Database\Eloquent\Factories\Sequence;
@@ -82,6 +84,12 @@ it('computes a column that the test gives as a function', function () {
         ->and(User::factory()->state(['remember_token' => $slug])->create(['name' => 'Ada'])->remember_token)->toBe('Ada at home')
         ->and(User::factory()->state(['remember_token' => $slug])->raw(['name' => 'Ada'])['remember_token'])->toBe('Ada at home')
         ->and(User::factory()->make(['name' => 'Ada', 'remember_token' => $slug])->remember_token)->toBe('Ada at home');
+});
+
+it('computes the columns in the order of the definition', function () {
+    $row = User::factory()->raw(['password' => fn (array $attributes) => $attributes['name'].'!', 'name' => fn () => 'Ready']);
+
+    expect([$row['name'], $row['password']])->toBe(['Ready', 'Ready!']);
 });
 
 it('goes on with a sequence, which knows the attributes', function () {
@@ -245,6 +253,14 @@ it('writes rows that may be there already, and takes the columns of a factory', 
     $this->assertDatabaseCount('users', 2);
 });
 
+it('makes a long sequence', function () {
+    $rows = User::factory()->forEachSequence(...array_map(fn (int $number) => ['name' => "user $number"], range(1, 2000)))->raw();
+
+    expect($rows)->toHaveCount(2000)
+        ->and($rows[0]['name'])->toBe('user 1')
+        ->and($rows[1999]['name'])->toBe('user 2000');
+});
+
 it('knows the name of a case that a variable has', function () {
     $plan = Plan::from('team');
 
@@ -313,4 +329,20 @@ it('gives a column the default of its model before the one of its table', functi
 
     expect($stamp->plan)->toBe('team')
         ->and($stamp->color)->toBe('blue');
+});
+
+it('calls a static method that a factory writes', function () {
+    expect(MemberFactory::somebody('Ada'))->toBe(['name' => 'Mx Ada', 'email' => 'ada@example.com'])
+        ->and(MemberFactory::somebody('Eva', of: 'lab'))->toBe(['name' => 'Mx Eva', 'email' => 'eva@lab.com'])
+        ->and(MemberFactory::somebody(title: 'Dr', name: 'Bea')['name'])->toBe('Bea');
+});
+
+it('works out the columns in the order of the factory', function () {
+    $bundle = Bundle::factory()->create();
+
+    expect($bundle->name)->toBe('Second')
+        ->and($bundle->log)->toBe('First 2.35')
+        ->and($bundle->status)->toBe('ready')
+        ->and($bundle->score)->toBe(7)
+        ->and(Bundle::factory()->create()->fresh()->status)->toBe('ready');
 });

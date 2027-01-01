@@ -2,9 +2,15 @@
 
 namespace App\Providers;
 
+use App\Models\Member;
+use App\Models\RecentVisit;
+use App\Models\Traveller;
+use App\Models\User;
+use App\Models\Visit;
 use App\Services\Greeter;
 use App\Services\LoudGreeter;
 use App\Services\Sealer;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
@@ -20,5 +26,23 @@ class AppServiceProvider extends ServiceProvider
                 return 'waxed '.$name;
             }
         });
+    }
+
+    /** Relations that the model's class doesn't write. */
+    public function boot(): void
+    {
+        Artisan::command('accounts:greet {--ask}', function () {
+            if ($this->option('ask')) {
+                $this->ask('Name?');
+            }
+        });
+        Artisan::command('accounts:rename {id} {name}', function (string $id, string $name) {
+            User::query()->findOrFail($id)->update(['name' => $name]);
+        });
+        Member::resolveRelationUsing('lateVisits', fn (Member $member) => $member->hasMany(Visit::class, 'user_id')->where('last_activity', '>', 5)->orderBy('id'));
+        Member::resolveRelationUsing('accountsSoFar', fn (Member $member) => $member->hasMany(Traveller::class, 'id')->where('created_at', '<=', now()));
+        Member::resolveRelationUsing('allVisits', fn (Member $member) => $member->hasMany(RecentVisit::class, 'user_id')->withoutGlobalScope('recent')->orderBy('id'));
+        // What it asks is another thing for each member: only PHP knows.
+        Member::resolveRelationUsing('ownVisits', fn (Member $member) => $member->hasMany(Visit::class, 'user_id')->where('payload', $member->email));
     }
 }

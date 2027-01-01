@@ -137,16 +137,7 @@ trait UnitHelpers
         if ($this->pestVisits) $tree = $this->lowerVisits($tree,$path);
         $file = realpath($path);
         if ($file===false) throw new InvalidArgumentException('Cannot resolve unit source');
-        $visitor = new class($file) extends PhpParser\NodeVisitorAbstract {
-            public function __construct(private string $file) {}
-            public function enterNode(PhpParser\Node $node) {
-                if ($node instanceof T\ClassLike) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
-                if ($node instanceof S\MagicConst\Dir) return new S\String_(dirname($this->file),['sourceDirectory'=>true]+$node->getAttributes());
-                if ($node instanceof S\MagicConst\File) return new S\String_($this->file,$node->getAttributes());
-                return null;
-            }
-        };
-        return (new PhpParser\NodeTraverser($visitor))->traverse($tree);
+        return (new PhpParser\NodeTraverser(new SourcePlace($file,false)))->traverse($tree);
     }
 
     public function helperHashes(): array
@@ -1125,10 +1116,12 @@ trait UnitHelpers
             !$fn->attrGroups && !$fn->byRef && count($this->expanding)<($this->drivesPage() ? 24 : 8) &&
             !array_any($call->args,fn($arg)=>$arg instanceof PhpParser\Node\Arg && $this->browser?->browserArgument($arg->value)) &&
             (isset($this->recursiveHelpers[$name]) || (new PhpParser\NodeFinder)->findFirst($fn->stmts,
-                static fn($node)=>$node instanceof E\FuncCall && $node->name instanceof Name &&
+                fn($node)=>$node instanceof E\FuncCall && $node->name instanceof Name &&
                     $node->name->isUnqualified() && (string)$node->name===$name ||
                     $own && $fn instanceof T\ClassMethod && ($node instanceof E\MethodCall && $node->var instanceof E\Variable && $node->var->name==='this' || $node instanceof E\StaticCall && $node->getAttribute('projectStatic')) &&
-                    $node->name instanceof Identifier && (string)$node->name===(string)$fn->name)))
+                    $node->name instanceof Identifier && (string)$node->name===(string)$fn->name &&
+                    // parent::name() is another method.
+                    (!$node->getAttribute('projectParent') || !($entry=$this->entryOf($node)) || str_starts_with($name,$entry['class'].'::')))))
             return $this->recursiveCall($call,$name,$fn);
         if ($slots = $call->getAttribute('discardRows')) $fn = $this->markTupleResults($fn,$slots,true);
         if ($slots = $call->getAttribute('discardSlots')) $fn = $this->markTupleResults($fn,$slots);
@@ -1154,7 +1147,9 @@ trait UnitHelpers
             !array_any(array_slice($call->args,0,$fixed),static fn($arg)=>$arg->unpack)) {
             $call = clone $call;
             $list = new E\Array_(array_map(static fn($arg)=>new PhpParser\Node\ArrayItem($arg->value,unpack:$arg->unpack,attributes:$arg->getAttributes()),$rest),['kind'=>E\Array_::KIND_SHORT]+$rest[0]->getAttributes());
-            $call->args = [...array_slice($call->args,0,$fixed),new PhpParser\Node\Arg($list,unpack:true,attributes:$rest[0]->getAttributes())];
+            // A name that two of them have is an error for PHP in a call, and the last value in an array.
+            $named = array_filter($rest,static fn($arg)=>$arg->unpack && !($arg->value instanceof E\Array_ && array_all($arg->value->items,static fn($item)=>$item && !$item->key && !$item->unpack)));
+            $call->args = [...array_slice($call->args,0,$fixed),new PhpParser\Node\Arg($list,unpack:true,attributes:['parts'=>count($named)>1 ? $rest : null]+$rest[0]->getAttributes())];
         }
         $actuals = $aliases = $handles = $handleTypes = $closures = $tables = $objects = $nulls = [];
         $positions = [];
@@ -1237,7 +1232,10 @@ trait UnitHelpers
                 $input = clone $input;
                 $input->setAttribute('discardExpectation',true);
             }
-            $value = $this->value($input);
+            if ($parts=$arg->getAttribute('parts')) {
+                $given = implode(',',array_map(static fn($at)=>($parts[$at]->unpack ? '...' : '').'$args['.$at.']',array_keys($parts)));
+                $value = $this->invoke('(static fn(...$rest) => $rest)('.$given.')',array_map(fn($part)=>$this->value($part->value),$parts));
+            } else $value = $this->value($input);
             $id = '_actual_'.count($this->lines);
             $this->lines[] = "let $id = $value;";
             $actuals[$i] = $id;

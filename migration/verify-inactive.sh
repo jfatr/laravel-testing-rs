@@ -28,6 +28,7 @@ grep -q '1 passed; 0 failed' "$dest/log"
 grep -q 'skipped: not configured' "$dest/log"
 rustc --edition 2021 --test -Dwarnings "$dest/out/tests.rs" -o "$dest/tests"
 test "$("$dest/tests" --list --ignored |grep -c ': test$')" -eq 3
+grep -qF '#[ignore = "skip `disabled` → nested closed"]' "$dest/out/tests.rs"
 if "$dest/tests" --ignored > "$dest/forced" 2>&1; then exit 1; fi
 grep -q '3 failed' "$dest/forced"
 sed "s/fn():bool => true/fn():bool => false/" "$dest/ExampleTest.php" > "$dest/EnabledTest.php"

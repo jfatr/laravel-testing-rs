@@ -384,11 +384,20 @@ pub fn allowed(process: Option<u32>, given: Vec<u8>) -> Vec<u8> {
     message(b'Q', refused.as_bytes())
 }
 
-/// Whether the condition of an update only says that a column that it sets had another value: `(name != $5 or …)`.
+/// Whether the condition of an update only says that the columns that it sets had other values: `(name != $5 or …)`.
 pub fn only_if_changed(condition: &str, columns: &str) -> bool {
     let Some(options) = condition.strip_prefix('(').and_then(|options| options.strip_suffix(')')) else { return false };
-    let (column, compares) = options.split_once(' ').unwrap_or_default();
-    ["!= ", "<> ", "is distinct from "].iter().any(|word| compares.starts_with(word)) && !options.contains(") and (") && columns.split(", ").any(|set| set.split_once(" = ").is_some_and(|(name, _)| name == column))
+    let is_number = |text: &str| text.strip_prefix('$').is_some_and(|number| !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit()));
+    let is_value = |text: &str| is_number(text) || text.strip_prefix("cast(").and_then(|cast| cast.strip_suffix(')')).and_then(|cast| cast.split_once(" as ")).is_some_and(|(value, kind)| is_number(value) && !kind.contains(['(', ')']));
+    let other = |option: &str| {
+        let (column, compares) = option.split_once(' ')?;
+        let value = ["!= ", "<> ", "is distinct from "].iter().find_map(|word| compares.strip_prefix(word))?;
+        is_value(value).then(|| column.to_owned())
+    };
+    let compared: Vec<String> = options.split(" or ").filter_map(other).collect();
+    // A null is another value too, which `!=` does not say.
+    let is_change = |option: &str| other(option).is_some() || option.strip_suffix(" is null").is_some_and(|column| compared.iter().any(|known| known == column));
+    !compared.is_empty() && options.split(" or ").all(is_change) && compared.iter().all(|column| columns.split(", ").any(|set| set.split_once(" = ").is_some_and(|(name, _)| name == column)))
 }
 
 impl Wire {

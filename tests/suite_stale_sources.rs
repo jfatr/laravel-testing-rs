@@ -61,8 +61,17 @@ fn helped(body: &str) -> String {
 }
 
 fn suite(base: &Path, phase: &str) -> String {
+    seeded(base, phase, None)
+}
+
+fn seeded(base: &Path, phase: &str, seeds: Option<&str>) -> String {
     let path = std::env::var("PATH").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"));
+    command.env_remove("SPEC_SEEDS");
+    if let Some(seeds) = seeds {
+        command.env("SPEC_SEEDS", seeds);
+    }
+    let output = command
         .current_dir(base)
         .env("PATH", format!("{}:{path}", base.join("bin").display()))
         .env("REAL_PATH", &path)
@@ -148,6 +157,57 @@ fn a_changed_source_translates_only_the_tests_that_use_it() {
     assert!(translated(base, "ListingTest").contains("Second"));
     let text = suite(base, "test");
     assert!(!text.contains("Translated"), "{text}");
+}
+
+/// The rows come from the nearest file that has the name, and from a variable of the process.
+#[test]
+fn what_was_not_there_translates_the_tests_that_asked_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let app = base.join("app");
+    project(base, "sources = []");
+    let rows = |n: u32| format!("<?php\ndataset('amounts', [[{n}]]);\n");
+    write(&app.join("tests/Datasets.php"), &rows(51));
+    write(
+        &app.join("tests/Unit/AmountTest.php"),
+        "<?php\ntest('amount', function (int $n) { expect($n)->toBeGreaterThan(1); })->with('amounts');\n",
+    );
+    write(
+        &app.join("tests/Unit/SeedTest.php"),
+        "<?php\ntest('seed', function (int $n) { expect($n)->toBeGreaterThan(0); })->with(range(1, max(1, (int) env('SPEC_SEEDS', 2))));\n",
+    );
+
+    let text = suite(base, "translate");
+    assert!(text.contains("Translated 2 files"), "{text}");
+    assert!(translated(base, "AmountTest").contains("Int(51)"));
+    let again = |seeds: Option<&str>, count: u32| {
+        let text = seeded(base, "test", seeds);
+        if count == 0 {
+            assert!(!text.contains("Translated"), "{text}");
+        } else {
+            assert!(
+                text.contains(&format!("Translated {count} files")),
+                "{text}"
+            );
+        }
+    };
+    again(None, 0);
+
+    let two = translated(base, "SeedTest");
+    again(Some("3"), 1);
+    assert_ne!(translated(base, "SeedTest"), two);
+    again(Some("3"), 0);
+    again(None, 1);
+    assert_eq!(translated(base, "SeedTest"), two);
+
+    write(&app.join("tests/Unit/Datasets.php"), &rows(52));
+    again(None, 1);
+    assert!(translated(base, "AmountTest").contains("Int(52)"));
+    std::fs::remove_file(app.join("tests/Unit/Datasets.php")).unwrap();
+    write(&app.join("tests/Unit/Datasets/more.php"), &rows(53));
+    again(None, 1);
+    assert!(translated(base, "AmountTest").contains("Int(53)"));
+    again(None, 0);
 }
 
 #[test]

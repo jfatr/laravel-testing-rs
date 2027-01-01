@@ -47,8 +47,24 @@ trait ReusesPostgres
         } catch (\PDOException) {
             $session = null;
         }
+        if ($session && !self::asNew($session,$options)) $session = null;
         $session ??= parent::createConnection($dsn,$config,$options);
         Suite::$idle[$name] = [$key,$session];
         return $session;
+    }
+
+    // DISCARD ALL is of the server: what a test sets on the PDO itself stays in it.
+    private static function asNew(\PDO $session, array $options): bool
+    {
+        $first = [\PDO::ATTR_CASE=>\PDO::CASE_NATURAL,\PDO::ATTR_ERRMODE=>\PDO::ERRMODE_EXCEPTION,\PDO::ATTR_ORACLE_NULLS=>\PDO::NULL_NATURAL,
+            \PDO::ATTR_STRINGIFY_FETCHES=>false,\PDO::ATTR_DEFAULT_FETCH_MODE=>\PDO::FETCH_BOTH,\PDO::ATTR_STATEMENT_CLASS=>[\PDOStatement::class],
+            \PDO::ATTR_EMULATE_PREPARES=>false,\Pdo\Pgsql::ATTR_DISABLE_PREPARES=>false]+(PHP_VERSION_ID>=80500 ? [\PDO::ATTR_PREFETCH=>1] : []);
+        try {
+            foreach ($first as $attribute=>$value) if (!$session->setAttribute($attribute,$options[$attribute] ?? $value)) return false;
+            if ($session instanceof \Pdo\Pgsql) $session->setNoticeCallback(null);
+        } catch (\Throwable) {
+            return false;
+        }
+        return true;
     }
 }

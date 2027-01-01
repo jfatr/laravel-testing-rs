@@ -23,10 +23,15 @@ use ReflectionType;
 use ReflectionUnionType;
 use Symfony;
 
+// What php.ini loads before is of the machine.
+$prepended=get_included_files();
 require_once dirname(__DIR__).'/unit/classes.php';
 
 [,$target,$all,$input]=$argv+[1=>null,null,null];
-if (!$input) exit("Usage: contexts.php ANSWERS ALL FILES\n");
+if (!$input) {
+    fwrite(STDERR,"Usage: contexts.php ANSWERS ALL FILES\n");
+    exit(2);
+}
 $root=getcwd();
 require $root.'/vendor/autoload.php';
 $suite=TestSuite::getInstance($root,'tests');
@@ -57,10 +62,26 @@ function answers(TestSuite $suite, string $root, string $configuration, array $f
             if (array_diff_key($registered->getValue($suite->tests),$own)!==$before) $elsewhere[$file]=true;
         }
     };
+    // A test case or a trait of it that another test file declares: what changes there changes this one too.
+    $follow=static function () use ($root, $all, &$elsewhere, &$classes): void {
+        foreach ($classes as $class) {
+            $uses=static function (ReflectionClass $of) use (&$uses): array {
+                $found=[$of];
+                foreach ([...array_filter([$of->getParentClass()]),...$of->getTraits()] as $one) array_push($found,...$uses($one));
+                return $found;
+            };
+            foreach ($class ? array_slice($uses($class),1) : [] as $one) {
+                $file=str_replace($root.'/','',(string)$one->getFileName());
+                if (in_array($file,$all,true) && $one->getFileName()!==$class->getFileName()) $elsewhere[$file]=true;
+            }
+        }
+    };
     ob_start();
     $load($files ? array_filter($files,static fn($file)=>is_file($root.'/'.$file)) : $all);
+    $follow();
     // One that gives uses() to other files can change the answer for any of them.
     if ($elsewhere) $load(array_values(array_diff($all,array_keys($sums))));
+    $follow();
     ob_end_clean();
     ksort($sums,SORT_STRING);
 
@@ -112,7 +133,27 @@ function answers(TestSuite $suite, string $root, string $configuration, array $f
         $answers[$file]+=['base'=>$base,'properties'=>$base ? $properties[$base]??=openProperties($base) : [],
             'first'=>$first,'traits'=>$traits,'local'=>(object)$local,'excluded'=>$excluded];
     }
-    return ['files'=>(object)$answers,'sources'=>(object)$sources];
+    return ['files'=>(object)$answers,'sources'=>(object)$sources,'read'=>(object)readFiles($root,$sums)];
+}
+
+// The PHP of the project that loading the tests read, besides the test files: the class of a constant or of a parent can
+// change the groups and the properties of an answer.
+function readFiles(string $root, array $sums): array
+{
+    global $prepended;
+    $read=[];
+    foreach (array_diff(get_included_files(),$prepended) as $file) {
+        $file=realpath($file);
+        if (!$file || str_starts_with($file,dirname(__DIR__).'/')) continue;
+        for ($base=$root.'/',$up='';!str_starts_with($file,$base);$base=rtrim(dirname($base),'/').'/') $up.='../';
+        $path=$up.substr($file,strlen($base));
+        if (isset($sums[$path]) || preg_match('~(^|/)vendor/|^(storage|bootstrap/cache)/~',$path)) continue;
+        // One that changed meanwhile is asked for again.
+        clearstatcache();
+        $read[$path]=(filectime($file) ?: PHP_INT_MAX)>$_SERVER['REQUEST_TIME'] ? '' : hash_file('sha256',$file);
+    }
+    ksort($read,SORT_STRING);
+    return $read;
 }
 
 // The tests of a class in the groups that phpunit.xml excludes, by the name of their method.

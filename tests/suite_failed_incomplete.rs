@@ -9,6 +9,7 @@ use std::process::{Command, Output};
 const PHP: &str = r#"#!/bin/sh
 [ "$1" = -l ] && exit 0
 echo "Cannot boot the application" >&2
+echo "MallocLargeCache=$MallocLargeCache. PGGSSENCMODE=$PGGSSENCMODE." >&2
 exit 1
 "#;
 
@@ -89,4 +90,37 @@ fn failed_does_not_succeed_after_a_run_that_ran_no_case() {
         "--failed succeeded and no case ever ran: {}",
         text(&again)
     );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn the_runner_gives_php_the_settings_that_macos_needs_unless_they_are_set() {
+    let dir = tempfile::tempdir().unwrap();
+    project(dir.path());
+    let run = |set: Option<&str>| {
+        let path = std::env::var("PATH").unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-laravel-test"));
+        command
+            .current_dir(dir.path())
+            .env(
+                "PATH",
+                format!("{}:{path}", dir.path().join("bin").display()),
+            )
+            .env_remove("LARAVEL_TESTING_CODEGEN")
+            .args(["suite", "test"]);
+        for name in ["MallocLargeCache", "PGGSSENCMODE"] {
+            match set {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        text(&command.output().unwrap())
+    };
+    for (set, line) in [
+        (None, "MallocLargeCache=0. PGGSSENCMODE=disable."),
+        (Some("1"), "MallocLargeCache=1. PGGSSENCMODE=1."),
+    ] {
+        let output = run(set);
+        assert!(output.contains(line), "{line}\n\n{output}");
+    }
 }

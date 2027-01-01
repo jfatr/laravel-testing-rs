@@ -67,10 +67,10 @@ it('sees a change made after the visit', function () {
     $project = Project::factory()->create(['name' => 'Before']);
     $page = visit("/projects/{$project->id}")->assertSee('Before');
 
-    $project->update(['name' => 'After']);
+    $project->update(['name' => 'Después']);
 
-    $page->refresh()->assertSee('After')->assertSeeIn('#reference', 'PRJ-AFTER');
-    expect($project->fresh()->reference)->toBe('PRJ-AFTER');
+    $page->refresh()->assertSee('Después')->assertSeeIn('#reference', 'PRJ-DESPUéS');
+    expect($project->fresh()->reference)->toBe('PRJ-DESPUéS');
 });
 
 it('renames with the effects of the observer', function () {

@@ -188,7 +188,10 @@ trait Deeds
             if ($statement instanceof T\Return_ && $statement->expr) { $rust .= $this->act($statement->expr, $scope, $changed); $statement = new T\Return_; }
             $this->exits = true;
             if ($statement instanceof T\Return_) return $rust.'break '.$this->label[array_key_last(array_filter($this->label, static fn($one)=>str_starts_with($one, "'done")))].'; ';
-            if ($statement instanceof T\Continue_) return $rust.'break '.end($this->label).'; ';
+            if ($statement instanceof T\Continue_) {
+                $turns = array_values(array_filter($this->label, static fn($one)=>str_starts_with($one, "'turn")));
+                return $rust.'break '.($turns[count($turns)-($statement->num->value ?? 1)] ?? throw new NoRust('a continue of a loop that is not here')).'; ';
+            }
             $this->exits = false;
             if ($statement instanceof T\If_) {
                 $else = $statement->else->stmts ?? [];
@@ -465,13 +468,7 @@ trait Deeds
             $maybe = $type[0]==='?' ? substr($type, 1) : (str_starts_with($type, 'column:?') ? 'column:'.substr($type, 8) : null);
             return $maybe===null ? [$type,$value] : [$maybe,"$value.ok_or_else(|| ".$this->refusal($x->right->expr, $scope).')?'];
         }
-        if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && class_basename((string)$x->name)==='sprintf' && is_string($format=$this->quietly($x->args[0]->value)[0] ?? null)) {
-            if (preg_match('/%(?![sd%])/', $format)) throw new NoRust('sprintf() with a width');
-            $values = array_map(fn($arg)=>$this->typed($arg->value, $scope), array_slice($x->args, 1));
-            $values = array_map(static fn($one)=>str_starts_with($one[0], 'column:?') ? ['str',$one[1].'.map(|value| value.to_string()).unwrap_or_default()'] : $one, $values);
-            $values = array_map(static fn($one)=>$one[0]==='const' ? quote((string)$one[1]) : $one[1], $values);
-            return ['str','format!('.implode(', ', [quote(str_replace('%%', '%', preg_replace('/%[sd]/', '{}', strtr($format, ['{'=>'{{','}'=>'}}'])))),...$values]).')'];
-        }
+
         if ($x instanceof E\ClassConstFetch && $x->class instanceof E\Variable && (string)$x->name==='class' && ($on=$this->held($x->class, $scope))) return ['const',$on[0]];
         if ($x instanceof E\BinaryOp\Coalesce && $x->left instanceof E\ArrayDimFetch && $x->left->dim && is_array($list=$this->quietly($x->left->var)[0] ?? null)) {
             [$type, $key] = $this->typed($x->left->dim, $scope);
@@ -494,13 +491,14 @@ trait Deeds
             [$class, $held] = $on; $m = $this->models[$class];
             if ($name==='exists' && !isset($m['fields']['exists'])) return ['const',$held!=='draft'];
             if ($shown=$this->shown($m, $name, $held==='draft' ? null : $held)) return !empty($this->pending[$held]) ? throw new NoRust("it reads $name, which an accessor computes, before saving the row") : $shown;
+            if (!isset($m['fields'][$name]) && ($relation=$this->built($class)[$name] ?? null) instanceof Illuminate\Database\Eloquent\Relations\Relation && self::defaulted($relation)) throw new NoRust("it reads $name, which gives a default when there is none");
             if (!isset($m['fields'][$name])) return method_exists($class, $name) ? $this->owner($class, $name, $held, false) : (isset($x->var->name) && $x instanceof E\MethodCall ? ['const',null] : null);
             $field = $m['fields'][$name];
             // What it has set and not saved yet.
             if (isset($this->pending[$held][$name]) && $this->mutates($m, $name)) throw new NoRust("it reads $name before saving it, which has a mutator");
-            if (isset($this->pending[$held][$name])) return ['column:'.($field['nullable'] ? '?' : '').$field['type'],$this->pending[$held][$name].'.clone()'];
-            if ($held!=='draft') return ['column:'.($field['nullable'] ? '?' : '').$field['type'],"$held.".self::ident($field['field']).'.clone()'];
-            return ['column:?'.$field['type'],"draft.get({$m['name']}::".self::ident($field['field']).').cloned()'.($field['nullable'] ? '.flatten()' : '')];
+            if (isset($this->pending[$held][$name])) return ['column:'.($field['nullable'] ? '?' : '').$field['type'],$this->showsDay($m, $field, $this->pending[$held][$name].'.clone()', $field['nullable'])];
+            if ($held!=='draft') return ['column:'.($field['nullable'] ? '?' : '').$field['type'],$this->showsDay($m, $field, "$held.".self::ident($field['field']).'.clone()', $field['nullable'])];
+            return ['column:?'.$field['type'],$this->showsDay($m, $field, "draft.get({$m['name']}::".self::ident($field['field']).').cloned()'.($field['nullable'] ? '.flatten()' : ''), true)];
         }
         if ($x instanceof E\MethodCall && $x->name instanceof Node\Identifier && ($on=$this->held($x->var, $scope)) && $on[1]==='draft') {
             $m = $this->models[$on[0]];
@@ -508,7 +506,7 @@ trait Deeds
         }
         // $company->uuid of a company that may not be there.
         if ($x instanceof E\PropertyFetch && $x->name instanceof Node\Identifier && $x->var instanceof E\Variable && str_starts_with($scope[$x->var->name][0] ?? '', '?model:') && ($field=$this->models[substr($scope[$x->var->name][0], 7)]['fields'][(string)$x->name] ?? null) && !$this->shown($this->models[substr($scope[$x->var->name][0], 7)], (string)$x->name, null))
-            return ['column:?'.$field['type'],preg_replace('/\.clone\(\)$/', '', $scope[$x->var->name][1]).'.as_ref().'.($field['nullable'] ? 'and_then' : 'map').'(|row| row.'.self::ident($field['field']).'.clone())'];
+            return ['column:?'.$field['type'],$this->showsDay($this->models[substr($scope[$x->var->name][0], 7)], $field, preg_replace('/\.clone\(\)$/', '', $scope[$x->var->name][1]).'.as_ref().'.($field['nullable'] ? 'and_then' : 'map').'(|row| row.'.self::ident($field['field']).'.clone())', true)];
         // $row->entityable()->withoutGlobalScopes()->first()
         if ($x instanceof E\MethodCall && (string)$x->name==='first' && !$x->args) {
             $asked = [];
@@ -532,6 +530,12 @@ trait Deeds
         return null;
     }
 
+    // Whether PHP gives a model of its own for a relation that finds none. Only some relations can.
+    private static function defaulted(Illuminate\Database\Eloquent\Relations\Relation $relation): bool
+    {
+        return property_exists($relation, 'withDefault') && (new ReflectionProperty($relation, 'withDefault'))->getValue($relation);
+    }
+
     // The model that a polymorphic relation of the row names.
     private function owner(string $class, string $name, string $held, bool $trashed): ?array
     {
@@ -548,7 +552,7 @@ trait Deeds
         if (!$relation instanceof Illuminate\Database\Eloquent\Relations\MorphTo) return $held==='draft' ? throw new NoRust("it loads $name") : null;
         $read = fn(string $column)=>$this->ofRow(new E\PropertyFetch(new E\Variable('row'), $column), ['row'=>[$held!=='draft' ? "model:$class" : "row:$class",$held]]);
         [$kind, $key] = [$read($relation->getMorphType()),$read($relation->getForeignKeyName())];
-        $by = ['Uuid'=>'by_uuid','i64'=>'by_id'][ltrim(substr($key[0], 7), '?')] ?? throw new NoRust("it loads $name");
+        $by = $this->morphBy($relation, ltrim(substr($key[0], 7), '?')) ?? throw new NoRust("it loads $name");
         $some = static fn(array $one)=>str_starts_with($one[0], 'column:?') ? $one[1] : "Some({$one[1]})";
         return ['?morphable',"match ({$some($kind)}, {$some($key)}) { (Some(kind), Some(key)) => crate::models::Morphable::$by(&kind, key, ".($trashed ? 'true' : 'false').$this->at($m, $held).').await?, _ => None }'];
     }
@@ -599,7 +603,9 @@ trait Deeds
         if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && in_array($test=class_basename((string)$x->name), ['blank','filled'], true)) {
             [$type, $value] = $this->typed($x->args[0]->value, $scope);
             if (!str_starts_with($type, 'column:?')) throw new NoRust("$test() of a $type");
-            return ($test==='filled' ? '!' : '').$value.($type==='column:?String' ? '.is_none_or(|text| text.trim().is_empty())' : '.is_none()');
+            $kind = substr($type, 8);
+            if ($kind!=='String' && !in_array($kind, ['i16','i32','i64','f32','f64','bool','Decimal','Uuid','Timestamp','Date','Time'], true) && !in_array($kind, $this->enums, true)) throw new NoRust("$test() of a $kind");
+            return ($test==='filled' ? '!' : '').$value.($kind==='String' ? '.is_none_or(|text| text.trim().is_empty())' : '.is_none()');
         }
         $kind = function (E $x) use ($scope): ?array {
             if (!$x instanceof E\Instanceof_ || !$x->class instanceof Node\Name || !$x->expr instanceof E\Variable || ($scope[$x->expr->name][0] ?? '')!=='?morphable' || !isset($this->models[(string)$x->class])) return null;

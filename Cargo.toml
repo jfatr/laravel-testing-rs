@@ -7,7 +7,7 @@ description = "Laravel test sessions, Pest migration and a Cargo test runner for
 repository = "https://github.com/jfatr/laravel-testing-rs"
 rust-version = "1.99"
 include = [
-    "/src/**", "/README.md", "/TIA.md", "/LICENSE", "php/pool-router.php",
+    "/build.rs", "/src/**", "/README.md", "/TIA.md", "/LICENSE", "php/pool-router.php",
     "migration/unit/**",
     "migration/browser-accessibility.rs",
     "migration/browser-compiler.php",
@@ -42,6 +42,7 @@ include = [
     "migration/cases.php",
     "migration/compare.php",
     "migration/groups.php",
+    "migration/jobs.php",
     "migration/junit.php",
     "migration/known.txt",
     "migration/migrate.php",
@@ -58,7 +59,13 @@ include = [
     "migration/mobile.mjs",
     "migration/mobile/*.mjs",
     "migration/octane.php",
+    "migration/outline.php",
+    "migration/project-functions.php",
+    "migration/project-module.php",
+    "migration/relation-type.php",
+    "migration/rows.php",
     "migration/source.php",
+    "migration/tenant-tables.php",
     "migration/runner/*.php",
     "migration/tia/extension.toml",
     "migration/tia/extension.lock",
@@ -96,10 +103,18 @@ axum = "0.8"
 reqwest = {version="0.13", default-features=false,features=["rustls-no-provider","stream"]}
 rustls = {version="0.23", default-features=false,features=["aws_lc_rs","std"]}
 
+proc-macro2 = "1"
+quote = "1"
+regex = "1"
+syn = { version = "2", features = ["full", "visit"] }
+
+[build-dependencies]
+quote = "1"
+syn = { version = "2", features = ["full"] }
+
 [dev-dependencies]
 # Stops the clock in the tests that wait.
 tokio = { version = "1", features = ["test-util"] }
-regex = "1"
 
 [features]
 octane-lab = []

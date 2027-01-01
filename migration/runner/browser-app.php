@@ -33,6 +33,7 @@ set_exception_handler(static function (Throwable $error): never { fwrite(STDERR,
 require dirname(__DIR__).'/tenant-tables.php';
 require dirname(__DIR__).'/relation-type.php';
 require __DIR__.'/reaches.php';
+require __DIR__.'/steady.php';
 if ($boot = (string) getenv('LARAVEL_TEST_BOOT')) {
     TenantTables::before();
     (static function () use ($boot, $app): void { require $boot; })();
@@ -41,7 +42,9 @@ if (!is_dir($output)) mkdir($output, 0o777, true);
 
 function rust(string|int $text): string
 {
-    return '"'.addcslashes((string) $text, "\"\\\n\r\t").'"';
+    $text = addcslashes((string) $text, "\"\\\n\r\t");
+    // Rust compiles no text with the marks that change the direction of a line.
+    return '"'.(preg_replace_callback('/[\x{202A}-\x{202E}\x{2066}-\x{2069}]/u', static fn (array $mark) => sprintf('\u{%x}', mb_ord($mark[0], 'UTF-8')), $text) ?? $text).'"';
 }
 
 $report = json_decode(file_get_contents("$models/report.json"), true, flags: JSON_THROW_ON_ERROR);
@@ -106,10 +109,21 @@ foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/te
         }
     }
 }
+function codeOf(ReflectionMethod $method): string
+{
+    return implode('', array_slice((array) file((string) $method->getFileName()), $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1));
+}
+
 /** Whether the conditions of a relation are of the model, the clock, the user or the configuration: others in each test. */
 function changes(ReflectionMethod $method): bool
 {
-    $code = implode('', array_slice((array) file((string) $method->getFileName()), $method->getStartLine() - 1, $method->getEndLine() - $method->getStartLine() + 1));
+    $code = codeOf($method);
+    // steady() varies neither the configuration nor the session, which another method of the class may read.
+    preg_match_all('/\$this\s*->\s*(\w+)\s*\(/', $code, $called);
+    foreach (array_unique($called[1]) as $name) {
+        $other = method_exists($method->class, $name) ? new ReflectionMethod($method->class, $name) : null;
+        if ($other?->isUserDefined() && preg_match('/\b(?:config|session)\(|\b(?:Config|Session)::/i', codeOf($other))) return true;
+    }
     // The users of a role of laravel-permission are of its guard, which says nothing when all the guards have one model.
     if (str_contains($code, 'getModelForGuard(') && function_exists('getModelForGuard') && count(array_unique(array_filter(array_map(getModelForGuard(...), array_keys((array) config('auth.guards')))))) === 1)
         $code = str_replace("\$this->attributes['guard_name'] ?? config('auth.defaults.guard')", '', $code);
@@ -120,16 +134,75 @@ function changes(ReflectionMethod $method): bool
  * A relation that is more than its keys, as the SQL of the keys that it gives: with its pivot, its conditions and its
  * limit. Null for one whose PHP reads the model or the clock, which are others when the test runs.
  *
- * @return array{string, string, string, string}|null the column of the model, the SQL, its values and the orders, in Rust
+ * @return array{string, string, string, string, string}|null the column of the model, the SQL, its values, the orders and the limit, in Rust
  */
 function nestedRelation(string $class, ReflectionMethod $method): ?array
 {
     // The users of a role or of a permission are of the model of its guard, which is one when all the guards have it.
     $guards = str_contains((string) $method->getFileName(), '/spatie/laravel-permission/') ? array_unique(array_map(getModelForGuard(...), array_keys(config('auth.guards')))) : [];
-    if (count(array_filter($guards)) !== 1 && changes($method)) return null;
+    return count(array_filter($guards)) !== 1 && changes($method) ? null : steadyKeys($class, $method->name);
+}
+
+/** What no relation with a form in Rust may read, and the languages that it is asked in. */
+const RELATION_REFUSES = ['auth', 'auth.driver'];
+const RELATION_LOCALES = ['en', 'zz'];
+
+/**
+ * The same of any relation, also one that a provider gives the model with `resolveRelationUsing()`. Its code may be
+ * anywhere, so it is asked at two times. The clock is `now`.
+ *
+ * @return array{string, string, string, string, string}|null
+ */
+function steadyKeys(string $class, string $name): ?array
+{
+    return steady(static fn (string $now): ?array => relationKeys($class, $name, $now), RELATION_REFUSES, RELATION_LOCALES)[0] ?? null;
+}
+
+/** Whether a relation has the same conditions and orders at two times. */
+function isSteady(string $class, string $name): bool
+{
+    try {
+        return steady(static function () use ($class, $name): array {
+            $model = new $class;
+            // One that is stored throws for a column that it doesn't have.
+            $model->exists = true;
+            $query = R\Relation::noConstraints(static fn () => $model->{$name}())->getQuery()->getQuery();
+            return [$query->toSql(), $query->getBindings()];
+        }, RELATION_REFUSES, RELATION_LOCALES) !== null;
+    } catch (Throwable) {
+        return false;
+    }
+}
+
+/**
+ * What `->withDefault()` gives the model of a relation that finds none: the column that gets the key of its owner and that
+ * of the owner, and its attributes as JSON, or '' when only PHP can make it.
+ *
+ * @return array{string, string, string}|null
+ */
+function fallback(R\Relation $relation): ?array
+{
+    if (!method_exists($relation, 'withDefault')) return null;
+    $given = (fn () => $this->withDefault)->call($relation);
+    if (!$given) return null;
+    $given = $given === true ? [] : $given;
+    $keys = $relation instanceof R\HasOneOrMany ? [$relation->getForeignKeyName(), $relation->getLocalKeyName()] : ['', ''];
+    if ($relation instanceof R\MorphTo || !is_array($given) || is_callable($given) || array_filter($given, static fn (mixed $value) => !is_scalar($value) && $value !== null)) return [...$keys, ''];
+    return [...$keys, (string) json_encode((object) $given, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION)];
+}
+
+/** The global scopes of its model that a relation leaves out. */
+function removedScopes(R\Relation $relation): array
+{
+    return array_values(array_intersect($relation->getQuery()->removedScopes(), array_keys($relation->getRelated()->getGlobalScopes())));
+}
+
+/** @return array{string, string, string, string, string}|null */
+function relationKeys(string $class, string $name, string $now): ?array
+{
     $parent = 918273645;
     try {
-        $relation = R\Relation::noConstraints(static fn () => (new $class)->{$method->name}());
+        $relation = R\Relation::noConstraints(static fn () => (new $class)->{$name}());
         $key = match (true) {
             $relation instanceof R\BelongsToMany => $relation->getParentKeyName(),
             $relation instanceof R\HasOneOrMany, $relation instanceof R\HasManyThrough, $relation instanceof R\HasOneThrough => $relation->getLocalKeyName(),
@@ -139,40 +212,47 @@ function nestedRelation(string $class, ReflectionMethod $method): ?array
         $model = (new $class)->setRawAttributes([$key => $parent]);
         // `->limit(1)` of a model that isn't saved is a limit for each parent, for eager loads.
         $model->exists = true;
-        $relation = $model->{$method->name}();
+        $relation = $model->{$name}();
         $related = $relation->getRelated();
         $query = clone $relation->getQuery()->getQuery();
         // The rows in between that are deleted, which a scope of the relation leaves out.
         if (($relation instanceof R\HasManyThrough || $relation instanceof R\HasOneThrough) && $relation->throughParentSoftDeletes() && !in_array('SoftDeletableHasManyThrough', $relation->getQuery()->removedScopes(), true))
             $query->whereNull($relation->getParent()->getQualifiedDeletedAtColumn());
+        // What who asks for these keys can't say again. Before toSql(), which adds the join of the one of many.
+        $own = $relation instanceof R\BelongsToMany || $relation instanceof R\HasManyThrough || $relation instanceof R\HasOneThrough ? 1 : 0;
+        if ($query->offset || $query->groupLimit || $query->groups || $query->havings || $query->unions || count($query->joins ?? []) > $own) return null;
         $orders = [];
         foreach ($query->orders ?? [] as $order) {
             $name = is_string($order['column'] ?? null) && preg_match('/^(?:'.preg_quote($related->getTable(), '/').'\.)?(\w+)$/D', $order['column'], $found) ? $found[1] : null;
-            // With a limit, the order is of the keys too; without one, an order by something else is lost.
-            if ($name === null && !$query->limit) return null;
+            // Who asks for these keys orders the rows again, which it can't by something else.
+            if ($name === null) return null;
             // `order by "name"` of a pivot's column, not of the model's.
-            if ($name !== null && $relation instanceof R\BelongsToMany && !str_contains($order['column'], '.') && in_array($name, $relation->getPivotColumns(), true)) return null;
-            if ($name !== null) $orders[] = '('.rust($name).', '.rust(strtolower($order['direction'])).')';
+            if ($relation instanceof R\BelongsToMany && !str_contains($order['column'], '.') && in_array($name, $relation->getPivotColumns(), true)) return null;
+            $orders[] = '('.rust($name).', '.rust(strtolower($order['direction'])).')';
         }
-        if (!$query->limit) $query->reorder();
+        // So is the limit, which counting leaves out.
+        $limit = $query->limit;
+        $query->limit = null;
+        $query->reorder();
         $query->grammar = new Illuminate\Database\Query\Grammars\PostgresGrammar($query->getConnection());
         $query->columns = [$related->getQualifiedKeyName()];
         $sql = TenantTables::sql($query->toSql());
         $values = [];
         foreach ($query->getBindings() as $value) {
             if ($value instanceof BackedEnum) $value = $value->value;
+            if ($value instanceof DateTimeInterface) $value = $value->format('Y-m-d H:i:s');
             if (!is_scalar($value) && $value !== null) return null;
-            $values[] = $value === $parent || $value === (string) $parent ? 'parent' : json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR);
+            $values[] = $value === $now ? 'now' : ($value === $parent || $value === (string) $parent ? 'parent' : json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR));
         }
     } catch (Throwable) {
         return null;
     }
-    return in_array('parent', $values, true) ? [rust($key), rust($sql), '&['.implode(', ', array_map(rust(...), $values)).']', '&['.implode(', ', $orders).']'] : null;
+    return in_array('parent', $values, true) ? [rust($key), rust($sql), '&['.implode(', ', array_map(rust(...), $values)).']', '&['.implode(', ', $orders).']', $limit === null ? 'None' : "Some($limit)"] : null;
 }
 
 $parser = (new PhpParser\ParserFactory)->createForHostVersion();
 $remote = getenv('LARAVEL_TEST_MODELS_EVENTS') === 'php';
-$castKinds = $castDates = $jsonKeys = $defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $constrained = $trashed = $shaped = $nested = $pivots = $joined = $pivotKeys = $serialized = $polymorph = $morphClasses = $morphTos = $morphOwners = [];
+$castKinds = $castDates = $jsonKeys = $defaults = $facts = $setters = $mutators = $parents = $casts = $related = $one = $fallbacks = $constrained = $shaped = $nested = $pivots = $joined = $pivotKeys = $unscoped = $serialized = $polymorph = $morphClasses = $morphTos = $morphOwners = [];
 $typed = '';
 $hard = $unheard = [];
 foreach (array_unique($classes) as $class) {
@@ -277,6 +357,7 @@ foreach (array_unique($classes) as $class) {
             if ($json && is_string($relation->getForeignKeyName()) && !str_contains($relation->getForeignKeyName(), '[]->') && !$relation->getQuery()->getQuery()->wheres && !$relation->getQuery()->getQuery()->orders)
                 $jsonKeys[] = '    ('.rust($class).', '.rust($method->name).', '.rust($relation->getForeignKeyName()).', '.rust($relation->getOwnerKeyName()).'),';
             if ($relation instanceof R\BelongsTo && !$json || $relation instanceof R\HasOne || $relation instanceof R\MorphOne || $relation instanceof R\HasOneThrough) $one[] = '    ('.rust($class).', '.rust($method->name).'),';
+            if (($made = fallback($relation)) !== null) $fallbacks[] = '    ('.rust($class).', '.rust($method->name).', '.implode(', ', array_map(rust(...), $made)).'),';
             // `hasMany(...)->where(...)->latest()`: the evaluator knows its keys, and not the rest.
             $query = $relation->getQuery()->getQuery();
             if ($relation instanceof R\MorphOneOrMany) $polymorph[] = '    ('.implode(', ', array_map(rust(...), [$class, $method->name, $relation->getRelated()::class, $relation->getMorphType(), $relation->getMorphClass(), $relation->getForeignKeyName(), $relation->getLocalKeyName()])).'),';
@@ -288,14 +369,11 @@ foreach (array_unique($classes) as $class) {
             if ($relation instanceof R\BelongsToMany) $joined[] = '    ('.rust($class).', ('.implode(', ', array_map(rust(...), [
                 $method->name, TenantTables::name($relation->getRelated()->getConnectionName(), $relation->getTable()), $relation->getForeignPivotKeyName(), $relation->getRelatedPivotKeyName(), $relation->getParentKeyName(), $relation->getRelatedKeyName(), $relation->createdAt() ?? '', $relation->updatedAt() ?? '',
             ])).', '.(in_array($relation->createdAt(), $relation->getPivotColumns(), true) ? 'true' : 'false').'), '.($relation instanceof R\MorphToMany ? rust($relation->getMorphType()).', '.rust($relation->getMorphClass()) : '"", ""').'),';
-            // `->withTrashed()` of the relation: its deleted rows too. Another scope that it leaves out is of PHP.
-            $removed = array_intersect($relation->getQuery()->removedScopes(), array_keys($relation->getRelated()->getGlobalScopes()));
-            if (in_array(Illuminate\Database\Eloquent\SoftDeletingScope::class, $removed, true)) $trashed[] = '    ('.rust($class).', '.rust($method->name).'),';
-            if (array_diff($removed, [Illuminate\Database\Eloquent\SoftDeletingScope::class])) {
-                $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
-                continue;
-            }
+            // `->withTrashed()` of the relation, its deleted rows too, and any other scope that it leaves out.
+            if ($removed = removedScopes($relation)) $unscoped[] = '    ('.rust($class).', '.rust($method->name).', '.$names($removed).'),';
             $ofMany = method_exists($relation, 'isOneOfMany') && $relation->isOneOfMany();
+            // The query of which row it is has scopes of its own.
+            if ($ofMany && array_diff($removed, [Illuminate\Database\Eloquent\SoftDeletingScope::class])) $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
             // has() asks for the one of many with a method that staudenmeir/eloquent-json-relations replaces, where any of
             // them will do.
             if ($ofMany && !str_starts_with((new ReflectionMethod($relation, 'getRelationExistenceQuery'))->getFileName(), dirname((string) (new ReflectionClass(R\Relation::class))->getFileName()).'/'))
@@ -313,7 +391,8 @@ foreach (array_unique($classes) as $class) {
                 continue;
             }
             // `->latestOfMany()`: which of the rows it is, is in a join.
-            if (!$query->wheres && !$query->orders && !$query->limit && !$ofMany && !$relation instanceof R\MorphToMany) continue;
+            $isPlain = $query->limit === null && !$query->offset && !$query->groupLimit && !$query->groups && !$query->havings && !$query->unions && !$query->distinct && !($relation instanceof R\BelongsToMany ? array_slice($query->joins ?? [], 1) : $query->joins);
+            if (!$query->wheres && !$query->orders && $isPlain && !$ofMany && !$relation instanceof R\MorphToMany) continue;
             // Columns compared with a value, and orders by them; anything else is of PHP.
             $table = $relation->getRelated()->getTable();
             $column = static fn (mixed $name) => is_string($name) && preg_match('/^(?:'.preg_quote($table, '/').'\.)?(\w+)$/D', $name, $found) ? $found[1] : null;
@@ -331,12 +410,23 @@ foreach (array_unique($classes) as $class) {
             }
             foreach ($query->orders ?? [] as $order) $orders[] = ($name = $column($order['column'] ?? null)) !== null ? '('.rust($name).', '.rust(strtolower($order['direction'])).')' : null;
             // The constraints of its parent's class, which every query of it has, are not the relation's.
-            if ($query->limit || $ofMany || $relation instanceof R\BelongsToMany || changes($method) || in_array(null, [...$wheres, ...$orders], true)) {
+            if (!$isPlain || $ofMany || $relation instanceof R\BelongsToMany || in_array(null, [...$wheres, ...$orders], true) || changes($method) || !isSteady($class, $method->name)) {
                 if ($sql = nestedRelation($class, $method)) $nested[] = '    ('.rust($class).', '.rust($method->name).', '.implode(', ', $sql).'),';
                 else $constrained[] = '    ('.rust($class).', '.rust($method->name).'),';
             }
             else $shaped[] = '    ('.rust($class).', '.rust($method->name).', &['.implode(', ', $wheres).'], &['.implode(', ', $orders).']),';
         }
+    }
+    // Those that a provider gives it. What says who they are is private.
+    foreach (array_keys((fn () => static::$relationResolvers[$class] ?? [])->bindTo(null, Model::class)()) as $name) {
+        if (isset($relations[$name]) || method_exists($class, $name) || !$sql = steadyKeys($class, $name)) continue;
+        $relation = R\Relation::noConstraints(static fn () => $model->{$name}());
+        $relations[$name] = $relation->getRelated()::class;
+        $related[] = '    ('.rust($class).', '.rust($name).', '.rust($relation->getRelated()::class).'),';
+        if ($relation instanceof R\HasOne || $relation instanceof R\MorphOne || $relation instanceof R\HasOneThrough) $one[] = '    ('.rust($class).', '.rust($name).'),';
+        if (($made = fallback($relation)) !== null) $fallbacks[] = '    ('.rust($class).', '.rust($name).', '.implode(', ', array_map(rust(...), $made)).'),';
+        if ($scopes = removedScopes($relation)) $unscoped[] = '    ('.rust($class).', '.rust($name).', '.$names($scopes).'),';
+        $nested[] = '    ('.rust($class).', '.rust($name).', '.implode(', ', $sql).'),';
     }
     $columns = array_values($written[$class]['columns'] ?? []);
     // An accessor over a column is what reading the column gives.
@@ -454,15 +544,26 @@ foreach (array_keys($facts) as $class) {
 
 $routes = $paths = [];
 foreach (Illuminate\Support\Facades\Route::getRoutes() as $route) {
+    // The form requests of its action, with their parents; `//` is for one that can't be told: that of a domain, or of an action that isn't there.
+    $forms = $route->getDomain() ? ['//'] : [];
+    try {
+        foreach ($route->signatureParameters(['subClass' => Illuminate\Foundation\Http\FormRequest::class]) as $parameter) {
+            $form = Illuminate\Support\Reflector::getParameterClassName($parameter);
+            array_push($forms, $form, ...array_filter(array_values(class_parents($form)), static fn ($parent) => is_a($parent, Illuminate\Foundation\Http\FormRequest::class, true)));
+        }
+    } catch (Throwable) {
+        $forms[] = '//';
+    }
+    $forms = '&['.implode(', ', array_map(rust(...), array_values(array_unique($forms)))).']';
     // As Symfony compiles it, without its delimiters and flags. A fallback is no route of its own.
-    if (!$route->isFallback) $paths[] = '    ('.rust(implode('|', $route->methods())).', '.rust(substr($regex = $route->toSymfonyRoute()->compile()->getRegex(), 1, (int) strrpos($regex, '}') - 1)).'),';
+    if (!$route->isFallback) $paths[] = '    ('.rust(implode('|', $route->methods())).', '.rust(substr($regex = $route->toSymfonyRoute()->compile()->getRegex(), 1, (int) strrpos($regex, '}') - 1)).', '.$forms.'),';
     if (!$route->getName()) continue;
     $fields = array_map(static fn ($name, $field) => '('.rust($name).', '.rust($field).')', array_keys($route->bindingFields()), $route->bindingFields());
     $routes[] = '    ('.rust($route->getName()).', '.rust(($route->getDomain() ? '//'.$route->getDomain() : '').'/'.ltrim($route->uri(), '/')).', &['.implode(', ', $fields).']),';
 }
 sort($routes);
+// In their order: Laravel takes the first one that matches.
 $paths = array_unique($paths);
-sort($paths);
 // The configuration that the tests name, and nothing else of it: a key may be a secret.
 $named = $configured = [];
 foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests", FilesystemIterator::SKIP_DOTS)) as $file)
@@ -499,6 +600,8 @@ foreach (array_keys($asked) as $class) {
 }
 // What Sanctum begins its tokens with.
 if (class_exists('Laravel\Sanctum\Sanctum')) $named['sanctum.token_prefix'] = true;
+// The brokers of passwords, which a test names by one word.
+foreach (array_keys((array) config('auth.passwords')) as $broker) $named += ['auth.defaults.passwords' => true, "auth.passwords.$broker.table" => true, "auth.passwords.$broker.expire" => true, "auth.passwords.$broker.driver" => true];
 // And what the observers and the classes that make data read of it with `config('...')` or `Config::string('...')`: the
 // evaluator runs them.
 foreach (["$root/app/Observers", "$root/database", ...array_map(static fn (string $folder): string => "$root/$folder", json_decode((string) getenv('LARAVEL_TEST_DATA_FOLDERS'), true) ?: [])] as $folder)
@@ -506,6 +609,8 @@ foreach (["$root/app/Observers", "$root/database", ...array_map(static fn (strin
         if (str_ends_with((string) $file, '.php') && preg_match_all('/\b(?:config|Config::\w+)\(\s*\'([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)\'/', (string) file_get_contents((string) $file), $found)) $named += array_flip($found[1]);
 // What the registrar of the permissions tells of their tables.
 if (class_exists('Spatie\\Permission\\PermissionRegistrar')) $named += ['permission.column_names.permission_pivot_key' => true, 'permission.column_names.role_pivot_key' => true];
+// The column of a shared table that says whose row it is.
+if (is_string(config('tenancy.models.tenant'))) $named['tenancy.models.tenant_key_column'] = true;
 // And the language that a text falls back to.
 $translates = array_values(array_filter(array_keys($facts), static fn ($class) => in_array('Spatie\\Translatable\\HasTranslations', class_uses_recursive($class), true)));
 if ($translates) $named['app.fallback_locale'] = true;
@@ -558,7 +663,7 @@ if (is_string($tenantModel) && class_exists($tenantModel)) {
     }
     // Whether the tenants share the tables, each row with its tenant: nothing changes the database for one.
     $shared = !array_filter((array) config('tenancy.bootstrappers'), static fn ($class): bool => is_string($class) && preg_match('/Database|Postgres|RLS/', class_basename($class)) === 1);
-    $tenancy[] = '    Tenancy { model: '.rust($tenantModel).', prefix: '.rust((string) config('tenancy.database.prefix')).', suffix: '.rust((string) config('tenancy.database.suffix')).', schemas: '.(str_ends_with($manager, 'PostgreSQLSchemaManager') ? 'true' : 'false').', creates: '.($creates ? 'true' : 'false').', shared: '.($shared ? 'true' : 'false')
+    $tenancy[] = '    Tenancy { model: '.rust($tenantModel).', prefix: '.rust((string) config('tenancy.database.prefix')).', suffix: '.rust((string) config('tenancy.database.suffix')).', schemas: '.(str_ends_with($manager, 'PostgreSQLSchemaManager') ? 'true' : 'false').', creates: '.($creates ? 'true' : 'false').', shared: '.($shared ? 'true' : 'false').', column: '.rust((string) (config('tenancy.models.tenant_key_column') ?? 'tenant_id'))
         .', central: &['.implode(', ', array_map(rust(...), is_array($path) ? $path : preg_split('/[\s,"\']+/', $path, -1, PREG_SPLIT_NO_EMPTY))).'], config: &['.implode(', ', array_map(static fn ($column, $keys) => '('.rust($column).', &['.implode(', ', array_map(rust(...), (array) $keys)).'])', array_keys($settings), $settings)).'] },';
 }
 // The models that keep the columns that their table lacks in one of JSON.
@@ -703,6 +808,8 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
 '.'pub static ROOT: &str = '.rust($root).";\n".
     '/// Where its URLs start in a test.
 '.'pub static URL: &str = '.rust((string) config('app.url')).";\n".
+    "/// What each connection to the database of PHP begins with: a TIMESTAMP of MySQL is read by the clock of the session.\npub static SESSION: &[&str] = &[".
+    (in_array(Illuminate\Support\Facades\DB::connection()->getDriverName(), ['mysql', 'mariadb'], true) ? rust('SET time_zone = '.(($zone = Illuminate\Support\Facades\DB::connection()->getConfig('timezone')) === null ? 'DEFAULT' : "'$zone'")) : '')."];\n\n".
     'pub static TIMEZONE: &str = '.rust(config('app.timezone')).";\n\n/// The casts of each model: class, column, cast.\npub static CASTS: &[(&str, &str, &str)] = &[\n".implode("\n", $casts)."\n];\n\n".
     "/// The configuration that the tests name: key, JSON.\npub static CONFIG: &[(&str, &str)] = &[\n".implode("\n", $configured)."\n];\n\n".
     "/// The connections that models name, with their schemas.\npub static CONNECTIONS: &[(&str, &[&str])] = &[\n".implode("\n", $places)."\n];\n\n".
@@ -711,18 +818,19 @@ file_put_contents("$output/app.rs", "// Written by `cargo laravel-test browser`:
     "/// The columns that a mutator of PHP changes, and why it has no Rust form.\npub static MUTATORS: &[(&str, &str, &str)] = &[\n".implode("\n", $mutators)."\n];\n\n".
     "/// The models whose saves nothing of the application hears.\npub static SILENT: &[&str] = &[\n".implode("\n", $silent)."\n];\n\n".
     "/// The named routes: name, URI and the columns that bind its parameters.\npub static ROUTES: &[(&str, &str, &[(&str, &str)])] = &[\n".implode("\n", $routes)."\n];\n\n".
-    "/// Every route: its methods and the pattern of its path.\npub static PATHS: &[(&str, &str)] = &[\n".implode("\n", $paths)."\n];\n\n".
+    "/// Every route, in their order: its methods, the pattern of its path and its form requests.\npub static PATHS: &[(&str, &str, &[&str])] = &[\n".implode("\n", $paths)."\n];\n\n".
     "/// The relations: class, name, the class that they give.\npub static RELATED: &[(&str, &str, &str)] = &[\n".implode("\n", $related)."\n];\n\n".
     "/// Those that give one model.\npub static ONE: &[(&str, &str)] = &[\n".implode("\n", $one)."\n];\n\n".
+    "/// What a relation of one gives when it finds no model: class, name, the column that gets the key of its owner and that of the owner, and its attributes as JSON, or nothing when only PHP can make it.\npub static FALLBACKS: &[(&str, &str, &str, &str, &str)] = &[\n".implode("\n", $fallbacks)."\n];\n\n".
     "/// Those with more than their keys: conditions or an order.\npub static CONSTRAINED: &[(&str, &str)] = &[\n".implode("\n", $constrained)."\n];\n\n".
-    "/// Those that have the deleted rows too.\npub static TRASHED: &[(&str, &str)] = &[\n".implode("\n", $trashed)."\n];\n\n".
+    "/// The global scopes that a relation takes away, `withTrashed()` too: class, name, the scopes.\npub static UNSCOPED: &[(&str, &str, &[&str])] = &[\n".implode("\n", $unscoped)."\n];\n\n".
     "/// The casts that are a class: its name, its parents and its interfaces.\npub static CAST_KINDS: &[(&str, &[&str])] = &[\n".implode("\n", $castKinds)."\n];\n\n".
     "/// The casts of a class whose get() says that it gives a date.\npub static CAST_DATES: &[&str] = &[\n".implode("\n", $castDates)."\n];\n\n".
     "/// Those whose keys are in a column of JSON: class, name, the path of the keys, the column that has each one.\npub static JSON_KEYS: &[(&str, &str, &str, &str)] = &[\n".implode("\n", $jsonKeys)."\n];\n\n".
     "/// Those with conditions and orders on their columns: class, name, the conditions (column, operator, JSON), the orders.\n#[allow(clippy::type_complexity)]\npub static SHAPED: &[(&str, &str, &[(&str, &str, &str)], &[(&str, &str)])] = &[\n".implode("\n", $shaped)."\n];\n\n".
-    "/// Those that SQL says: class, name, the column of the model that they compare, the query of their keys, its values as JSON (`parent`, that column) and the orders.\n#[allow(clippy::type_complexity)]\npub static NESTED: &[(&str, &str, &str, &str, &[&str], &[(&str, &str)])] = &[\n".implode("\n", $nested)."\n];\n\n".
+    "/// Those that SQL says: class, name, the column of the model that they compare, the query of their keys, its values as JSON (`parent`, that column, and `now`), the orders and the limit.\n#[allow(clippy::type_complexity)]\npub static NESTED: &[(&str, &str, &str, &str, &[&str], &[(&str, &str)], Option<i64>)] = &[\n".implode("\n", $nested)."\n];\n\n".
     "/// The rows of the pivot of each relation of many to many, as a model has its own, and the column and the name of the model's class in a polymorphic one.\n#[allow(clippy::type_complexity)]\npub static JOINED: &[(&str, (&str, &str, &str, &str, &str, &str, &str, &str, bool), &str, &str)] = &[\n".implode("\n", $joined)."\n];\n\n".
-    "/// The tenants of the application: their model, the names of their databases or schemas, those of the central application and the columns that change the configuration.\npub struct Tenancy {\n    pub model: &'static str,\n    pub prefix: &'static str,\n    pub suffix: &'static str,\n    pub schemas: bool,\n    pub creates: bool,\n    pub shared: bool,\n    pub central: &'static [&'static str],\n    pub config: &'static [(&'static str, &'static [&'static str])],\n}\npub static TENANCY: &[Tenancy] = &[\n".implode("\n", $tenancy)."\n];\n\n".
+    "/// The tenants of the application: their model, the names of their databases or schemas, those of the central application and the columns that change the configuration.\npub struct Tenancy {\n    pub model: &'static str,\n    pub prefix: &'static str,\n    pub suffix: &'static str,\n    pub schemas: bool,\n    pub creates: bool,\n    pub shared: bool,\n    pub column: &'static str,\n    pub central: &'static [&'static str],\n    pub config: &'static [(&'static str, &'static [&'static str])],\n}\npub static TENANCY: &[Tenancy] = &[\n".implode("\n", $tenancy)."\n];\n\n".
     "/// The models that keep the columns that their table lacks in one of JSON: class, that column, the columns of the table.\npub static VIRTUAL: &[(&str, &str, &[&str])] = &[\n".implode("\n", $virtual)."\n];\n\n".
     "/// The models whose queries a package keeps in the cache.\npub static CACHED: &[&str] = &[\n".implode("\n", array_map(static fn ($class) => '    '.rust($class).',', $cached))."\n];\n\n".
     "/// The models whose dates have a format of their own in the table: class, that format.\npub static DATE_FORMATS: &[(&str, &str)] = &[\n".implode("\n", $dateFormats)."\n];\n\n".

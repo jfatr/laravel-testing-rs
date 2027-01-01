@@ -114,7 +114,7 @@ final class BrowserPage
         $hosts=json_decode(getenv('UNIT_PAGE_HOSTS') ?: '[]',true);
         $hasHosts=$hosts && Registry::$server;
         if ($hasHosts) require_once __DIR__.'/project.php';
-        return $hasHosts ? Project::address($url,$hosts) : applicationPath($url,getenv('UNIT_BROWSER_URL') ?: null);
+        return $hasHosts ? Project::address($url,$hosts) : applicationAddress($url,getenv('UNIT_BROWSER_URL') ?: null);
     }
 
     // The first page of a test process can come before its host listens. A host that stopped has no directory:

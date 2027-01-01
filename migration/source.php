@@ -685,9 +685,21 @@ if (realpath($argv[0])===__FILE__) {
     foreach (array_keys($incomplete) as $path) echo "incomplete: $path\n";
 }
 
+// The first absolute path of the project that a translation has and its test, $written, does not. The root can also begin a
+// longer name, or an address such as /application: it counts alone, or before something that the project has.
+function diskPath(string $code, string $root, string $written): ?string
+{
+    preg_match_all('~(?<![\w.-])'.preg_quote($root,'~').'(?:/([^/\s"\'\\\\]+)[^\s"\'\\\\]*)?(?![\w-])~',$code,$found,PREG_SET_ORDER);
+    foreach ($found as $match) {
+        if ((!isset($match[1]) || file_exists("$root/$match[1]")) && !str_contains($written,$match[0])) return $match[0];
+    }
+    return null;
+}
+
 // tests/Feature/UserTest.php is Feature/UserTest.rs. One that is not below tests/ keeps its whole path.
 function rustFile(string $path): string
 {
+    if (in_array('..',explode('/',$path),true)) throw new RuntimeException("Unexpected test path: $path");
     return preg_replace('~^tests/|\.php$~','',$path).'.rs';
 }
 
@@ -744,7 +756,7 @@ function runWhole(array &$row, array $tests, string $path, string $file): void
             $bytes = $item[2] ?? null;
             $expression = $bytes===null ? '$row' : 'hex2bin($row)';
             $code .= "\n// ".strtr($name,["\n"=>' ',"\r"=>' '])."\n".'// The translator has no form for it: PHP runs it whole.'."\npub fn $function() -> Result<()> {\n    let mut app = Application::for_case()?;\n".
-                '    let result = php!(app, "WholeTest::run($test, '.$expression.')", test = '.quoteRs($test).', row = '.quoteRs($bytes ?? $label).")?;\n    whole_case(app, result)\n}\n";
+                '    let result = php!(app, "WholeTest::run($test, '.$expression.', '.count($rows ?? []).')", test = '.quoteRs($test).', row = '.quoteRs($bytes ?? $label).")?;\n    whole_case(app, result)\n}\n";
         }
     }
     if ($code==='') return;
@@ -921,7 +933,10 @@ function translate(UnitCompiler $compiler, string $path, string $root, string $t
         static fn($m)=>'text(&std::env::current_dir()?.join("'.$m[1].'").to_string_lossy())',$code);
     // The comment above each case has the name too, with the whole path when it is short.
     $code = preg_replace_callback('~^// .*$~m',static fn($m)=>$clean($m[0]),$code);
-    if (str_contains($code.$bindings.$strict,$root)) throw new RuntimeException('The translation contains an absolute path');
+    if (diskPath("$code\n$bindings\n$strict",$root,$text)!==null) {
+        $row['review'] = [['reason'=>'an absolute path in the translation']];
+        return $row;
+    }
     $labels = [];
     foreach ($report['cases'] as $case) $labels[$case['rust']] = $clean($case['name']);
     $rust = new RustSource($code,$bindings,$strict,$compiler->enumName(...),$compiler->isEnumCase(...));

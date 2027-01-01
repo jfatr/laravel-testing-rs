@@ -178,6 +178,7 @@ trait UnitCatalogues
                 if ($key instanceof S\String_ && preg_match('/^[A-Z][A-Z0-9_]*_SEEDS?$/D',$key->value) &&
                     $default instanceof S\Int_) {
                     $raw = getenv($key->value);
+                    $this->lookups['env:'.$key->value] = $raw===false ? null : hash('sha256',$raw);
                     must($raw===false || preg_match('/^-?[0-9]{1,15}$/D',$raw),$value,'integer seed');
                     return new S\Int_(max(1,$raw===false ? $default->value : (int)$raw));
                 }

@@ -1022,8 +1022,8 @@ are fixed. Composer resolves Laravel, Pest and Octane within version ranges. `SE
 `php migration/record.php` runs random expressions (PHP functions, `Str`, `Arr`, collections and
 Carbon) in PHP and in the evaluator of `migration/unit/`, and prints each one with another answer.
 "Needs PHP" is no difference. The first line has the seed: `php migration/record.php SEED COUNT`
-repeats a run. Add the expression of a difference to `RECORDED` in `tests/php_functions.rs`. A
-workflow runs it each night with a new seed.
+repeats a run. Add the expression of a difference to `RECORDED` in `tests/php_functions.rs`. No
+workflow runs it: run it by hand with a new seed after a change of the evaluator.
 
 ### Public unit fixtures
 
@@ -1076,8 +1076,8 @@ a check in the test body, even when their assertions were defined in a hook.
 
 Bounded integer ranges can use `max(1, (int) env(...))` with integer defaults
 and process variables ending in `_SEED` or `_SEEDS`. Export overrides before
-translation and regenerate when they change. The compiler does not read
-Laravel's .env file. Each generated case seeds the application process when
+translation: with another value, `suite` and `unit-build.php` translate again. The
+compiler does not read Laravel's .env file. Each generated case seeds the application process when
 the source calls `mt_srand`. Nested literal registration providers produce one
 Rust test per combination and reject duplicate labels.
 

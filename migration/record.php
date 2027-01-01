@@ -20,6 +20,19 @@ ini_set('precision', '14');
 ini_set('serialize_precision', '-1');
 date_default_timezone_set('UTC');
 
+// Before the time that recording takes, and where the user is.
+if ($given = $argv[3] ?? null) {
+    if ($given[0] !== '/') {
+        $given = getcwd()."/$given";
+    }
+    if (!@fopen($given, 'x')) {
+        fwrite(STDERR, "ANSWERS is a new file, and $given is there or can't be made\n");
+        exit(2);
+    }
+    $isWhole = false;
+    register_shutdown_function(static function () use ($given, &$isWhole): void { $isWhole || unlink($given); });
+}
+
 $seed = (int) ($argv[1] ?? random_int(1, 999_999_999));
 $count = (int) ($argv[2] ?? 50_000);
 mt_srand($seed);
@@ -101,11 +114,16 @@ fclose($out);
 echo "php migration/record.php $seed $count\n";
 
 chdir(__DIR__.'/..');
-$answers = $argv[3] ?? "$file.answers";
+$answers = "$file.answers";
 putenv("RECORDED=$file");
 putenv("ANSWERS=$answers");
 passthru('cargo test --quiet --locked --test php_functions -- --ignored --exact the_evaluator_gives_what_was_recorded >&2', $status);
-$status === 0 || exit("The evaluator stopped before the end\n");
+if ($status !== 0) {
+    fwrite(STDERR, "The evaluator stopped before the end\n");
+    unlink($file);
+    @unlink($answers);
+    exit(1);
+}
 
 $told = ['right' => 0, 'needs PHP' => 0, 'wrong' => 0];
 foreach (file($answers, FILE_IGNORE_NEW_LINES) as $line) {
@@ -118,7 +136,10 @@ foreach (file($answers, FILE_IGNORE_NEW_LINES) as $line) {
 }
 echo "\n", array_sum($told), " expressions of the seed $seed: $told[right] right, {$told['needs PHP']} need PHP, $told[wrong] wrong\n";
 unlink($file);
-isset($argv[3]) || unlink($answers);
+if ($given) {
+    $isWhole = copy($answers, $given);
+}
+unlink($answers);
 exit($told['wrong'] ? 1 : 0);
 
 __halt_compiler();

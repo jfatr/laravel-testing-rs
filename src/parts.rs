@@ -2,10 +2,12 @@
 //! puts itself in front of rustc for that file: it compiles the runtime once and the tests as some
 //! libraries, at the same time, and then the program that calls them. The file stays as it is, and
 //! without this it compiles whole, as with `cargo test`.
+use crate::process::Start;
 use crate::suite::{digest, hex, publish, reuse};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
@@ -64,7 +66,7 @@ pub fn rustc_wrapper(args: &[String]) -> Option<i32> {
             Err(error) => eprintln!("{suite} compiles as one program: {error:#}"),
         }
     }
-    let status = Command::new(rustc).args(args).status();
+    let status = Command::new(rustc).args(args).finish();
     Some(status.ok().and_then(|status| status.code()).unwrap_or(1))
 }
 
@@ -100,12 +102,60 @@ const RUNTIME: &str = "\nmod pest_runtime_";
 const CASES: &str = "\npub(crate) mod pest_cases_";
 const OUTER: &str = "#[allow(unused_imports)]\nuse super::*;\n";
 
+/// Where a file of the head takes its cases from: `use super::RUNTIME::CASES as NAME;`.
+struct Use<'a> {
+    file: &'a str,
+    runtime: &'a str,
+    module: &'a str,
+    /// Its path, in the head.
+    path: Range<usize>,
+}
+
+fn uses(head: &str) -> impl Iterator<Item = Use<'_>> {
+    let (mut file, mut at) = (None, 0);
+    head.split_inclusive('\n').filter_map(move |line| {
+        let start = at + "use ".len();
+        at += line.len();
+        if line.starts_with("mod file_") {
+            file = line["mod ".len()..].strip_suffix(" {\n");
+        }
+        let (path, _) = line.strip_prefix("use ")?.split_once(" as ")?;
+        let (runtime, module) = path.strip_prefix("super::")?.split_once("::")?;
+        Some(Use {
+            file: file?,
+            runtime,
+            module,
+            path: start..start + path.len(),
+        })
+    })
+}
+
+/// The head with its cases in other crates: the name of the one of each file and runtime.
+fn headed<'a>(head: &'a str, mut parts: BTreeMap<(&'a str, &'a str), &str>) -> Result<String> {
+    let mut text = String::with_capacity(head.len());
+    let mut copied = 0;
+    for one in uses(head) {
+        if let Some(part) = parts.remove(&(one.file, one.runtime)) {
+            text.push_str(&head[copied..one.path.start]);
+            text.push_str(&format!("::{part}::{}", one.file));
+            copied = one.path.end;
+        }
+    }
+    ensure!(parts.is_empty(), "the cases of a file");
+    text.push_str(&head[copied..]);
+    Ok(text)
+}
+
 fn cut(source: &str) -> Option<Pieces> {
     let mut starts: Vec<usize> = source
         .match_indices(RUNTIME)
         .map(|(at, _)| at + 1)
         .collect();
     let head = source[..*starts.first()?].to_owned();
+    let mut files = BTreeMap::new();
+    for one in uses(&head) {
+        files.entry((one.runtime, one.module)).or_insert(one.file);
+    }
     starts.push(source.len());
     let (mut runtimes, mut cases) = (Vec::new(), Vec::new());
     for ends in starts.windows(2) {
@@ -123,12 +173,9 @@ fn cut(source: &str) -> Option<Pieces> {
             let block = body[ends[0]..ends[1]].trim_end();
             let (module, code) = block.strip_prefix("pub(crate) mod ")?.split_once(" {\n")?;
             let code = code.strip_suffix("\n}")?.strip_prefix(OUTER)?;
-            // The test file that uses it.
-            let used = format!("use super::{name}::{module} as ");
-            let before = &head[..head.find(&used)?];
-            let file = &before[before.rfind("\nmod file_")? + 5..];
             cases.push(Cases {
-                file: file.split_once(" {\n")?.0.to_owned(),
+                // The test file that uses it.
+                file: (*files.get(&(name, module))?).to_owned(),
                 runtime: name.to_owned(),
                 code: code.to_owned(),
             });
@@ -489,7 +536,7 @@ impl<'a> Program<'a> {
             })
             .collect();
         let mut parts: BTreeMap<usize, Library> = BTreeMap::new();
-        let mut head = pieces.head.clone();
+        let mut places = Vec::new();
         for one in &pieces.cases {
             let number = part_of(&one.file, count);
             let part = parts.entry(number).or_insert_with(|| Library {
@@ -505,13 +552,10 @@ impl<'a> Program<'a> {
             if !part.externs.contains(&one.runtime) {
                 part.externs.push(one.runtime.clone());
             }
-            let place = format!("\nmod {} {{\n", one.file);
-            let at = head.find(&place).context("the tests of a file")? + place.len();
-            let used = format!("use super::{}::", one.runtime);
-            let from = at + head[at..].find(&used).context("the cases of a file")?;
-            let to = from + head[from..].find(" as ").context("the name of the cases")?;
-            head.replace_range(from..to, &format!("use ::{}::{}", part.name, one.file));
+            places.push(((one.file.as_str(), one.runtime.as_str()), part.name.clone()));
         }
+        let places = places.iter().map(|(place, part)| (*place, part.as_str()));
+        let head = headed(&pieces.head, places.collect())?;
         let mut parts: Vec<Library> = parts.into_values().collect();
         parts.sort_by_key(|part| std::cmp::Reverse(part.code.len()));
 
@@ -557,7 +601,7 @@ impl<'a> Program<'a> {
 
     /// What every library depends on: the compiler, its arguments and the libraries it reads.
     fn base(&self, shared: &[String]) -> Result<Vec<u8>> {
-        let version = Command::new(self.rustc).arg("-vV").output()?;
+        let version = Command::new(self.rustc).arg("-vV").answer()?;
         ensure!(version.status.success(), "{} has no version", self.rustc);
         let mut hash = Sha256::new();
         hash.update(&version.stdout);
@@ -622,7 +666,7 @@ impl<'a> Program<'a> {
                 library.display()
             ));
         self.externs(&mut command, work, &one.externs);
-        self.done(&command.arg(&source).output()?, &one.name)?;
+        self.done(&command.arg(&source).answer()?, &one.name)?;
         let read = fs::read_to_string(&list)?;
         let key = self.key(&code, &read);
         // One that changed meanwhile may not be what the compiler read.
@@ -745,7 +789,7 @@ impl<'a> Program<'a> {
             .map(|one| one.name.clone())
             .collect();
         self.externs(&mut command, work, &names);
-        self.done(&command.output()?, "the program")?;
+        self.done(&command.answer()?, "the program")?;
         self.dependencies(work, &names)
     }
 
@@ -799,7 +843,7 @@ fn jobs() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cases, MOST, called, cut, inputs, lines, part_of, public};
+    use super::{Cases, MOST, called, cut, headed, inputs, lines, part_of, public};
 
     const SUITE: &str = r#"include!("support/application.rs");
 mod file_a1 {
@@ -862,6 +906,22 @@ fn two() {}
                 .replace("mod file_a1 {", "mod more {")),
             None
         );
+    }
+
+    #[test]
+    fn each_file_takes_its_cases_from_its_part() {
+        let head = "mod file_a1 {\nuse super::*;\nuse super::pest_runtime_01::pest_cases_1 as one;\nuse super::pest_runtime_02::pest_cases_2 as two;\n}\nmod file_b2 {\nuse super::pest_runtime_01::pest_cases_3 as one;\n}\n";
+        let parts = [
+            (("file_a1", "pest_runtime_01"), "pest_part_0"),
+            (("file_a1", "pest_runtime_02"), "pest_part_0"),
+            (("file_b2", "pest_runtime_01"), "pest_part_1"),
+        ];
+        assert_eq!(
+            headed(head, parts.into()).unwrap(),
+            "mod file_a1 {\nuse super::*;\nuse ::pest_part_0::file_a1 as one;\nuse ::pest_part_0::file_a1 as two;\n}\nmod file_b2 {\nuse ::pest_part_1::file_b2 as one;\n}\n"
+        );
+        let absent = [(("file_b2", "pest_runtime_02"), "pest_part_1")];
+        assert!(headed(head, absent.into()).is_err());
     }
 
     #[test]

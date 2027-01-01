@@ -90,9 +90,9 @@ trait Methods
     }
 
     // Writes a body that is not a hook's, which may not take for granted what a hook does.
-    private function apart(Closure $write, string $self): mixed
+    private function apart(Closure $write, string $self, string $name): mixed
     {
-        $kept = [$this->label, $this->moment, $this->self, $this->async, $this->eager, $this->siblings, $this->bound, $this->needs, $this->pending, $this->alone, $this->absent, $this->logs, $this->unlocked, $this->fixed, $this->unguarded, $this->plain, $this->gone, $this->from, $this->ended];
+        $kept = [$this->label, $this->moment, $this->self, $this->async, $this->eager, $this->siblings, $this->bound, $this->needs, $this->pending, $this->alone, $this->absent, $this->logs, $this->cached, $this->unlocked, $this->fixed, $this->unguarded, $this->plain, $this->gone, $this->from, $this->ended];
         $uses = $this->uses; $this->uses = []; $made = null;
         try {
             [$this->label, $this->moment, $this->self, $this->eager, $this->siblings, $this->bound, $this->needs, $this->pending, $this->alone, $this->absent, $this->logs, $this->unlocked] = [["'none"], 'method', $self, false, null, null, [], [], false, [], false, false]; $this->cached = false; $this->fixed = $this->plain = $this->gone = $this->from = $this->ended = []; $this->unguarded = false;
@@ -101,9 +101,10 @@ trait Methods
             if ($this->absent) throw new NoRust('it asks the container for '.array_key_first($this->absent));
             if ($this->needs) throw new NoRust('it creates rows with a factory');
             if ($this->pending) throw new NoRust('it sets columns that it does not save');
+            $this->differs($self, $name, "$name()");
             return $made = $found;
         } finally {
-            [$this->label, $this->moment, $this->self, $this->async, $this->eager, $this->siblings, $this->bound, $this->needs, $this->pending, $this->alone, $this->absent, $this->logs, $this->unlocked, $this->fixed, $this->unguarded, $this->plain, $this->gone, $this->from, $this->ended] = $kept;
+            [$this->label, $this->moment, $this->self, $this->async, $this->eager, $this->siblings, $this->bound, $this->needs, $this->pending, $this->alone, $this->absent, $this->logs, $this->cached, $this->unlocked, $this->fixed, $this->unguarded, $this->plain, $this->gone, $this->from, $this->ended] = $kept;
             // What a failed attempt wrote is not written.
             $this->uses = $made===null ? $uses : [...$uses,...$this->uses];
         }
@@ -126,7 +127,7 @@ trait Methods
         $text = $method->returnType instanceof Node\Identifier && (string)$method->returnType==='string';
         if ($returns) foreach ([false,true] as $waits) {
             try {
-                [$type, $value] = $this->apart(function () use ($method, $scope, $self, $name, $waits, $received): array { $this->async = $waits; $this->fixed = [...$received,'self']; return $this->block($method->stmts, $self+$scope, $name); }, $m['class']);
+                [$type, $value] = $this->apart(function () use ($method, $scope, $self, $name, $waits, $received): array { $this->async = $waits; $this->fixed = [...$received,'self']; return $this->block($method->stmts, $self+$scope, $name); }, $m['class'], $name);
                 [$type, $value] = $this->returned($type, $value, $text);
                 $fails = str_contains($value, '.await') || preg_match('/\)\?(?!\s*\{)/', $value)===1;
                 if ($fails && !$waits) throw new NoRust('it may fail');
@@ -147,7 +148,7 @@ trait Methods
         elseif ($returns) throw new NoRust($first);
         if ((new NodeFinder)->findFirst($statements, static fn(Node $node)=>$node instanceof T\Return_ && $node->expr)) throw new NoRust($first ?? 'it returns in the middle');
         $owned = $this->parameters($method->params, $statements)[2];
-        $body = $this->apart(function () use ($statements, $m, $scope, $received): string { $this->fixed = $received; return $this->deeds($statements, ['this'=>["model:{$m['class']}",'row']]+$scope); }, $m['class']);
+        $body = $this->apart(function () use ($statements, $m, $scope, $received): string { $this->fixed = $received; return $this->deeds($statements, ['this'=>["model:{$m['class']}",'row']]+$scope); }, $m['class'], $name);
         if ($this->wanted) throw new NoRust('it creates rows with a factory');
         if (trim($body)==='') throw new NoRust('it does nothing here');
         $m['functions'][$name] = $rust;

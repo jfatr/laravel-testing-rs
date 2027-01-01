@@ -55,6 +55,11 @@ if (substr_count($made,"\n")!==substr_count($class,"\n")) throw new RuntimeExcep
 if (substr_count($made,'RustData::made(')!==2) throw new RuntimeException("Expected two steps in a class:\n$made");
 foreach (["'\\\\Tests\\\\Local::factory()->create()',[],false","'\\\\App\\\\Models\\\\Team::factory()->create([ \\'owner_id\\' => {$m}->id, \\'made_at\\' => \\\\time(), ] + $m)',[\$this->owner,\$given],false"] as $step)
     if (!str_contains($made,$step) && !str_contains($made,str_replace('\\\\time()','time()',$step))) throw new RuntimeException("Expected $step in:\n$made");
+// A function that can change a variable gets it in PHP, where the lines after it read it.
+foreach (['array_shift($given)','array_shift($given[\'x\'])','\Arr::pull($given, \'x\')','$next($given)'] as $changes)
+    $same(RustData::declared($one = "<?php class A { function b(\$given) { \\C::factory()->create(['d' => $changes]); } }"),$one,$changes);
+foreach (['strtolower($given)','\next_name([$given])'] as $reads)
+    if (!str_contains(RustData::declared("<?php class A { function b(\$given) { \\C::factory()->create(['d' => $reads]); } }"),'RustData::made(')) throw new RuntimeException("Expected a step with $reads");
 echo 'Verified ',count($cases)," steps of the data in Rust\n";
 
 // A fork asks on a socket of its own: on the one of its parent, each could read the answer of the other.

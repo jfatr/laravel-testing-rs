@@ -3,6 +3,7 @@
 # build selectors, labels, :has() and uploads. What has to fail fails on the three.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export PAO_DISABLE=1  # with laravel/pao, Pest writes JSON when an agent runs it
 dest=$(mktemp -d "$PWD/baseline/ShopXXXXXX")
 suite=$(basename "$dest")
 targets=()

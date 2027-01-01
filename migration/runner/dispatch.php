@@ -60,13 +60,14 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
             foreach (array_keys($children) as $i) {
                 if (isset($read["child $i"])) $children[$i]['ended'] = hrtime(true);
                 unset($read["child $i"]);
-                $ok = waitForSlot($children[$i]['pid'],false);
+                $ok = waitForSlot($children[$i]['pid'],false,"$dir/clock-$i",$children[$i]['log']);
                 if ($ok===null) {
                     if ($timeout<=0) continue;
                     // Its FAIL line, from the test binary, comes after this one. That binary can have died before.
                     if ($case = endLateCase("$dir/clock-$i",$timeout)) {
                         fwrite(is_resource($children[$i]['log']) ? $children[$i]['log'] : STDERR,"TIMEOUT $case $timeout\n");
                     } elseif ($children[$i]['ended'] && hrtime(true)-$children[$i]['ended']>$timeout*1e9) {
+                        @unlink("$dir/clock-$i");
                         endProcess($children[$i]['pid']);
                     }
                     continue;
@@ -95,12 +96,13 @@ function runPoolBatches(string $dir, int $slots, \Closure $next, string $bootstr
                     if (!$in) throw new \RuntimeException('Cannot accept worker connection');
                     [$watch,$notify] = stream_socket_pair(STREAM_PF_UNIX,STREAM_SOCK_STREAM,0);
                     // What a process that died left there is not of this one.
-                    if ($timeout>0) @unlink("$dir/clock-$i");
+                    @unlink("$dir/clock-$i");
                     $pid = pcntl_fork();
                     if ($pid<0) throw new \RuntimeException('Cannot fork test worker');
                     if (!$pid) {
                         fclose($watch);
-                        putenv($timeout>0 ? "UNIT_CASE_CLOCK=$dir/clock-$i" : 'UNIT_CASE_CLOCK');
+                        putenv("UNIT_CASE_CLOCK=$dir/clock-$i");
+                        putenv($timeout>0 ? 'UNIT_CASE_TIMEOUT=1' : 'UNIT_CASE_TIMEOUT');
                         foreach ($batches as $other) foreach ([$other['signal'],...$other['listeners']] as $fd) fclose($fd);
                         foreach ($children as $child) foreach ([$child['notify'],$child['output']] as $fd) fclose($fd);
                         serveSlot($in,$out,$batch,$bootstrap,$offset+(int)$i+1);
@@ -198,8 +200,9 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
         // Before the functions that the case registers for the end: they can hang, and the pool does not see that
         // end while a program that the case left has this process's connections.
         $process = getmypid();
-        register_shutdown_function(static function () use ($process): void {
-            if (getmypid()===$process) caseClock('exit');
+        $crashed = false;
+        register_shutdown_function(static function () use ($process,&$crashed): void {
+            if (getmypid()===$process && !$crashed) caseClock('exit');
         });
         $reuse = $reuse && !isset($batch['alone'][$match[1]]);
         if ($reuse) KeptClasses::watch((string)getenv('UNIT_SUITE_QUEUE'));
@@ -227,7 +230,8 @@ function serveSlot($in, $out, array $batch, string $bootstrap, int $slot): never
             fwrite($out,"isolated\n");
             // proc_close would give the number of a signal as if it were an exit code.
             for ($pause=1_000; ($end = proc_get_status($task))['running']; $pause = min($pause*2,10_000)) usleep($pause);
-            caseClock(null);
+            // Then the file still names the case, for the line that says so.
+            if (!($crashed = $end['signaled'])) caseClock(null);
             exit($end['signaled'] ? 128+$end['termsig'] : ($end['exitcode']===0 ? 0 : 1));
         }
         if ($private) define('UNIT_PRIVATE_TEMP',$temp);
@@ -250,7 +254,8 @@ function closeSlot(array $child, bool $ok): void
 }
 
 // Whether the slot ended well, or null when it still runs and nobody asked to wait.
-function waitForSlot(int $pid, bool $wait = true): ?bool
+// $clock: the file of clock.php that names its case. There is none when the pool itself ended the slot.
+function waitForSlot(int $pid, bool $wait = true, ?string $clock = null, $log = null): ?bool
 {
     do {
         $done = pcntl_waitpid($pid,$status,$wait ? 0 : WNOHANG);
@@ -259,6 +264,16 @@ function waitForSlot(int $pid, bool $wait = true): ?bool
     $own = $done===$pid && pcntl_wifsignaled($status);
     // A slot whose case had a PHP process of its own exits with 128 and the signal that ended it.
     $signal = $own ? pcntl_wtermsig($status) : ($done===$pid && pcntl_wifexited($status) ? pcntl_wexitstatus($status)-128 : 0);
+    $state = $clock && $signal>0 ? @file_get_contents($clock) : false;
+    $case = explode(' ',(string)$state)[0];
+    // It can die before it writes there. The pool ends one with SIGKILL, after taking the file away.
+    if ($state===false && $clock && $own && $signal!==SIGKILL) $state = '';
+    // Any program can exit with more than 128: only that process of its own leaves the name of its case.
+    if ($state!==false && ($own || !in_array($case,['','exit'],true))) {
+        $case = match ($case) { '' => 'between', 'exit' => 'ending', default => $case };
+        // What the process printed can lack the end of its line.
+        fwrite(is_resource($log) ? $log : STDERR,"\nCRASHED $case ".signalName($signal)."\n");
+    }
     if ($signal>0) {
         // Once for each pool: the results name every test that it stopped. That process of its own
         // shares its OPcache with no other.

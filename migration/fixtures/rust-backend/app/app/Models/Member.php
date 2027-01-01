@@ -36,6 +36,12 @@ class Member extends Model
         return $this->hasMany(Visit::class, 'user_id');
     }
 
+    /** Those that the scope of the visits hides too. */
+    public function everyVisit(): HasMany
+    {
+        return $this->hasMany(RecentVisit::class, 'user_id')->withoutGlobalScope('recent');
+    }
+
     public function save(array $options = []): bool
     {
         if ($this->exists && $this->isDirty('email')) {

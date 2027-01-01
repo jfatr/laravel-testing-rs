@@ -20,11 +20,40 @@ pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)> {
             Ok(text(&rust_backend::format_time(time)))
         }),
         ("closeConnection", close_connection),
+        // A command that the application has otherwise.
+        ("artisan accounts:greet", |_| Ok(Int(0))),
+        ("RefreshAccount->uniqueId", |args| {
+            rust_backend::php("(string) $job->id", vec![args[0].clone()])
+        }),
+        // The service has laravel-rust's client, which the one of the test answers for.
+        ("Exchange::__construct", |args| {
+            rust_backend::guzzle::answered_by(&args[0], "https://rates.test/*")?;
+            Ok(rust_backend::object("App\\Services\\Exchange", Vec::new()))
+        }),
+        ("Exchange->euros", |args| {
+            let day = match args.get(1) {
+                Some(day) => rust_backend::string(day)?,
+                None => "today".to_owned(),
+            };
+            let address = format!("https://rates.test/{day}?base=usd");
+            match rust_backend::wait(async { laravel::http::client::get(&address).await }) {
+                Ok(answer) => Ok(Int(answer.json::<serde_json::Value>()?["eur"]
+                    .as_i64()
+                    .ok_or("no rate")?)),
+                Err(_) => Ok(Null),
+            }
+        }),
         ("config", |args| {
             let key = rust_backend::string(&args[0])?;
             match key.as_str() {
                 "session.cookie" => cookie(Vec::new()),
                 "app.fallback_locale" => Ok(text("en")),
+                "database.connections.pgsql" => Ok(Array(vec![(text("driver"), text("pgsql"))])),
+                "app.locale" => Ok(text(&rust_backend::here(|| {
+                    laravel::config().app.locale.clone()
+                }))),
+                // The application has none.
+                "quota.large" => Ok(args.get(1).cloned().unwrap_or(Null)),
                 _ => Err(format!("needs PHP (config('{key}'))").into()),
             }
         }),

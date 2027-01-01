@@ -516,6 +516,9 @@ fn driver() -> Result<Driver> {
 
 /// The connection of the step: the default one, or the one that `DB::connection('name')` gave.
 pub fn connection() -> Result<laravel::db::Connection> {
+    if STATE.with_borrow(|state| state.left) {
+        return Err("needs PHP (a query of beforeApplicationDestroyed(), where the rows of the case are gone)".into());
+    }
     #[cfg(not(php_application))]
     return super::connections::current();
     #[cfg(php_application)]
@@ -619,7 +622,7 @@ pub fn typed_rows(sql: &str, binds: Vec<Value>) -> Result<Vec<(Value, Vec<Option
 pub fn database_error(error: laravel::Error) -> Box<dyn std::error::Error> {
     let message = format!("{error:#}");
     let unique = laravel::db::is_unique_violation(&error);
-    let broken = unique || ["violates", "constraint failed", "constraint fails", "cannot be null", "doesn't have a default value", "Data too long", "Data truncated", "canceling statement due to lock timeout"].iter().any(|text| message.contains(text));
+    let broken = unique || ["violates", "constraint failed", "constraint fails", "cannot be null", "doesn't have a default value", "Data too long", "Data truncated", "canceling statement due to lock timeout", "cannot affect row a second time"].iter().any(|text| message.contains(text));
     if !broken {
         return message.into();
     }
@@ -743,6 +746,21 @@ fn locked<T>(known: &Known<T>) -> std::sync::MutexGuard<'_, HashMap<String, T>> 
 thread_local! {
     /// The tables that the case of this thread made, dropped or changed: only it has them like that, until it ends.
     static CHANGED: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
+    /// Whether the case ran SQL of its own that may have changed any table.
+    static IS_SCHEMA_CHANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// After a statement that the test wrote: which tables it changes isn't known.
+pub fn schema_changed(sql: &str) {
+    let changes = |word: &str| ["alter", "create", "drop", "rename"].iter().any(|known| word.eq_ignore_ascii_case(known));
+    if sql.split(|letter: char| !letter.is_alphanumeric() && letter != '_').any(changes) {
+        IS_SCHEMA_CHANGED.set(true);
+    }
+}
+
+/// Whether a table may not be in this case as in the others, by the name that it is remembered with.
+pub fn is_changed(named: &str) -> bool {
+    IS_SCHEMA_CHANGED.get() || CHANGED.with_borrow(|changed| changed.contains(named))
 }
 
 /// The columns of a table that a test makes or drops are others from there on.
@@ -752,7 +770,7 @@ pub fn forget_columns(table: &str) {
 
 fn columns(table: &str) -> Result<std::sync::Arc<Vec<ColumnType>>> {
     let named = known_table(table);
-    let is_changed = CHANGED.with_borrow(|changed| changed.contains(&named));
+    let is_changed = is_changed(&named);
     if let Some(found) = locked(&KNOWN).get(&named).filter(|_| !is_changed) {
         return Ok(found.clone());
     }
@@ -810,24 +828,101 @@ fn day_and_time(column: &str) -> String {
     format!("CASE WHEN {column} LIKE '____-__-__T%' THEN replace(substr({column}, 1, 19), 'T', ' ') ELSE {column} END")
 }
 
-/// The dates that a model in Rust wrote in SQLite as Eloquent writes them, for the application in PHP.
+/// What the models in Rust write, for eloquent_dates().
 #[cfg(php_application)]
-fn eloquent_dates() -> Result<()> {
+#[derive(Default)]
+struct Writes {
+    /// How many typed writes are running: the evaluator's own statements are not of them.
+    running: usize,
+    /// The table of each statement, and None for one whose table its SQL doesn't say.
+    tables: Vec<Option<String>>,
+}
+
+#[cfg(php_application)]
+thread_local! {
+    static WRITES: RefCell<std::sync::Arc<std::sync::Mutex<Writes>>> = RefCell::default();
+}
+
+/// From the start of a case.
+#[cfg(php_application)]
+pub fn watch_writes() {
+    let writes = std::sync::Arc::new(std::sync::Mutex::new(Writes::default()));
+    WRITES.set(writes.clone());
+    laravel::db::manager().listen(move |query| {
+        let mut writes = writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if writes.running == 0 {
+            return;
+        }
+        let sql = query.sql.trim_start();
+        let first = sql.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+        if matches!(first.trim_end_matches(';'), "select" | "delete" | "begin" | "commit" | "rollback" | "savepoint" | "release" | "pragma") {
+            return;
+        }
+        let of = ["insert into \"", "update \""].iter().find_map(|start| sql.get(..start.len()).filter(|head| head.eq_ignore_ascii_case(start)).map(|_| &sql[start.len()..]));
+        // `"main"."posts"` is not a name of a table alone.
+        let table = of.and_then(|rest| rest.split_once('"')).filter(|(_, rest)| !rest.starts_with('.')).map(|(table, _)| table.to_owned());
+        writes.tables.push(table);
+    });
+}
+
+/// A write through a model in Rust, from before it until it is done.
+struct Writing;
+
+impl Writing {
+    fn begin() -> Self {
+        #[cfg(php_application)]
+        WRITES.with_borrow(|writes| {
+            let mut writes = writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if writes.running == 0 {
+                writes.tables.clear();
+            }
+            writes.running += 1;
+        });
+        Self
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        #[cfg(php_application)]
+        WRITES.with_borrow(|writes| writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).running -= 1);
+    }
+}
+
+/// The dates that a model in Rust wrote in SQLite as Eloquent writes them, for the application in PHP: in the row of this
+/// model, and in the tables that the write reached besides it.
+#[cfg(php_application)]
+fn eloquent_dates(writing: Writing, own: Option<(&ModelInfo, &Value)>) -> Result<()> {
+    drop(writing);
+    let wrote = WRITES.with_borrow(|writes| std::mem::take(&mut writes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tables));
     if driver()? != Driver::Sqlite {
         return Ok(());
     }
-    for model in MODELS {
-        let table = info(model.class)?.table;
-        for column in columns(table)?.iter().filter(|column| column.kind == Kind::Date) {
-            let (table, name) = (quoted(table)?, quoted(&column.name)?);
-            execute(&format!("UPDATE {table} SET {name} = replace(substr({name}, 1, 19), 'T', ' ') WHERE {name} LIKE '____-__-__T%'"), Vec::new())?;
+    let mut tables: Vec<String> = Vec::new();
+    if wrote.contains(&None) {
+        for model in MODELS {
+            tables.push(info(model.class)?.table.to_owned());
+        }
+    }
+    tables.extend(wrote.iter().flatten().cloned());
+    tables.sort();
+    tables.dedup();
+    for table in tables {
+        // The only row of its table that was written.
+        let of_row = own.filter(|(info, _)| info.table == table && !wrote.contains(&None) && wrote.iter().flatten().filter(|one| **one == table).count() == 1);
+        for column in columns(&table)?.iter().filter(|column| column.kind == Kind::Date) {
+            let (mut binds, name) = (Vec::new(), quoted(&column.name)?);
+            let row = of_row.map(|(info, key)| Ok::<_, Box<dyn std::error::Error>>(format!(" AND {}", condition(&table, key_name(info)?, "=", key, &mut binds)?))).transpose()?.unwrap_or_default();
+            // Only the form that laravel-rust writes: a test may have another in a row of its own.
+            let sql = format!("UPDATE {} AS t SET {name} = replace(substr(t.{name}, 1, 19), 'T', ' ') WHERE t.{name} LIKE '____-__-__T%+00:00'{row}", quoted(&table)?);
+            execute(&sql, binds)?;
         }
     }
     Ok(())
 }
 
 #[cfg(not(php_application))]
-fn eloquent_dates() -> Result<()> {
+fn eloquent_dates(_: Writing, _: Option<(&ModelInfo, &Value)>) -> Result<()> {
     Ok(())
 }
 
@@ -878,6 +973,10 @@ pub fn is_json(table: &str, column: &str) -> bool {
     column_type(table, column).is_ok_and(|known| known.kind == Kind::Json)
 }
 
+pub fn is_bool(table: &str, column: &str) -> bool {
+    column_type(table, column).is_ok_and(|known| known.kind == Kind::Bool)
+}
+
 /// `$n`, as a value of the column.
 fn bound(table: &str, column: &str, value: &Value, binds: &mut Vec<Value>) -> Result<String> {
     if let Some(sql) = super::language::sql_of(value)? {
@@ -892,10 +991,11 @@ fn bound(table: &str, column: &str, value: &Value, binds: &mut Vec<Value>) -> Re
         });
         return placeholder(binds);
     }
-    // PostgreSQL compares values of one type: the text of each one as the column's.
+    // PostgreSQL compares values of one type: the text of each one as the column's. Laravel binds a boolean as 1 or 0.
     binds.push(match &value {
         Null => Null,
-        Bool(value) => text(if *value { "true" } else { "false" }),
+        Bool(value) if known.kind == Kind::Bool => text(if *value { "true" } else { "false" }),
+        Bool(value) => text(if *value { "1" } else { "0" }),
         value => text(&string(value)?),
     });
     Ok(format!("${}::text::{}", binds.len(), known.declared))
@@ -929,7 +1029,7 @@ fn place(table: &str, conditions: &[Value], column: &str) -> Result<Place> {
     let (name, path) = column.split_once("->").map_or((column, ""), |(name, _)| (name, &column[name.len()..]));
     if let Some((of, plain)) = name.rsplit_once('.') {
         let column = format!("{plain}{path}");
-        if of == table {
+        if of == called(table, conditions) {
             return Ok(at("t".into(), table, &column));
         }
         if joins(conditions)?.iter().any(|(joined, ..)| joined == of) || around().iter().any(|outer| outer == of) {
@@ -961,16 +1061,10 @@ fn condition_at(own: &str, place: &Place, op: &str, value: &Value, binds: &mut V
     // `data->user->id`: a value inside a JSON column, which the databases compare as text.
     if let Some((column, path)) = column.split_once("->") {
         let name = format!("{alias}.{}", quoted(column)?);
-        let path: Vec<&str> = path.split("->").collect();
-        if path.iter().any(|part| part.contains(['\'', '"', '\\'])) {
-            return Err("a path of JSON with quotes".into());
-        }
         let read = match driver()? {
-            Driver::Postgres => format!("({name}::jsonb #>> '{{{}}}')", path.join(",")),
-            driver => {
-                let path = path.iter().map(|part| format!(".\"{part}\"")).collect::<String>();
-                if driver == Driver::Sqlite { format!("CAST(json_extract({name}, '${path}') AS TEXT)") } else { format!("json_unquote(json_extract({name}, '${path}'))") }
-            }
+            Driver::Postgres => json_sql(&name, path, true)?,
+            Driver::Sqlite => format!("CAST(json_extract({}) AS TEXT)", json_sql(&name, path, false)?),
+            _ => format!("json_unquote(json_extract({}))", json_sql(&name, path, false)?),
         };
         return Ok(match (op, value) {
             ("=" | "is", Null) => format!("{read} IS NULL"),
@@ -995,6 +1089,7 @@ fn condition_at(own: &str, place: &Place, op: &str, value: &Value, binds: &mut V
     Ok(match (op.as_str(), value) {
         ("=" | "is", Null) => format!("{name} IS NULL"),
         ("!=" | "<>", Null) => format!("{name} IS NOT NULL"),
+        ("in" | "not in", query) if query.plain_entry(&text("__query")).is_some() => format!("{name} {} ({})", op.to_ascii_uppercase(), inner_sql(query, binds)?),
         ("in" | "not in", values) => {
             let mut list = Vec::new();
             for (_, item) in array_items(values.clone()) {
@@ -1028,20 +1123,47 @@ fn json_place(table: &str, column: &str, as_text: bool) -> Result<String> {
     // That of another table is of the query that has this one in its whereExists(), by the name of its table.
     let named = |column: &str| Ok::<_, Box<dyn std::error::Error>>(if column.contains('.') { quoted(column)? } else { format!("t.{}", quoted(column)?) });
     let Some((column, path)) = column.split_once("->") else { return named(column) };
-    let name = named(column)?;
-    let parts: Vec<&str> = path.split("->").collect();
-    // Laravel reads `[0]` and quotes in its own way.
-    if parts.iter().any(|part| part.is_empty() || part.contains(['\'', '"', '\\', '[', ']', '>'])) {
-        return Err(format!("needs PHP (the path {path} of JSON)").into());
+    if as_text && driver()? != Driver::Postgres {
+        return Err("needs PHP (a date inside JSON in a database that is not PostgreSQL)".into());
     }
+    json_sql(&named(column)?, path, as_text)
+}
+
+/// A path of JSON as Laravel reads it, `week[0]->day`: each key with the places of a list after it.
+fn json_keys(path: &str) -> Result<Vec<(&str, Vec<&str>)>> {
+    let mut keys = Vec::new();
+    for part in path.split("->") {
+        let (key, places) = part.split_at(part.find('[').unwrap_or(part.len()));
+        let places: Option<Vec<&str>> = match places.strip_prefix('[').map(|places| places.strip_suffix(']')) {
+            None => Some(Vec::new()),
+            Some(None) => None,
+            Some(Some(places)) => Some(places.split("][").collect()),
+        };
+        // Only the first may be a place alone: Laravel's path for another is not one of JSON.
+        let is_read = |places: &Vec<&str>| {
+            !key.contains(['\'', '"', '\\', ']', '>']) && places.iter().all(|place| !place.is_empty() && place.bytes().all(|byte| byte.is_ascii_digit())) && (!key.is_empty() || keys.is_empty() && !places.is_empty())
+        };
+        let places = places.filter(is_read).ok_or_else(|| format!("needs PHP (the path {path} of JSON)"))?;
+        keys.push((key, places));
+    }
+    Ok(keys)
+}
+
+/// What a column of JSON has at a path: in PostgreSQL its value, and in the others the arguments of their functions.
+fn json_sql(name: &str, path: &str, as_text: bool) -> Result<String> {
+    let keys = json_keys(path)?;
     if driver()? != Driver::Postgres {
-        let path = parts.iter().map(|part| format!(".\"{part}\"")).collect::<String>();
-        return if as_text { Err("needs PHP (a date inside JSON in a database that is not PostgreSQL)".into()) } else { Ok(format!("{name}, '${path}'")) };
+        let path = keys.iter().map(|(key, places)| {
+            let key = if key.is_empty() { String::new() } else { format!(".\"{key}\"") };
+            key + &places.iter().map(|place| format!("[{place}]")).collect::<String>()
+        });
+        return Ok(format!("{name}, '${}'", path.collect::<String>()));
     }
+    let parts: Vec<&str> = keys.into_iter().flat_map(|(key, places)| Some(key).filter(|key| !key.is_empty()).into_iter().chain(places)).collect();
     // `-> 0` is the first of a list, and `-> '0'` the key of an object.
-    let read = |part: &&str| if part.parse::<i64>().is_ok() { (*part).to_owned() } else { format!("'{part}'") };
+    let read = |part: &str| if part.parse::<i64>().is_ok_and(|number| number.to_string() == part) { part.to_owned() } else { format!("'{part}'") };
     let last = parts.len() - 1;
-    let sql = parts.iter().enumerate().fold(name, |sql, (at, part)| format!("{sql}{}{}", if as_text && at == last { "->>" } else { "->" }, read(part)));
+    let sql = parts.iter().enumerate().fold(name.to_owned(), |sql, (at, part)| format!("{sql}{}{}", if as_text && at == last { "->>" } else { "->" }, read(part)));
     Ok(format!("({sql})"))
 }
 
@@ -1132,17 +1254,17 @@ pub fn read_key(info: &ModelInfo, key: &Value) -> Result<Option<Vec<(String, Val
 
 /// Insert a row that has no model: a pivot, `DB::table('t')->insert()`.
 fn insert_plain(table: &str, row: &[(Value, Value)]) -> Result<()> {
-    insert_as("INSERT INTO", table, row, "").map(drop)
+    insert_as("INSERT INTO", table, &[row], "").map(drop)
 }
 
-/// `insertOrIgnore()` of a row, in the words of each database, as the grammars of Laravel have them.
-fn insert_or_ignore(table: &str, row: &[(Value, Value)]) -> Result<i64> {
+/// `insertOrIgnore()`, in the words of each database, as the grammars of Laravel have them.
+fn insert_or_ignore(table: &str, rows: &[&[(Value, Value)]]) -> Result<i64> {
     let (verb, end) = match driver()? {
         Driver::Postgres => ("INSERT INTO", " ON CONFLICT DO NOTHING"),
         Driver::Sqlite => ("INSERT OR IGNORE INTO", ""),
         _ => ("INSERT IGNORE INTO", ""),
     };
-    insert_as(verb, table, row, end)
+    insert_as(verb, table, rows, end)
 }
 
 /// `insertUsing()`: the rows that another query finds go in, its columns in the order of these.
@@ -1160,21 +1282,27 @@ fn insert_using(table: &str, columns: &[(Value, Value)], from: &Value, ignores: 
     execute(&sql, binds)
 }
 
-fn insert_as(verb: &str, table: &str, row: &[(Value, Value)], end: &str) -> Result<i64> {
+fn insert_as(verb: &str, table: &str, rows: &[&[(Value, Value)]], end: &str) -> Result<i64> {
     let mut binds = Vec::new();
-    let sql = insert_sql(verb, table, row, &mut binds)?;
+    let sql = insert_sql(verb, table, rows, &mut binds)?;
     execute(&format!("{sql}{end}"), binds)
 }
 
-fn insert_sql(verb: &str, table: &str, row: &[(Value, Value)], binds: &mut Vec<Value>) -> Result<String> {
-    let mut names = Vec::new();
-    let mut marks = Vec::new();
-    for (column, value) in row {
-        let column = string(column)?;
-        names.push(quoted(&column)?);
-        marks.push(bound(table, &column, value, binds)?);
+/// One statement for all the rows, as Laravel sends it: one that the database refuses leaves none of them.
+fn insert_sql(verb: &str, table: &str, rows: &[&[(Value, Value)]], binds: &mut Vec<Value>) -> Result<String> {
+    let columns: Vec<(&Value, String)> = rows.first().ok_or("an insert without rows")?.iter().map(|(column, _)| Ok((column, string(column)?))).collect::<Result<_>>()?;
+    let mut lists = Vec::new();
+    for row in rows {
+        let mut marks = Vec::new();
+        for (column, name) in &columns {
+            let value = row.iter().find(|(known, _)| known == *column).filter(|_| row.len() == columns.len());
+            let (_, value) = value.ok_or("needs PHP (an insert of rows with other columns)")?;
+            marks.push(bound(table, name, value, binds)?);
+        }
+        lists.push(format!("({})", marks.join(", ")));
     }
-    Ok(format!("{verb} {} ({}) VALUES ({})", quoted(table)?, names.join(", "), marks.join(", ")))
+    let names = columns.iter().map(|(_, name)| quoted(name)).collect::<Result<Vec<_>>>()?;
+    Ok(format!("{verb} {} ({}) VALUES {}", quoted(table)?, names.join(", "), lists.join(", ")))
 }
 
 /// upsert(): the rows go in, and one that is there already by the unique columns gets the new values of the columns to
@@ -1213,37 +1341,26 @@ fn upsert(table: &str, model: Option<&'static ModelInfo>, args: &[Value]) -> Res
             }
         }
     }
+    let rows: Vec<&[(Value, Value)]> = rows.iter().map(Vec::as_slice).collect();
     if update.is_empty() {
-        rows.iter().try_for_each(|row| insert_plain(table, row))?;
+        insert_as("INSERT INTO", table, &rows, "")?;
         return Ok(Int(1));
     }
     let unique: Vec<Value> = if let Array(columns) = unique { columns.iter().map(|(_, column)| column.clone()).collect() } else { vec![unique.clone()] };
-    // PHP writes them all with one statement: neither rows with other columns nor two for one place of the table.
-    let columns = |row: &[(Value, Value)]| row.iter().map(|(column, _)| string(column)).collect::<Result<std::collections::BTreeSet<_>>>();
-    let place = |row: &[(Value, Value)]| unique.iter().map(|wanted| row.iter().find(|(column, _)| column == wanted).map(|(_, value)| value.clone())).collect::<Vec<_>>();
-    for (at, row) in rows.iter().enumerate() {
-        if columns(row)? != columns(&rows[0])? || rows[..at].iter().any(|before| place(before) == place(row)) {
-            return Err("needs PHP (->upsert() of rows with other columns, or of two for one row of the table)".into());
-        }
-    }
     let conflict = unique.iter().map(|column| quoted(&string(column)?)).collect::<Result<Vec<_>>>()?.join(", ");
-    let mut changed = 0;
-    for row in &rows {
-        let mut binds = Vec::new();
-        let head = insert_sql("INSERT INTO", table, row, &mut binds)?;
-        let mut sets = Vec::new();
-        for (key, value) in &update {
-            sets.push(if let Int(_) = key {
-                let column = quoted(&string(value)?)?;
-                format!("{column} = excluded.{column}")
-            } else {
-                let column = string(key)?;
-                format!("{} = {}", quoted(&column)?, bound(table, &column, value, &mut binds)?)
-            });
-        }
-        changed += execute(&format!("{head} ON CONFLICT ({conflict}) DO UPDATE SET {}", sets.join(", ")), binds)?;
+    let mut binds = Vec::new();
+    let head = insert_sql("INSERT INTO", table, &rows, &mut binds)?;
+    let mut sets = Vec::new();
+    for (key, value) in &update {
+        sets.push(if let Int(_) = key {
+            let column = quoted(&string(value)?)?;
+            format!("{column} = excluded.{column}")
+        } else {
+            let column = string(key)?;
+            format!("{} = {}", quoted(&column)?, bound(table, &column, value, &mut binds)?)
+        });
     }
-    Ok(Int(changed))
+    Ok(Int(execute(&format!("{head} ON CONFLICT ({conflict}) DO UPDATE SET {}", sets.join(", ")), binds)?))
 }
 
 /// Runs this in a transaction of the database of the case, which a failure undoes.
@@ -1388,11 +1505,86 @@ pub fn stored_time(info: &ModelInfo, time: laravel::time::Timestamp) -> Result<S
     }
 }
 
+fn has_mutator(info: &ModelInfo, column: &str) -> bool {
+    MODEL_METHODS.contains_key(&(info.class, format!("set:{column}").as_str()))
+}
+
+thread_local! {
+    /// The columns that got an object since the last mutator began.
+    static OBJECTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes that a column gets a value, which Eloquent keeps beside the columns when it is the object of a cast.
+pub fn gets(column: &str, value: &Value) {
+    if plain_object(value).is_some() {
+        OBJECTS.with_borrow_mut(|objects| objects.push(column.to_owned()));
+    }
+}
+
+/// What a mutator of the application's model leaves in the columns that it writes, for a value given to one: PHP runs it
+/// in place of the cast. `None` for a column without one.
+pub fn mutated(info: &ModelInfo, of: Option<&Value>, column: &str, value: &Value, row: &[(String, Value)]) -> Result<Option<Vec<(String, Value)>>> {
+    // The models of the application answer there, in PHP or in Rust.
+    if cfg!(any(rust_events, php_application)) {
+        return Ok(None);
+    }
+    let Some(source) = MODEL_METHODS.get(&(info.class, format!("set:{column}").as_str())).copied() else { return Ok(None) };
+    if source.is_empty() {
+        return Err(format!("needs PHP (->{column} = of {}: a mutator that has no Rust form)", short(info.class)).into());
+    }
+    let model = match of {
+        // With what the columns before this one left, which the function may read.
+        Some(model) => {
+            if let Some(mut now) = super::model(model) {
+                now.attributes = row.to_vec();
+                super::replace(model, now);
+            }
+            model.clone()
+        }
+        None => remember(Model { class: info.class.to_owned(), attributes: row.to_vec(), exists: false, original: Vec::new() }),
+    };
+    let attributes = Array(row.iter().map(|(column, value)| (text(column), value.clone())).collect());
+    OBJECTS.with_borrow_mut(Vec::clear);
+    super::IS_WEAK.set(true);
+    let left = run_source(info.class, column, source, vec![model.clone(), value.clone(), attributes]);
+    super::IS_WEAK.set(false);
+    let left = match left? {
+        Array(left) => left,
+        value => vec![(text(column), value)],
+    };
+    // What a method that the function calls wrote with `$this->column = `. Eloquent then puts back the columns of before
+    // it, and only the object of a cast with a class of its own is kept beside them.
+    let mut changed: Vec<(String, Value)> = super::model(&model).map(|now| now.attributes).unwrap_or_default();
+    changed.retain(|written| !row.contains(written));
+    if let Some((lost, _)) = changed.iter().find(|(written, _)| !is_of_class(info, written) || !OBJECTS.with_borrow(|objects| objects.contains(written))) {
+        return Err(format!("needs PHP (->{column} = of {}, whose mutator writes {lost})", short(info.class)).into());
+    }
+    for (name, value) in left {
+        let name = string(&name)?;
+        if row.iter().any(|(known, before)| *known == name && *before == value) && !changed.iter().any(|(written, _)| *written == name) {
+            continue;
+        }
+        let value = match super::language::date_of(&value) {
+            Some(date) => text(&stored_time(info, parse_time(&string(&date)?)?)?),
+            None => plain_model(value)?,
+        };
+        changed.push((name, value));
+    }
+    Ok(Some(changed))
+}
+
 /// What the column stores for a value that a test sets: `Model::setAttribute()`.
 pub fn cast_set(info: &ModelInfo, column: &str, value: Value, row: &[(String, Value)]) -> Result<Value> {
     #[cfg(php_application)]
     if let Some((_, _, why)) = crate::app_facts::MUTATORS.iter().find(|(class, name, _)| *class == info.class && *name == column) {
         return Err(format!("needs PHP (the mutator of {}->{column} has no Rust form: {why})", short(info.class)).into());
+    }
+    if let Some(mut columns) = mutated(info, None, column, &value, row)? {
+        return match columns.as_mut_slice() {
+            [] => Ok(row.iter().find(|(name, _)| name == column).map_or(Null, |(_, before)| before.clone())),
+            [(name, stored)] if name == column => Ok(std::mem::replace(stored, Null)),
+            _ => Err(format!("needs PHP (->{column} = of {}, whose mutator writes other columns)", short(info.class)).into()),
+        };
     }
     let value = plain_model(value)?;
     let Some(cast) = cast_of(info, column) else {
@@ -1439,6 +1631,17 @@ pub fn cast_set(info: &ModelInfo, column: &str, value: Value, row: &[(String, Va
     })
 }
 
+/// What `new Collection($value)` has, when each of its items is a case of the enum: a case is its value here.
+pub fn cases_in(class: &str, value: Value) -> Result<Value> {
+    let items = if let Array(items) = value { items } else { vec![(Int(0), value)] };
+    for (_, item) in &items {
+        if own_static(class, "from", std::slice::from_ref(item))?.is_none() {
+            return Err(format!("needs PHP (the cases of {class}, which have no value)").into());
+        }
+    }
+    Ok(Array(items))
+}
+
 /// Notes what a value that a cast gave is in PHP: a date, or a case of its enum.
 pub fn read_as(info: &ModelInfo, column: &str, value: &Value) {
     objects::read(cast_of(info, column), value);
@@ -1462,6 +1665,9 @@ fn hashed(plain: &str) -> Result<String> {
 /// What `$model->column` reads of what the column stores: `Model::getAttribute()`.
 pub fn cast_get(info: &ModelInfo, column: &str, value: Value, row: &[(String, Value)]) -> Result<Value> {
     let Some(cast) = cast_of(info, column) else { return Ok(value) };
+    if value == Null && super::reads_null(cast) {
+        return super::cast_get(info, column, value, row);
+    }
     if value == Null {
         return Ok(super::laravel_data::read(cast, &value)?.unwrap_or(Null));
     }
@@ -1561,6 +1767,10 @@ fn stored(info: &ModelInfo, attributes: Vec<(Value, Value)>) -> Result<Vec<(Stri
             }
             continue;
         }
+        if let Some(columns) = mutated(info, None, &column, &value, &row)? {
+            columns.into_iter().for_each(|(column, value)| super::language::set_entry(&mut row, column, value));
+            continue;
+        }
         let value = cast_set(info, &column, value, &row)?;
         super::language::set_entry(&mut row, column, value);
     }
@@ -1587,8 +1797,27 @@ fn settled(info: &ModelInfo, layer: Layer) -> Result<Layer> {
     Ok(Layer::Columns(row, given))
 }
 
+thread_local! {
+    static UNGUARDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs this as `db:seed` runs its seeders: a mass assignment takes every column.
+pub fn unguarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            UNGUARDED.set(self.0);
+        }
+    }
+    let _back = Back(UNGUARDED.replace(true));
+    work()
+}
+
 /// What a mass assignment leaves of these columns: Eloquent drops, without a word, those that the model doesn't take.
 pub fn assignable(info: &ModelInfo, given: Vec<(Value, Value)>) -> Result<Vec<(Value, Value)>> {
+    if UNGUARDED.get() {
+        return Ok(given);
+    }
     let Some((_, listed, guarded, strict)) = crate::app_facts::ASSIGNABLE.iter().find(|(class, ..)| *class == info.class) else { return Ok(given) };
     let mut taken = Vec::new();
     for (column, value) in given {
@@ -1598,7 +1827,7 @@ pub fn assignable(info: &ModelInfo, given: Vec<(Value, Value)>) -> Result<Vec<(V
             if *guarded == ["*"] {
                 return Err(format!("needs PHP (a mass assignment of {}, which guards everything)", short(info.class)).into());
             }
-            let is_changed = crate::app_facts::SETTERS.contains(&(info.class, whole)) || crate::app_facts::MUTATORS.iter().any(|(class, column, _)| *class == info.class && *column == whole);
+            let is_changed = crate::app_facts::SETTERS.contains(&(info.class, whole)) || crate::app_facts::MUTATORS.iter().any(|(class, column, _)| *class == info.class && *column == whole) || has_mutator(info, whole);
             !guarded.contains(&name.as_str()) && (is_changed || table_columns(info.table)?.iter().any(|known| known == whole))
         } else {
             listed.contains(&name.as_str())
@@ -1673,8 +1902,15 @@ fn insert_new(info: &ModelInfo, class: &str, factory: bool, states: Vec<Layer>, 
     if super::tenancy::has_virtual(info.class) {
         let (row, _) = new_row(class, factory.then_some(states), attributes)?;
         let made = super::unsaved(info, row)?;
-        save(&made, !quiet())?;
+        save_as_its_own(&made, !quiet())?;
         super::tenancy::created(&made)?;
+        return Ok(made);
+    }
+    if has_own(info, "save") {
+        let (mut row, mut before) = new_row(class, factory.then_some(states), attributes)?;
+        events::cast(info, &mut row, &mut before)?;
+        let made = remember(Model { class: info.class.to_owned(), attributes: row, exists: false, original: Vec::new() });
+        save_as_its_own(&made, !quiet())?;
         return Ok(made);
     }
     if quiet() {
@@ -1713,7 +1949,7 @@ fn insert_new(info: &ModelInfo, class: &str, factory: bool, states: Vec<Layer>, 
                     }
                 };
             }
-            Err(error) if error.to_string().contains("needs PHP") || error.to_string().contains("no Rust form") => {}
+            Err(error) if is_refusal(&error.to_string()) || error.to_string().contains("no Rust form") => {}
             Err(error) => return Err(error),
         }
     }
@@ -1725,6 +1961,7 @@ fn insert_new(info: &ModelInfo, class: &str, factory: bool, states: Vec<Layer>, 
             return Ok(stopped);
         }
     }
+    let writing = Writing::begin();
     let made = create_with_defaults(info, model, states.clone(), factory, &row);
     let key = match made {
         // What the listeners of the test changed is in the row.
@@ -1732,7 +1969,7 @@ fn insert_new(info: &ModelInfo, class: &str, factory: bool, states: Vec<Layer>, 
         Err(error) if here && leaves_to_php(&error) => return events::told(&if listens { told(info, true) } else { Vec::new() }, || make_row(class, factory.then_some(states), attributes)),
         made => made?,
     };
-    eloquent_dates()?;
+    eloquent_dates(writing, Some((info, &key)))?;
     let made = fresh_model(info, &key)?;
     for event in events {
         after_event(info, event, &made)?;
@@ -1882,11 +2119,12 @@ fn save_row(value: &Value, events: bool) -> Result<bool> {
         if !events {
             return Err("needs PHP (->saveQuietly() of a new model)".into());
         }
+        let writing = Writing::begin();
         let key = match create_with_defaults(info, typed, Vec::new(), false, &found.attributes) {
             Err(error) if here && leaves_to_php(&error) => return events::told(&told(info, true), || write_row(value, events)),
             made => made?,
         };
-        eloquent_dates()?;
+        eloquent_dates(writing, Some((info, &key)))?;
         let attributes = read_key(info, &key)?.ok_or("the row that was saved is not there")?;
         replace(value, kept(&found.class, attributes));
         for event in after {
@@ -1904,11 +2142,12 @@ fn save_row(value: &Value, events: bool) -> Result<bool> {
     }
     let key = row_key(value)?;
     if events {
+        let writing = Writing::begin();
         match (typed.update)(&other_key(info, typed, &key, true)?, &with_own_timestamps(info, &changed, false)?) {
             Err(error) if here && leaves_to_php(&error) => return events::told(&told(info, false), || write_row(value, events)),
             done => done?,
         }
-        eloquent_dates()?;
+        eloquent_dates(writing, Some((info, &key)).filter(|_| !changed.iter().any(|(name, _)| name == info.key)))?;
     } else {
         // Without its events nothing of the model runs: the columns, and updated_at.
         if let Some(updated) = info.updated_at.filter(|updated| !changed.iter().any(|(name, _)| name == updated)) {
@@ -1931,15 +2170,27 @@ fn save_row(value: &Value, events: bool) -> Result<bool> {
     Ok(true)
 }
 
+/// Laravel's exception of a model without its row, which a test may expect or catch.
+fn no_model(class: &str, ids: Vec<Value>) -> Box<dyn std::error::Error> {
+    let named: Vec<String> = ids.iter().map(|id| string(id).unwrap_or_default()).collect();
+    let end = if named.is_empty() { ".".to_owned() } else { format!(" {}", named.join(", ")) };
+    let message = text(&format!("No query results for model [{class}]{end}"));
+    let properties = vec![("message".into(), message), ("code".into(), Int(0)), ("previous".into(), Null), ("model".into(), text(class)), ("ids".into(), make_list(ids))];
+    super::language::thrown(&object(super::language::NOT_FOUND, properties)).unwrap_or_else(|error| error)
+}
+
 /// `$model->refresh()`: PHP throws ModelNotFoundException when the row is gone.
 pub fn refresh(value: &Value) -> Result<Value> {
     let found = model(value).ok_or("expected a model")?;
     let info = info(&found.class)?;
     let Some(attributes) = read_key(info, &row_key(value)?)? else {
-        return Err(Box::new(Failed(format!("No query results for model [{}] {}", info.class, string(&row_key(value)?)?))));
+        return Err(no_model(info.class, Vec::new()));
     };
     replace(value, kept(&found.class, attributes));
     events::refreshed(value);
+    for relation in events::relations(value) {
+        read_now(value, &relation)?;
+    }
     // PHP reads the row into another model.
     if events::of_test_any(info, &["retrieved"]) {
         let read = remember(model(value).ok_or("expected a model")?);
@@ -1948,8 +2199,14 @@ pub fn refresh(value: &Value) -> Result<Value> {
     Ok(value.clone())
 }
 
-fn soft_deletes(info: &ModelInfo) -> bool {
-    info.scopes.iter().any(|scope| scope.ends_with("\\SoftDeletingScope"))
+pub fn soft_deletes(info: &ModelInfo) -> bool {
+    info.deleted_at.is_some()
+}
+
+/// The condition that the soft deletes of a model give to its queries. `whereNull()` of the test has another operator,
+/// so that withTrashed() leaves it.
+fn hides_trashed(info: &ModelInfo) -> Option<Value> {
+    info.deleted_at.map(|column| list![column, "is", Null])
 }
 
 fn delete(value: &Value, force: bool) -> Result<Value> {
@@ -1968,7 +2225,11 @@ fn delete(value: &Value, force: bool) -> Result<Value> {
         _ => return delete_row(value, force),
     };
     let told = |event: &'static str| events::fire(info, event, value, is_left(info, event, false));
-    if force && !told("forceDeleting")? || !told("deleting")? {
+    if force && !told("forceDeleting")? {
+        return Ok(Bool(false));
+    }
+    let forcing = force.then(|| events::Forcing::of(value));
+    if !told("deleting")? {
         return Ok(Bool(false));
     }
     let key = row_key(value)?;
@@ -1985,13 +2246,15 @@ fn delete(value: &Value, force: bool) -> Result<Value> {
         told("deleted")?;
         return Ok(Bool(true));
     }
+    let writing = Writing::begin();
     (typed.delete)(&other_key(info, typed, &key, true)?)?;
-    eloquent_dates()?;
+    eloquent_dates(writing, None)?;
     replace(value, Model { exists: false, ..found });
     for event in after {
         after_event(info, event, value)?;
     }
     told("deleted")?;
+    drop(forcing);
     if force {
         told("forceDeleted")?;
     }
@@ -2046,15 +2309,18 @@ fn conditions_sql(table: &str, conditions: &[Value], between: &str, binds: &mut 
         }
         let part = items_of(part);
         let [column, op, value] = part.as_slice() else { return Err("a condition".into()) };
+        if *op == text(GROUP) || *op == text(HAVING) {
+            return Err("needs PHP (->groupBy() of a query inside another)".into());
+        }
         if NOTES.iter().any(|note| *op == text(note)) {
             continue;
         }
         if *op == text(RAW) {
-            parts.push(format!("({})", raw_sql(table, &string(column)?, value)?));
+            parts.push(format!("({})", raw_sql(&called(table, conditions), &string(column)?, value)?));
             continue;
         }
         if *op == text(EXISTS) || *op == text(NOT_EXISTS) {
-            parts.push(exists_sql(table, column, *op == text(NOT_EXISTS), binds)?);
+            parts.push(exists_sql(&called(table, conditions), column, *op == text(NOT_EXISTS), binds)?);
             continue;
         }
         if *op == text(HAS) {
@@ -2062,8 +2328,14 @@ fn conditions_sql(table: &str, conditions: &[Value], between: &str, binds: &mut 
             parts.push(condition(info.table, key_name(info)?, "in", &keys, binds)?);
             continue;
         }
+        if *op == text(JOINED_ROWS) {
+            parts.push(related_sql(column, binds)?);
+            continue;
+        }
         if let Array(inside) = column {
-            let inside: Vec<Value> = inside.iter().map(|(_, part)| part.clone()).collect();
+            // They call their table by the name that it has outside.
+            let alias = conditions.iter().filter(|condition| note_of(condition, ALIAS).is_some());
+            let inside: Vec<Value> = alias.chain(inside.iter().map(|(_, part)| part)).cloned().collect();
             let filter = conditions_sql(table, &inside, if *op == text(ANY) { " OR " } else { " AND " }, binds)?;
             if !filter.is_empty() {
                 parts.push(if *op == text(NOT) { format!("NOT ({filter})") } else { format!("({filter})") });
@@ -2076,6 +2348,79 @@ fn conditions_sql(table: &str, conditions: &[Value], between: &str, binds: &mut 
     Ok(parts.join(between))
 }
 
+/// The conditions, the order and the limit of a query.
+fn tail_sql(table: &str, conditions: &[Value], grouped: &str, orders: &[Value], limit: &Value, binds: &mut Vec<Value>) -> Result<String> {
+    let mut tail = where_sql(table, conditions, binds)?;
+    tail.push_str(grouped);
+    for (index, order) in orders.iter().enumerate() {
+        let parts = items_of(order);
+        let [column, direction] = parts.as_slice() else { return Err("an order".into()) };
+        tail.push_str(if index == 0 { " ORDER BY " } else { ", " });
+        // orderByRaw(): its SQL and its values.
+        if matches!(direction, Array(_)) {
+            tail.push_str(&raw_sql(&called(table, conditions), &string(column)?, direction)?);
+            continue;
+        }
+        tail.push_str(&format!("{} {}", column_sql(table, conditions, &string(column)?)?, if string(direction)? == "desc" { "DESC" } else { "ASC" }));
+    }
+    if let Int(limit) = limit {
+        tail.push_str(&format!(" LIMIT {limit}"));
+    }
+    if let Some(Int(offset)) = notes_of(conditions, OFFSET).last() {
+        // SQLite and MySQL take none without a limit.
+        if *limit == Null && driver()? != Driver::Postgres {
+            return Err("needs PHP (->skip() without a limit)".into());
+        }
+        tail.push_str(&format!(" OFFSET {offset}"));
+    }
+    Ok(tail)
+}
+
+/// What the query groups its rows by, and which groups stay.
+fn groups_sql(table: &str, conditions: &[Value], groups: &[Value]) -> Result<String> {
+    let mut grouped = String::new();
+    for (index, column) in notes_of(groups, GROUP).iter().enumerate() {
+        grouped.push_str(if index == 0 { " GROUP BY " } else { ", " });
+        grouped.push_str(&column_sql(table, conditions, &string(column)?)?);
+    }
+    let mut before = " HAVING ";
+    for condition in groups {
+        if let (Some(sql), Array(parts)) = (note_of(condition, HAVING), condition) {
+            grouped.push_str(&format!("{before}{}", raw_sql(table, &string(&sql)?, &parts[2].1)?));
+            before = " AND ";
+        }
+    }
+    Ok(grouped)
+}
+
+/// The query that a whereIn() has: it reads no table but its own, which is `t` inside it too.
+fn inner_sql(query: &Value, binds: &mut Vec<Value>) -> Result<String> {
+    let (_, table, conditions, orders, limit) = query_parts(query)?;
+    #[cfg(not(php_application))]
+    let table = super::connections::beside(&table).ok_or("needs PHP (->whereIn() of a query of another connection)")?.to_owned();
+    let columns = notes_of(&conditions, COLUMNS);
+    let [column] = columns.as_slice() else { return Err("needs PHP (->whereIn() of a query that doesn't select one column)".into()) };
+    if !notes_of(&conditions, SELECT).is_empty() || !notes_of(&conditions, COUNTS).is_empty() {
+        return Err("needs PHP (->whereIn() of a query that selects more than a column)".into());
+    }
+    let column = string(column)?;
+    let around = AROUND.take();
+    let written = (|| -> Result<String> {
+        let mut selected = selected_sql(&table, &conditions, &column)?;
+        if cfg!(not(php_application)) && driver()? == Driver::Sqlite && !column.ends_with('*') {
+            let place = place(&table, &conditions, &column)?;
+            if column_type(&place.table, &place.column)?.kind == Kind::Date {
+                selected = day_and_time(&selected);
+            }
+        }
+        let distinct = if notes_of(&conditions, DISTINCT).is_empty() { "" } else { "DISTINCT " };
+        let from = from_sql(&table, &conditions)?;
+        Ok(format!("SELECT {distinct}{selected} FROM {from}{}", tail_sql(&table, &conditions, "", &orders, &limit, binds)?))
+    })();
+    AROUND.set(around);
+    written
+}
+
 /// Whether another query finds a row for each one of this. Both call their own table `t`, so the row of this one has the
 /// name of its table inside the other, as PHP writes it there.
 fn exists_sql(table: &str, inside: &Value, none: bool, binds: &mut Vec<Value>) -> Result<String> {
@@ -2085,6 +2430,9 @@ fn exists_sql(table: &str, inside: &Value, none: bool, binds: &mut Vec<Value>) -
     let (_, inner, conditions, _, limit) = query_parts(inside)?;
     if limit != Null {
         return Err("needs PHP (->whereExists() of a query with a limit)".into());
+    }
+    if inner.is_empty() || !notes_of(&conditions, OFFSET).is_empty() {
+        return Err(format!("needs PHP (->whereExists() of this query of {inner})").into());
     }
     AROUND.with_borrow_mut(|around| around.push(table.to_owned()));
     let filter = where_sql(&inner, &conditions, binds);
@@ -2101,15 +2449,24 @@ fn exists_sql(table: &str, inside: &Value, none: bool, binds: &mut Vec<Value>) -
 /// The query after a scope of its model, whose PHP the evaluator runs; None for one without it.
 fn scoped(info: &ModelInfo, scope: &str, query: &Value, args: &[Value]) -> Result<Option<Value>> {
     let Some((_, _, source)) = crate::factories::SCOPES.iter().find(|(class, name, _)| *class == info.class && *name == scope) else { return Ok(None) };
+    let query = super::as_object(query.clone());
     let given = std::iter::once(query.clone()).chain(args.iter().cloned()).collect();
     // A helper `Task::scopeOpen` answers with the condition that the application in Rust has for it.
     if let Some(answer) = scope.strip_prefix("scope:").and_then(|name| helper(&format!("{}::scope{}{}", short(info.class), name[..1].to_ascii_uppercase(), &name[1..]))) {
         return answer(given).map(Some);
     }
     let made = code_of(source).and_then(|function| invoke(&function, given)).map_err(|error| -> Box<dyn std::error::Error> {
-        if error.to_string().contains("needs PHP") { error } else { format!("needs PHP (the scope {scope} of {}: {error})", short(info.class)).into() }
+        if is_refusal(&error.to_string()) { error } else { format!("needs PHP (the scope {scope} of {}: {error})", short(info.class)).into() }
     })?;
-    Ok(Some(made))
+    // A scope that gives nothing left its conditions in the query.
+    Ok(Some(if made == Null { query } else { made }))
+}
+
+/// Whether Laravel reads a copy of the query, which has the scopes of its model.
+pub fn has_scopes(query: &Value) -> Result<bool> {
+    let (class, _, conditions, ..) = query_parts(query)?;
+    let trashed = if class == Null { None } else { hides_trashed(info(&string(&class)?)?) };
+    Ok(conditions.iter().any(|condition| scope_of(condition).is_some() || Some(condition) == trashed.as_ref()))
 }
 
 fn update_rows(table: &str, changes: &[(Value, Value)], conditions: &[Value]) -> Result<i64> {
@@ -2197,7 +2554,24 @@ pub fn pivot(parent: &Value, relation: &str, operation: &str, args: &[Value]) ->
         }
         columns
     };
-    let has = |id: &Value| -> Result<bool> { Ok(count_rows(table, &own_columns().into_iter().chain([(text(related), id.clone())]).collect::<Vec<_>>())? > 0) };
+    // A pivot with a class of its own writes only what it changes.
+    let has_class = crate::app_facts::PIVOTS.iter().any(|(class, name, .., own)| *class == info.class && *name == relation && !own.is_empty());
+    let update = |id: &Value, mut columns: Vec<(Value, Value)>| -> Result<i64> {
+        if has_class {
+            if columns.iter().any(|(_, value)| matches!(value, Array(_))) {
+                return Err(format!("needs PHP (a list in the pivot of ->{relation}(), which has a class)").into());
+            }
+            let as_given = own_columns().into_iter().chain([(text(related), id.clone())]).chain(columns.iter().cloned()).collect::<Vec<_>>();
+            if count_rows(table, &as_given)? > 0 {
+                return Ok(0);
+            }
+        }
+        if timestamps {
+            columns.retain(|(column, _)| *column != text(updated));
+            columns.push((text(updated), text(&now())));
+        }
+        update_rows(table, &columns, &with(list![related, "=", id.clone()]))
+    };
     let attach = |id: &Value, columns: &[(Value, Value)]| -> Result<()> {
         let mut row = own_columns();
         row.push((text(related), id.clone()));
@@ -2221,33 +2595,51 @@ pub fn pivot(parent: &Value, relation: &str, operation: &str, args: &[Value]) ->
         }
         "detach" => {
             let mut conditions = own_rows.clone();
-            if !args.is_empty() {
+            if args.first().is_some_and(|ids| *ids != Null) {
                 conditions.push(list![related, "in", make_list(wanted.iter().map(|(id, _)| id.clone()).collect())]);
             }
             return Ok(Int(delete_rows(table, &conditions)?));
         }
         "updateExistingPivot" => {
             let mut count = 0;
-            for (id, mut columns) in wanted {
-                if timestamps && !columns.iter().any(|(column, _)| *column == text(updated)) {
-                    columns.push((text(updated), text(&now())));
-                }
-                count += update_rows(table, &columns, &with(list![related, "=", id]))?;
+            for (id, columns) in wanted {
+                count += update(&id, columns)?;
             }
             return Ok(Int(count));
         }
         "sync" | "syncWithoutDetaching" => {
-            if operation == "sync" {
-                let kept = make_list(wanted.iter().map(|(id, _)| id.clone()).collect());
-                delete_rows(table, &with(list![related, "not in", kept]))?;
-            }
-            for (id, columns) in &wanted {
-                if !has(id)? {
-                    attach(id, columns)?;
-                } else if !columns.is_empty() {
-                    update_rows(table, columns, &with(list![related, "=", id.clone()]))?;
+            // Each one once, in its first place and with its last columns, as the keys of an array.
+            let mut once: Vec<(String, Value, Vec<(Value, Value)>)> = Vec::new();
+            for (id, columns) in wanted {
+                let named = string(&id)?;
+                match once.iter_mut().find(|(known, ..)| *known == named) {
+                    Some(entry) => entry.2 = columns,
+                    None => once.push((named, id, columns)),
                 }
             }
+            let is_int = self::info(related_class(info, relation)?)?.key_type == "int";
+            let cast = |id: &Value| if is_int { super::function("intval", vec![id.clone()]) } else { Ok(text(&string(id)?)) };
+            let current = array_items(query_method(&query_with(Null, table, own_rows.clone(), Vec::new(), Null), "pluck", &[text(related)])?);
+            let current = current.into_iter().map(|(at, id)| Ok((at, string(&id)?, id))).collect::<Result<Vec<_>>>()?;
+            let (mut attached, mut changed) = (Vec::new(), Vec::new());
+            // PHP leaves each of these under its place among the ones that were there.
+            let mut detached = Vec::new();
+            if operation == "sync" && args.get(1) != Some(&Bool(false)) {
+                let gone: Vec<_> = current.iter().filter(|(_, named, _)| !once.iter().any(|(wanted, ..)| wanted == named)).collect();
+                if !gone.is_empty() {
+                    delete_rows(table, &with(list![related, "in", make_list(gone.iter().map(|(.., id)| id.clone()).collect())]))?;
+                }
+                detached = gone.into_iter().map(|(at, _, id)| Ok((at.clone(), cast(id)?))).collect::<Result<_>>()?;
+            }
+            for (named, id, columns) in once {
+                if !current.iter().any(|(_, known, _)| *known == named) {
+                    attach(&id, &columns)?;
+                    attached.push(cast(&id)?);
+                } else if !columns.is_empty() && update(&id, columns)? > 0 {
+                    changed.push(cast(&id)?);
+                }
+            }
+            return Ok(Array(vec![(text("attached"), make_list(attached)), (text("detached"), Array(detached)), (text("updated"), make_list(changed))]));
         }
         _ => return Err(format!("->{relation}()->{operation}()").into()),
     }
@@ -2273,9 +2665,9 @@ const NOT: &str = "not";
 /// A query of a model's rows, those that its soft deletes leave out apart.
 fn query_of(info: &ModelInfo) -> Result<Value> {
     // A scope of the application has no Rust form: the query fails unless something takes the scope away.
-    let scopes = info.scopes.iter().filter(|scope| !scope.ends_with("\\SoftDeletingScope")).map(|scope| list![text(scope), SCOPE, text(info.class)]).collect();
-    let query = query_with(text(info.class), info.table, scopes, Vec::new(), Null);
-    if soft_deletes(info) { query_method(&query, "whereNull", &[text("deleted_at")]) } else { Ok(query) }
+    let scopes = info.scopes.iter().filter(|scope| !scope.ends_with("\\SoftDeletingScope")).map(|scope| list![text(scope), SCOPE, text(info.class)]);
+    let conditions = scopes.into_iter().chain(hides_trashed(info)).collect();
+    Ok(query_with(text(info.class), info.table, conditions, Vec::new(), Null))
 }
 
 /// The scope and the model that a condition stands for.
@@ -2290,7 +2682,7 @@ fn scope_of(condition: &Value) -> Option<(String, String)> {
 /// What a row has once it is soft deleted.
 fn soft_deleted(info: &ModelInfo) -> Vec<(Value, Value)> {
     let now = text(&now());
-    ["deleted_at"].into_iter().chain(info.updated_at).map(|column| (text(column), now.clone())).collect()
+    info.deleted_at.into_iter().chain(info.updated_at).map(|column| (text(column), now.clone())).collect()
 }
 
 /// `whereCode($code)`: a name with a column that isn't of the table is another method, which the evaluator doesn't know.
@@ -2306,9 +2698,18 @@ fn where_named(table: &str, name: &str, args: &[Value]) -> Result<Option<Vec<[Va
 pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> {
     let (class, table, mut conditions, mut orders, limit) = query_parts(query)?;
     #[cfg(not(php_application))]
+    if let ("getConnection", []) = (name, args) {
+        let named = super::connections::of(&table).map(|(name, _)| ("name".to_owned(), text(name)));
+        return Ok(object(super::facades::CONNECTION, named.into_iter().collect()));
+    }
+    #[cfg(not(php_application))]
     if let Some((name_of_connection, plain)) = super::connections::of(&table) {
-        let own = query_with(class, plain, conditions, orders, limit);
-        return super::connections::on(name_of_connection, || query_method(&own, name, args));
+        let own = super::as_object(query_with(class, plain, conditions, orders, limit));
+        let args = super::connections::given(name, args)?;
+        return super::connections::on(name_of_connection, || query_method(&own, name, &args));
+    }
+    if !notes_of(&conditions, REPEATED).is_empty() && !reads_once(&class, name, args) {
+        return Err(format!("needs PHP (->{name}() of a relation that has a row attached twice)").into());
     }
     if string(&class).is_ok_and(|class| super::packages::of_cached_query(&class, name, args)) {
         return Ok(query.clone());
@@ -2327,65 +2728,48 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         let whole = values.into_iter().map(|(_, value)| super::function("(int)", vec![value])).collect::<Result<Vec<_>>>()?;
         return query_method(query, if name == "whereIntegerInRaw" { "whereIn" } else { "whereNotIn" }, &[column.clone(), make_list(whole)]);
     }
+    // The function of a `whereIn()` says of which table its rows are.
+    if let ("whereIn" | "whereNotIn", [column, function @ Callback(_)]) = (name, args) {
+        return query_method(query, name, &[column.clone(), invoke_on(function, without_table())?]);
+    }
+    let called = called(&table, &conditions);
+    let alias: Vec<Value> = conditions.iter().filter(|condition| note_of(condition, ALIAS).is_some()).cloned().collect();
+    if !notes_of(&conditions, OFFSET).is_empty() && matches!(name, "count" | "sum" | "avg" | "average" | "max" | "min" | "update" | "delete" | "forceDelete" | "increment" | "decrement" | "each" | "eachById" | "chunk" | "chunkById" | "lazyById") {
+        return Err(format!("needs PHP (->skip()->{name}() of this query)").into());
+    }
     // `customers.id` is the column id of customers. With a join another table may have one of that name.
-    if notes_of(&conditions, JOIN).is_empty() && args.iter().any(|arg| matches!(arg, Text(name) if name.starts_with(table.as_bytes()) && name.get(table.len()) == Some(&b'.')))
+    // The value that a condition compares stays as it is.
+    let columns = if matches!(name, "pluck") { args.len() } else { args.len().min(1) };
+    if notes_of(&conditions, JOIN).is_empty() && !called.is_empty() && args[..columns].iter().any(|arg| matches!(arg, Text(name) if name.starts_with(called.as_bytes()) && name.get(called.len()) == Some(&b'.')))
         && matches!(name, "where" | "whereNot" | "whereIn" | "whereNotIn" | "whereNull" | "whereNotNull" | "whereLike" | "orderBy" | "orderByDesc" | "latest" | "oldest" | "pluck" | "value" | "max" | "min" | "sum" | "avg" | "firstWhere")
     {
-        let prefix = format!("{table}.");
-        // The value that a condition compares stays as it is.
-        let columns = if matches!(name, "pluck") { args.len() } else { 1 };
+        let prefix = format!("{called}.");
         let args: Vec<Value> = args.iter().enumerate().map(|(index, arg)| match string(arg) {
             Ok(column) if index < columns && matches!(arg, Text(_)) => text(column.strip_prefix(&prefix).unwrap_or(&column)),
             _ => arg.clone(),
         }).collect();
         return if args.iter().take(columns).any(|arg| matches!(arg, Text(name) if name.starts_with(prefix.as_bytes()))) { Err("a column of a column".into()) } else { query_method(query, name, &args) };
     }
-    if !notes_of(&conditions, DISTINCT).is_empty() {
-        let every: Vec<Value> = conditions.iter().filter(|condition| note_of(condition, DISTINCT).is_none()).cloned().collect();
-        let every = query_with(class.clone(), &table, every, orders.clone(), limit.clone());
-        let is_ordered = |column: Option<&Value>| orders.iter().any(|order| items_of(order).first() != column);
-        match (name, args) {
-            ("pluck", [column @ Text(_)]) if limit == Null && !is_ordered(Some(column)) => return Ok(make_list(once(array_items(query_method(&every, name, args)?)))),
-            ("get", _) if limit == Null && class == Null && orders.is_empty() => return Ok(make_list(once(array_items(query_method(&every, name, args)?)))),
-            ("count", [column @ Text(_)]) => {
-                let mut found = once(array_items(query_method(&every, "pluck", std::slice::from_ref(column))?));
-                found.retain(|value| *value != Null);
-                return Ok(Int(found.len() as i64));
-            }
-            // Laravel leaves distinct() out of count(*), and a first row is the same.
-            ("count" | "exists" | "doesntExist", []) => return query_method(&every, name, args),
-            ("pluck" | "get" | "count" | "sum" | "avg" | "average" | "lazy" | "lazyById" | "cursor" | "each" | "eachById" | "chunk" | "chunkById" | "paginate" | "simplePaginate", _) => {
-                return Err(format!("needs PHP (->distinct()->{name}() of this query)").into());
-            }
-            _ => {}
-        }
-    }
     let model_info = match &class {
         Null => None,
         class => Some(info(&string(class)?)?),
     };
-    if !joins(&conditions)?.is_empty() && !KEEP_A_JOIN.contains(&name) {
+    let selects = !notes_of(&conditions, SELECT).is_empty();
+    if conditions.iter().any(groups) && (!KEEP_THE_GROUPS.contains(&name) || name == "pluck" && !selects) {
+        return Err(format!("needs PHP (->{name}() of a query with groupBy())").into());
+    }
+    let keeps_a_join = KEEP_A_JOIN.contains(&name) || matches!(name, "selectRaw" | "groupBy" | "havingRaw") || name == "pluck" && selects;
+    if !joins(&conditions)?.is_empty() && !keeps_a_join {
         return Err(format!("->{name}() of a query with a join").into());
     }
     let condition_of = |column: &Value, op: &str, value: Value| list![column.clone(), op, value];
     let rows = |conditions: &[Value], orders: &[Value], limit: &Value| -> Result<Vec<Value>> {
         let mut binds = Vec::new();
-        let mut tail = where_sql(&table, conditions, &mut binds)?;
-        for (index, order) in orders.iter().enumerate() {
-            let parts = items_of(order);
-            let [column, direction] = parts.as_slice() else { return Err("an order".into()) };
-            tail.push_str(if index == 0 { " ORDER BY " } else { ", " });
-            // orderByRaw(): its SQL and its values.
-            if matches!(direction, Array(_)) {
-                tail.push_str(&raw_sql(&table, &string(column)?, direction)?);
-                continue;
-            }
-            tail.push_str(&format!("{} {}", column_sql(&table, conditions, &string(column)?)?, if string(direction)? == "desc" { "DESC" } else { "ASC" }));
-        }
-        if let Int(limit) = limit {
-            tail.push_str(&format!(" LIMIT {limit}"));
-        }
-        let selects = !notes_of(conditions, SELECT).is_empty() || !notes_of(conditions, JOIN).is_empty();
+        let (groups, conditions): (Vec<Value>, Vec<Value>) = conditions.iter().cloned().partition(groups);
+        let conditions = &conditions[..];
+        let grouped = groups_sql(&table, conditions, &groups)?;
+        let tail = tail_sql(&table, conditions, &grouped, orders, limit, &mut binds)?;
+        let selects = !groups.is_empty() || !notes_of(conditions, SELECT).is_empty() || !notes_of(conditions, JOIN).is_empty();
         let found = if !notes_of(conditions, THROUGH).is_empty() && notes_of(conditions, SELECT).is_empty() && notes_of(conditions, COLUMNS).is_empty() {
             // Only its own columns, each as its type is.
             read_from(&table, &from_sql(&table, conditions)?, &tail, binds)?
@@ -2404,12 +2788,67 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             row => Ok(row.plain_entry(&text(column)).cloned().unwrap_or(Null)),
         }
     };
-    let missing = || Box::new(Failed(format!("No query results for model [{}] (no row of {table} matches)", string(&class).unwrap_or_default())));
+    let missing = |ids: Vec<Value>| -> Box<dyn std::error::Error> {
+        match string(&class) {
+            Ok(class) if class != "" => no_model(&class, ids),
+            _ => Box::new(Failed(format!("No query results (no row of {table} matches)"))),
+        }
+    };
     let counted = |select: &str| -> Result<(String, Vec<Value>)> {
         let mut binds = Vec::new();
         let filter = where_sql(&table, &conditions, &mut binds)?;
         Ok((format!("SELECT {select} FROM {}{filter}", from_sql(&table, &conditions)?), binds))
     };
+    if !notes_of(&conditions, DISTINCT).is_empty() {
+        let is_chosen = !notes_of(&conditions, COLUMNS).is_empty() || !notes_of(&conditions, SELECT).is_empty();
+        match (name, args) {
+            // What a join gives is read below, from the rows of get().
+            ("pluck", _) if limit == Null && !notes_of(&conditions, JOIN).is_empty() => {}
+            ("pluck", [column @ Text(_)]) if limit == Null => {
+                let column = string(column)?;
+                let read = |row: Vec<(String, Value)>| -> Result<Value> {
+                    let Some((_, value)) = row.iter().find(|(name, _)| *name == column) else {
+                        return Err(format!("needs PHP (->distinct()->pluck() of {column}, which the query doesn't select)").into());
+                    };
+                    let Some(info) = model_info else { return Ok(value.clone()) };
+                    read_column(&remember(kept(info.class, row)), &column)
+                };
+                let found = distinct_rows(&table, &conditions, std::slice::from_ref(&column), &orders)?;
+                return Ok(make_list(found.into_iter().map(read).collect::<Result<_>>()?));
+            }
+            ("get", [] | [Text(_) | Array(_)]) if limit == Null && class == Null => {
+                let given = match args {
+                    [] => vec!["*".to_owned()],
+                    [Array(columns)] => columns.iter().map(|(_, column)| string(column)).collect::<Result<_>>()?,
+                    _ => vec![string(&args[0])?],
+                };
+                let own = if notes_of(&conditions, JOIN).is_empty() { format!("{table}.") } else { String::new() };
+                let given: Vec<String> = given.iter().map(|column| column.strip_prefix(&own).unwrap_or(column).to_owned()).collect();
+                let found = distinct_rows(&table, &conditions, &given, &orders)?;
+                return Ok(make_list(found.into_iter().map(|row| Array(row.into_iter().map(|(column, value)| (text(&column), value)).collect())).collect()));
+            }
+            ("count", [column @ Text(_)]) if *column != text("*") => {
+                let column = string(column)?;
+                let mut read = column_sql(&table, &conditions, &column)?;
+                if cfg!(not(php_application)) && driver()? == Driver::Sqlite && notes_of(&conditions, JOIN).is_empty() && column_type(&table, &column)?.kind == Kind::Date {
+                    read = day_and_time(&read);
+                }
+                let (sql, binds) = counted(&format!("count(DISTINCT {read})"))?;
+                let found = number(&sql, binds)?;
+                return Ok(Int(if limit == Int(0) { 0 } else { found }));
+            }
+            // Laravel leaves distinct() out of count(*), and a first row is the same.
+            ("count" | "exists" | "doesntExist", _) => {
+                conditions.retain(|condition| note_of(condition, DISTINCT).is_none());
+                return query_method(&query_with(class.clone(), &table, conditions, orders, limit), name, &[]);
+            }
+            ("pluck" | "get" | "soleValue" | "sum" | "avg" | "average" | "lazy" | "lazyById" | "cursor" | "each" | "eachById" | "chunk" | "chunkById" | "paginate" | "simplePaginate", _) => {
+                return Err(format!("needs PHP (->distinct()->{name}() of this query)").into());
+            }
+            ("sole", _) if is_chosen || class == Null || !args.is_empty() => return Err("needs PHP (->distinct()->sole() of this query)".into()),
+            _ => {}
+        }
+    }
     match (name, args) {
         ("where", [Array(pairs)]) if pairs.iter().all(|(key, _)| matches!(key, Text(_))) => {
             for (column, value) in pairs {
@@ -2417,18 +2856,24 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             }
         }
         ("where" | "whereNot", [function @ Callback(_)]) => {
-            let inside = invoke_on(function, query_with(class.clone(), &table, Vec::new(), Vec::new(), Null))?;
+            let inside = invoke_on(function, query_with(class.clone(), &table, alias, Vec::new(), Null))?;
             conditions.push(list![make_list(query_parts(&inside)?.2), if name == "where" { ALL } else { NOT }, Null]);
         }
         // Either what the query had or this: its global scopes and the rows that it hides stay apart.
-        ("orWhere" | "orWhereNull" | "orWhereNotNull" | "orWhereIn" | "orWhereNotIn" | "orWhereNot" | "orWhereLike" | "orWhereRaw" | "orWhereHas" | "orWhereDoesntHave" | "orWhereRelation" | "orWhereColumn" | "orWhereBetween" | "orWhereDate" | "orWhereJsonLength", given) if !given.is_empty() => {
-            let empty = query_with(class.clone(), &table, Vec::new(), Vec::new(), Null);
+        ("orWhere" | "orWhereNull" | "orWhereNotNull" | "orWhereIn" | "orWhereNotIn" | "orWhereNot" | "orWhereLike" | "orWhereRaw" | "orWhereHas" | "orWhereDoesntHave" | "orWhereRelation" | "orWhereColumn" | "orWhereBetween" | "orWhereDate" | "orWhereJsonLength"
+            | "orWhereExists" | "orWhereNotExists" | "orWhereHasMorph" | "orWhereDoesntHaveMorph" | "orWhereMorphRelation" | "orWhereJsonContains" | "orWhereJsonDoesntContain", given) if !given.is_empty() => {
+            let empty = query_with(class.clone(), &table, alias, Vec::new(), Null);
             let mut other = name[2..].to_owned();
             other[..1].make_ascii_lowercase();
-            let other = query_parts(&query_method(&empty, &other, given)?)?.2;
-            let trashed = list!["deleted_at", "=", Null];
-            let soft = model_info.is_some_and(soft_deletes);
-            let (mut kept, before): (Vec<Value>, Vec<Value>) = as_sql_reads(&conditions).into_iter().partition(|condition| scope_of(condition).is_some() || is_note(condition) || soft && *condition == trashed);
+            let mut other = query_parts(&query_method(&empty, &other, given)?)?.2;
+            // The pairs of a list are joined as the list is: any of them.
+            if let ("orWhere", [Array(pairs)]) = (name, given) {
+                if !pairs.is_empty() {
+                    other = vec![list![list![list![make_list(other), ANY, Null]], ALL, Null]];
+                }
+            }
+            let trashed = model_info.and_then(hides_trashed);
+            let (mut kept, before): (Vec<Value>, Vec<Value>) = as_sql_reads(&conditions).into_iter().partition(|condition| scope_of(condition).is_some() || is_note(condition) || Some(condition) == trashed.as_ref());
             if before.is_empty() {
                 kept.extend(other);
             } else {
@@ -2437,34 +2882,41 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             conditions = kept;
         }
         ("when" | "unless", [condition, function @ Callback(_), rest @ ..]) => {
-            let condition = &super::asked(condition, query)?;
+            let query = super::as_object(query.clone());
+            let condition = &super::asked(condition, &query)?;
             let chosen = if condition.truthy() == (name == "when") { Some(function) } else { rest.first() };
-            let Some(chosen) = chosen.filter(|chosen| **chosen != Null) else { return Ok(query.clone()) };
+            let Some(chosen) = chosen.filter(|chosen| **chosen != Null) else { return Ok(query) };
             let made = invoke(chosen, vec![query.clone(), condition.clone()])?;
-            return Ok(if made == Null { query.clone() } else { made });
+            return Ok(if made == Null { query } else { made });
         }
         ("where", [column @ Text(_), value]) => conditions.push(condition_of(column, "=", value.clone())),
         ("where", [column @ Text(_), op, value]) => conditions.push(condition_of(column, &string(op)?, value.clone())),
         ("whereNot", [column @ Text(_), value]) => conditions.push(condition_of(column, "!=", value.clone())),
         ("whereKeyNot", [value]) => conditions.push(condition_of(&text(key_column(model_info)?), if matches!(value, Array(_)) { "not in" } else { "!=" }, value.clone())),
-        ("whereLike", [column, value]) => conditions.push(condition_of(column, "like", value.clone())),
+        // Laravel's ignores case, unless the test says it: where the database does with LIKE, telling it apart is another operator.
+        ("whereLike", [column, value, rest @ ..]) if matches!(rest, [] | [Bool(_)]) => {
+            let op = match (driver()?, rest.first() == Some(&Bool(true))) {
+                (Driver::Postgres, false) => "ilike",
+                (Driver::Postgres, true) | (_, false) => "like",
+                _ => return Err("needs PHP (->whereLike() that tells case apart in a database that is not PostgreSQL)".into()),
+            };
+            conditions.push(condition_of(column, op, value.clone()));
+        }
         ("withTrashed" | "onlyTrashed" | "withoutTrashed", []) => {
-            if !model_info.is_some_and(soft_deletes) {
+            let Some((info, column)) = model_info.and_then(|info| Some((info, info.deleted_at?))) else {
                 return Err(format!("->{name}() of a model that is not soft deleted").into());
-            }
-            let trashed = list!["deleted_at", "=", Null];
-            conditions.retain(|condition| *condition != trashed);
+            };
+            let trashed = hides_trashed(info);
+            conditions.retain(|condition| Some(condition) != trashed.as_ref());
             match name {
-                "onlyTrashed" => conditions.push(list!["deleted_at", "!=", Null]),
-                "withoutTrashed" => conditions.push(trashed),
+                "onlyTrashed" => conditions.push(list![column, "!=", Null]),
+                "withoutTrashed" => conditions.push(list![column, "=", Null]),
                 _ => {}
             }
         }
         ("inRandomOrder", []) => orders.push(list![if matches!(driver()?, Driver::Postgres | Driver::Sqlite) { "RANDOM()" } else { "RAND()" }, list![]]),
-        ("reorder", []) => orders.clear(),
-        ("reorder", [column, rest @ ..]) => {
-            orders = vec![list![column.clone(), rest.first().map(string).transpose()?.unwrap_or_else(|| "asc".to_owned())]];
-        }
+        ("reorder", [] | [Null, ..]) => orders.clear(),
+        ("reorder", _) => return query_method(&query_with(class.clone(), &table, conditions, Vec::new(), limit), "orderBy", args),
         ("whereMorphedTo", [relation, other]) if model(other).is_some() => {
             let relation = string(relation)?;
             let other_class = model(other).ok_or("a model")?.class;
@@ -2480,9 +2932,8 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         // rennokki/laravel-eloquent-query-cache: whether an answer may be an earlier one. Here none is.
         ("dontCache" | "doNotCache", [] | [Bool(_)]) => {}
         ("withoutGlobalScopes", []) => {
-            let trashed = list!["deleted_at", "=", Null];
-            let soft = model_info.is_some_and(soft_deletes);
-            conditions.retain(|condition| scope_of(condition).is_none() && !(soft && *condition == trashed));
+            let trashed = model_info.and_then(hides_trashed);
+            conditions.retain(|condition| scope_of(condition).is_none() && Some(condition) != trashed.as_ref());
         }
         ("withoutGlobalScopes", [Array(scopes)]) => {
             return scopes.iter().try_fold(query.clone(), |query, (_, scope)| query_method(&query, "withoutGlobalScope", std::slice::from_ref(scope)));
@@ -2495,18 +2946,32 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             conditions.retain(|condition| scope_of(condition).is_none_or(|(known, _)| known != scope));
         }
         // The rows, not their models.
+        ("groupBy", columns) if !columns.is_empty() => {
+            let columns = columns.iter().flat_map(|column| if let Array(several) = column { several.iter().map(|(_, column)| column.clone()).collect() } else { vec![column.clone()] });
+            for column in columns {
+                let Text(_) = column else { return Err("needs PHP (->groupBy() of SQL)".into()) };
+                conditions.push(list![column, GROUP, Null]);
+            }
+        }
+        ("havingRaw", [sql @ Text(_), rest @ ..]) if rest.len() <= 1 => conditions.push(list![sql.clone(), HAVING, rest.first().cloned().unwrap_or(list![])]),
         ("distinct", []) => conditions.push(list![Null, DISTINCT, Null]),
         // The rows that have something there.
-        ("count", [column @ Text(_)]) if limit == Null && *column != text("*") => {
+        ("count", [column @ Text(_)]) if limit != Int(0) && *column != text("*") => {
             let (sql, binds) = counted(&format!("count({})", column_sql(&table, &conditions, &string(column)?)?))?;
             return Ok(Int(number(&sql, binds)?));
         }
         ("count", []) => {
             let (sql, binds) = counted("count(*)")?;
             let found = number(&sql, binds)?;
-            return Ok(Int(if let Int(limit) = limit { found.min(limit) } else { found }));
+            // The limit is of the rows that the count gives: one.
+            return Ok(Int(if limit == Int(0) { 0 } else { found }));
         }
-        ("exists", []) => return Ok(Bool(!rows(&conditions, &[], &Int(1))?.is_empty())),
+        ("exists" | "doesntExist", []) => {
+            // Nobody sees the relations of the row.
+            conditions.retain(|condition| note_of(condition, LOADS).is_none());
+            let none = limit == Int(0) || rows(&conditions, &[], &Int(1))?.is_empty();
+            return Ok(Bool(none == (name == "doesntExist")));
+        }
         // $user->latestPost()->is($post): whether the relation finds that model.
         ("is" | "isNot", [other]) if model(other).is_some() => {
             let found = rows(&conditions, &orders, &Int(1))?.into_iter().next().unwrap_or(Null);
@@ -2519,7 +2984,6 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             }
             return Ok(Bool(same == (name == "is")));
         }
-        ("doesntExist", []) => return Ok(Bool(rows(&conditions, &[], &Int(1))?.is_empty())),
         ("max" | "min", [column]) => {
             let descending = name == "max";
             conditions.push(condition_of(column, "!=", Null));
@@ -2532,20 +2996,24 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             });
         }
         ("sum" | "avg", [column]) => {
-            let read = format!("t.{}", quoted(&string(column)?)?);
-            let select = match driver()? {
-                Driver::Postgres | Driver::Sqlite => format!("CAST({name}({read}) AS TEXT)"),
-                _ => format!("CAST({name}({read}) AS CHAR)"),
+            let (column, driver) = (string(column)?, driver()?);
+            let read = format!("{name}(t.{})", quoted(&column)?);
+            let (sql, binds) = counted(&match driver {
+                Driver::Postgres => format!("CAST({read} AS TEXT)"),
+                Driver::Sqlite => format!("json_array({read})"),
+                _ => format!("CAST({read} AS CHAR)"),
+            })?;
+            let found: Option<String> = if limit == Int(0) { None } else { select_one(&sql, binds)? };
+            let known = column_type(&table, &column)?;
+            // The type is that of what the database gives, which isn't always that of the column.
+            let found = match found {
+                None => Null,
+                Some(value) if driver == Driver::Sqlite => items_of(&parse_json(value.as_bytes()).ok_or("a number of SQLite")?).into_iter().next().unwrap_or(Null),
+                Some(value) if known.kind == Kind::Float => Float(value.parse()?),
+                Some(value) if driver == Driver::Postgres && name == "sum" && known.kind == Kind::Int && known.declared != "bigint" => Int(value.parse()?),
+                Some(value) => text(&value),
             };
-            let (sql, binds) = counted(&select)?;
-            let found: Option<String> = select_one(&sql, binds)?;
-            return Ok(match (found, column_type(&table, &string(column)?)?.kind) {
-                (None, _) if name == "sum" => Int(0),
-                (None, _) => Null,
-                (Some(value), Kind::Int) if name == "sum" => Int(value.parse()?),
-                (Some(value), Kind::Float) => Float(value.parse()?),
-                (Some(value), _) => text(&value),
-            });
+            return Ok(if name == "sum" && !found.truthy() { Int(0) } else { found });
         }
         ("valueOrFail" | "soleValue", [column]) => {
             let row = query_method(query, if name == "soleValue" { "sole" } else { "firstOrFail" }, &[])?;
@@ -2612,8 +3080,16 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             let values = values.iter().map(|(_, value)| super::function("intval", vec![value.clone()])).collect::<Result<Vec<_>>>()?;
             return query_method(query, if name == "whereIntegerInRaw" { "whereIn" } else { "whereNotIn" }, &[column.clone(), make_list(values)]);
         }
+        // The model that the query is of: one that has no row.
+        ("getModel", []) if model_info.is_some() => return super::unsaved(model_info.ok_or("a model")?, Vec::new()),
         // The test has one connection, for reading and for writing.
-        ("clone" | "newQuery" | "lockForUpdate" | "sharedLock" | "withoutEagerLoads" | "getQuery" | "query" | "useWritePdo", []) => {}
+        // Of a relation it is the query of its models, and of a query of models one that knows neither them nor their
+        // scopes. Only some relations say that they are one.
+        ("getQuery", []) if model_info.is_none() || gives_a_place(&conditions) => {}
+        ("getQuery", []) => return Err("needs PHP (->getQuery() of a query of models, which may be of a relation)".into()),
+        // Of the query builder, newQuery() has not even the table.
+        ("newQuery", []) if model_info.is_some() => {}
+        ("clone" | "lockForUpdate" | "sharedLock" | "withoutEagerLoads" | "query" | "useWritePdo", []) => {}
         // In parts: what the function writes while it reads one changes the next, so only a part that has them all.
         ("each" | "eachById" | "chunk" | "chunkById", given @ [.., Callback(_)] | given @ [Callback(_), Int(_)]) if given.len() <= 2 => {
             let (function, size) = match given {
@@ -2672,6 +3148,64 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             };
             conditions.push(list![format!("{length} {op} {count}"), RAW, list![]]);
         }
+        ("whereJsonContains" | "whereJsonDoesntContain", [column, value]) => {
+            if driver()? != Driver::Postgres {
+                return Err(format!("needs PHP (->{name}() of a database that is not PostgreSQL)").into());
+            }
+            let place = json_place(&called, &string(column)?, false)?;
+            let not = if name == "whereJsonContains" { "" } else { "not " };
+            conditions.push(list![format!("{not}({place})::jsonb @> ?::jsonb"), RAW, list![json_text(value)?]]);
+        }
+        ("from", [Text(_)]) if joins(&conditions)?.is_empty() => {
+            let given = string(&args[0])?;
+            let words: Vec<&str> = given.split_whitespace().collect();
+            let (named, as_name) = match words.as_slice() {
+                [named] => (*named, None),
+                [named, word, as_name] if word.eq_ignore_ascii_case("as") => (*named, Some(*as_name)),
+                _ => return Err(format!("needs PHP (->from() of {given})").into()),
+            };
+            if !table.is_empty() && table != named {
+                return Err(format!("needs PHP (->from({given}) of a query of {table})").into());
+            }
+            conditions.retain(|condition| note_of(condition, ALIAS).is_none());
+            conditions.extend(as_name.map(|name| list![name, ALIAS, Null]));
+            // Those that select() named before.
+            for condition in &mut conditions {
+                if let Some(column) = note_of(condition, COLUMNS) {
+                    let column = string(&column)?;
+                    let own = column.strip_prefix(&format!("{}.", as_name.unwrap_or(named))).unwrap_or(&column);
+                    if own != "*" && !table_columns(named)?.iter().any(|known| known == own) {
+                        return Err(format!("->select() of {column}").into());
+                    }
+                    *condition = list![own, COLUMNS, Null];
+                }
+            }
+            return Ok(query_with(class, named, conditions, orders, limit));
+        }
+        ("skip" | "offset", [count]) => {
+            let count = int_of(count)?.max(0);
+            conditions.retain(|condition| note_of(condition, OFFSET).is_none());
+            conditions.extend((count > 0).then(|| list![count, OFFSET, Null]));
+        }
+        ("forPage", [page, rest @ ..]) if rest.len() <= 1 => {
+            let (page, size) = (int_of(page)?, rest.first().map_or(Ok(15), int_of)?);
+            return query_method(&query_method(query, "skip", &[Int((page - 1) * size)])?, "take", &[Int(size)]);
+        }
+        ("getModel", []) if model_info.is_some() => return super::unsaved(model_info.ok_or("a model")?, Vec::new()),
+        ("qualifyColumn", [column]) if model_info.is_some() => return qualified(&table, column),
+        ("findMany", [ids @ Array(_), columns @ ..]) if columns.len() <= 1 => {
+            return query_method(query, "find", &[std::slice::from_ref(ids), columns].concat());
+        }
+        ("createQuietly" | "forceCreateQuietly", [Array(_)]) => {
+            return quietly(|| query_method(query, name.strip_suffix("Quietly").unwrap_or(name), args));
+        }
+        ("truncate", []) => {
+            if driver()? != Driver::Postgres {
+                return Err("needs PHP (->truncate() of a database that is not PostgreSQL)".into());
+            }
+            execute(&format!("TRUNCATE {} RESTART IDENTITY CASCADE", quoted(&table)?), Vec::new())?;
+            return Ok(Null);
+        }
         ("orderByRaw", [sql, rest @ ..]) if rest.len() <= 1 => orders.push(list![sql.clone(), rest.first().cloned().unwrap_or(list![])]),
         ("selectRaw", [sql, rest @ ..]) if rest.len() <= 1 => conditions.push(list![sql.clone(), SELECT, rest.first().cloned().unwrap_or(list![])]),
         ("whereColumn", [a, rest @ ..]) if matches!(rest.len(), 1 | 2) => {
@@ -2682,13 +3216,28 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             let name = |column: &Value| -> Result<String> {
                 let column = string(column)?;
                 // That of another table is a column of the query that has this one in its whereExists().
-                let column = column.strip_prefix(&format!("{table}.")).unwrap_or(&column);
+                let column = column.strip_prefix(&format!("{called}.")).unwrap_or(&column);
                 Ok(if column.contains('.') { quoted(column)? } else { format!("t.{}", quoted(column)?) })
             };
             conditions.push(list![format!("{} {op} {}", name(a)?, name(&rest[rest.len() - 1])?), RAW, list![]]);
         }
+        ("whereExists" | "whereNotExists", [function @ Callback(_)]) => {
+            return query_method(query, name, &[invoke_on(function, without_table())?]);
+        }
+        ("hasMorph" | "whereHasMorph" | "doesntHaveMorph" | "whereDoesntHaveMorph" | "whereMorphRelation", [relation, types, rest @ ..]) if model_info.is_some() && *types != text("*") => {
+            let types = if let Array(types) = types { types.iter().map(|(_, of)| of.clone()).collect() } else { vec![types.clone()] };
+            let inside = match rest {
+                _ if name == "whereMorphRelation" && !rest.is_empty() => rest,
+                [] | [Null] => &[],
+                [Callback(_)] if name.starts_with("where") => rest,
+                _ => return Err(format!("needs PHP (->{name}() with these arguments)").into()),
+            };
+            conditions.push(of_types(model_info.ok_or("a model")?, &string(relation)?, &types, inside, if name.contains("oesntHave") { "<" } else { ">=" })?);
+        }
         ("whereExists" | "whereNotExists", [inside]) if query_parts(inside).is_ok() => {
-            conditions.push(list![inside.clone(), if name == "whereExists" { EXISTS } else { NOT_EXISTS }, Null]);
+            // Laravel keeps the query itself, or a copy with the scopes of its model.
+            let inside = if has_scopes(inside)? { super::copied_query(inside)? } else { inside.clone() };
+            conditions.push(list![inside, if name == "whereExists" { EXISTS } else { NOT_EXISTS }, Null]);
         }
         ("whereBetween", [column, Array(ends)]) if ends.len() == 2 => {
             conditions.push(condition_of(column, ">=", ends[0].1.clone()));
@@ -2705,11 +3254,21 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
                 [function @ (Callback(_) | Null), op, count] => (make_list(vec![function.clone()]), op.clone(), count.clone()),
                 _ => return Err(format!("->{name}() with these arguments").into()),
             };
-            conditions.push(list![list![class.clone(), relation.clone(), inside, op, count], HAS, Null]);
+            let info = model_info.ok_or("a query without its model")?;
+            conditions.push(has_rows(info, &table, &string(relation)?, &items_of(&inside), &string(&op)?, int_of(&count)?)?);
         }
         ("withCount" | "withExists", given) if model_info.is_some() && !given.is_empty() => {
-            for relation in relations_named(given) {
-                conditions.push(list![list![name, relation.0, relation.1], COUNTS, Null]);
+            let info = model_info.ok_or("a query without its model")?;
+            for (relation, function) in relations_named(given) {
+                let named = string(&relation)?;
+                let path = named.split_once(" as ").map_or(named.as_str(), |(path, _)| path);
+                let (first, rest) = path.split_once('.').map_or((path, None), |(first, rest)| (first, Some(rest)));
+                let inside: Vec<Value> = Some(function).filter(|function| *function != Null).into_iter().collect();
+                let asked = match without_parent(info, first)? {
+                    Some(every) => asked_of(&every, rest, &inside, &[])?,
+                    None => list![rest.map_or(Null, text), make_list(inside), list![]],
+                };
+                conditions.push(list![list![name, relation, asked], COUNTS, Null]);
             }
         }
         ("with", given) => {
@@ -2719,15 +3278,31 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
                     conditions.push(list![list![relation, function], LOADS, Null]);
                     continue;
                 }
-                conditions.push(list![relation.split(['.', ':']).next().unwrap_or(&relation), LOADS, Null]);
+                conditions.push(list![relation.as_str(), LOADS, Null]);
+            }
+        }
+        // Of a relation that with() loads by this name or by that of another one below it, only PHP knows which it was.
+        ("without", given @ [_, ..]) => {
+            for (relation, _) in relations_named(given) {
+                let relation = string(&relation)?;
+                let named = |loads: &Value| match loads {
+                    Array(parts) => parts.first().is_some_and(|(_, name)| *name == text(&relation)),
+                    name => *name == text(&relation),
+                };
+                if relation.contains(['.', ':']) || notes_of(&conditions, LOADS).iter().any(named) {
+                    return Err(format!("needs PHP (->without({relation:?}) of a query that loads it)").into());
+                }
             }
         }
         // The pivot of the relation that the query comes from.
         ("wherePivot" | "wherePivotIn" | "wherePivotNotIn" | "wherePivotNull" | "wherePivotNotNull", given) => {
             let (_, own, related_key, rows) = pivot_of(&conditions)?;
             let rows = query_method(&rows, &name.replace("Pivot", ""), given)?;
-            let ids = query_method(&rows, "pluck", &[text(related_key)])?;
+            let ids = query_method(&rows, "select", &[text(related_key)])?;
+            #[cfg(not(php_application))]
+            let ids = super::connections::named(&ids)?;
             conditions.push(condition_of(&text(own), "in", ids));
+            conditions.push(list![name, PIVOT_ASKED, Null]);
         }
         ("join" | "leftJoin", [other, first, middle @ .., second]) if middle.len() <= 1 && middle.iter().all(|op| *op == text("=")) && matches!((other, first, second), (Text(_), Text(_), Text(_))) => {
             conditions.push(list![list![other.clone(), first.clone(), second.clone(), name], JOIN, Null]);
@@ -2745,8 +3320,12 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
                     continue;
                 }
                 let mut column = string(&column)?;
-                if notes_of(&conditions, JOIN).is_empty() {
-                    column = column.strip_prefix(&format!("{table}.")).unwrap_or(&column).to_owned();
+                if notes_of(&conditions, JOIN).is_empty() && !called.is_empty() {
+                    column = column.strip_prefix(&format!("{called}.")).unwrap_or(&column).to_owned();
+                }
+                if table.is_empty() {
+                    // from() says of which table it is.
+                } else if notes_of(&conditions, JOIN).is_empty() {
                     if column != "*" && !table_columns(&table)?.contains(&column) {
                         return Err(format!("->{name}() of {column}").into());
                     }
@@ -2775,7 +3354,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             return match found.into_iter().next() {
                 Some(row) => Ok(row),
                 None if name == "first" => Ok(Null),
-                None => Err(missing()),
+                None => Err(missing(Vec::new())),
             };
         }
         ("firstWhere", [_, _, ..]) => {
@@ -2784,19 +3363,27 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         }
         ("find" | "findOrFail", [Array(ids)]) => {
             conditions.push(condition_of(&text(key_column(model_info)?), "in", Array(ids.clone())));
-            return Ok(make_list(events::retrieved(rows(&conditions, &orders, &limit)?)?));
+            let found = events::retrieved(rows(&conditions, &orders, &limit)?)?;
+            let wanted = ids.iter().map(|(_, id)| string(&plain(id)?)).collect::<Result<std::collections::BTreeSet<_>>>()?;
+            if name == "findOrFail" && found.len() < wanted.len() {
+                let info = model_info.ok_or("the key of a table")?;
+                let has = found.iter().map(|row| string(&attribute(row, key_name(info)?)?)).collect::<Result<Vec<_>>>()?;
+                let missed = ids.iter().filter(|(_, id)| !string(&plain(id).unwrap_or(Null)).is_ok_and(|id| has.contains(&id)));
+                return Err(missing(missed.map(|(_, id)| id.clone()).collect()));
+            }
+            return Ok(make_list(found));
         }
         ("find" | "findOrFail", [id]) => {
             conditions.push(condition_of(&text(key_column(model_info)?), "=", id.clone()));
             return match events::retrieved(rows(&conditions, &orders, &Int(1))?)?.into_iter().next() {
                 Some(row) => Ok(row),
                 None if name == "find" => Ok(Null),
-                None => Err(missing()),
+                None => Err(missing(vec![id.clone()])),
             };
         }
         ("update", [Array(changes)]) => {
             if limit != Null {
-                return Err("an update of a query with a limit".into());
+                return Err("needs PHP (an update of a query with a limit)".into());
             }
             let mut changes = changes.clone();
             if let Some((info, updated)) = model_info.and_then(|info| Some((info, info.updated_at?))).filter(|(_, updated)| !changes.iter().any(|(column, _)| *column == text(updated))) {
@@ -2833,7 +3420,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         }
         ("delete" | "forceDelete", []) => {
             if limit != Null {
-                return Err("a delete of a query with a limit".into());
+                return Err("needs PHP (a delete of a query with a limit)".into());
             }
             if let Some(info) = model_info.filter(|info| name == "delete" && soft_deletes(info)) {
                 return Ok(Int(update_rows(&table, &soft_deleted(info), &conditions)?));
@@ -2842,21 +3429,16 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         }
         ("insert", [Array(given)]) if !given.is_empty() => {
             let many = given.iter().all(|(_, row)| matches!(row, Array(_)));
-            let several = if many { given.iter().map(|(_, row)| array_items(row.clone())).collect() } else { vec![given.clone()] };
-            for row in several {
-                insert_plain(&table, &row)?;
-            }
+            let several: Vec<Vec<(Value, Value)>> = if many { given.iter().map(|(_, row)| array_items(row.clone())).collect() } else { vec![given.clone()] };
+            insert_as("INSERT INTO", &table, &several.iter().map(Vec::as_slice).collect::<Vec<_>>(), "")?;
             return Ok(Bool(true));
         }
         // How many rows went in: those that a unique index refuses are left out without a word.
+        ("insertOrIgnore", [Array(given)]) if given.is_empty() => return Ok(Int(0)),
         ("insertOrIgnore", [Array(given)]) => {
             let many = given.iter().all(|(_, row)| matches!(row, Array(_)));
-            let several = if many { given.iter().map(|(_, row)| array_items(row.clone())).collect() } else { vec![given.clone()] };
-            let mut written = 0;
-            for row in several {
-                written += insert_or_ignore(&table, &row)?;
-            }
-            return Ok(Int(written));
+            let several: Vec<Vec<(Value, Value)>> = if many { given.iter().map(|(_, row)| array_items(row.clone())).collect() } else { vec![given.clone()] };
+            return Ok(Int(insert_or_ignore(&table, &several.iter().map(Vec::as_slice).collect::<Vec<_>>())?));
         }
         ("insertUsing" | "insertOrIgnoreUsing", [Array(columns), from]) => return Ok(Int(insert_using(&table, columns, from, name == "insertOrIgnoreUsing")?)),
         ("upsert", [Array(_), _] | [Array(_), _, Array(_) | Null]) if made_here()? && !gives_a_place(&conditions) => return upsert(&table, model_info, args),
@@ -2867,7 +3449,7 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
         // Through a relation: the columns of its owner, its row, and the one of the pivot of many to many.
         ("save" | "saveQuietly", [child, rest @ ..]) if gives_a_place(&conditions) && model(child).is_some() => {
             super::fill(child, &owned(&conditions))?;
-            let written = super::save(child, name == "save")?;
+            let written = save_as_its_own(child, name == "save")?;
             if let Some((parent, relation)) = pivot_relation(&conditions) {
                 pivot(&parent, &relation, "attach", &[std::slice::from_ref(child), rest].concat())?;
             } else if !written {
@@ -2923,7 +3505,8 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             let values = array_items(rest.first().cloned().unwrap_or(Null));
             if let Some(found) = events::retrieved(rows(&conditions, &orders, &Int(1))?)?.into_iter().next() {
                 if name == "updateOrCreate" {
-                    super::update(&found, &values)?;
+                    super::fill(&found, &values)?;
+                    save_as_its_own(&found, true)?;
                 }
                 return Ok(found);
             }
@@ -2972,6 +3555,10 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             if let Some(asked) = where_named(&table, name, args)? {
                 return asked.iter().try_fold(query.clone(), |query, pair| super::query_method(&query, "where", pair));
             }
+            // PHP finds a method whatever the case of its letters is.
+            if name.starts_with(|letter: char| letter.is_ascii_uppercase()) {
+                return query_method(query, &format!("{}{}", name[..1].to_ascii_lowercase(), &name[1..]), args);
+            }
             return Err(format!("->{name}() of a query").into());
         }
     }
@@ -2984,8 +3571,12 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
 const RAW: &str = "raw sql";
 /// The rows that have so many of a relation.
 const HAS: &str = "has rows";
+/// The same, by the columns that join both tables.
+const JOINED_ROWS: &str = "has joined rows";
 /// The relation of many to many that a query comes from.
 const PIVOT: &str = "through a pivot";
+/// `wherePivot()`: which rows of the pivot detach() and sync() change too.
+const PIVOT_ASKED: &str = "asks the pivot";
 /// Another query that finds, or not, a row for each one of this.
 const EXISTS: &str = "exists";
 const NOT_EXISTS: &str = "doesn't exist";
@@ -3001,8 +3592,74 @@ const JOIN: &str = "joins the table";
 const DISTINCT: &str = "distinct";
 /// `hasManyThrough()`: the key of the parent, which Laravel gives to each row beside its own columns.
 const THROUGH: &str = "comes through a table from";
+/// A column of `groupBy()`, and the SQL of a `havingRaw()` with its values. They are none of `NOTES`, whose readers leave
+/// them out.
+const GROUP: &str = "groups by the column";
+const HAVING: &str = "keeps the groups";
+
+/// Whether it says which rows are one, or which of those stay.
+fn groups(condition: &Value) -> bool {
+    note_of(condition, GROUP).is_some() || note_of(condition, HAVING).is_some()
+}
+
+/// What a query of groups does here as Laravel does. Its count() is that of its first group, and an update takes every row.
+const KEEP_THE_GROUPS: [&str; 27] = [
+    "groupBy", "havingRaw", "selectRaw", "select", "addSelect", "where", "whereIn", "whereNotIn", "whereNull", "whereNotNull", "whereRaw", "orderBy", "orderByDesc",
+    "orderByRaw", "join", "leftJoin", "when", "unless", "tap", "get", "pluck", "toBase", "whereDate", "whereBetween", "limit", "take", "first",
+];
+/// `from('readings as others')`: the name that the query gives to its own table.
+const ALIAS: &str = "calls its table";
+/// How many of the first rows it leaves out.
+const OFFSET: &str = "leaves out the first";
+/// A relation of many to many with a row attached twice, which its keys find once.
+const REPEATED: &str = "has a row attached twice";
 /// Those that say nothing of which rows.
-const NOTES: [&str; 9] = [PIVOT, COUNTS, COLUMNS, SELECT, LOADS, OWNED, JOIN, DISTINCT, THROUGH];
+const NOTES: [&str; 13] = [PIVOT, PIVOT_ASKED, COUNTS, COLUMNS, SELECT, LOADS, OWNED, JOIN, DISTINCT, THROUGH, ALIAS, OFFSET, REPEATED];
+
+/// The name of a query's own table inside it.
+fn called(table: &str, conditions: &[Value]) -> String {
+    notes_of(conditions, ALIAS).last().and_then(|name| string(name).ok()).unwrap_or_else(|| table.to_owned())
+}
+
+/// The query that Laravel gives to the function of a `whereIn()` or a `whereExists()`: it has no table yet.
+fn without_table() -> Value {
+    query_with(Null, "", Vec::new(), Vec::new(), Null)
+}
+
+/// The condition of `whereHasMorph()`, which says the types, each with the rows that its model finds.
+fn of_types(own: &ModelInfo, relation: &str, types: &[Value], inside: &[Value], op: &str) -> Result<Value> {
+    if morph_to(own, relation).is_none() {
+        return Err(format!("needs PHP (a condition on the relation {relation} of {}, which is no morphTo())", short(own.class)).into());
+    }
+    let mut owners = Vec::new();
+    for of in types {
+        let related = string(of).and_then(|of| info(&of)).ok().filter(|related| beside(related.table).is_some());
+        let related = related.ok_or_else(|| format!("needs PHP (a condition on the relation {relation} with the type {})", shown(of)))?;
+        owners.push((morph_name(related.class)?.to_owned(), related));
+    }
+    if owners.is_empty() {
+        return Err(format!("needs PHP (a condition on the relation {relation} without a type)").into());
+    }
+    Ok(any_of(of_owners(own, relation, owners, None, inside, &[], (op, 1))?))
+}
+
+/// In a group of its own: a condition after it is of all of them.
+fn any_of(sides: Vec<Value>) -> Value {
+    list![list![list![make_list(sides), ANY, Null]], ALL, Null]
+}
+
+/// What is the same of a relation with a row attached twice as of its keys: one row, or none of them.
+fn reads_once(class: &Value, name: &str, args: &[Value]) -> bool {
+    match name {
+        "find" | "findOrFail" => !matches!(args.first(), Some(Array(_))),
+        "exists" | "doesntExist" | "first" | "firstOrFail" | "firstWhere" | "firstOr" | "firstOrCreate" | "firstOrNew" | "updateOrCreate" | "createOrFirst" | "value" | "valueOrFail" | "max" | "min" => true,
+        "create" | "forceCreate" | "createMany" | "make" | "newModelInstance" | "save" | "saveQuietly" | "saveMany" | "saveManyQuietly" | "update" | "increment" | "decrement" | "delete" | "forceDelete" => true,
+        "has" | "doesntHave" | "with" | "withCount" | "withExists" | "load" | "select" | "addSelect" | "selectRaw" | "distinct" | "limit" | "take" | "orderBy" | "orderByDesc" | "orderByRaw" | "latest" | "oldest" | "reorder" | "inRandomOrder" => true,
+        "withTrashed" | "onlyTrashed" | "withoutTrashed" | "withoutGlobalScope" | "withoutGlobalScopes" | "withoutEagerLoads" | "lockForUpdate" | "sharedLock" | "useWritePdo" | "dontCache" | "doNotCache" => true,
+        "when" | "unless" | "tap" | "clone" | "newQuery" | "query" | "getQuery" | "toBase" | "getModel" => true,
+        _ => name.starts_with("where") || name.starts_with("orWhere") || crate::factories::SCOPES.iter().any(|(of, scope, _)| text(of) == *class && scope.strip_prefix("scope:") == Some(name)),
+    }
+}
 
 /// What a query does with its joined tables as Laravel does. An update or a delete would leave them out.
 const KEEP_A_JOIN: [&str; 23] = [
@@ -3061,7 +3718,9 @@ fn joins(conditions: &[Value]) -> Result<Vec<(String, String, String, bool)>> {
 fn column_sql(table: &str, conditions: &[Value], column: &str) -> Result<String> {
     let joined: Vec<String> = joins(conditions)?.into_iter().map(|(table, ..)| table).collect();
     if joined.is_empty() {
-        return Ok(format!("t.{}", quoted(column)?));
+        // It may be named with its table, which is `t` here.
+        let own = column.strip_prefix(table).and_then(|rest| rest.strip_prefix('.')).unwrap_or(column);
+        return Ok(format!("t.{}", quoted(own)?));
     }
     let named = |of: &str, column: &str| Ok(format!("{}.{}", if of == table { "t".to_owned() } else { quoted(of)? }, quoted(column)?));
     let tables = || std::iter::once(table).chain(joined.iter().map(String::as_str));
@@ -3136,23 +3795,68 @@ fn load_only(value: &Value, relation: &str, function: &Value) -> Result<()> {
         return Err(known().into());
     }
     let query = invoke_on(function, relation_query(value, relation)?.ok_or_else(known)?)?;
-    let read = query_method(&query, if relation_is_one(&class, relation) { "first" } else { "get" }, &[])?;
-    events::relate(value, relation, read);
-    Ok(())
+    read_relation(value, relation, &query).map(drop)
 }
 
-fn loaded(value: &Value, relation: &str, set: Option<Value>) {
-    match set {
-        Some(set) => events::relate(value, relation, set),
-        None => events::load(value, relation),
+/// What the query of a relation finds, which the model keeps: the next read is the same, whatever was written meanwhile.
+fn read_relation(value: &Value, relation: &str, query: &Value) -> Result<Value> {
+    let one = relation_is_one(&model(value).ok_or("expected a model")?.class, relation);
+    let mut read = query_method(query, if one { "first" } else { "get" }, &[])?;
+    if read == Null {
+        read = fallback(value, relation)?;
     }
+    events::relate(value, relation, read.clone(), !one);
+    Ok(read)
+}
+
+/// `issue.product`, `issue:id,title`: the relation of this model, unless it has it, and then the one of each that it finds.
+/// A relation that can't be read here is only noted: who reads it gets why.
+fn read_now(value: &Value, path: &str) -> Result<()> {
+    let (first, rest) = path.split_once('.').map_or((path, None), |(first, rest)| (first, Some(rest)));
+    let first = first.split(':').next().unwrap_or(first);
+    let found = match events::relation(value, first) {
+        Some(known) => known,
+        None => {
+            let is_unowned = is_unowned(&model(value).ok_or("expected a model")?, first);
+            let read = relation_query(value, first).ok().flatten().filter(|_| !is_unowned).map(|query| read_relation(value, first, &query));
+            let Some(Ok(read)) = read else {
+                events::load(value, first);
+                return Ok(());
+            };
+            read
+        }
+    };
+    let Some(rest) = rest else { return Ok(()) };
+    let models = if let Array(_) = found { items_of(&found) } else { vec![found] };
+    models.iter().filter(|one| model(one).is_some()).try_for_each(|one| read_now(one, rest))
+}
+
+/// What a relation of one is when it finds no model: null, or the one that its `withDefault()` makes, which is not saved.
+fn fallback(owner: &Value, relation: &str) -> Result<Value> {
+    let class = model(owner).ok_or("expected a model")?.class;
+    let Some((_, _, foreign, local, json)) = crate::app_facts::FALLBACKS.iter().find(|(own, name, ..)| *own == class && *name == relation) else { return Ok(Null) };
+    let Some(Array(given)) = parse_json(json.as_bytes()).filter(|_| !json.is_empty()) else {
+        return Err(format!("needs PHP (the default of the relation {relation} of {})", short(&class)).into());
+    };
+    let mut attributes = Vec::new();
+    if !foreign.is_empty() {
+        attributes.push(((*foreign).to_owned(), attribute(owner, local)?));
+    }
+    if let Some((_, _, _, kind, named, ..)) = morph(&class, relation) {
+        attributes.push(((*kind).to_owned(), text(named)));
+    }
+    for (column, value) in given {
+        attributes.push((string(&column)?, value));
+    }
+    super::unsaved(info(related_class(info(&class)?, relation)?)?, attributes)
 }
 
 /// A value inside SQL. The database reads a text there as whatever it is compared with, as it does for PHP's PDO.
 fn literal(value: &Value) -> Result<String> {
     Ok(match plain(value)? {
         Null => "NULL".to_owned(),
-        Bool(value) => if driver()? == Driver::Postgres { value.to_string() } else { i32::from(value).to_string() },
+        // Without a type on PostgreSQL, as PDO's: it is good for a boolean, for a text and for a number.
+        Bool(value) => if driver()? == Driver::Postgres { format!("'{}'", i32::from(value)) } else { i32::from(value).to_string() },
         Int(value) => value.to_string(),
         value => {
             let value = string(&value)?.replace('\'', "''");
@@ -3203,22 +3907,67 @@ fn raw_sql(table: &str, sql: &str, values: &Value) -> Result<String> {
     Ok(out)
 }
 
-/// Each value once, in the place of the first.
-fn once(items: Vec<(Value, Value)>) -> Vec<Value> {
-    let mut found: Vec<Value> = Vec::new();
-    for (_, item) in items {
-        if !found.contains(&item) {
-            found.push(item);
+/// The rows that distinct() leaves, which the database tells apart: with the columns that the query selects, or else these.
+fn distinct_rows(table: &str, conditions: &[Value], usual: &[String], orders: &[Value]) -> Result<Vec<Vec<(String, Value)>>> {
+    let mut conditions = conditions.to_vec();
+    let is_raw = !notes_of(&conditions, SELECT).is_empty();
+    if !is_raw && notes_of(&conditions, COLUMNS).is_empty() {
+        conditions.extend(usual.iter().map(|column| list![column.as_str(), COLUMNS, Null]));
+    }
+    let names = notes_of(&conditions, COLUMNS).iter().map(string).collect::<Result<Vec<_>>>()?;
+    let has_all = names.iter().any(|name| name == "*");
+    let mut binds = Vec::new();
+    let filter = where_sql(table, &conditions, &mut binds)?;
+    let mut order = String::new();
+    for (index, asked) in orders.iter().enumerate() {
+        let parts = items_of(asked);
+        let (column, direction) = match parts.as_slice() {
+            [column, direction @ Text(_)] => (string(column)?, string(direction)?),
+            _ => return Err("needs PHP (->distinct() with an order of SQL)".into()),
+        };
+        if !has_all && !names.contains(&column) {
+            return Err(format!("needs PHP (->distinct() with an order by {column}, which the query doesn't select)").into());
+        }
+        order.push_str(&format!("{}{} {}", if index == 0 { " ORDER BY " } else { ", " }, column_sql(table, &conditions, &column)?, if direction == "desc" { "DESC" } else { "ASC" }));
+    }
+    if is_raw || !notes_of(&conditions, JOIN).is_empty() {
+        return selected(table, &conditions, &format!("{filter}{order}"), binds);
+    }
+    let every = columns(table)?;
+    let mut read: Vec<&ColumnType> = Vec::new();
+    for name in &names {
+        if name == "*" {
+            read = every.iter().collect();
+            break;
+        }
+        let known = every.iter().find(|known| known.name == *name).ok_or_else(|| format!("needs PHP (->distinct() of {name}, which is no column of {table})"))?;
+        if !read.iter().any(|column| column.name == *name) {
+            read.push(known);
         }
     }
-    found
+    let mut inside = Vec::new();
+    for column in &read {
+        let name = quoted(&column.name)?;
+        let is_date = cfg!(not(php_application)) && driver()? == Driver::Sqlite && column.kind == Kind::Date;
+        inside.push(if is_date { format!("{} AS {name}", day_and_time(&format!("t.{name}"))) } else { format!("t.{name}") });
+    }
+    let sql = format!("SELECT {} FROM (SELECT DISTINCT {} FROM {} AS t{filter}) AS t{order}", json_object(read.iter().copied())?, inside.join(", "), quoted(table)?);
+    json_rows(&sql, binds)?
+        .into_iter()
+        .map(|row| {
+            let Array(found) = row else { return Err("a row that is not an object".into()) };
+            let mut row = super::by_name(found)?;
+            row.sort_by_key(|(column, _)| read.iter().position(|known| known.name == *column));
+            Ok(row)
+        })
+        .collect()
 }
 
 /// A column of select(): `*` is those of every table.
 fn selected_sql(table: &str, conditions: &[Value], column: &str) -> Result<String> {
     match column.strip_suffix('*') {
         Some("") => Ok(if notes_of(conditions, JOIN).is_empty() { "t.*" } else { "*" }.to_owned()),
-        Some(of) if of.strip_suffix('.') == Some(table) => Ok("t.*".to_owned()),
+        Some(of) if of.strip_suffix('.') == Some(called(table, conditions).as_str()) => Ok("t.*".to_owned()),
         Some(of) => Ok(format!("{}.*", quoted(of.trim_end_matches('.'))?)),
         None => column_sql(table, conditions, column),
     }
@@ -3236,7 +3985,12 @@ fn selection(table: &str, conditions: &[Value]) -> Result<String> {
             columns.push(selected_sql(table, conditions, &column)?);
         }
         if let (Some(sql), Array(parts)) = (note_of(condition, SELECT), condition) {
-            columns.push(raw_sql(table, &string(&sql)?, &parts[2].1)?);
+            let (mut sql, name) = (string(&sql)?, called(table, conditions));
+            // `row_to_json(r)`: the whole row, unless a column has that name or it may be within a text.
+            if name != table && !sql.contains(['\'', '"']) && !table_columns(table)?.contains(&name) {
+                sql = sql.replace(&format!("({name},"), "(t,").replace(&format!("({name})"), "(t)");
+            }
+            columns.push(raw_sql(&name, &sql, &parts[2].1)?);
         }
     }
     if columns.is_empty() {
@@ -3247,31 +4001,56 @@ fn selection(table: &str, conditions: &[Value]) -> Result<String> {
     Ok(format!("SELECT {distinct}{} FROM {}", columns.join(", "), from_sql(table, conditions)?))
 }
 
+/// The columns of these rows, each with whether it is a `numeric` of PostgreSQL. None when no column is.
+fn decimals(source: &str, rows: &[Value], binds: &[Value]) -> Result<Vec<(String, bool)>> {
+    let is_number = |row: &Value| array_items(row.clone()).iter().any(|(_, value)| matches!(value, Int(_) | Float(_)));
+    let Some(first) = rows.first().filter(|_| rows.iter().any(is_number)) else { return Ok(Vec::new()) };
+    if mysql()? {
+        return Ok(Vec::new());
+    }
+    let names = array_items(first.clone()).iter().map(|(name, _)| string(name)).collect::<Result<Vec<_>>>()?;
+    // Two of one name, as those of two tables, can't be asked for by it.
+    let count = json_rows(&format!("SELECT count(*)::text FROM (SELECT json_object_keys(row_to_json(found)) FROM (SELECT * FROM ({source}) AS every LIMIT 1) AS found) AS names"), binds.to_vec())?;
+    if count != [Int(names.len() as i64)] {
+        return Ok(Vec::new());
+    }
+    let types = names.iter().map(|name| Ok(format!("pg_typeof(found.{0}) = 'numeric'::regtype AS {0}", quoted(name)?))).collect::<Result<Vec<_>>>()?;
+    let found = json_rows(&format!("SELECT row_to_json(types)::text FROM (SELECT {} FROM ({source}) AS found LIMIT 1) AS types", types.join(", ")), binds.to_vec())?;
+    let columns: Vec<(String, bool)> = found.first().map(|row| array_items(row.clone())).unwrap_or_default().into_iter().map(|(name, is)| Ok((string(&name)?, is.truthy()))).collect::<Result<_>>()?;
+    Ok(if columns.iter().any(|(_, is_decimal)| *is_decimal) { columns } else { Vec::new() })
+}
+
 /// The rows of the SQL that selectRaw() gives, by the names of its columns.
 fn selected(table: &str, conditions: &[Value], tail: &str, binds: Vec<Value>) -> Result<Vec<Vec<(String, Value)>>> {
     let inside = format!("{}{tail}", selection(table, conditions)?);
     // JSON's `2026-01-15T18:45:00+00:00` is PostgreSQL's `2026-01-15 18:45:00+00`, in a column that is a date: a text that
     // looks like one stays as it is.
-    let mut dates: Vec<(String, String)> = Vec::new();
+    let mut kinds: Vec<(String, String)> = Vec::new();
+    let mut kind_of = |name: &str| -> Result<String> {
+        if let Some((_, kind)) = kinds.iter().find(|(known, _)| known == name) {
+            return Ok(kind.clone());
+        }
+        let read = format!("SELECT to_json(pg_typeof(found.\"{}\")::text)::text FROM ({inside}) AS found LIMIT 1", name.replace('"', "\"\""));
+        let kind = string(json_rows(&read, binds.clone())?.first().ok_or("the type of a column")?)?;
+        kinds.push((name.to_owned(), kind.clone()));
+        Ok(kind)
+    };
     let mut rows = Vec::new();
-    for row in json_rows(&format!("SELECT row_to_json(found)::text FROM ({inside}) AS found"), binds.clone())? {
+    let mut read = json_rows(&format!("SELECT row_to_json(found)::text FROM ({inside}) AS found"), binds.clone())?;
+    // PHP has the digits of a `numeric` as text, such as the sum of a column of big integers, which JSON doesn't say.
+    let columns = decimals(&inside, &read, &binds)?;
+    if !columns.is_empty() {
+        let all = columns.iter().map(|(name, is_decimal)| Ok(format!("found.{}{}", quoted(name)?, if *is_decimal { "::text" } else { "" }))).collect::<Result<Vec<_>>>()?;
+        read = json_rows(&format!("SELECT row_to_json(read)::text FROM (SELECT {} FROM ({inside}) AS found) AS read", all.join(", ")), binds.clone())?;
+    }
+    for row in read {
         let mut found: Vec<(String, Value)> = Vec::new();
         for (name, value) in array_items(row) {
             let name = string(&name)?;
             let value = match value {
-                // PHP has the digits of a decimal number as text, which JSON doesn't say.
                 Float(_) | Array(_) => return Err("a column of SQL that is a decimal number or JSON".into()),
                 Text(mut date) if date.len() >= 19 && date[10] == b'T' && date[..4].iter().all(u8::is_ascii_digit) && date[4] == b'-' && date[13] == b':' => {
-                    let known = dates.iter().find(|(known, _)| *known == name).map(|(_, kind)| kind.clone());
-                    let kind = match known {
-                        Some(kind) => kind,
-                        None => {
-                            let read = format!("SELECT to_json(pg_typeof(found.\"{}\")::text)::text FROM ({inside}) AS found LIMIT 1", name.replace('"', "\"\""));
-                            let kind = string(json_rows(&read, binds.clone())?.first().ok_or("the type of a column")?)?;
-                            dates.push((name.clone(), kind.clone()));
-                            kind
-                        }
-                    };
+                    let kind = kind_of(&name)?;
                     if kind.starts_with("timestamp") {
                         date[10] = b' ';
                         if kind == "timestamp with time zone" && date.ends_with(b":00") {
@@ -3300,13 +4079,12 @@ fn finished(info: Option<&'static ModelInfo>, mut attributes: Vec<(String, Value
         attributes = super::tenancy::opened(info.class, attributes)?;
         for count in notes_of(conditions, COUNTS) {
             let count = items_of(&count);
-            let [kind, relation, function] = count.as_slice() else { return Err("a relation to count".into()) };
+            let [kind, relation, asked] = count.as_slice() else { return Err("a relation to count".into()) };
             let relation = string(relation)?;
             let (relation, alias) = relation.split_once(" as ").map_or((relation.as_str(), None), |(relation, alias)| (relation, Some(alias.to_owned())));
             let whole = remember(kept(info.class, attributes.clone()));
-            let inside = if *function == Null { list![] } else { list![function.clone()] };
-            let found = related_count(&whole, relation, &inside)?;
             let exists = *kind == text("withExists");
+            let found = related_count(&whole, relation.split('.').next().unwrap_or(relation), asked, exists)?;
             let alias = alias.unwrap_or_else(|| format!("{}_{}", snake(relation), if exists { "exists" } else { "count" }));
             counts.push((alias, if exists { Bool(found > 0) } else { Int(found) }));
         }
@@ -3334,7 +4112,7 @@ fn finished(info: Option<&'static ModelInfo>, mut attributes: Vec<(String, Value
     for relation in notes_of(conditions, LOADS) {
         match &relation {
             Array(parts) => load_only(&made, &string(&parts[0].1)?, &parts[1].1)?,
-            relation => loaded(&made, &string(relation)?, None),
+            relation => read_now(&made, &string(relation)?)?,
         }
     }
     Ok(made)
@@ -3379,52 +4157,230 @@ fn pivot_row(parent: &Value, relation: &str, attributes: &[(String, Value)]) -> 
 
 /// The table of the pivot that a query comes through, the key of its own rows, their column there and its rows.
 fn pivot_of(conditions: &[Value]) -> Result<(&'static str, &'static str, &'static str, Value)> {
-    let (parent, relation) = pivot_relation(conditions).ok_or("a condition of a pivot on a query without one")?;
+    let (parent, relation) = pivot_relation(conditions).ok_or("needs PHP (a condition of a pivot on a query without one)")?;
     let own = info(&model(&parent).ok_or("expected a model")?.class)?;
     let joined = joined(own, &relation).ok_or("a condition of a pivot that is not known")?;
     let &(_, table, _, related, _, related_key, ..) = joined.0;
     Ok((table, related_key, related, query_with(Null, table, of_parent(joined, &parent)?, Vec::new(), Null)))
 }
 
-/// How many a model has of `relation` or `relation.of.it`, those that a function or a condition keeps.
-fn related_count(value: &Value, relation: &str, inside: &Value) -> Result<i64> {
+/// The rows of a relation before a parent or the test says which. None for one that only a parent can say.
+fn without_parent(own: &ModelInfo, relation: &str) -> Result<Option<Value>> {
+    if crate::app_facts::CONSTRAINED.contains(&(own.class, relation)) || morph_to(own, relation).is_some() {
+        return Ok(None);
+    }
+    let Ok(related) = related_class(own, relation).and_then(info) else { return Ok(None) };
+    unscoped(own.class, relation, query_of(related)?).map(Some)
+}
+
+/// What a function or a condition of the test leaves of a relation, or of the one behind it: `last` is how many that one
+/// must have, as an operator and a number, or nothing. What has an orWhere() stays together, as in Laravel. No later
+/// change of the query that the function got is of it.
+fn asked_of(query: &Value, rest: Option<&str>, inside: &[Value], last: &[Value]) -> Result<Value> {
+    let query = match (rest, inside) {
+        (Some(rest), [] | [Callback(_)]) => {
+            let function = inside.first().cloned().or_else(|| (!last.is_empty()).then_some(Null));
+            query_method(query, "whereHas", &std::iter::once(text(rest)).chain(function).chain(last.iter().cloned()).collect::<Vec<_>>())?
+        }
+        (Some(rest), _) => query_method(query, "whereRelation", &std::iter::once(text(rest)).chain(inside.iter().cloned()).collect::<Vec<_>>())?,
+        (None, []) => query.clone(),
+        (None, [function @ Callback(_)]) => invoke_on(function, query.clone())?,
+        (None, given) => query_method(query, "where", given)?,
+    };
+    together(query)
+}
+
+fn together(query: Value) -> Result<Value> {
+    let (class, table, conditions, orders, limit) = query_parts(&query)?;
+    if !conditions.iter().any(|condition| note_of(condition, ANY).is_some()) {
+        return Ok(query_with(class, &table, conditions, orders, limit));
+    }
+    let (mut kept, asked): (Vec<Value>, Vec<Value>) = conditions.into_iter().partition(|condition| is_note(condition) || scope_of(condition).is_some());
+    kept.push(list![make_list(asked), ALL, Null]);
+    Ok(query_with(class, &table, kept, orders, limit))
+}
+
+/// The rows of one parent, with what the test asked of those of any: `every` is the relation before it asked.
+fn narrowed(query: &Value, every: &Value, asked: &Value) -> Result<Value> {
+    let (class, table, conditions, orders, limit) = query_parts(query)?;
+    let every = query_parts(every)?.2;
+    let (_, _, asked, _, cut) = query_parts(asked)?;
+    let mut kept: Vec<Value> = conditions.into_iter().filter(|condition| !every.contains(condition) || asked.contains(condition)).collect();
+    kept.extend(asked.into_iter().filter(|condition| !every.contains(condition)));
+    Ok(query_with(class, &table, kept, orders, if cut == Null { limit } else { cut }))
+}
+
+/// Whether so many are enough.
+fn is_enough(found: i64, op: &str, count: i64) -> Result<bool> {
+    Ok(match op {
+        ">=" => found >= count,
+        ">" => found > count,
+        "=" => found == count,
+        "!=" | "<>" => found != count,
+        "<" => found < count,
+        "<=" => found <= count,
+        other => return Err(format!("->has() with {other}").into()),
+    })
+}
+
+/// The condition of has() and of those like it. The function of the test runs here once, as in Laravel, and not when the
+/// query is read.
+fn has_rows(own: &ModelInfo, table: &str, relation: &str, inside: &[Value], op: &str, count: i64) -> Result<Value> {
+    let inside: &[Value] = if *inside == [Null] { &[] } else { inside };
+    is_enough(0, op, count)?;
     let (first, rest) = relation.split_once('.').map_or((relation, None), |(first, rest)| (first, Some(rest)));
+    // The number is of the last relation, and each one before it has any. None at all is of the first.
+    let (op, count, last) = if rest.is_some() && (op, count) != ("<", 1) { (">=", 1, vec![text(op), Int(count)]) } else { (op, count, Vec::new()) };
+    if let Some(condition) = has_owner(own, table, first, rest, inside, &last, (op, count))? {
+        return Ok(condition);
+    }
+    let asked = match without_parent(own, first)? {
+        Some(every) => {
+            let asked = asked_of(&every, rest, inside, &last)?;
+            if let Some(columns) = joining(own, first, &asked)? {
+                return Ok(list![list![columns, shaped(own.class, first, asked, false)?, op, count], JOINED_ROWS, Null]);
+            }
+            asked
+        }
+        None => list![rest.map_or(Null, text), make_list(inside.to_vec()), make_list(last)],
+    };
+    Ok(list![list![own.class, first, asked, op, count], HAS, Null])
+}
+
+/// A table as the query around it names it, when one connection has both.
+fn beside(table: &str) -> Option<String> {
+    #[cfg(not(php_application))]
+    return super::connections::beside(table).map(str::to_owned);
+    #[cfg(php_application)]
+    Some(table.to_owned())
+}
+
+/// The columns that join a relation with its model: that of the model, and that of the relation with its own conditions;
+/// or those of the pivot. None when its SQL needs the parent, or when its tables are of two connections.
+fn joining(own: &ModelInfo, relation: &str, asked: &Value) -> Result<Option<Value>> {
+    let needs_parent = crate::app_facts::NESTED.iter().any(|(class, name, ..)| *class == own.class && *name == relation) || crate::app_facts::JSON_KEYS.iter().any(|(class, name, ..)| *class == own.class && *name == relation);
+    if needs_parent || beside(&query_parts(asked)?.1).is_none() {
+        return Ok(None);
+    }
+    if let Some((_, _, foreign, local)) = own.children.iter().find(|entry| entry.0 == relation) {
+        return Ok(Some(list![*local, *foreign, "", ""]));
+    }
+    if let Some((_, _, foreign, owner)) = own.parents.iter().find(|entry| entry.0 == relation) {
+        return Ok(Some(list![*foreign, *owner, "", ""]));
+    }
+    if let Some((_, _, _, kind, class, foreign, local)) = morph(own.class, relation) {
+        return Ok(Some(list![*local, *foreign, *kind, *class]));
+    }
+    Ok(joined(own, relation).and_then(|(&(_, table, foreign, related, parent_key, related_key, ..), kind, class)| {
+        let table = beside(table)?;
+        Some(list![parent_key, foreign, kind, class, table, related, related_key])
+    }))
+}
+
+/// The condition of has() of a `morphTo()`: Laravel asks it of each class that the table names, and gives its name to the
+/// function. None for another relation, and when a class has no model here or is of another connection.
+fn has_owner(own: &ModelInfo, table: &str, relation: &str, rest: Option<&str>, inside: &[Value], last: &[Value], (op, count): (&str, i64)) -> Result<Option<Value>> {
+    let Some((kind, _)) = morph_to(own, relation) else { return Ok(None) };
+    let names = query_method(&query_with(Null, table, vec![list![Null, DISTINCT, Null]], Vec::new(), Null), "pluck", &[text(kind)])?;
+    let mut owners = Vec::new();
+    for (_, named) in array_items(names).into_iter().filter(|(_, named)| named.truthy()) {
+        let named = string(&named)?;
+        let class = crate::app_facts::MORPH_CLASSES.iter().find(|(_, morph)| *morph == named).map_or(named.as_str(), |(class, _)| *class);
+        let Some(related) = info(class).ok().filter(|related| beside(related.table).is_some()) else { return Ok(None) };
+        owners.push((named, related));
+    }
+    if owners.is_empty() {
+        return Ok(Some(list![if is_enough(0, op, count)? { "1 = 1" } else { "1 = 0" }, RAW, list![]]));
+    }
+    let mut each = of_owners(own, relation, owners, rest, inside, last, (op, count))?;
+    if matches!(op, "<" | "!=") && count >= 1 || op == "<=" && count >= 0 || op == "=" && count == 0 {
+        each.push(list![kind, "=", Null]);
+    }
+    Ok(Some(any_of(each)))
+}
+
+/// What is asked of a `morphTo()` for each class, by the name that its column has for it. The function of the test gets
+/// the class too.
+fn of_owners(own: &ModelInfo, relation: &str, owners: Vec<(String, &'static ModelInfo)>, rest: Option<&str>, inside: &[Value], last: &[Value], (op, count): (&str, i64)) -> Result<Vec<Value>> {
+    let (kind, id) = morph_to(own, relation).ok_or("a morphTo()")?;
+    let mut each = Vec::new();
+    for (named, related) in owners {
+        let every = unscoped(own.class, relation, query_of(related)?)?;
+        let asked = match (rest, inside) {
+            (None, [function @ Callback(_)]) => {
+                let rows = super::as_object(every);
+                invoke(function, vec![rows.clone(), text(related.class)])?;
+                together(rows)?
+            }
+            _ => asked_of(&every, rest, inside, last)?,
+        };
+        let owner = crate::app_facts::MORPH_OWNERS.iter().find(|(class, name, target, _)| *class == own.class && *name == relation && *target == related.class);
+        let columns = list![id, owner.map_or(related.key, |(.., column)| *column), "", ""];
+        each.push(list![list![list![kind, "=", named], list![list![columns, shaped(own.class, relation, asked, false)?, op, count], JOINED_ROWS, Null]], ALL, Null]);
+    }
+    Ok(each)
+}
+
+/// The SQL of a has() by the columns that join both tables. Each query calls its own table `t`.
+fn related_sql(wanted: &Value, binds: &mut Vec<Value>) -> Result<String> {
+    let wanted = items_of(wanted);
+    let [columns, asked, op, count] = wanted.as_slice() else { return Err("a relation to have".into()) };
+    let (op, count) = (string(op)?, int_of(count)?);
+    let (_, table, conditions, _, limit) = query_parts(asked)?;
+    // No row comes, not even the one of the count: only asking for none at all is asking for no row.
+    if limit == Int(0) {
+        return Ok(if op == "<" && count == 1 { "1 = 1" } else { "1 = 0" }.to_owned());
+    }
+    if !notes_of(&conditions, OFFSET).is_empty() {
+        return Err("needs PHP (->skip() in the query of a relation to have)".into());
+    }
+    let table = beside(&table).ok_or("a relation of another connection")?;
+    let columns = items_of(columns).iter().map(string).collect::<Result<Vec<_>>>()?;
+    let [local, foreign, kind, class, pivot @ ..] = columns.as_slice() else { return Err("a relation to have".into()) };
+    let (local, foreign) = (format!("t.{}", quoted(local)?), format!("t.{}", quoted(foreign)?));
+    let is_kind = if kind.is_empty() { String::new() } else { format!(" AND t.{} = {}", quoted(kind)?, literal(&text(class))?) };
+    let filter = where_sql(&table, &conditions, binds)?;
+    let from = from_sql(&table, &conditions)?;
+    let rows = match pivot {
+        [pivot, related, key] => format!("{} AS t WHERE {foreign} IS NOT NULL{is_kind} AND t.{} IN (SELECT t.{} FROM {from}{filter})", quoted(pivot)?, quoted(related)?, quoted(key)?),
+        _ => format!("{from}{}{foreign} IS NOT NULL{is_kind}", if filter.is_empty() { " WHERE ".to_owned() } else { format!("{filter} AND ") }),
+    };
+    // A row without any has no key among them.
+    let none = is_enough(0, &op, count)?;
+    let is_any = if none { matches!((op.as_str(), count), ("<", 1) | ("<=" | "=", 0)) } else { matches!((op.as_str(), count), (">=", 1) | (">" | "!=" | "<>", 0)) };
+    let many = if is_any { String::new() } else { format!(" GROUP BY {foreign} HAVING {}(count(*) {op} {count})", if none { "NOT " } else { "" }) };
+    Ok(if none { format!("({local} IS NULL OR {local} NOT IN (SELECT {foreign} FROM {rows}{many}))") } else { format!("({local} IS NOT NULL AND {local} IN (SELECT {foreign} FROM {rows}{many}))") })
+}
+
+/// How many a model has of a relation that has_rows() or withCount() asked for, or only whether it has `any`.
+fn related_count(value: &Value, relation: &str, asked: &Value, any: bool) -> Result<i64> {
     let class = model(value).ok_or("expected a model")?.class;
     // One of many of these can be read, and has() asks in another way.
-    if crate::app_facts::CONSTRAINED.contains(&(class.as_str(), first)) {
-        return Err(format!("needs PHP (has() of the relation {first} of {})", short(&class)).into());
+    if crate::app_facts::CONSTRAINED.contains(&(class.as_str(), relation)) {
+        return Err(format!("needs PHP (has() of the relation {relation} of {})", short(&class)).into());
     }
-    let query = relation_query(value, first)?.ok_or_else(|| format!("the relation {first} of {}", short(&class)))?;
-    let inside: Vec<Value> = items_of(inside).into_iter().filter(|given| *given != Null).collect();
-    let query = match (rest, inside.as_slice()) {
-        (Some(rest), [] | [Callback(_)]) => query_method(&query, "whereHas", &std::iter::once(text(rest)).chain(inside.iter().cloned()).collect::<Vec<_>>())?,
-        (Some(rest), _) => query_method(&query, "whereRelation", &std::iter::once(text(rest)).chain(inside.iter().cloned()).collect::<Vec<_>>())?,
-        (None, []) => query,
-        (None, [function @ Callback(_)]) => invoke_on(function, query)?,
-        (None, given) => query_method(&query, "where", given)?,
+    let query = relation_query(value, relation)?.ok_or_else(|| format!("the relation {relation} of {}", short(&class)))?;
+    let query = if asked.plain_entry(&text("__query")).is_some() {
+        narrowed(&query, &without_parent(info(&class)?, relation)?.ok_or("a relation without its parent")?, asked)?
+    } else {
+        let asked = items_of(asked);
+        let [rest, inside, last] = asked.as_slice() else { return Err("a relation to have".into()) };
+        let rest = if *rest == Null { None } else { Some(string(rest)?) };
+        asked_of(&query, rest.as_deref(), &items_of(inside), &items_of(last))?
     };
-    int_of(&query_method(&query, "count", &[])?)
+    if any { Ok(i64::from(query_method(&query, "exists", &[])? == Bool(true))) } else { int_of(&query_method(&query, "count", &[])?) }
 }
 
 /// The keys of the rows of a model that have so many of a relation.
 fn keys_with(wanted: &Value) -> Result<(&'static ModelInfo, Value)> {
     let wanted = items_of(wanted);
-    let [class, relation, inside, op, count] = wanted.as_slice() else { return Err("a relation to have".into()) };
+    let [class, relation, asked, op, count] = wanted.as_slice() else { return Err("a relation to have".into()) };
     let (info, relation, op, count) = (info(&string(class)?)?, string(relation)?, string(op)?, int_of(count)?);
+    let any = matches!((op.as_str(), count), (">=" | "<", 1));
     let mut keys = Vec::new();
     for attributes in read(info.table, "", Vec::new())? {
         let row = remember(kept(info.class, attributes));
-        let found = related_count(&row, &relation, inside)?;
-        let holds = match op.as_str() {
-            ">=" => found >= count,
-            ">" => found > count,
-            "=" => found == count,
-            "!=" | "<>" => found != count,
-            "<" => found < count,
-            "<=" => found <= count,
-            other => return Err(format!("->has() with {other}").into()),
-        };
-        if holds {
+        if is_enough(related_count(&row, &relation, asked, any)?, &op, count)? {
             keys.push((Int(keys.len() as i64), key(&row)?));
         }
     }
@@ -3497,6 +4453,10 @@ fn array_with(value: &Value, with_relations: bool) -> Result<Value> {
             relations.push(name);
         }
     }
+    let eager = crate::factories::EAGER.iter().find(|(class, name)| with_relations && *class == info.class && shown(name) && events::is_eager(info, value, name) && !relations.iter().any(|known| known == name));
+    if let Some((_, name)) = eager {
+        return Err(events::unknown_eager(info, name));
+    }
     for name in relations.iter().filter(|name| shown(name)) {
         let read = objects::aside(|| model_property(value, name))?;
         let read = match read {
@@ -3527,6 +4487,18 @@ pub fn relation_kind_of(value: &Value) -> Option<&'static str> {
         return Some(if one { "HasOne" } else { "HasMany" });
     }
     morph(own.class, &relation).map(|_| if one { "MorphOne" } else { "MorphMany" })
+}
+
+/// What `$model->relation()` says of itself: the model that it gives, and the columns that join both.
+pub fn relation_says(info: &ModelInfo, relation: &str, name: &str) -> Result<Option<Value>> {
+    Ok(Some(match (name, relation_kind(info, relation)) {
+        ("getRelated", Some(_)) => unsaved(super::info(related_class(info, relation)?)?, Vec::new())?,
+        ("getForeignKeyName", Some(Relation::Parent(foreign, _) | Relation::Children(foreign, _))) => text(foreign),
+        ("getOwnerKeyName", Some(Relation::Parent(_, owner))) => text(owner),
+        ("getLocalKeyName", Some(Relation::Children(_, local))) => text(local),
+        ("getRelationName", Some(Relation::Parent(..))) => text(relation),
+        _ => return Ok(None),
+    }))
 }
 
 /// The items of a list, without their places.
@@ -3565,10 +4537,7 @@ pub fn is_relation(value: &Value, class: &str) -> Result<Option<bool>> {
 
 /// The query that a function of `where()` leaves: the one it gets, with its conditions.
 fn invoke_on(function: &Value, query: Value) -> Result<Value> {
-    match invoke_changing(function, query)? {
-        made if made.plain_entry(&text("__query")).is_some() => Ok(made),
-        other => Err(format!("a function of a query that gives {}", shown(&other)).into()),
-    }
+    invoke_changing(function, query)
 }
 
 fn select_one(sql: &str, binds: Vec<Value>) -> Result<Option<String>> {
@@ -3582,6 +4551,10 @@ fn key_column(info: Option<&'static ModelInfo>) -> Result<&'static str> {
 /// The model and the relation of many to many that a query comes from.
 fn pivot_relation(conditions: &[Value]) -> Option<(Value, String)> {
     conditions.iter().find_map(|condition| note_of(condition, PIVOT)).as_ref().and_then(pivot_parts)
+}
+
+pub fn asks_pivot(query: &Value) -> Result<bool> {
+    Ok(!notes_of(&query_parts(query)?.2, PIVOT_ASKED).is_empty())
 }
 
 /// Whether the query is of a relation that says whose a row is.
@@ -3607,6 +4580,15 @@ fn owned_query(related: &ModelInfo, columns: Vec<(Value, Value)>) -> Result<Valu
 
 /// `save()`, `update()` and `delete()` of a model that writes them in its own way, as one whose rows nobody may change.
 pub fn overridden(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    // Eloquent writes each quiet one as the other without its events, and updateQuietly() as fill() and save().
+    if let Some(loud @ ("save" | "update" | "delete" | "forceDelete")) = name.strip_suffix("Quietly") {
+        let Some(found) = model(target) else { return Ok(None) };
+        let own = if matches!(loud, "save" | "update") { "save" } else { "delete" };
+        if !has_own(info(&found.class)?, own) || loud == "update" && !found.exists {
+            return Ok(None);
+        }
+        return quietly(|| overridden(target, if loud == "update" { "parent_update" } else { loud }, args));
+    }
     // The forceDelete() of Eloquent calls delete().
     let own = if name == "forceDelete" { "delete" } else { name };
     let of_parent = name.strip_prefix("parent_");
@@ -3633,10 +4615,21 @@ pub fn overridden(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
         // Eloquent's update() calls save().
         return if name == "update" && MODEL_METHODS.contains_key(&(class, "save")) && found.exists { overridden(target, "parent_update", args) } else { Ok(None) };
     };
+    if source.is_empty() {
+        return Err(format!("needs PHP (->{own}() of {}, which is its own)", short(class)).into());
+    }
     if name == "forceDelete" && source.contains("->parent_delete(") {
         return Err(format!("needs PHP (->forceDelete() of {}, which has a delete() of its own)", short(class)).into());
     }
     run_source(class, own, source, std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some)
+}
+
+/// `$model->save()` where Eloquent calls it and the test doesn't name it: that of its class, when it has one.
+fn save_as_its_own(target: &Value, events: bool) -> Result<bool> {
+    match overridden(target, if events { "save" } else { "saveQuietly" }, &[])? {
+        Some(saved) => Ok(saved.truthy()),
+        None => save(target, events),
+    }
 }
 
 /// A method that the application wrote for its model, whose PHP the evaluator runs on the model of the test.
@@ -3649,7 +4642,6 @@ pub fn own_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
     match (name, args) {
         ("only", [Array(columns)]) => return objects::parts(columns.iter().map(|(_, name)| column(name))).map(|columns| Some(Array(columns))),
         ("only", [_, ..]) => return objects::parts(args.iter().map(column)).map(|columns| Some(Array(columns))),
-        ("getAttributes", []) => return Ok(Some(Array(found.attributes.iter().map(|(column, value)| (text(column), value.clone())).collect()))),
         ("newUniqueId", []) => {
             if let Some(key) = super::unique_id(info(&found.class)?) {
                 return Ok(Some(text(&key)));
@@ -3672,6 +4664,15 @@ pub fn own_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
             return Ok(Some(Array(casts.map(|(_, column, cast)| (text(column), text(cast.strip_prefix("enum:").unwrap_or(cast)))).collect())));
         }
         ("getKeyName", []) => return Ok(Some(text(info(&found.class)?.key))),
+        ("getQualifiedKeyName", []) => return qualified(info(&found.class)?.table, &text(info(&found.class)?.key)).map(Some),
+        ("qualifyColumn", [column]) => return qualified(info(&found.class)?.table, column).map(Some),
+        ("getRelation", [relation]) if !has_own(info(&found.class)?, name) => {
+            let relation = string(relation)?;
+            if events::method(target, "relationLoaded", &[text(&relation)])? != Some(Bool(true)) {
+                return Err(format!("needs PHP (->getRelation({relation}) of {}, which hasn't loaded it)", short(&found.class)).into());
+            }
+            return model_property(target, &relation).map(Some);
+        }
         ("usesTimestamps" | "getCreatedAtColumn" | "getUpdatedAtColumn", []) if !has_own(info(&found.class)?, name) => {
             let info = info(&found.class)?;
             let is_stamped = info.created_at.is_some() || info.updated_at.is_some();
@@ -3694,6 +4695,26 @@ pub fn own_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<V
     let info = info(&found.class)?;
     let Some(source) = MODEL_METHODS.get(&(info.class, name)) else { return role_method(target, name, args) };
     run_source(info.class, name, source, std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some)
+}
+
+/// `$model->qualifyColumn('id')`: a column with the name of the table, which another connection has too.
+fn qualified(table: &str, column: &Value) -> Result<Value> {
+    #[cfg(not(php_application))]
+    let table = super::connections::of(table).map_or(table, |(_, table)| table);
+    let column = string(column)?;
+    Ok(text(&if column.contains('.') { column } else { format!("{table}.{column}") }))
+}
+
+/// `->getRelated()` and `->getForeignKeyName()` of a relation, by what its class says of it.
+pub fn of_relation(info: &'static ModelInfo, relation: &str, name: &str) -> Result<Option<Value>> {
+    match name {
+        "getRelated" => super::unsaved(self::info(related_class(info, relation)?)?, Vec::new()).map(Some),
+        "getForeignKeyName" => {
+            let own = info.parents.iter().chain(info.children).find(|entry| entry.0 == relation).map(|entry| entry.2);
+            Ok(own.or_else(|| morph(info.class, relation).map(|entry| entry.5)).or_else(|| morph_to(info, relation).map(|(_, id)| id)).map(text))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// What HasRoles of spatie/laravel-permission asks of the roles of a model: by their names, any of them or all.
@@ -3776,8 +4797,26 @@ pub fn own_static(class: &str, name: &str, args: &[Value]) -> Result<Option<Valu
         }
     }
     let written = crate::factories::MODEL_METHODS.iter().chain(crate::factories::TEST_METHODS).chain(crate::factories::OBSERVER_METHODS).chain(crate::factories::EXCEPTION_METHODS).find(|(owner, method, _)| *owner == class && method.strip_prefix("::") == Some(name));
-    let Some((_, _, source)) = written else { return Ok(None) };
-    run_source(class, name, source, args.to_vec()).map(Some)
+    if let Some((_, _, source)) = written {
+        return run_source(class, name, source, args.to_vec()).map(Some);
+    }
+    // One that the application writes in a factory: what it calls of its own class is asked of a new factory.
+    let Some((model, source)) = factory_static(class, name) else { return Ok(None) };
+    let own = factory_object(info(model)?)?;
+    run_source(class, name, source, std::iter::once(own).chain(args.iter().cloned()).collect()).map(Some)
+}
+
+/// The model of a factory and the PHP of its method, whose first parameter is the factory.
+fn factory_static(class: &str, name: &str) -> Option<(&'static str, &'static str)> {
+    let class = class.trim_start_matches('\\');
+    let named = |factory: &str| factory == class || !class.contains('\\') && short(factory) == class;
+    let (_, model) = crate::factories::FACTORY_CLASSES.iter().find(|(factory, _)| named(factory))?;
+    FACTORY_METHODS.get(&(*model, name)).map(|source| (*model, *source)).filter(|(_, source)| !name.starts_with('$') && !source.is_empty())
+}
+
+/// The parameters of that method, for its named arguments.
+pub fn factory_static_parameters(class: &str, name: &str) -> Result<Option<Closure>> {
+    factory_static(class, name).map_or(Ok(None), |(_, source)| Ok(without_first(&code_of(source)?)))
 }
 
 /// The parameters of that method, for its named arguments: the first of its PHP is the case.
@@ -3871,14 +4910,16 @@ pub fn case_has(name: &str) -> bool {
 
 /// `$this->name()`: a method that the test case, or a trait of the tests, has. Two that say another thing need PHP.
 pub fn case_method(name: &str, args: &[Value]) -> Result<Option<Value>> {
-    let Some((class, source)) = case_source(name)? else { return Ok(None) };
-    run_source(class, name, source, std::iter::once(Object(u64::MAX)).chain(args.iter().cloned()).collect()).map(Some)
+    let Some((class, source, is_static)) = case_source(name)? else { return Ok(None) };
+    let case = (!is_static).then_some(Object(u64::MAX));
+    run_source(class, name, source, case.into_iter().chain(args.iter().cloned()).collect()).map(Some)
 }
 
-/// The parameters of that method, for its named arguments: the first of its PHP is the test case.
+/// The parameters of that method, for its named arguments: the first of its PHP is the test case, but for a static one.
 pub fn case_parameters(name: &str) -> Result<Option<Closure>> {
-    let Some((_, source)) = case_source(name)? else { return Ok(None) };
-    Ok(without_first(&code_of(source)?))
+    let Some((_, source, is_static)) = case_source(name)? else { return Ok(None) };
+    let function = code_of(source)?;
+    Ok(if is_static { closure_of(&function) } else { without_first(&function) })
 }
 
 /// The parameters of a method that a factory writes, for a call that names one.
@@ -3890,16 +4931,17 @@ pub fn factory_parameters(factory: &Value, name: &str) -> Result<Option<Closure>
     Ok(without_first(&php(source, Vec::new())?))
 }
 
-fn case_source(name: &str) -> Result<Option<(&'static str, &'static str)>> {
+/// The class that has it, its PHP and whether it is static, which `$this->name()` calls too.
+fn case_source(name: &str) -> Result<Option<(&'static str, &'static str, bool)>> {
     let uses = STATE.with_borrow(|state| state.uses);
-    let mut written = crate::factories::TEST_METHODS.iter().filter(|(_, method, _)| *method == name);
+    let mut written = crate::factories::TEST_METHODS.iter().filter(|(_, method, _)| method.strip_prefix("::").unwrap_or(method) == name);
     // The trait that the file of the test imports comes first.
     let own = lineage().iter().find_map(|class| written.clone().find(|(owner, ..)| owner == class));
-    let Some((class, _, source)) = written.clone().find(|(class, ..)| uses.contains(class)).or(own).or_else(|| written.next()) else { return Ok(None) };
+    let Some((class, method, source)) = written.clone().find(|(class, ..)| uses.contains(class)).or(own).or_else(|| written.next()) else { return Ok(None) };
     if !uses.contains(class) && own.is_none() && written.any(|(_, _, other)| other != source) {
         return Err(format!("needs PHP ($this->{name}(): several classes of the tests have one)").into());
     }
-    Ok(Some((class, source)))
+    Ok(Some((class, source, method.starts_with("::"))))
 }
 
 /// How the uses of a file name the class of its test case and the traits that Pest.php gives it.
@@ -4008,20 +5050,34 @@ pub fn folder_hooks() -> Result<()> {
 
 /// The query of `$project->tasks()`.
 pub fn relation_query(value: &Value, name: &str) -> Result<Option<Value>> {
-    let Some(mut query) = keyed_query(value, name)? else { return Ok(None) };
+    let Some(query) = keyed_query(value, name)? else { return Ok(None) };
     let class = model(value).ok_or("expected a model")?.class;
-    if crate::app_facts::TRASHED.contains(&(class.as_str(), name)) {
-        query = query_method(&query, "withTrashed", &[])?;
-    }
+    let query = unscoped(&class, name, shaped(&class, name, query, true)?)?;
+    Ok(Some(through_pivot(value, name, query)?))
+}
+
+/// A query with the conditions that a relation has of its own, and with its orders or without them.
+fn shaped(class: &str, name: &str, mut query: Value, in_order: bool) -> Result<Value> {
     if let Some((_, _, conditions, orders)) = crate::app_facts::SHAPED.iter().find(|(owner, relation, ..)| *owner == class && *relation == name) {
         for (column, op, json) in *conditions {
             query = query_method(&query, "where", &[text(column), text(op), parse_json(json.as_bytes()).ok_or("the value of a condition")?])?;
         }
-        for (column, direction) in *orders {
+        for (column, direction) in orders.iter().filter(|_| in_order) {
             query = query_method(&query, "orderBy", &[text(column), text(direction)])?;
         }
     }
-    Ok(Some(through_pivot(value, name, query)?))
+    Ok(query)
+}
+
+/// A query without the global scopes that a relation takes away.
+fn unscoped(class: &str, name: &str, mut query: Value) -> Result<Value> {
+    if let Some((_, _, scopes)) = crate::app_facts::UNSCOPED.iter().find(|(owner, relation, _)| *owner == class && *relation == name) {
+        let is_deleted = info(&string(&query_parts(&query)?.0)?).is_ok_and(soft_deletes);
+        for scope in scopes.iter().filter(|scope| is_deleted || !scope.ends_with("\\SoftDeletingScope")) {
+            query = query_method(&query, "withoutGlobalScope", &[text(scope)])?;
+        }
+    }
+    Ok(query)
 }
 
 /// A relation's query, which remembers the pivot that its models come through when it has one.
@@ -4048,17 +5104,17 @@ fn morph(class: &str, name: &str) -> Option<&'static (&'static str, &'static str
 fn keyed_query(value: &Value, name: &str) -> Result<Option<Value>> {
     let found = model(value).ok_or("expected a model")?;
     let own = info(&found.class)?;
-    if let Some((_, _, key, sql, values, orders)) = crate::app_facts::NESTED.iter().find(|(owner, relation, ..)| *owner == own.class && *relation == name) {
+    if let Some((_, _, key, sql, values, orders, limit)) = crate::app_facts::NESTED.iter().find(|(owner, relation, ..)| *owner == own.class && *relation == name) {
         let related = info(related_class(own, name)?)?;
         let parent = attribute(value, key)?;
         // PDO sends a number without its type, and the database gives it that of the column, which may be a text.
         let untyped = |value: Value| if matches!(value, Int(_) | Float(_)) { string(&value).map(|value| text(&value)) } else { Ok(value) };
-        let values = values.iter().map(|json| if *json == "parent" { untyped(parent.clone()) } else { untyped(parse_json(json.as_bytes()).ok_or("a value of a relation")?) }).collect::<std::result::Result<Vec<_>, _>>()?;
+        let values = values.iter().map(|json| if *json == "parent" { untyped(parent.clone()) } else if *json == "now" { Ok(text(&now())) } else { untyped(parse_json(json.as_bytes()).ok_or("a value of a relation")?) }).collect::<std::result::Result<Vec<_>, _>>()?;
         let sql = format!("t.{} IN ({sql})", quote(key_name(related)?)?);
-        let (of, table, mut conditions, _, limit) = query_parts(&query_of(related)?)?;
+        let (of, table, mut conditions, ..) = query_parts(&query_of(related)?)?;
         conditions.push(list![sql, RAW, make_list(values)]);
         let orders = orders.iter().map(|(column, direction)| list![*column, *direction]).collect();
-        return Ok(Some(query_with(of, &table, conditions, orders, limit)));
+        return Ok(Some(query_with(of, &table, conditions, orders, limit.map_or(Null, Int))));
     }
     if let Some((.., path, owner)) = crate::app_facts::JSON_KEYS.iter().find(|(class, relation, ..)| *class == own.class && *relation == name) {
         return query_method(&query_of(info(related_class(own, name)?)?)?, "whereIn", &[text(owner), keys_in_json(value, path)?]).map(Some);
@@ -4082,7 +5138,16 @@ fn keyed_query(value: &Value, name: &str) -> Result<Option<Value>> {
         let &(_, table, _, related, _, related_key, ..) = joined.0;
         let pivot = query_with(Null, table, of_parent(joined, value)?, Vec::new(), Null);
         let ids = query_method(&pivot, "pluck", &[text(related)])?;
-        return Ok(Some(query_method(&query_of(info(related_class(own, name)?)?)?, "whereIn", &[text(related_key), ids])?));
+        let mut known = std::collections::HashSet::new();
+        let is_repeated = array_items(ids.clone()).iter().map(|(_, id)| string(id)).collect::<Result<Vec<_>>>()?.into_iter().any(|id| !known.insert(id));
+        let ids = query_method(&pivot, "select", &[text(related)])?;
+        let query = query_method(&query_of(info(related_class(own, name)?)?)?, "whereIn", &[text(related_key), ids])?;
+        if !is_repeated {
+            return Ok(Some(query));
+        }
+        let (class, table, mut conditions, orders, limit) = query_parts(&query)?;
+        conditions.push(list![Null, REPEATED, Null]);
+        return Ok(Some(query_with(class, &table, conditions, orders, limit)));
     }
     morph_query(&found, name)
 }
@@ -4120,8 +5185,8 @@ fn has_many_through(value: &Value, args: &[Value]) -> Result<Value> {
     let key = attribute(value, &local)?;
     let query = query_method(&query_of(related)?, "join", &[text(through.table), of_through(&between), text(&format!("{}.{second}", related.table))])?;
     let mut query = query_method(&query, "where", &[of_through(&first), key.clone()])?;
-    if soft_deletes(through) {
-        query = query_method(&query, "whereNull", &[of_through("deleted_at")])?;
+    if let Some(column) = through.deleted_at {
+        query = query_method(&query, "whereNull", &[of_through(column)])?;
     }
     let (class, table, mut conditions, orders, limit) = query_parts(&query)?;
     conditions.push(list![key, THROUGH, Null]);
@@ -4210,6 +5275,9 @@ fn read_by(info: &ModelInfo, name: &str, source: &'static str, value: &Value, fo
 }
 
 pub fn model_property(value: &Value, name: &str) -> Result<Value> {
+    if *value == Null {
+        return Err(super::read_of_null(name));
+    }
     let found = model(value).ok_or_else(|| format!("->{name} of {} needs PHP", shown(value)))?;
     let info = info(&found.class)?;
     if let Some((_, stored)) = found.attributes.iter().find(|(column, _)| column == name) {
@@ -4223,8 +5291,15 @@ pub fn model_property(value: &Value, name: &str) -> Result<Value> {
         objects::read(cast_of(info, name), &read);
         return Ok(read);
     }
+    // The cast reads a column that the model doesn't have too.
+    if info.php_casts.iter().any(|(column, cast)| *column == name && super::reads_null(cast)) {
+        return cast_get(info, name, Null, &found.attributes);
+    }
     events::has_read(value, name)?;
     if let Some(known) = events::relation(value, name) {
+        if events::is_collection(value, name) {
+            objects::read(Some("collection"), &known);
+        }
         return Ok(known);
     }
     if let Some(value) = events::property(value, name)? {
@@ -4234,13 +5309,11 @@ pub fn model_property(value: &Value, name: &str) -> Result<Value> {
         return Ok(pivot);
     }
     if is_unowned(&found, name) {
-        return Ok(Null);
+        return fallback(value, name);
     }
     if let Some(query) = relation_query(value, name)? {
         let one = relation_is_one(info.class, name);
-        let read = query_method(&query, if one { "first" } else { "get" }, &[])?;
-        // The model keeps it: the next read is the same, whatever was written meanwhile.
-        events::relate(value, name, read.clone());
+        let read = read_relation(value, name, &query)?;
         objects::read((!one).then_some("collection"), &read);
         return Ok(read);
     }
@@ -4468,7 +5541,7 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
             }
             let given = vec![factory.clone(), given.first().cloned().unwrap_or(list![]), Null];
             return code_of(source).and_then(|function| invoke(&function, given)).map_err(|error| {
-                if error.to_string().contains("needs PHP") || error.is::<Failed>() { error } else { format!("needs PHP (the factory of {}, ->create(): {error})", short(own.class)).into() }
+                if is_refusal(&error.to_string()) || error.is::<Failed>() { error } else { format!("needs PHP (the factory of {}, ->create(): {error})", short(own.class)).into() }
             });
         }
         ("createOne", _) if has_method(own, "create") => {
@@ -4478,7 +5551,8 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
         ("newModel", []) => return unsaved(own, Vec::new()),
         ("getRawAttributes", [_]) => return all_of(own, &states, &relations, &Null, Vec::new(), Made::Columns),
         ("callAfterCreating", [models, parent]) => {
-            items_of(models).iter().try_for_each(|made| after_creating(&states, made, parent))?;
+            let functions = functions_of(&states_of(&states)?, "after");
+            items_of(models).iter().try_for_each(|made| after_creating(&functions, made, parent))?;
             return Ok(Null);
         }
         // `self::new()` in a method of the factory: another one, without what this one has.
@@ -4524,7 +5598,13 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
             need(&relation)?;
             relations.push_item(list!["has", relation.as_str(), children.clone(), rest.first().cloned().unwrap_or(list![])])?;
         }
-        ("trashed", []) => states.push_item(list!["columns", array!["deleted_at" => text(&now())]])?,
+        ("trashed", given) if given.len() <= 1 && own.deleted_at.is_some() => {
+            let time = match given.first() {
+                None | Some(Null) => super::time_method(&now(), "subDay", &[])?,
+                Some(time) => time.clone(),
+            };
+            states.push_item(list!["columns", array![own.deleted_at.unwrap_or_default() => time]])?;
+        }
         (state, given) if !(has_method(own, state) && (cfg!(not(php_application)) || made_here()?)) && (own.states.iter().any(|(name, _)| *name == state) || crate::app_facts::STATES.contains(&(own.class, state))) => {
             // Before any row is made, and any event runs.
             if !made_here()? && !typed(own.class)?.states.contains(&state) {
@@ -4559,7 +5639,8 @@ pub fn factory_method(factory: &Value, name: &str, args: &[Value]) -> Result<Val
             return Ok(Array(columns.iter().map(|(column, _)| Ok((text(column), model_property(&made, column)?))).collect::<Result<_>>()?));
         }
         ("callAfterCreating", [models, ..]) => {
-            items_of(models).iter().try_for_each(|made| after_creating(&states, made, &Null))?;
+            let functions = functions_of(&states_of(&states)?, "after");
+            items_of(models).iter().try_for_each(|made| after_creating(&functions, made, &Null))?;
             return Ok(Null);
         }
         (magic, given) if (magic.starts_with("has") || magic.starts_with("for")) && magic.len() > 3 => {
@@ -4611,15 +5692,21 @@ fn next_of(sequence: &Value) -> Result<usize> {
 }
 
 /// Calls the functions of `->afterCreating()` with a row that the factory made.
-fn after_creating(states: &Value, made: &Value, parent: &Value) -> Result<()> {
-    for state in items_of(states) {
-        if let [kind, function] = items_of(&state).as_slice() {
-            if *kind == text("after") {
-                invoke(function, vec![made.clone(), parent.clone()])?;
-            }
-        }
+fn after_creating(functions: &[&Value], made: &Value, parent: &Value) -> Result<()> {
+    functions.iter().try_for_each(|function| invoke(function, vec![made.clone(), parent.clone()]).map(drop))
+}
+
+/// The states of a factory, each with its kind, as they are: a sequence of a thousand rows is not copied for each of them.
+fn states_of(states: &Value) -> Result<Vec<(String, Vec<&Value>)>> {
+    fn parts(list: &Value) -> Vec<&Value> {
+        if let Array(items) = list { items.iter().map(|(_, item)| item).collect() } else { Vec::new() }
     }
-    Ok(())
+    parts(states).into_iter().map(parts).map(|state| Ok((string(state.first().ok_or("a state without its kind")?)?, state))).collect()
+}
+
+/// The functions that a factory keeps in its states of this kind.
+fn functions_of<'a>(states: &[(String, Vec<&'a Value>)], kind: &str) -> Vec<&'a Value> {
+    states.iter().filter(|(known, state)| known == kind && state.len() > 1).map(|(_, state)| state[1]).collect()
 }
 
 enum Relation {
@@ -4696,24 +5783,24 @@ fn all_with(info: &'static ModelInfo, states: &Value, relations: &Value, count: 
         let parent = if is_factory(&relation[2]) { recycled_or_made(&relation[2])? } else { relation[2].clone() };
         parents.push((text(foreign), attribute(&parent, owner)?));
     }
+    let states = states_of(states)?;
+    let (making, after) = (functions_of(&states, "making"), functions_of(&states, "after"));
     let one = |index: i64| -> Result<Value> {
         let mut layers = Vec::new();
         if !parents.is_empty() {
             layers.push(Layer::Raw(super::by_name(parents.clone())?));
         }
-        for state in items_of(states) {
-            let state = items_of(&state);
-            let kind = string(&state[0])?;
+        for (kind, state) in &states {
             if matches!(kind.as_str(), "after" | "making" | "recycle" | "parent") {
                 continue;
             }
             layers.push(match kind.as_str() {
                 "function" => Layer::Function(state[1].clone(), Vec::new(), parent.clone()),
-                "state" => Layer::State(string(&state[1])?, items_of(&state[2])),
+                "state" => Layer::State(string(state[1])?, items_of(state[2])),
                 "sequence" => {
-                    let rows = items_of(&state[1]);
-                    let index = next_of(&state[2])?;
-                    match &rows[index % rows.len()] {
+                    let Array(rows) = state[1] else { return Err("a sequence without its rows".into()) };
+                    let index = next_of(state[2])?;
+                    match &rows[index % rows.len()].1 {
                         function @ Callback(_) => {
                             let sequence = object("Illuminate\\Database\\Eloquent\\Factories\\Sequence", vec![("index".into(), Int(index as i64)), ("count".into(), Int(rows.len() as i64))]);
                             // One that reads the attributes waits for them, as a state does.
@@ -4754,7 +5841,6 @@ fn all_with(info: &'static ModelInfo, states: &Value, relations: &Value, count: 
                 }
             }
         }
-        let making: Vec<Value> = items_of(states).iter().map(items_of).filter(|state| state[0] == text("making")).map(|state| state[1].clone()).collect();
         let unsaved = |layers: Vec<Layer>| -> Result<Value> {
             let (mut row, mut before) = new_row(info.class, Some(layers), given.clone())?;
             if let Made::Columns = made_as {
@@ -4786,7 +5872,7 @@ fn all_with(info: &'static ModelInfo, states: &Value, relations: &Value, count: 
                         replace(&made, found);
                     }
                 }
-                save(&made, !quiet())?;
+                save_as_its_own(&made, !quiet())?;
                 Ok(made)
             })?
         };
@@ -4805,7 +5891,7 @@ fn all_with(info: &'static ModelInfo, states: &Value, relations: &Value, count: 
                 _ => return Err(format!("needs PHP (->has() through {name} of {})", short(info.class)).into()),
             }
         }
-        after_creating(states, &made, &parent)?;
+        after_creating(&after, &made, &parent)?;
         Ok(made)
     };
     Ok(match count {
@@ -4852,7 +5938,22 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             return invoke(&code_of(source)?, std::iter::once(factory_object(info(model)?)?).chain(args.iter().cloned()).collect()).map(Some);
         }
     }
+    // A model that a test adds a scope to needs PHP, so each one has those of its class when it starts again.
+    if name == "clearBootedModels" && args.is_empty() && (info(class).is_ok() || class.trim_start_matches('\\') == "Illuminate\\Database\\Eloquent\\Model") {
+        return Ok(Some(Null));
+    }
     let Ok(info) = info(class) else { return Ok(None) };
+    if let ("hasGlobalScope", [scope]) = (name, args) {
+        let scope = match super::plain_object(scope) {
+            Some((class, _)) => class,
+            None => string(scope)?,
+        };
+        // Another one may be there in PHP, where the application adds it while it runs.
+        if !info.scopes.contains(&scope.trim_start_matches('\\')) {
+            return Err(format!("needs PHP (whether {} has the global scope {scope})", short(info.class)).into());
+        }
+        return Ok(Some(Bool(true)));
+    }
     if let Some((_, _, source)) = crate::factories::MODEL_METHODS.iter().find(|(class, method, _)| *class == info.class && method.strip_prefix("::") == Some(name)) {
         return run_source(info.class, name, source, args.to_vec()).map(Some);
     }
@@ -4920,20 +6021,31 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("is_file", [path]) => Bool(std::path::Path::new(&string(path)?).is_file()),
         ("is_dir", [path]) => Bool(std::path::Path::new(&string(path)?).is_dir()),
+        ("is_readable", [path]) => {
+            let path = std::path::PathBuf::from(string(path)?);
+            Bool(if path.is_dir() { std::fs::read_dir(&path).is_ok() } else { std::fs::File::open(&path).is_ok() })
+        }
         ("databaseSoftState", [subject, columns, Null, column, wanted @ ..]) => {
             let mut conditions = Vec::new();
+            // A model, or its class, that is soft deleted says its column.
+            let mut own = None;
             let table = if let Some(found) = model(subject) {
                 let info = info(&found.class)?;
+                own = info.deleted_at;
                 conditions.push((text(key_name(info)?), key(subject)?));
                 info.table.to_owned()
             } else {
+                if let Text(class) = subject {
+                    own = info(&String::from_utf8_lossy(class)).ok().and_then(|info| info.deleted_at);
+                }
                 super::table_of(subject)?
             };
+            let column = own.map_or_else(|| column.clone(), text);
             conditions.extend(array_items(columns.clone()));
             let mut parts: Vec<Value> = conditions.into_iter().map(|(column, value)| list![column, "=", value]).collect();
             // assertSoftDeleted(), or assertNotSoftDeleted() with false.
             let deleted = wanted.first().is_none_or(Value::truthy);
-            parts.push(list![column.clone(), if deleted { "!=" } else { "=" }, Null]);
+            parts.push(list![column, if deleted { "!=" } else { "=" }, Null]);
             let mut binds = Vec::new();
             let filter = where_sql(&table, &parts, &mut binds)?;
             Bool(number(&format!("SELECT count(*) FROM {} AS t{filter}", quoted(&table)?), binds)? > 0)
@@ -4966,6 +6078,10 @@ fn route_url(name: &str, args: &[Value]) -> Result<Value> {
         Some(Array(items)) => items.clone(),
         Some(one) => vec![(Int(0), one.clone())],
     };
+    let route_key = |value: &Value, field: Option<&str>| -> Result<Value> {
+        let Some(found) = model(value) else { return Ok(value.clone()) };
+        attribute(value, field.or(info(&found.class)?.route_key).ok_or_else(|| format!("needs PHP (getRouteKey() of {})", short(&found.class)))?)
+    };
     let mut path = String::new();
     let mut rest = uri;
     while let Some(open) = rest.find('{') {
@@ -4976,15 +6092,7 @@ fn route_url(name: &str, args: &[Value]) -> Result<Value> {
         let at = given.iter().position(|(key, _)| *key == text(parameter)).or_else(|| given.iter().position(|(key, _)| matches!(key, Int(_))));
         match at {
             Some(at) => {
-                let value = given.remove(at).1;
-                let value = match model(&value) {
-                    Some(found) => {
-                        let info = info(&found.class)?;
-                        let field = fields.iter().find(|(name, _)| *name == parameter).map(|(_, field)| *field);
-                        attribute(&value, field.or(info.route_key).ok_or_else(|| format!("needs PHP (getRouteKey() of {})", short(&found.class)))?)?
-                    }
-                    None => value,
-                };
+                let value = route_key(&given.remove(at).1, fields.iter().find(|(name, _)| *name == parameter).map(|(_, field)| *field))?;
                 path.push_str(&url_encode(&string(&value)?, false));
             }
             None if optional => {}
@@ -4994,8 +6102,20 @@ fn route_url(name: &str, args: &[Value]) -> Result<Value> {
     }
     path.push_str(rest);
     let mut path = if path.len() > 1 { path.trim_end_matches('/').to_owned() } else { path };
-    let query: Vec<(String, String)> = given.iter().map(|(key, value)| Ok((string(key)?, string(&plain(value)?)?))).collect::<Result<_>>()?;
-    append_query(&mut path, &query);
+    // What is left goes after the path: the named ones as Arr::query() writes them, and then the others alone.
+    let (mut named, mut alone) = (Vec::new(), Vec::new());
+    for (key, value) in &given {
+        let value = route_key(value, None)?;
+        if let Text(_) = key {
+            super::query_pairs(&string(key)?, &value, &mut named)?;
+        } else {
+            alone.push(url_encode(&string(&value)?, false));
+        }
+    }
+    let query = named.iter().map(|(key, value)| format!("{}={}", url_encode(key, false), url_encode(value, false))).chain(alone).collect::<Vec<_>>().join("&");
+    if !query.trim_matches('&').is_empty() {
+        path.push_str(&format!("?{}", query.trim_matches('&')));
+    }
     let relative = matches!(args.get(1), Some(Bool(false)));
     Ok(text(&if relative { path } else { format!("{}{}", crate::browser_data::origin(), if path == "/" { "" } else { &path }) }))
 }
@@ -5052,18 +6172,19 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     Ok(Some(match (name, args) {
         ("delete", []) => delete(target, false)?,
         ("forceDelete", []) => delete(target, true)?,
-        ("trashed", []) if soft_deletes(info) => Bool(attribute(target, "deleted_at")? != Null),
+        ("trashed", []) if soft_deletes(info) => Bool(attribute(target, info.deleted_at.unwrap_or_default())? != Null),
         ("restore", []) if soft_deletes(info) => {
             if !events::after(info, "restoring", target)? {
                 return Ok(Some(Bool(false)));
             }
-            fill(target, &[(text("deleted_at"), Null)])?;
-            let saved = save(target, true)?;
+            fill(target, &[(text(info.deleted_at.unwrap_or_default()), Null)])?;
+            let saved = save_as_its_own(target, true)?;
             if saved {
                 events::after(info, "restored", target)?;
             }
             Bool(saved)
         }
+        ("fresh", _) if !found.exists => Null,
         // With these relations, read again.
         ("fresh", [first, ..]) => {
             let relations = if let Array(_) = first { first.clone() } else { make_list(args.to_vec()) };
@@ -5086,14 +6207,52 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             again
         }
         ("updateQuietly", [Array(changes)]) => {
-            fill(target, changes)?;
+            if !found.exists {
+                return Ok(Some(Bool(false)));
+            }
+            fill(target, &assignable(info, changes.clone())?)?;
             Bool(save(target, false)?)
         }
+        // Without a row it is of the whole table, as in PHP.
+        ("increment" | "decrement", [_, ..]) if !found.exists => query_method(&query_of(info)?, name, args)?,
         ("increment" | "decrement", [column, rest @ ..]) if rest.len() <= 1 => {
             let by = rest.first().map_or(Ok(1), int_of)?;
-            let now = int_of(&attribute(target, &string(column)?)?)?;
-            fill(target, &[(column.clone(), Int(if name == "increment" { now + by } else { now - by }))])?;
-            if events::without(&["saving", "saved"], || save(target, true))? { Int(1) } else { Bool(false) }
+            let by = if name == "increment" { by } else { -by };
+            let named = string(column)?;
+            let mine = Int(int_of(&attribute(target, &named)?)? + by);
+            // The row gets the number over its own, and nothing else of what this model has.
+            let written = match read_key(info, &row_key(target)?)? {
+                None => None,
+                Some(row) => {
+                    let stored = row.iter().find(|(name, _)| *name == named).map_or(Ok(0), |(_, stored)| int_of(stored))?;
+                    replace(target, kept(&found.class, row.clone()));
+                    let written = fill(target, &[(column.clone(), Int(stored + by))]).and_then(|_| events::without(&["saving", "saved"], || save(target, true)));
+                    let told = model(target).ok_or("expected a model")?.attributes;
+                    replace(target, found);
+                    let written = written?;
+                    // PHP keeps in the model what a listener gives to it, and writes only the number.
+                    if events::of_test_any(info, &["updating", "updated"]) || info.events.iter().any(|(event, _)| matches!(*event, "updating" | "updated")) {
+                        let is_changed = |(name, value): &(String, Value)| match name {
+                            name if *name == named => written && int_of(value).ok() != Some(stored + by),
+                            name if Some(name.as_str()) == info.updated_at => false,
+                            name => row.iter().find(|(known, _)| known == name).map(|(_, known)| known) != Some(value),
+                        };
+                        if told.iter().any(is_changed) || read_key(info, &row_key(target)?)?.is_some_and(|row| row.iter().any(is_changed)) {
+                            return Err(format!("needs PHP (->{name}() of {}, whose listener changes the model)", short(info.class)).into());
+                        }
+                    }
+                    Some(written)
+                }
+            };
+            fill(target, &[(column.clone(), mine)])?;
+            if written != Some(false) {
+                events::method(target, "syncOriginalAttribute", std::slice::from_ref(column))?;
+            }
+            match written {
+                None => Int(0),
+                Some(true) => Int(1),
+                Some(false) => Bool(false),
+            }
         }
         ("getAttribute", [column]) => model_property(target, &string(column)?)?,
         ("setAttribute", [column, value]) => {
@@ -5108,12 +6267,19 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         ("touch", []) => match info.updated_at.filter(|_| events::stamps(Some(target))) {
             Some(updated) => {
                 fill(target, &[(text(updated), text(&now()))])?;
-                Bool(save(target, true)?)
+                Bool(save_as_its_own(target, true)?)
             }
             None => Bool(false),
         },
         ("load" | "loadMissing", relations) => {
-            for (relation, function) in relations_named(relations) {
+            let relations = relations_named(relations);
+            if name == "load" {
+                // Each one is read again, once for all the paths that begin with it.
+                for (relation, _) in relations.iter().filter(|(relation, function)| matches!(relation, Text(_)) && !matches!(function, Callback(_))) {
+                    events::forget(target, string(relation)?.split(['.', ':']).next().unwrap_or_default());
+                }
+            }
+            for (relation, function) in relations {
                 if matches!(function, Callback(_)) {
                     let relation = string(&relation)?;
                     if name == "load" || events::relation(target, &relation).is_none() {
@@ -5121,14 +6287,8 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
                     }
                     continue;
                 }
-                // `issue.product`, `issue:id,title`: the relation of this model.
                 if let Text(_) = relation {
-                    let relation = string(&relation)?;
-                    let relation = relation.split(['.', ':']).next().unwrap_or_default();
-                    if name == "load" {
-                        events::forget(target, relation);
-                    }
-                    events::load(target, relation);
+                    read_now(target, &string(&relation)?)?;
                 }
             }
             target.clone()
@@ -5195,8 +6355,15 @@ pub mod objects {
         static ANSWERED: std::cell::RefCell<Option<(Value, Option<Kind>)>> = const { std::cell::RefCell::new(None) };
         /// What a method of a class of the tests, read from its PHP, gave last, with the kind that it declares.
         static DECLARED: std::cell::RefCell<Option<(String, Value, Kind)>> = const { std::cell::RefCell::new(None) };
+        /// The case that the last argument of a method is, for the method of a service that a listener calls.
+        static HANDED: std::cell::RefCell<Option<(String, Value)>> = const { std::cell::RefCell::new(None) };
         /// The columns that `$model->only()` read last, with what each one is.
         static PARTS: std::cell::RefCell<Vec<(Value, Value, Kind)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// What the step read from the cache that may be an object of PHP, and all that is in it: each value beside what
+        /// the test has for it. None: the application wrote it, and doesn't say.
+        static READ: std::cell::RefCell<Vec<(Value, Option<Value>)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The variables of the step that no part of it writes, as the test has them.
+        static NAMES: std::cell::RefCell<Vec<(String, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// The columns that `$model->only()` gives, as it reads them, keeping what each one is.
@@ -5223,6 +6390,38 @@ pub mod objects {
         });
     }
 
+    /// Notes the cases that a constant has, which pass for their texts as those of a column do.
+    pub fn cases(class: &str, all: &Value) {
+        let Array(items) = all else { return };
+        for (_, value) in items {
+            case(class, value);
+            SEEN.with_borrow_mut(|seen| seen.push(value.clone()));
+        }
+        LAST.set(Kind::Plain);
+    }
+
+    /// Notes the case that a method gets as its last argument. What the others are, the last column that was read doesn't
+    /// tell: their cases stay unknown there.
+    pub fn hand(sources: &[super::super::Expr], args: &[Value]) {
+        HANDED.set(match (sources.last(), args.last()) {
+            (Some(source), Some(value)) if sources.len() == args.len() => enum_of(source, value).map(|class| (class, value.clone())),
+            _ => None,
+        });
+    }
+
+    pub fn handed() -> Option<(String, Value)> {
+        HANDED.take()
+    }
+
+    /// The only enum that has this case among those that the step read.
+    fn only_case(value: &Value) -> Option<String> {
+        CASES.with_borrow(|cases| {
+            let mut owners = cases.iter().filter(|(_, case)| case == value).map(|(owner, _)| owner);
+            let first = owners.next()?;
+            owners.all(|owner| owner == first).then(|| first.clone())
+        })
+    }
+
     pub fn begin() {
         LAST.set(Kind::Plain);
         SEEN.take();
@@ -5231,12 +6430,14 @@ pub mod objects {
         DECLARED.take();
         LISTS.take();
         PARTS.take();
+        READ.take();
     }
 
     /// The PHP of a helper, which leaves what the step read as it was.
     pub fn aside<T>(work: impl FnOnce() -> T) -> T {
-        let (last, seen, cases, parts) = (LAST.replace(Kind::Plain), SEEN.take(), CASES.take(), PARTS.take());
+        let (last, seen, cases, parts, names) = (LAST.replace(Kind::Plain), SEEN.take(), CASES.take(), PARTS.take(), NAMES.take());
         let done = work();
+        NAMES.set(names);
         LAST.set(last);
         SEEN.set(seen);
         CASES.set(cases);
@@ -5246,6 +6447,11 @@ pub mod objects {
 
     pub fn read(cast: Option<&str>, value: &Value) {
         let cast = cast.unwrap_or_default();
+        if let (Some(class), Array(items)) = (super::super::enums_of(cast), value) {
+            items.iter().for_each(|(_, item)| case(class, item));
+            LAST.set(if cast.contains("AsEnumCollection") { Kind::Collection } else { Kind::Plain });
+            return;
+        }
         let (kind, rest) = cast.split_once(':').unwrap_or((cast, ""));
         let lower = kind.to_ascii_lowercase();
         let kind = match lower.as_str() {
@@ -5371,11 +6577,13 @@ pub mod objects {
 
     /// Calls a function of the test in Rust, whose steps have what they get, with the items of a collection as it has them.
     pub fn handing<T>(args: Vec<Value>, call: impl FnOnce(Vec<Value>) -> T) -> T {
-        let (given, items) = (GIVEN.take(), ITEMS.take());
+        let (given, items, read, names) = (GIVEN.take(), ITEMS.take(), READ.take(), NAMES.take());
         let args = args.into_iter().map(|arg| items.iter().find(|(open, _)| *open == arg).map_or(arg, |(_, item)| item.clone())).collect();
         let done = call(args);
         GIVEN.set(given);
         ITEMS.set(items);
+        READ.set(read);
+        NAMES.set(names);
         done
     }
 
@@ -5385,6 +6593,16 @@ pub mod objects {
             return Ok(None);
         }
         let class = class.trim_start_matches('\\');
+        if may_be_read(expression) {
+            match status_of(expression, value) {
+                Some(Some(Array(_))) => return Ok(Some(false)),
+                Some(Some(was)) => if let Some(found) = held(&was) {
+                    return Ok(Some(of(&found, class)));
+                },
+                Some(None) => return Err(Box::new(Unsure(format!("needs PHP (whether what the application wrote in the cache is a {})", short(class))))),
+                None => {}
+            }
+        }
         if let Some(found) = GIVEN.with_borrow(|given| given.iter().find(|(open, _)| open == value).map(|(_, found)| found.clone())) {
             return Ok(Some(of(&found, class)));
         }
@@ -5743,7 +6961,7 @@ pub mod objects {
         "format", "isoFormat", "translatedFormat", "toDateString", "toDateTimeString", "toTimeString", "toIso8601String", "toISOString", "toIsoString", "toJSON", "toString", "diffForHumans", "getTimestamp", "timestamp", "value",
         "name", "implode", "join", "getKey", "getRouteKey",
     ];
-    const ARRAYS: &[&str] = &["raw", "getBindings", "files", "allFiles", "directories", "allDirectories", "first", "firstWhere", "last", "sole", "all", "toArray", "getAttributes", "getOriginal", "getChanges", "getDirty", "modelKeys", "json", "attributesToArray", "validated", "getTo", "getCc", "getArrayCopy", "errors", "getTranslations", "getMessages"];
+    const ARRAYS: &[&str] = &["input", "raw", "getBindings", "files", "allFiles", "directories", "allDirectories", "first", "firstWhere", "last", "sole", "all", "toArray", "getAttributes", "getOriginal", "getChanges", "getDirty", "modelKeys", "json", "attributesToArray", "validated", "getTo", "getCc", "getArrayCopy", "errors", "getTranslations", "getMessages"];
 
     fn returned(class: &str, name: &str) -> Option<Kind> {
         let method = format!("{}::{name}", class.trim_start_matches('\\'));
@@ -5778,14 +6996,20 @@ pub mod objects {
     }
 
     /// Whether the items of a list are texts whatever they were read from: `->map->value->all()`,
-    /// `->map(fn ($row) => $row->created_at->format('H:i'))->all()`, or a function of the test that gives that.
+    /// `->map(fn ($row) => $row->created_at->format('H:i'))->all()`, `->map(fn (Kind $kind) => $kind->value)`, or a function
+    /// of the test that gives that.
     fn gives_texts(expression: &super::super::Expr) -> bool {
         use super::super::{Expr, Stmt};
         let text_of = |name: &str| TEXTS.contains(&name);
         match expression {
-            Expr::Method(list, name, args, _) if args.is_empty() && matches!(name.as_str(), "all" | "values" | "toArray") => gives_texts(list),
+            Expr::Method(list, name, args, _) if args.is_empty() && matches!(name.as_str(), "all" | "values" | "toArray" | "filter" | "unique" | "sort" | "sortDesc" | "reverse") => gives_texts(list),
             Expr::Method(_, name, args, _) if name == "map" => match args.as_slice() {
-                [Expr::Lambda(_, body)] => matches!(&**body, Expr::Method(_, read, ..) if text_of(read)),
+                [Expr::Lambda(_, body)] => match &**body {
+                    Expr::Method(_, read, ..) => text_of(read),
+                    // Of a case, unless a model has a column of that name with a cast.
+                    Expr::Property(_, read, _) => read == "value" && !crate::app_facts::CASTS.iter().any(|(_, column, _)| *column == "value"),
+                    _ => false,
+                },
                 _ => false,
             },
             Expr::Property(proxy, name, false) if matches!(name.as_str(), "value" | "name") => matches!(&**proxy, Expr::Property(_, map, false) if map == "map"),
@@ -5809,6 +7033,8 @@ pub mod objects {
         let fits = |kind: Option<Kind>| kind.is_some_and(|kind| *value != Null && is_array == matches!(kind, Kind::Plain | Kind::Collection));
         Some(match expression {
             Expr::Constant(class, case) => enum_case(class, case).map_or(Kind::Plain, Kind::Case),
+            // `Payment::ENGINES['card']`
+            Expr::Index(all, _) if !is_array && *value != Null && constant_cases(all).is_some() => Kind::Case(constant_cases(all)?.to_owned()),
             Expr::Static(class, name, _) if *value != Null && case_of(class, name).is_some() => Kind::Case(case_of(class, name)?),
             Expr::Static(class, name, _) if fits(of_service(Some(class), name)) => of_service(Some(class), name)?,
             Expr::Property(_, name, _) if matches!(name.as_str(), "value" | "name" | "timestamp") && last() != Kind::Plain && !is_array => Kind::Plain,
@@ -5820,11 +7046,13 @@ pub mod objects {
             },
             Expr::Method(_, name, ..) | Expr::Static(_, name, _) if of_declared(name, value).is_some() => of_declared(name, value)?,
             // The column, as `->name` reads it.
-            Expr::Method(_, name, args, _) if matches!(name.as_str(), "getAttribute" | "getAttributeValue") && args.len() == 1 => last(),
+            Expr::Method(_, name, args, _) if matches!(name.as_str(), "getAttribute" | "getAttributeValue" | "getOriginal") && args.len() == 1 => last(),
             Expr::Method(_, name, ..) if is_array && given_by(name) == Some("array") => Kind::Plain,
+            // What changed in the pivot, and not rows.
+            Expr::Method(_, name, ..) if matches!(name.as_str(), "sync" | "syncWithoutDetaching" | "syncWithPivotValues" | "toggle") && ["attached", "detached"].iter().all(|key| value.plain_entry(&text(key)).is_some()) => Kind::Plain,
             Expr::Method(_, name, ..) if !is_array && *value != Null && given_by(name).is_some_and(|given| given != "array") => Kind::Case(given_by(name)?.to_owned()),
             Expr::Method(_, name, ..) if !is_array && *value != Null && case_given_by(name, value).is_some() => Kind::Case(case_given_by(name, value)?),
-            Expr::Method(..) if is_array && LISTS.with_borrow(|answered| answered.contains(value)) => Kind::Plain,
+            Expr::Method(..) | Expr::Static(..) if is_array && LISTS.with_borrow(|answered| answered.contains(value)) => Kind::Plain,
             // `->pluck('tags', 'name')->get('one')`: the column as each item has it.
             Expr::Method(items, name, args, _) if is_array && name == "get" && args.len() == 1 && matches!(&**items, Expr::Method(_, pluck, ..) if pluck == "pluck") => Kind::Plain,
             // The entry of a collection, and not the rows of a query: those are a list.
@@ -5847,6 +7075,8 @@ pub mod objects {
                     Kind::Collection
                 }
             }
+            // An item of a column that keeps cases: `$plan->perks->first()`.
+            Expr::Method(items, name, ..) if !is_array && *value != Null && matches!(name.as_str(), "first" | "last" | "get" | "sole" | "random" | "firstWhere") && matches!(&**items, Expr::Property(..) | Expr::DynamicProperty(..)) && last() == Kind::Collection && only_case(value).is_some() => Kind::Case(only_case(value)?),
             Expr::Method(_, name, args, _) if name == "value" && args.len() == 1 && SEEN.with_borrow(|seen| seen.last() == Some(value)) => last(),
             Expr::Method(_, name, ..) if fits(of_service(None, name)) => of_service(None, name)?,
             Expr::Method(_, name, ..) if TEXTS.contains(&name.as_str()) => Kind::Plain,
@@ -5866,7 +7096,7 @@ pub mod objects {
             // The rows of a query of the test's own SQL.
             Expr::Static(class, name, _) if is_array && short(class) == "DB" && name == "select" => Kind::Plain,
             Expr::Method(connection, name, ..) if is_array && name == "select" && matches!(&**connection, Expr::Static(class, name, _) if short(class) == "DB" && name == "connection") => Kind::Plain,
-            Expr::Static(_, name, _) if is_array && matches!(name.as_str(), "all" | "get" | "pluck" | "find" | "findMany" | "create" | "createMany") => Kind::Collection,
+            Expr::Static(_, name, _) if is_array && matches!(name.as_str(), "all" | "get" | "pluck" | "find" | "findOrFail" | "findMany" | "create" | "createMany") => Kind::Collection,
             Expr::Call(name, _) if matches!(name.trim_start_matches('\\'), "now" | "today") => Kind::Date,
             Expr::Call(name, _) if name.trim_start_matches('\\') == "collect" => Kind::Collection,
             Expr::New(class, _) if short(class) == "Collection" || crate::factories::COLLECTIONS.contains(&class.trim_start_matches('\\')) => Kind::Collection,
@@ -5953,12 +7183,284 @@ pub mod objects {
         hold(Held::Case(class.trim_start_matches('\\').to_owned(), value))
     }
 
+    /// The enum of the cases that a constant of the application has.
+    fn constant_cases(expression: &super::super::Expr) -> Option<&'static str> {
+        let super::super::Expr::Constant(class, name) = expression else { return None };
+        super::super::case_constant(class, name).map(|(class, _)| class)
+    }
+
+    // --- What the cache keeps --------------------------------------------------------------
+
+    /// Notes the variables of a step, without those that its code writes: they may have another object with the same value.
+    pub fn named(code: &str, args: &[Value]) {
+        let mut parts = code.split('\0');
+        let code = parts.next().unwrap_or_default();
+        let names: Vec<&str> = parts.collect();
+        let writes = |name: &str| {
+            let variable = format!("${name}");
+            code.contains(" as ") || code.contains("] =") || code.match_indices(&variable).any(|(at, _)| {
+                let rest = code[at + variable.len()..].trim_start();
+                code[..at].ends_with('&') || rest.starts_with('=') && !rest.starts_with("==") && !rest.starts_with("=>") || rest.starts_with("??=")
+            })
+        };
+        NAMES.set(if names.len() == args.len() { names.iter().zip(args).filter(|(name, _)| !writes(name)).map(|(name, arg)| ((*name).to_owned(), arg.clone())).collect() } else { Vec::new() });
+    }
+
+    /// Runs the body of a function, which has only the variables that it takes from around it.
+    pub fn in_function<T>(has: impl Fn(&str) -> bool, work: impl FnOnce() -> T) -> T {
+        let names = NAMES.take();
+        NAMES.set(names.iter().filter(|(name, _)| has(name)).cloned().collect());
+        let done = work();
+        NAMES.set(names);
+        done
+    }
+
+    fn variable(name: &str, value: &Value) -> Option<Value> {
+        NAMES.with_borrow(|names| names.iter().find(|(known, arg)| known == name && opened(arg) == *value).map(|(_, arg)| arg.clone()))
+    }
+
+    /// Whether PHP could have an object where the evaluator has this text or number: a date, or a case of an enum.
+    fn could_be_object(value: &Value) -> bool {
+        let is_moment = matches!(value, Text(date) if date.len() >= 16 && is_day(&Text(date[..10].to_vec())) && matches!(date[10], b' ' | b'T'));
+        is_moment || matches!(value, Text(_) | Int(_)) && crate::factories::ENUMS.iter().any(|(owner, _, case)| !crate::factories::CONSTANTS.contains(owner) && parse_json(case.as_bytes()).as_ref() == Some(value))
+    }
+
+    fn unsaid(what: &Value) -> Box<dyn std::error::Error> {
+        let what = if matches!(what, Array(_)) { "an array or a collection" } else { "a text, a date or a case of an enum" };
+        format!("needs PHP ({what} that goes to the cache: the expression doesn't say)").into()
+    }
+
+    /// What the test has for a value that an expression gives, to keep it in the cache: an error where it doesn't say it.
+    pub(in crate::rust_backend) fn as_test_has(expression: &super::super::Expr, value: &Value) -> Result<Value> {
+        use super::super::{Expr, Made, Scope};
+        if !matches!(value, Text(_) | Int(_) | Array(_)) {
+            return Ok(value.clone());
+        }
+        if let (Some(written), Array(items)) = (written_list(expression), value) {
+            if written.len() != items.len() {
+                return Err(unsaid(value));
+            }
+            return Ok(Array(written.iter().zip(items).map(|((_, item, _), (key, value))| Ok((key.clone(), as_test_has(item, value)?))).collect::<Result<_>>()?));
+        }
+        // An array without anything in it that could be an object too.
+        let is_plain = |value: &Value| matches!(value, Array(items) if items.iter().all(|(_, item)| !matches!(item, Array(_)) && !could_be_object(item)));
+        let sure = |value: &Value| if matches!(value, Array(_)) && !is_plain(value) { Err(unsaid(value)) } else { Ok(value.clone()) };
+        match expression {
+            Expr::Literal(_) => return Ok(value.clone()),
+            Expr::Assign(_, given) => return as_test_has(given, value),
+            Expr::Variable(name) => match variable(name, value) {
+                Some(found) => return Ok(found),
+                None if matches!(value, Array(_)) || could_be_object(value) => return Err(unsaid(value)),
+                None => return Ok(value.clone()),
+            },
+            Expr::Call(name, given) if name.trim_start_matches('\\') == "collect" => return collection_as_test_has(given, value),
+            Expr::Static(class, name, given) if short(class) == "Collection" && name == "make" => return collection_as_test_has(given, value),
+            Expr::Call(name, _) if name.trim_start_matches('\\') == "json_decode" => return Ok(value.clone()),
+            _ => {}
+        }
+        if !matches!(value, Array(_)) {
+            return match kind_of(expression, value) {
+                // A property that is no column: of an object that the test made.
+                Some(Kind::Plain) if matches!(expression, Expr::Property(..) | Expr::DynamicProperty(..)) && could_be_object(value) => Err(unsaid(value)),
+                None if could_be_object(value) => Err(unsaid(value)),
+                _ => sealed(expression, value.clone()),
+            };
+        }
+        if Scope::without_locals().made(expression) == Some(Made::Collection) {
+            return Ok(hold(Held::Collection(sure(value)?)));
+        }
+        match expression {
+            Expr::Method(_, name, ..) if matches!(name.as_str(), "all" | "toArray") => sure(value),
+            Expr::Call(name, _) if matches!(super::super::php_function(name), Ok(None)) && super::super::helper(name).is_none() => sure(value),
+            _ => Err(unsaid(value)),
+        }
+    }
+
+    fn collection_as_test_has(given: &[super::super::Expr], value: &Value) -> Result<Value> {
+        let items = match given {
+            [] => value.clone(),
+            [given] => {
+                let items = as_test_has(given, value)?;
+                collection(&items).unwrap_or(items)
+            }
+            _ => return Err(unsaid(value)),
+        };
+        Ok(hold(Held::Collection(items)))
+    }
+
+    /// The same for what a function gave: one in Rust gives what the test has.
+    pub(in crate::rust_backend) fn given_by_function(function: &Value, value: &Value) -> Result<Value> {
+        use super::super::{Expr, Stmt};
+        let Some(closure) = super::closure_of(function) else { return Ok(value.clone()) };
+        let has = |name: &str| closure.captured.iter().any(|(known, _)| known == name);
+        let body = match &closure.body {
+            Expr::Block(statements) => match statements.split_last() {
+                Some((Stmt::Return(Some(given)), before)) if before.iter().all(|statement| matches!(statement, Stmt::Expr(_))) => given,
+                _ if matches!(value, Array(_)) || could_be_object(value) => return Err(unsaid(value)),
+                _ => return Ok(value.clone()),
+            },
+            body => body,
+        };
+        in_function(has, || as_test_has(body, value))
+    }
+
+    /// The same value with objects of its own, as what goes to the cache and comes back from it.
+    pub fn copied(value: &Value) -> Value {
+        match (value, held(value)) {
+            (_, Some(Held::Collection(items))) => hold(Held::Collection(copied(&items))),
+            (Array(items), None) => Array(items.iter().map(|(key, item)| (key.clone(), copied(item))).collect()),
+            _ => value.clone(),
+        }
+    }
+
+    /// Whether there is a date in it. The one that comes back has another precision, and the application may not read it.
+    pub fn has_date(value: &Value) -> bool {
+        match (value, held(value)) {
+            (_, Some(Held::Date(_))) => true,
+            (_, Some(Held::Collection(items))) => has_date(&items),
+            (Array(items), None) => items.iter().any(|(_, item)| has_date(item)),
+            _ => false,
+        }
+    }
+
+    /// Notes what the test wrote in the cache and the step reads from it, as the test had it.
+    pub fn read_as(value: &Value) {
+        let open = opened(value);
+        if let Some(Held::Case(class, case_of)) = held(value) {
+            case(&class, &case_of);
+        }
+        if matches!(open, Array(_)) || held(value).is_some() || could_be_object(&open) {
+            READ.with_borrow_mut(|read| read.push((open, Some(value.clone()))));
+        }
+        if let Array(items) = collection(value).unwrap_or_else(|| value.clone()) {
+            items.iter().for_each(|(_, item)| read_as(item));
+        }
+    }
+
+    /// Notes what the application wrote in the cache: JSON has an array for a collection, and a text for a date or a case.
+    pub fn read_of_application(value: &Value) {
+        if matches!(value, Array(_)) || could_be_object(value) {
+            READ.with_borrow_mut(|read| read.push((value.clone(), None)));
+        }
+        if let Array(items) = value {
+            items.iter().for_each(|(_, item)| read_of_application(item));
+        }
+    }
+
+    fn alike(one: &Value, other: &Value) -> bool {
+        match (held(one), held(other)) {
+            (Some(Held::Collection(one)), Some(Held::Collection(other))) => alike(&one, &other),
+            (Some(one), Some(other)) => one == other,
+            (None, None) => match (one, other) {
+                (Array(one), Array(other)) => one.len() == other.len() && one.iter().zip(other).all(|((key, one), (name, other))| key == name && alike(one, other)),
+                _ => one == other,
+            },
+            _ => false,
+        }
+    }
+
+    /// What the test has for a value that the step read from the cache. Some(None): it can't be known.
+    fn status(value: &Value) -> Option<Option<Value>> {
+        READ.with_borrow(|read| {
+            let mut all = read.iter().filter(|(open, _)| open == value).map(|(_, was)| was.as_ref());
+            let first = all.next()?;
+            let same = all.all(|other| matches!((first, other), (Some(one), Some(other)) if alike(one, other)));
+            Some(first.filter(|_| same).cloned())
+        })
+    }
+
+    /// Whether the value may be an object that the evaluator has as its text, its number or its items.
+    fn is_object_or_unsure(value: &Value) -> bool {
+        status(value).is_some_and(|was| was.is_none_or(|was| held(&was).is_some()))
+    }
+
+    fn holds_objects(value: &Value) -> bool {
+        matches!(value, Array(items) if items.iter().any(|(_, item)| is_object_or_unsure(item) || holds_objects(item)))
+    }
+
+    /// Whether the expression may give what the cache had, and not something else with the same value.
+    fn may_be_read(expression: &super::super::Expr) -> bool {
+        use super::super::Expr;
+        const READS: [&str; 15] = ["get", "pull", "remember", "rememberForever", "sear", "first", "firstOrFail", "firstWhere", "last", "sole", "pop", "shift", "random", "offsetGet", "find"];
+        match expression {
+            Expr::Method(_, name, ..) | Expr::Static(_, name, _) => READS.contains(&name.as_str()),
+            Expr::Variable(name) => NAMES.with_borrow(|names| !names.iter().any(|(known, _)| known == name)),
+            Expr::Index(of, _) => may_be_read(of),
+            Expr::Assign(_, given) => may_be_read(given),
+            Expr::Call(name, _) => !matches!(name.trim_start_matches('\\'), "collect"),
+            Expr::Binary("??", ..) | Expr::Ternary(..) | Expr::Match(..) | Expr::Invoke(..) => true,
+            _ => false,
+        }
+    }
+
+    /// The same for what an expression gives: an entry is the one of its key, whatever else has the same value.
+    fn status_of(expression: &super::super::Expr, value: &Value) -> Option<Option<Value>> {
+        use super::super::Expr;
+        let Expr::Index(_, key) = expression else { return status(value) };
+        let key = match &**key {
+            Expr::Literal(key) => key.clone(),
+            Expr::Variable(name) => match NAMES.with_borrow(|names| names.iter().find(|(known, _)| known == name).map(|(_, arg)| opened(arg))) {
+                Some(key) => key,
+                None => return status(value),
+            },
+            _ => return status(value),
+        };
+        let entries: Vec<Option<Value>> = READ.with_borrow(|read| {
+            read.iter()
+                .filter_map(|(open, was)| {
+                    let at = array_items(open.clone()).iter().position(|(name, item)| *name == key && item == value)?;
+                    let Some(was) = was else { return Some(None) };
+                    let items = collection(was).unwrap_or_else(|| was.clone());
+                    Some(array_items(items).into_iter().nth(at).map(|(_, item)| item))
+                })
+                .collect()
+        });
+        match entries.split_first() {
+            // The application wrote it.
+            Some((None, _)) => status(value),
+            Some((Some(first), rest)) => Some(rest.iter().all(|other| other.as_ref().is_some_and(|other| alike(first, other))).then(|| first.clone())),
+            None => status(value),
+        }
+    }
+
+    /// What the step gives to the test of what it read from the cache. None: it is something else.
+    fn of_the_cache(expression: &super::super::Expr, value: &Value) -> Result<Option<Value>> {
+        if READ.with_borrow(Vec::is_empty) {
+            return Ok(None);
+        }
+        if may_be_read(expression) {
+            match status_of(expression, value) {
+                Some(Some(was)) => return Ok(Some(copied(&was))),
+                Some(None) if matches!(value, Array(_)) => return Err("needs PHP (an array or a collection that the application wrote in the cache)".into()),
+                Some(None) => return Err("needs PHP (a text, a date or a case of an enum that the application wrote in the cache)".into()),
+                None => {}
+            }
+        }
+        if !holds_objects(value) {
+            return Ok(None);
+        }
+        if let (Some(written), Array(items)) = (written_list(expression), value) {
+            if written.len() == items.len() {
+                return written.iter().zip(items).map(|((_, item, _), (key, value))| Ok((key.clone(), sealed(item, value.clone())?))).collect::<Result<_>>().map(|items| Some(Array(items)));
+            }
+        }
+        Err("needs PHP (an array with objects that were in the cache)".into())
+    }
+
+    /// For what tells an object from its text or its items: an operator, a function or a matcher.
+    pub fn told_apart(what: &str, value: &Value) -> Result<()> {
+        if is_object_or_unsure(value) || holds_objects(value) { Err(format!("needs PHP ({what} of what was in the cache, which may be an object)").into()) } else { Ok(()) }
+    }
+
     /// What the step gives to the test. Where a date or a case could pass for its text, it needs PHP.
     pub fn sealed(expression: &super::super::Expr, value: Value) -> Result<Value> {
         // The evaluator's own: a query, a factory, a response.
         let own = matches!(&value, Array(items) if matches!(items.as_slice(), [(Text(key), _)] if key.starts_with(b"__")));
         if own || !matches!(value, Text(_) | Int(_) | Array(_)) {
             return Ok(value);
+        }
+        if let Some(found) = of_the_cache(expression, &value)? {
+            return Ok(found);
         }
         let seen = |value: &Value| SEEN.with_borrow(|seen| seen.contains(value));
         let kind = kind_of(expression, &value);
@@ -5974,6 +7476,10 @@ pub mod objects {
                         }
                         return Ok(Array(items));
                     }
+                }
+                if let Some(class) = constant_cases(expression) {
+                    items.iter_mut().for_each(|(_, item)| *item = hold(Held::Case(class.to_owned(), item.clone())));
+                    return Ok(Array(items));
                 }
                 if kind == Some(Kind::Plain) {
                     with_cases(expression, &mut items);

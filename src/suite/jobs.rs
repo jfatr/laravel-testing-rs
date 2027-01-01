@@ -20,10 +20,106 @@ pub(super) fn table(suite: &Suite, krate: Option<&Path>) -> Result<String> {
     {
         module(&folder, "app::jobs", &mut rows)?;
     }
+    let mut mails = String::new();
+    if let Some(folder) = krate
+        .map(|krate| krate.join("src"))
+        .filter(|folder| folder.is_dir())
+    {
+        mailables(&folder, &folder, &mut mails)?;
+    }
     let types = fs::read_to_string(suite.asset("unit/app-jobs.rs"))?;
     Ok(format!(
-        "{types}\n#[rustfmt::skip]\npub static JOBS: &[AppJob] = &[\n{rows}];\n"
+        "{types}\n#[rustfmt::skip]\npub static JOBS: &[AppJob] = &[\n{rows}];\n\n/// The mailables of the application in Rust, by their modules, with what their documentation writes as code.\n#[rustfmt::skip]\npub static MAILS: &[(&str, &[&str])] = &[\n{mails}];\n"
     ))
+}
+
+/// The structs of `folder` that are a `Mailable`, private ones too: a fake records the name of each one.
+fn mailables(root: &Path, folder: &Path, rows: &mut String) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(folder)?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for entry in entries {
+        if entry.is_dir() {
+            mailables(root, &entry, rows)?;
+            continue;
+        }
+        if entry.extension().is_none_or(|kind| kind != "rs") {
+            continue;
+        }
+        let source = fs::read_to_string(&entry)?;
+        let inside = entry.strip_prefix(root)?.with_extension("");
+        let module = inside.iter().filter_map(|part| part.to_str());
+        let module: String = module
+            .filter(|part| !matches!(*part, "mod" | "lib" | "main"))
+            .map(|part| format!("{part}::"))
+            .collect();
+        for (name, says) in documented_mailables(&source) {
+            let _ = writeln!(rows, "    ({:?}, &{says:?}),", format!("{module}{name}"));
+        }
+    }
+    Ok(())
+}
+
+fn documented_mailables(source: &str) -> Vec<(String, Vec<String>)> {
+    let mut found = Vec::new();
+    let mut says = Vec::new();
+    for line in source.lines() {
+        if let Some(text) = line.strip_prefix("///") {
+            says.extend(names_in(text));
+            continue;
+        }
+        if line.starts_with("#[") {
+            continue;
+        }
+        let documented = std::mem::take(&mut says);
+        let line = line.strip_prefix("pub").map_or(line, |rest| {
+            rest.strip_prefix('(')
+                .and_then(|rest| rest.split_once(')'))
+                .map_or(rest, |(_, rest)| rest)
+                .trim_start()
+        });
+        let Some(rest) = line.strip_prefix("struct ") else {
+            continue;
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|letter| letter.is_alphanumeric() || *letter == '_')
+            .collect();
+        let is_one = source.lines().any(|line| {
+            line.starts_with("impl")
+                && line.split_once("Mailable for ").is_some_and(|(_, rest)| {
+                    rest.strip_prefix(name.as_str())
+                        .is_some_and(|rest| rest.starts_with([' ', '<']))
+                })
+        });
+        if is_one {
+            found.push((name, documented));
+        }
+    }
+    // The only one of a file is what the file says that it is.
+    if let [(_, says)] = found.as_mut_slice()
+        && says.is_empty()
+    {
+        let about = source.lines().filter_map(|line| line.strip_prefix("//!"));
+        says.extend(about.flat_map(names_in));
+    }
+    found
+}
+
+/// What a line of the documentation writes as code, when it is a name: the last one of a path.
+fn names_in(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split('`')
+        .skip(1)
+        .step_by(2)
+        .map(|word| word.rsplit(['\\', ':']).next().unwrap_or(word).to_owned())
+        .filter(|word| {
+            !word.is_empty()
+                && word
+                    .chars()
+                    .all(|letter| letter.is_alphanumeric() || letter == '_')
+        })
 }
 
 /// The crate of the application's jobs in `home`, and how the crate of the tests names it.
@@ -43,7 +139,7 @@ pub(super) fn write_crate(
     )?;
     super::rust::write_if_changed(
         &home.join("jobs/Cargo.toml"),
-        format!("# Written by `cargo laravel-test suite`.\n[package]\nname = \"laravel-test-jobs\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[dependencies]\n{dependencies}laravel_queue = {{ package = \"laravel-rust-queue\", version = \"*\", default-features = false }}\nserde = \"1\"\nserde_json = \"1\"\n").as_bytes(),
+        format!("# Written by `cargo laravel-test suite`.\n[package]\nname = \"laravel-test-jobs\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n[dependencies]\n{dependencies}laravel_queue = {{ package = \"laravel-rust-queue\", version = \"*\", default-features = false }}\nlaravel_core = {{ package = \"laravel-rust-core\", version = \"*\" }}\nserde = \"1\"\nserde_json = \"1\"\n").as_bytes(),
     )
 }
 
@@ -147,17 +243,7 @@ fn jobs(source: &str) -> Vec<Job> {
     let mut conditional = false;
     while let Some(line) = lines.next() {
         if let Some(text) = line.strip_prefix("///") {
-            let words = text.split('`').skip(1).step_by(2);
-            says.extend(
-                words
-                    .map(|word| word.rsplit(['\\', ':']).next().unwrap_or(word).to_owned())
-                    .filter(|word| {
-                        !word.is_empty()
-                            && word
-                                .chars()
-                                .all(|letter| letter.is_alphanumeric() || letter == '_')
-                    }),
-            );
+            says.extend(names_in(text));
             continue;
         }
         if line.starts_with("#[") {
@@ -236,6 +322,23 @@ mod tests {
                 ("Prune".to_owned(), vec![], vec![]),
                 ("Close".to_owned(), vec![], vec![]),
             ]
+        );
+    }
+
+    #[test]
+    fn a_mailable_has_what_its_documentation_names() {
+        let source = "/// `CAMPAIGN_LABEL`.\npub const LABEL: &str = \"\";\n\n/// `App\\Mail\\CampaignMail`. Its body.\n#[derive(Clone)]\npub struct Campaign {\n    /// `Other`.\n    pub body: String,\n}\n\nimpl Mailable for Campaign {\n}\n\npub(crate) struct Notice<'a>(&'a str);\n\nimpl laravel::mail::Mailable for Notice<'_> {\n}\n\n/// `NoMail`.\npub struct Campaigns;\n";
+        assert_eq!(
+            documented_mailables(source),
+            [
+                ("Campaign".to_owned(), vec!["CampaignMail".to_owned()]),
+                ("Notice".to_owned(), vec![]),
+            ]
+        );
+        let alone = "//! `NoticeMail`: a notice.\n\n/// Its title.\npub struct Notice {\n}\n\nimpl Mailable for Notice {\n}\n";
+        assert_eq!(
+            documented_mailables(alone),
+            [("Notice".to_owned(), vec!["NoticeMail".to_owned()])]
         );
     }
 

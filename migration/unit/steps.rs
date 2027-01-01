@@ -146,8 +146,18 @@ fn with_entry(items: &Value, keys: &[Value], value: Option<&Value>) -> Result<Va
     Ok(Array(entries))
 }
 
+/// PHP compares all that two queries have, and there are several ways to ask for the same: only one and the same is equal
+/// for sure.
+pub(super) fn comparable(a: &Value, b: &Value) -> Result<()> {
+    if super::is_changing(a) && super::is_changing(b) && a != b {
+        return Err("needs PHP (whether two queries, or two requests, are equal)".into());
+    }
+    Ok(())
+}
+
 /// PHPUnit's IsEqual: `==`, and two models by their attributes.
 fn equal(a: &Value, b: &Value) -> Result<bool> {
+    comparable(a, b)?;
     Ok(match (a, b) {
         (Array(a), Array(b)) => {
             a.len() == b.len()
@@ -157,9 +167,17 @@ fn equal(a: &Value, b: &Value) -> Result<bool> {
         }
         (Object(_), Object(_)) => match (model(a), model(b)) {
             (Some(a), Some(b)) => a.class == b.class && a.attributes == b.attributes,
+            _ if a == b => true,
             _ => match (plain_object(a), plain_object(b)) {
-                (Some(a), Some(b)) => a == b,
-                _ => a == b,
+                // By their names, whatever the order.
+                (Some((class, own)), Some((other, others))) => {
+                    class == other
+                        && own.len() == others.len()
+                        && own.iter().try_fold(true, |same, (name, value)| -> Result<bool> {
+                            Ok(same && others.iter().find(|(other, _)| other == name).map(|(_, other)| equal(value, other)).transpose()?.unwrap_or(false))
+                        })?
+                }
+                _ => false,
             },
         },
         (Object(_) | Callback(_), _) | (_, Object(_) | Callback(_)) => a == b,
@@ -177,6 +195,10 @@ fn own_file(extension: &str) -> Result<std::path::PathBuf> {
 }
 
 pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    // What the generator writes around assertEquals() for the closures that PHPUnit would compare.
+    if let ("guardedComparison", [compare @ Callback(_)]) = (name, args) {
+        return invoke(compare, Vec::new()).map(Some);
+    }
     if let Some(value) = jobs::function(name, args)? {
         return Ok(Some(value));
     }
@@ -244,6 +266,10 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             std::fs::write(&path, b"")?;
             text(&path.display().to_string())
         }
+        ("file" | "readLocalLines", [path, flags @ ..]) if !string(path)?.contains("://") && matches!(flags, [] | [Int(0 | 2 | 4 | 6)]) => {
+            let bytes = std::fs::read(string(path)?).map_err(|error| format!("file({}): {error}", shown(path)))?;
+            super::language::lines_of_file(&bytes, flags.first().map_or(Ok(0), int_of)?)
+        }
         ("file_get_contents", [path]) if !string(path)?.contains("://") => Text(std::fs::read(string(path)?).map_err(|error| format!("file_get_contents({}): {error}", shown(path)))?),
         ("filesize", [path]) => Int(std::fs::metadata(string(path)?)?.len() as i64),
         ("storage_path", rest @ ([] | [_])) => {
@@ -272,10 +298,6 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("is_callable", [Null | Bool(_) | Int(_) | Float(_)]) => Bool(false),
         ("array_fill_keys", [Array(keys), value]) => Array(keys.iter().map(|(_, key)| (key.clone(), value.clone())).collect()),
         ("array_fill", [start, count, value]) => Array((0..int_of(count)?).map(|index| Ok((Int(int_of(start)? + index), value.clone()))).collect::<Result<_>>()?),
-        ("array_search", [needle, Array(items), rest @ ..]) => {
-            let strict = rest.first().is_some_and(Value::truthy);
-            items.iter().find(|(_, item)| if strict { item == needle } else { loosely(item, needle) }).map_or(Bool(false), |(key, _)| key.clone())
-        }
         ("array_diff" | "array_intersect", [Array(items), others @ ..]) if others.iter().all(|other| matches!(other, Array(_))) => {
             // PHP warns, which Laravel throws.
             if others.iter().chain([&args[0]]).any(|array| matches!(array, Array(items) if items.iter().any(|(_, item)| matches!(item, Array(_))))) {
@@ -370,7 +392,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("ob_get_clean", []) => STATE.with_borrow_mut(|state| state.buffers.pop()).map_or(Bool(false), Text),
         ("imagecreatetruecolor" | "imagecreate", [width, height]) => object(IMAGE, vec![("width".into(), width.clone()), ("height".into(), height.clone())]),
-        ("getimagesizefromstring", [Text(bytes)]) => image_size(bytes)?,
+        ("getimagesizefromstring", [Text(bytes)]) => super::images::image_size(bytes)?,
         ("imagecolorallocate", [_, _, _, _]) => Int(0),
         ("imagefill" | "imagefilledrectangle" | "imagedestroy", _) => Bool(true),
         ("imagepng" | "imagejpeg", [image, rest @ ..]) => {
@@ -388,33 +410,6 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
 }
 
 // --- Images -------------------------------------------------------------------------
-
-/// The size of a PNG or of a JPEG and its kind, as `getimagesizefromstring()` begins; `false` of what is neither.
-fn image_size(bytes: &[u8]) -> Result<Value> {
-    const JPEG: i64 = 2;
-    const PNG: i64 = 3;
-    let size = |width: i64, height: i64, kind: i64, mime: &str| {
-        array![0 => width, 1 => height, 2 => kind, 3 => format!("width=\"{width}\" height=\"{height}\""), "mime" => mime]
-    };
-    if let Some(header) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n").and_then(|chunks| chunks.get(8..16)) {
-        let side = |at: usize| i64::from(u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]));
-        return Ok(size(side(0), side(4), PNG, "image/png"));
-    }
-    let Some(mut rest) = bytes.strip_prefix(b"\xFF\xD8") else {
-        return if bytes.starts_with(b"GIF8") || bytes.starts_with(b"RIFF") { Err("the size of an image that is no PNG or JPEG".into()) } else { Ok(Bool(false)) };
-    };
-    // The segments, up to the one that starts the frame.
-    while let [0xFF, marker, high, low, segment @ ..] = rest {
-        if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
-            let [_, height_high, height_low, width_high, width_low, ..] = segment else { break };
-            let side = |high: &u8, low: &u8| i64::from(u16::from_be_bytes([*high, *low]));
-            return Ok(size(side(width_high, width_low), side(height_high, height_low), JPEG, "image/jpeg"));
-        }
-        let length = usize::from(u16::from_be_bytes([*high, *low]));
-        rest = rest.get(length + 2..).unwrap_or(&[]);
-    }
-    Ok(Bool(false))
-}
 
 /// The black image that GD writes of a new canvas.
 fn png(width: i64, height: i64) -> Result<Vec<u8>> {
@@ -554,17 +549,29 @@ fn sized(name: &Value, content: Vec<u8>, mime: Value, stored: Value) -> Value {
     object(FILE, vec![("name".into(), name.clone()), ("content".into(), Text(content)), ("mime".into(), mime), ("stored".into(), stored)])
 }
 
+/// How a file of each type begins.
+const STARTS: [(&str, &[u8]); 5] = [
+    ("application/pdf", b"%PDF-1.4\n"),
+    ("image/png", b"\x89PNG\r\n\x1a\n"),
+    ("image/jpeg", b"\xff\xd8\xff\xe0\0\x10JFIF\0"),
+    ("image/gif", b"GIF89a"),
+    ("application/zip", b"PK\x03\x04"),
+];
+
+/// Whether it is what content_of() gives, which PHP stores as an empty file, or what says as little: nothing, or only
+/// zeros or spaces.
+pub fn is_filling(content: &[u8]) -> bool {
+    let is_only = |bytes: &[u8], filling: u8| bytes.iter().all(|byte| *byte == filling);
+    match STARTS.iter().find_map(|(_, start)| content.strip_prefix(*start)) {
+        Some(rest) => !rest.is_empty() && is_only(rest, 0),
+        None => is_only(content, 0) || is_only(content, b' '),
+    }
+}
+
 /// Content of a size that reads as its type. PHP's fake file says that it is of the type it is asked for, or of the one
 /// of its name, whatever it has; the application in Rust gets only the content.
 fn content_of(mime: &str, size: usize) -> Vec<u8> {
-    let start: &[u8] = match mime {
-        "application/pdf" => b"%PDF-1.4\n",
-        "image/png" => b"\x89PNG\r\n\x1a\n",
-        "image/jpeg" => b"\xff\xd8\xff\xe0\0\x10JFIF\0",
-        "image/gif" => b"GIF89a",
-        "application/zip" => b"PK\x03\x04",
-        _ => b"",
-    };
+    let start = STARTS.iter().find(|(kind, _)| *kind == mime).map_or(&b""[..], |(_, start)| *start);
     let filling = if mime.starts_with("text/") { b' ' } else { 0 };
     let mut content = vec![filling; size];
     if let Some(head) = content.get_mut(..start.len()) {
@@ -579,7 +586,7 @@ fn factory(name: &str, args: &[Value]) -> Result<Value> {
         ("create", [name, rest @ ..]) => {
             let kilobytes = rest.first().map(Value::number).transpose()?.unwrap_or(0.0);
             let mime = rest.get(1).cloned().unwrap_or(Null);
-            let kind = if mime == Null { mime_type(&string(name)?).to_owned() } else { string(&mime)? };
+            let kind = if mime == Null { mime_type(&string(name)?).unwrap_or("application/octet-stream").to_owned() } else { string(&mime)? };
             sized(name, content_of(&kind, (kilobytes * 1024.0) as usize), mime, text(""))
         }
         ("image", [name, rest @ ..]) => {
@@ -639,6 +646,7 @@ pub const ROWS: &str = "Illuminate\\Database\\Eloquent\\Factories\\Sequence";
 
 /// A response that a test makes for a middleware that it calls.
 const RESPONSE: &str = "Symfony\\Component\\HttpFoundation\\Response";
+const JSON_RESPONSE: &str = "Illuminate\\Http\\JsonResponse";
 
 pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (facade(class), args) {
@@ -664,6 +672,12 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
             let part = |at: usize, other: Value| args.get(at).cloned().unwrap_or(other);
             object(RESPONSE, vec![("status".into(), part(1, Int(200))), ("headers".into(), part(2, list![])), ("body".into(), part(0, Null))])
         }
+        ("JsonResponse", given) if class.trim_start_matches('\\') == JSON_RESPONSE && given.len() <= 3 => {
+            let part = |at: usize, other: Value| given.get(at).cloned().unwrap_or(other);
+            // Laravel writes an object for no data at all.
+            let body = if let None | Some(Null) = given.first() { text("{}") } else { super::rust_backend::php("json_encode($data)", vec![given[0].clone()])? };
+            object(JSON_RESPONSE, vec![("status".into(), part(1, Int(200))), ("headers".into(), part(2, list![])), ("body".into(), body)])
+        }
         // A tool of a server of laravel/mcp, which a test may give by an object of it.
         (_, []) if crate::factories::MCP.iter().any(|(known, ..)| *known == class.trim_start_matches('\\')) => object(class, Vec::new()),
         // What an agent of laravel/ai asks a tool for: the tool is the application's.
@@ -671,7 +685,7 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
             object("Laravel\\Ai\\Tools\\Request", vec![("arguments".into(), asked.first().cloned().unwrap_or_else(|| list![]))])
         }
         ("Factory", []) if class.trim_start_matches('\\') == super::facades::HTTP_FACTORY => object(super::facades::HTTP_FACTORY, Vec::new()),
-        _ => match jobs::construct(class, args)?.or_else(|| jobs::thrown(class, args)).or_else(|| fixtures::construct(class, args)) {
+        _ => match jobs::construct(class, args)?.or_else(|| jobs::thrown(class, args)).or_else(|| fixtures::construct(class, args)).map_or_else(|| super::support::construct(class, args), |made| Ok(Some(made)))? {
             Some(value) => value,
             None => return Ok(None),
         },
@@ -760,13 +774,42 @@ fn pending(command: &Value, arguments: &Value) -> Value {
     object(COMMAND, vec![("command".into(), command.clone()), ("arguments".into(), arguments.clone()), ("expects".into(), list![])])
 }
 
+/// The words of a command, as Symfony's StringInput reads them: a quote that isn't closed is a letter. A command with a
+/// backslash doesn't come here.
+#[cfg(not(php_application))]
+fn words(command: &str) -> Vec<String> {
+    let (mut words, mut word) = (Vec::new(), None::<String>);
+    let mut rest = command;
+    while let Some(letter) = rest.chars().next() {
+        rest = &rest[letter.len_utf8()..];
+        if letter.is_ascii_whitespace() {
+            words.extend(word.take());
+            continue;
+        }
+        let word = word.get_or_insert_default();
+        match rest.split_once(letter).filter(|_| matches!(letter, '"' | '\'')) {
+            Some((inside, after)) => {
+                word.push_str(inside);
+                rest = after;
+            }
+            None => word.push(letter),
+        }
+    }
+    words.extend(word);
+    words
+}
+
 #[cfg(not(php_application))]
 pub fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value, Value)]) -> Result<(i64, String)> {
     use laravel::testing::MakesConsoleRequests;
     events::unheard()?;
-    let command = string(command)?;
+    let _turn = Turn::of_application();
+    let mut command = string(command)?;
     if command.contains('\\') {
-        return Err(format!("needs PHP (the command {}, by its class)", short(&command)).into());
+        // Laravel runs it by the name that the class says.
+        let found = crate::factories::COMMANDS.iter().find(|(class, _)| *class == command.trim_start_matches('\\'));
+        let (_, name) = found.ok_or_else(|| format!("needs PHP (the command {}, by its class)", short(&command)))?;
+        command = (*name).to_owned();
     }
     // The values that config([...]) set, as before a request.
     if let Err(restart) = configured() {
@@ -776,13 +819,15 @@ pub fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value
     // arguments and gives the exit code.
     if let Some(helper) = helper(&format!("artisan {command}")) {
         let code = int_of(&helper(vec![arguments.clone()])?)?;
-        STATE.with_borrow_mut(|state| (state.output, state.requested) = (String::new(), true));
+        STATE.with_borrow_mut(|state| (state.output, state.hides_output, state.requested) = (String::new(), true, true));
         return Ok((code, String::new()));
     }
-    let mut line: Vec<String> = Vec::new();
-    for part in command.split_whitespace() {
-        line.push(part.trim_matches(['"', '\'']).to_owned());
+    // A command of laravel-rust begins outside of any transaction, so it would wait for that of the test.
+    let is_open = wait(async { laravel_core::db::callbacks::current().is_some() });
+    if is_open && !super::connections::is_shared() {
+        return Err(again_with(super::connections::SHARED, Bool(true)));
     }
+    let mut line = words(&command);
     for (name, value) in array_items(arguments.clone()) {
         let name = string(&name)?;
         let values = if let Array(items) = value { items.into_iter().map(|(_, item)| item).collect() } else { vec![value] };
@@ -800,7 +845,7 @@ pub fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value
     let mut run = app()?.command_args(line.clone());
     for (kind, question, answer) in answers {
         run = match kind.as_str() {
-            "expectsConfirmation" => run.expects_confirmation(string(question)?, matches!(string(answer)?.as_str(), "yes" | "y" | "1")),
+            "expectsConfirmation" => run.expects_confirmation(string(question)?, string(answer)?.eq_ignore_ascii_case("yes")),
             _ => run.expects_question(string(question)?, string(answer)?),
         };
     }
@@ -831,7 +876,10 @@ pub fn run_command(command: &Value, arguments: &Value, answers: &[(String, Value
     if done.exit_code() != 0 && absent(&said) {
         return Err(lacks(&said));
     }
-    STATE.with_borrow_mut(|state| (state.output, state.requested) = (said.clone(), true));
+    if is_open && done.exit_code() != 0 && said.contains("couldn't acquire a connection") {
+        return Err(format!("needs PHP (the command `{}` inside a transaction that only the application can join)", line.join(" ")).into());
+    }
+    STATE.with_borrow_mut(|state| (state.output, state.hides_output, state.requested) = (said.clone(), false, true));
     // The error that ends a command reaches the test in PHP: of these, a constraint that a row breaks has its exception.
     if done.exit_code() != 0 {
         for message in super::facades::reported_after(reported) {
@@ -864,6 +912,11 @@ fn command(target: &Value, properties: &[(String, Value)], name: &str, args: &[V
             Ok((string(&parts[0].1)?, array_items(parts[1].1.clone()).into_iter().map(|(_, arg)| arg).collect()))
         })
         .collect::<Result<_>>()?;
+    let named = string(property(properties, "command"))?;
+    let of_code = |name: &str| matches!(name, "assertSuccessful" | "assertOk" | "assertFailed" | "assertExitCode" | "assertNotExitCode");
+    if let Some((name, _)) = expects.iter().find(|(name, _)| !of_code(name)).filter(|_| helper(&format!("artisan {named}")).is_some()) {
+        return Err(format!("needs PHP (->{name}() of the command {named}, whose helper gives only its exit code)").into());
+    }
     let answers: Vec<(String, Value, Value)> = expects
         .iter()
         .filter(|(name, _)| matches!(name.as_str(), "expectsQuestion" | "expectsConfirmation"))
@@ -914,6 +967,86 @@ fn command(target: &Value, properties: &[(String, Value)], name: &str, args: &[V
     Ok(Int(code))
 }
 
+const CONTEXT: &str = "Illuminate\\Support\\Facades\\Context";
+
+/// Laravel's `Context`: what the test and the listeners that it runs keep there, and apart what they hide.
+fn context(name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let (name, hidden) = match name.strip_suffix("Hidden") {
+        Some(name) => (name, 1),
+        None => (name, 0),
+    };
+    let get = |key: &str| {
+        let found = STATE.with_borrow(|state| state.context[hidden].iter().find(|(name, _)| name == key).map(|(_, value)| value.clone()));
+        // The application in PHP keeps its own in the same place.
+        if found.is_none() && STATE.with_borrow(|state| state.ran) {
+            return Err(Box::<dyn std::error::Error>::from(format!("needs PHP (Context::get('{key}') after the application ran, which may have kept it)")));
+        }
+        Ok(found)
+    };
+    let put = |key: String, value: Value| {
+        STATE.with_borrow_mut(|state| match state.context[hidden].iter_mut().find(|(name, _)| *name == key) {
+            Some((_, own)) => *own = value,
+            None => state.context[hidden].push((key, value)),
+        });
+    };
+    let forget = |keys: &Value| -> Result<()> {
+        let keys: Vec<String> = match keys {
+            Array(keys) => keys.iter().map(|(_, key)| string(key)).collect::<Result<_>>()?,
+            key => vec![string(key)?],
+        };
+        STATE.with_borrow_mut(|state| state.context[hidden].retain(|(name, _)| !keys.contains(name)));
+        Ok(())
+    };
+    let or = |default: Option<&Value>| match default {
+        Some(function @ Callback(_)) => invoke(function, Vec::new()),
+        default => Ok(default.cloned().unwrap_or(Null)),
+    };
+    let kept = || object("Illuminate\\Log\\Context\\Repository", Vec::new());
+    Ok(Some(match (name, args) {
+        ("get", [key, default @ ..]) if default.len() <= 1 => match get(&string(key)?)? {
+            // `??` takes null for nothing.
+            None | Some(Null) => or(default.first())?,
+            Some(value) => value,
+        },
+        ("pull", [key, default @ ..]) if default.len() <= 1 => {
+            let found = get(&string(key)?)?;
+            forget(key)?;
+            match found {
+                None | Some(Null) => or(default.first())?,
+                Some(value) => value,
+            }
+        }
+        ("has", [key]) => Bool(get(&string(key)?)?.is_some()),
+        ("missing", [key]) => Bool(get(&string(key)?)?.is_none()),
+        ("add", [Array(values)]) => {
+            for (key, value) in values {
+                put(string(key)?, value.clone());
+            }
+            kept()
+        }
+        ("add", [key]) => {
+            put(string(key)?, Null);
+            kept()
+        }
+        ("add", [key, value]) => {
+            put(string(key)?, value.clone());
+            kept()
+        }
+        ("addIf", [key, value]) => {
+            let key = string(key)?;
+            if get(&key)?.is_none() {
+                put(key, value.clone());
+            }
+            kept()
+        }
+        ("forget", [keys]) => {
+            forget(keys)?;
+            kept()
+        }
+        _ => return Err(format!("needs PHP (Context::{name}())").into()),
+    }))
+}
+
 pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
     if crate::factories::MCP_SERVERS.iter().any(|(server, _)| *server == class.trim_start_matches('\\')) {
         let server = object(mcp::PENDING, vec![("server".into(), text(class.trim_start_matches('\\'))), ("user".into(), Null)]);
@@ -925,7 +1058,12 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
     if let Some(value) = fixtures::static_call_of(class, name, args)? {
         return Ok(Some(value));
     }
+    if let Some(value) = super::support::static_call(class, name, args)? {
+        return Ok(Some(value));
+    }
     Ok(Some(match (facade(class), name, args) {
+        ("Context", ..) if class.trim_start_matches('\\') == CONTEXT => return context(name, args),
+        ("JsonApi", "server", [name @ Text(_)]) if class.trim_start_matches('\\') == "LaravelJsonApi\\Core\\Facades\\JsonApi" => resources::server(name)?,
         ("UploadedFile", "fake", []) => object(FILES, Vec::new()),
         ("Request", "create", [uri, rest @ ..]) if class.trim_start_matches('\\') == REQUEST && rest.len() <= 6 => super::forms::request(&std::iter::once(uri).chain(rest).cloned().collect::<Vec<_>>())?,
         ("UploadedFile" | "File", "image", args) => factory("image", args)?,
@@ -934,6 +1072,9 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
         ("App", "environment" | "runningUnitTests" | "isProduction" | "isLocal", args) => return method_of(&application(), APPLICATION, &[], name, args),
         ("Auth", name, args) => who(name, args)?,
         ("Artisan", "call", [command, rest @ ..]) if rest.len() <= 1 => Int(run_command(command, rest.first().unwrap_or(&list![]), &[])?.0),
+        ("Artisan", "output", []) if STATE.with_borrow(|state| state.hides_output) => {
+            return Err("needs PHP (Artisan::output() of a command whose helper gives only its exit code)".into());
+        }
         ("Artisan", "output", []) => text(&STATE.with_borrow(|state| state.output.clone())),
         ("FixtureBuffer", "start", []) => return function("ob_start", args),
         ("FixtureBuffer", "output", [encoder, image, options @ ..]) => {
@@ -994,6 +1135,16 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             app()?;
             Bool(!wait(laravel::cache::has(&string(key)?)).map_err(|error| format!("Cache::missing(): {error:#}"))?)
         }
+        #[cfg(not(php_application))]
+        ("Cache", "get" | "pull", [key, rest @ ..]) if rest.len() <= 1 => super::caches::get(name, key, rest.first())?,
+        #[cfg(not(php_application))]
+        ("Cache", "put" | "set" | "add", [key, value, rest @ ..]) if rest.len() <= 1 && !matches!(key, Array(_)) => super::caches::put(name, key, value, rest.first())?,
+        #[cfg(not(php_application))]
+        ("Cache", "forever", [key, value]) => super::caches::put(name, key, value, None)?,
+        #[cfg(not(php_application))]
+        ("Cache", "remember", [key, ttl, made @ Callback(_)]) => super::caches::remember(key, Some(ttl), made)?,
+        #[cfg(not(php_application))]
+        ("Cache", "rememberForever" | "sear", [key, made @ Callback(_)]) => super::caches::remember(key, None, made)?,
         ("Cache", "forget" | "delete", [key]) if cfg!(not(php_application)) => {
             app()?;
             Bool(wait(laravel::cache::forget(&string(key)?)).map_err(|error| format!("Cache::forget(): {error:#}"))?)
@@ -1022,6 +1173,10 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
         // The locks of the store that the application in Rust locks in.
         ("Cache", "lock", [name, rest @ ..]) if rest.len() <= 1 && cfg!(not(php_application)) => {
             app()?;
+            #[cfg(rust_data)]
+            if super::jobs::locks_apart(&string(name)?) {
+                return Err("needs PHP (Cache::lock() of a unique job, whose lock laravel-rust's fake keeps apart)".into());
+            }
             // One without its seconds never ends in PHP: none of a test lives for a day.
             let seconds = match rest.first().map(int_of).transpose()? {
                 None | Some(0) => 86_400,
@@ -1029,10 +1184,7 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
             };
             let ttl = laravel::time::SignedDuration::from_secs(seconds);
             let lock = laravel::cache::lock(&string(name)?, ttl).map_err(|error| format!("Cache::lock(): {error:#}"))?;
-            LOCKS.with_borrow_mut(|locks| {
-                locks.push(lock);
-                object(LOCK, vec![("index".into(), Int(locks.len() as i64 - 1))])
-            })
+            lock_of(lock)
         }
         ("DB", "listen", [listener @ Callback(_)]) => {
             queries()?;
@@ -1072,8 +1224,8 @@ fn assertion(name: &str, args: &[Value]) -> Result<Option<Value>> {
     let holds = match (name, args) {
         ("assertStringContainsString", [needle, value, ..]) => text(&string(value)?).check("toContain", &text(&string(needle)?))?,
         ("assertStringNotContainsString", [needle, value, ..]) => !string(value)?.contains(&string(needle)?),
-        ("assertStringStartsWith", [start, value, ..]) => string(value)?.starts_with(&string(start)?),
-        ("assertStringEndsWith", [end, value, ..]) => string(value)?.ends_with(&string(end)?),
+        ("assertStringStartsWith", [start, value, ..]) => text(&string(value)?).check("toStartWith", &text(&string(start)?))?,
+        ("assertStringEndsWith", [end, value, ..]) => text(&string(value)?).check("toEndWith", &text(&string(end)?))?,
         ("assertSame", [expected, actual, ..]) => expected == actual,
         ("assertNotSame", [expected, actual, ..]) => expected != actual,
         ("assertEquals", [expected, actual, ..]) => equal(expected, actual)?,
@@ -1089,7 +1241,7 @@ fn assertion(name: &str, args: &[Value]) -> Result<Option<Value>> {
             let property = string(property)?;
             plain_object(target).is_some_and(|(_, properties)| properties.iter().any(|(name, _)| *name == property)) == (name == "assertObjectHasProperty")
         }
-        ("assertArrayHasKey", [key, Array(items), ..]) => items.iter().any(|(other, _)| other == key),
+        ("assertArrayHasKey" | "assertArrayNotHasKey", [key, array @ Array(_), ..]) => super::entry(array, key)?.is_some() == (name == "assertArrayHasKey"),
         ("assertContains", [needle, Array(items), ..]) => items.iter().any(|(_, item)| item == needle),
         ("assertNotContains", [needle, Array(items), ..]) => !items.iter().any(|(_, item)| item == needle),
         ("fail", args) => return failed(args.first().map(string).transpose()?.unwrap_or_default()),
@@ -1099,6 +1251,7 @@ fn assertion(name: &str, args: &[Value]) -> Result<Option<Value>> {
 }
 
 const SEQUENCE: &str = "Illuminate\\Http\\Client\\ResponseSequence";
+const CLIENT_RESPONSE: &str = "Illuminate\\Http\\Client\\Response";
 
 type Answers = std::sync::Arc<std::sync::Mutex<(std::collections::VecDeque<laravel::http::client::FakeHandler>, Option<Value>)>>;
 
@@ -1124,10 +1277,15 @@ fn answers(sequence: &Value) -> Option<Answers> {
 /// What gives the answers of a sequence one by one. An empty one fails to answer, as PHP's throws.
 pub fn next_answer(sequence: &Value) -> Option<impl Fn() -> laravel::http::client::FakeHandler + Send + Sync + 'static> {
     let answers = answers(sequence)?;
+    let failures = connection_failures();
     Some(move || {
         let mut answers = locked(&answers);
+        let last = |last: &Value| match facades::failed_reason(last) {
+            Some(reason) => Some(super::failing(reason, failures.clone())),
+            None => http_handler(last).ok(),
+        };
         let next = answers.0.pop_front();
-        next.or_else(|| answers.1.as_ref().and_then(|last| http_handler(last).ok())).unwrap_or_else(laravel::http::client::failed_connection)
+        next.or_else(|| answers.1.as_ref().and_then(last)).unwrap_or_else(|| super::failing(None, failures.clone()))
     })
 }
 
@@ -1139,7 +1297,7 @@ fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> 
         "push" => http_handler(&answer(or(0, text("")), or(1, Int(200)), or(2, list![])))?,
         "pushStatus" => http_handler(&answer(text(""), or(0, Int(200)), or(1, list![])))?,
         "pushResponse" => http_handler(&or(0, Null))?,
-        "pushFailedConnection" => laravel::http::client::failed_connection(),
+        "pushFailedConnection" => http_handler(&facades::static_call("Http", "failedConnection", args)?.ok_or("->pushFailedConnection() of a sequence of answers")?)?,
         "whenEmpty" | "dontFailWhenEmpty" => {
             locked(&answers).1 = Some(or(0, answer(text(""), Int(200), list![])));
             return Ok(target.clone());
@@ -1154,6 +1312,14 @@ fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> 
 const REFLECTED: &str = "ReflectionClass";
 const REFLECTED_METHOD: &str = "ReflectionMethod";
 const LOCK: &str = "Illuminate\\Cache\\Lock";
+
+/// A lock as the test has it, also for a helper whose PHP gives one that the application in Rust makes.
+pub fn lock_of(lock: laravel::cache::Lock) -> Value {
+    LOCKS.with_borrow_mut(|locks| {
+        locks.push(lock);
+        object(LOCK, vec![("index".into(), Int(locks.len() as i64 - 1))])
+    })
+}
 pub const STORE: &str = "Illuminate\\Cache\\Repository";
 
 thread_local! {
@@ -1170,6 +1336,7 @@ fn near(a: &Value, b: &Value, delta: f64) -> Result<bool> {
         Text(text) => std::str::from_utf8(text).ok().and_then(|text| text.trim().parse::<f64>().ok()).filter(|number| number.is_finite()),
         _ => None,
     };
+    comparable(a, b)?;
     match (a, b) {
         (Array(items), Array(others)) if items.len() == others.len() => items.iter().try_fold(true, |same, (key, item)| {
             let other = others.iter().find(|(name, _)| name == key).map(|(_, other)| near(item, other, delta));
@@ -1218,15 +1385,46 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
     if let Some(value) = fixtures::method_of(target, class, properties, name, args)? {
         return Ok(Some(value));
     }
+    if let Some(value) = super::support::method_of(target, class, properties, name, args)? {
+        return Ok(Some(value));
+    }
     Ok(Some(match class {
-        RESPONSE => match (name, args) {
-            ("getStatusCode", []) => property(properties, "status").clone(),
+        RESPONSE | JSON_RESPONSE => match (name, args) {
+            ("getStatusCode" | "status", []) => property(properties, "status").clone(),
+            ("getData", [] | [Bool(_)]) if class == JSON_RESPONSE => {
+                let arrays = args.first().cloned().unwrap_or(Bool(false));
+                let data = super::rust_backend::php("json_decode($body, $arrays)", vec![property(properties, "body").clone(), arrays])?;
+                #[cfg(rust_data)]
+                super::data::objects::listed_by_helper(&data);
+                data
+            }
             ("getContent", []) => match property(properties, "body") {
                 Null => text(""),
                 body => body.clone(),
             },
             _ => return Ok(None),
         },
+        // What Http::recorded() has of an answer.
+        CLIENT_RESPONSE => {
+            let status = int_of(property(properties, "status"))?;
+            let decoded = || -> Result<Value> { Ok(parse_json(&bytes_of(property(properties, "body"))?).unwrap_or(Null)) };
+            match (name, args) {
+                ("status", []) => Int(status),
+                ("body", []) => property(properties, "body").clone(),
+                ("json", [] | [Null]) => decoded()?,
+                ("json", [key, rest @ ..]) if rest.len() <= 1 => super::function("data_get", vec![decoded()?, key.clone(), rest.first().cloned().unwrap_or(Null)])?,
+                ("ok", []) => Bool(status == 200),
+                ("successful", []) => Bool((200..300).contains(&status)),
+                ("failed", []) => Bool(status >= 400),
+                ("header", [name]) => {
+                    let name = string(name)?;
+                    let headers = array_items(property(properties, "headers").clone());
+                    let line = headers.into_iter().find(|(known, _)| string(known).is_ok_and(|known| known.eq_ignore_ascii_case(&name)));
+                    line.map_or_else(|| text(""), |(_, line)| line)
+                }
+                _ => return Err(format!("needs PHP (->{name}() of a response of the HTTP client)").into()),
+            }
+        }
         // One that the test made: `new Route('GET', '/users/{user}', [])`.
         ROUTE => {
             let mut parameters = array_items(property(properties, "parameters").clone());
@@ -1288,6 +1486,12 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
         // A method that is private in PHP: the project says which function of the application it is.
         REFLECTED_METHOD => match (name, args) {
             ("setAccessible", [_]) => Null,
+            ("invokeArgs", [on]) => return method_of(target, class, properties, "invoke", std::slice::from_ref(on)),
+            // A text key is the name of a parameter.
+            ("invokeArgs", [on, Array(given)]) if given.iter().all(|(key, _)| matches!(key, Int(_))) => {
+                let args: Vec<Value> = std::iter::once(on).chain(given.iter().map(|(_, value)| value)).cloned().collect();
+                return method_of(target, class, properties, "invoke", &args);
+            }
             ("invoke", [on, given @ ..]) => {
                 let class = string(property(properties, "class"))?;
                 let method = string(property(properties, "name"))?;
@@ -1322,13 +1526,43 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
             let stored = || Some(property(properties, "stored")).filter(|stored| **stored != Null).unwrap_or_else(|| property(properties, "content")).clone();
             match (name, args) {
                 ("getClientOriginalName" | "name", []) => property(properties, "name").clone(),
-                ("getContent" | "get", []) => property(properties, "content").clone(),
+                ("getContent" | "get", []) => stored(),
                 ("getSize", []) => Int(bytes_of(property(properties, "content"))?.len() as i64),
-                ("getClientOriginalExtension" | "extension", []) => text(&path_parts(&string(property(properties, "name"))?)[2].clone().unwrap_or_default()),
+                // The first one that Symfony has for the type.
+                ("extension", []) => {
+                    let kind = match property(properties, "mime") {
+                        Null => match super::mime_type(&string(property(properties, "name"))?) {
+                            None => return Err("needs PHP (->extension() of a file whose name doesn't tell its type)".into()),
+                            Some(kind) => kind.to_owned(),
+                        },
+                        kind => string(kind)?,
+                    };
+                    text(match kind.as_str() {
+                        "application/pdf" => "pdf",
+                        "image/png" => "png",
+                        "image/jpeg" => "jpg",
+                        "image/gif" => "gif",
+                        "image/webp" => "webp",
+                        "image/svg+xml" => "svg",
+                        "text/plain" => "txt",
+                        "text/csv" => "csv",
+                        "text/html" => "html",
+                        "text/css" => "css",
+                        "text/javascript" | "application/javascript" => "js",
+                        "application/json" => "json",
+                        "text/xml" | "application/xml" => "xml",
+                        "application/zip" => "zip",
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+                        "application/octet-stream" => "bin",
+                        _ => return Err(format!("needs PHP (->extension() of a file of the type {kind})").into()),
+                    })
+                }
+                ("getClientOriginalExtension", []) => text(&path_parts(&string(property(properties, "name"))?)[2].clone().unwrap_or_default()),
                 ("getMimeType" | "getClientMimeType", []) if *property(properties, "mime") != Null => property(properties, "mime").clone(),
                 ("getRealPath" | "path" | "getPathname", []) => {
                     let path = own_file("")?;
-                    std::fs::write(&path, bytes_of(property(properties, "content"))?)?;
+                    std::fs::write(&path, bytes_of(&stored())?)?;
                     text(&path.display().to_string())
                 }
                 ("size", [kilobytes]) => sized(property(properties, "name"), vec![0; (kilobytes.number()? * 1024.0) as usize], property(properties, "mime").clone(), stored()),
@@ -1393,7 +1627,7 @@ pub fn method_of(target: &Value, class: &str, properties: &[(String, Value)], na
         schedule::SCHEDULE => schedule::events(name, args)?,
         schedule::EVENT => schedule::event(properties, name, args)?,
         // A project without that helper may have its own for these classes.
-        resources::SERVERS | resources::SERVER | resources::SCHEMAS | resources::SCHEMA if super::rust_backend::helper("Server::resources").is_some() => resources::of(class, properties, name, args)?,
+        resources::SERVERS | resources::SERVER | resources::SCHEMAS | resources::SCHEMA | resources::ID if resources::is_known(properties) => resources::of(class, properties, name, args)?,
         mcp::PENDING => mcp::pending(target, name, args)?,
         mcp::ANSWER => mcp::answered(target, properties, name, args)?,
         mcp::LISTED => mcp::listed(target, properties, name, args)?,
@@ -1450,8 +1684,9 @@ fn listen() -> Result<()> {
     }
     let heard = Heard::default();
     STATE.with_borrow_mut(|state| state.queries = Some(heard.clone()));
-    let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
     super::bindings::watch(server_process());
+    // A listener of PHP hears every connection, as what counts the queries does, and only their log is of one.
+    let manager = laravel::db::manager();
     let (listened, threw) = STATE.with_borrow(|state| state.listened.clone());
     let home = super::asks::Home::here();
     let throws = threw.clone();
@@ -1460,9 +1695,14 @@ fn listen() -> Result<()> {
     THREW_AT.set(threw_at.clone());
     let transactions = super::facades::transaction_counter();
     let (now, asked, hears) = (made.clone(), home.clone(), listened.clone());
-    connection.listen(move |query| {
+    let (own, serving) = STATE.with_borrow(|state| state.own_queries.clone());
+    let (left, still_open) = (threw_at.clone(), super::facades::transaction_counter());
+    manager.listen(move |query| {
         // Those of the application: the evaluator's own have no place in PHP's.
         if own_query(query.location) {
+            if !serving.load(std::sync::atomic::Ordering::SeqCst) && !super::facades::is_of_transaction(&query.sql) && !is_of_the_catalog(&query.sql) {
+                own.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             return;
         }
         // PHP begins and ends a transaction by itself, and tells nobody.
@@ -1484,7 +1724,7 @@ fn listen() -> Result<()> {
         }
     });
     // laravel-rust's listener can't fail its query, as one that throws does in PHP: the next one fails for it.
-    connection.before_executing(move |query| {
+    manager.before_executing(move |query| {
         if own_query(query.location) {
             return Ok(());
         }
@@ -1496,10 +1736,51 @@ fn listen() -> Result<()> {
                 locked(&threw).get_or_insert(why);
             }
         }
+        // The transaction that it had to undo is stored already, and failing this one undoes nothing: the case runs again.
+        if ahead.is_none() && locked(&left).is_some_and(|(_, in_transaction)| in_transaction) && still_open() == 0 {
+            return Ok(());
+        }
         let threw = locked(&threw).take();
         threw.map_or(Ok(()), |why| Err(super::refusal(&home, why)))
     });
     Ok(())
+}
+
+/// What the evaluator asks of the schema, which PHP doesn't.
+fn is_of_the_catalog(sql: &str) -> bool {
+    ["pg_class", "pg_attribute", "pg_catalog", "pg_backend_pid", "information_schema", "sqlite_master", "pragma_table_info"].iter().any(|name| sql.contains(name))
+}
+
+/// Whether the test made queries itself, and whether the application is at work now, whose turn the evaluator's queries
+/// belong to.
+pub type OwnQueries = (std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+/// Until it is dropped, the turn is of the application, or of the test that it calls.
+pub struct Turn(std::sync::Arc<std::sync::atomic::AtomicBool>, bool);
+
+impl Turn {
+    pub fn of_application() -> Self {
+        Self::begin(true)
+    }
+
+    pub fn of_test() -> Self {
+        Self::begin(false)
+    }
+
+    fn begin(serves: bool) -> Self {
+        if serves {
+            super::logs::worked();
+        }
+        let serving = STATE.with_borrow(|state| state.own_queries.1.clone());
+        let before = serving.swap(serves, std::sync::atomic::Ordering::SeqCst);
+        Self(serving, before)
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.store(self.1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Does something for a helper of the project that isn't the work under test, such as reading the user that it passes
@@ -1507,6 +1788,7 @@ fn listen() -> Result<()> {
 #[cfg(rust_data)]
 pub fn unheard<T>(work: impl FnOnce() -> T) -> T {
     let (listened, heard) = STATE.with_borrow(|state| (state.listened.0.clone(), state.queries.clone()));
+    let _turn = Turn::of_application();
     let count = || heard.as_ref().map_or(0, |heard| locked(&heard).len());
     let (told, before) = (listened.swap(false, std::sync::atomic::Ordering::Relaxed), count());
     let done = work();
@@ -1593,7 +1875,9 @@ fn tell_listeners(ran: &str, bindings: &[laravel::db::Binding], time: Option<f64
     for listener in STATE.with_borrow(|state| state.query_listeners.clone()) {
         catching(|| invoke(&listener, vec![event.clone()]).and_then(|_| super::bindings::ended())).map_err(super::told_of)?;
     }
-    logged(&event);
+    if connection == laravel::db::manager().default_connection_name() {
+        logged(&event);
+    }
     Ok(())
 }
 
@@ -1621,6 +1905,11 @@ pub fn heard_queries() -> String {
 pub fn expect_queries(count: i64) -> Result<()> {
     queries()?;
     listen()?;
+    STATE.with_borrow(|state| {
+        if state.query_counts.is_empty() {
+            state.own_queries.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
     STATE.with_borrow_mut(|state| state.query_counts.push((count, 0)));
     Ok(())
 }
@@ -1631,6 +1920,9 @@ pub fn counted_queries() -> Result<()> {
         return Ok(());
     }
     queries()?;
+    if STATE.with_borrow(|state| state.own_queries.0.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Err("needs PHP (expectsDatabaseQueryCount() of a case that makes queries of its own)".into());
+    }
     let connection = laravel::db::manager().default_connection_name();
     match STATE.with_borrow_mut(|state| std::mem::take(&mut state.query_counts)).into_iter().find(|(expected, actual)| expected != actual) {
         Some((expected, actual)) => Err(Box::new(Failed(format!("Expected {expected} database queries on the [{connection}] connection. {actual} occurred.")))),
@@ -1803,7 +2095,38 @@ pub mod resources {
     pub const SERVER: &str = "LaravelJsonApi\\Contracts\\Server\\Server";
     pub const SCHEMAS: &str = "LaravelJsonApi\\Contracts\\Schema\\Container";
     pub const SCHEMA: &str = "LaravelJsonApi\\Eloquent\\Schema";
+    pub const ID: &str = "LaravelJsonApi\\Eloquent\\Fields\\ID";
     const PAGINATOR: &str = "LaravelJsonApi\\Contracts\\Pagination\\Paginator";
+
+    /// Whether these are objects of this module: by the helper of the project, or by the server that the test names.
+    pub fn is_known(properties: &[(String, Value)]) -> bool {
+        helper("Server::resources").is_some() || properties.iter().any(|(name, _)| name == "server")
+    }
+
+    /// `JsonApi::server($name)`: what each of its resources pages needs the helper of the project, and the resource of
+    /// a model does not.
+    pub fn server(name: &Value) -> Result<Value> {
+        let mut properties = vec![("server".to_owned(), name.clone())];
+        if let Some(resources) = helper("Server::resources") {
+            properties.push(("resources".to_owned(), resources(vec![name.clone()])?));
+        }
+        Ok(object(SERVER, properties))
+    }
+
+    /// The resource that the container of the server has for the model, or for one of its parents.
+    fn of_model(server: &Value, model: &Value, resources: &Value) -> Result<Value> {
+        let class = if let Text(_) = model { string(model)? } else { string(&super::super::rust_backend::function("get_class", vec![model.clone()])?)? };
+        let server = string(server)?;
+        let found = crate::factories::RESOURCES_OF_MODELS.iter().find(|(of, known, ..)| *of == server && *known == class.trim_start_matches('\\'));
+        let Some((_, _, kind, _, column)) = found else {
+            return Err(format!("needs PHP (->schemaForModel({}) of the JSON:API server {server})", short(&class)).into());
+        };
+        let mut properties = vec![("server".to_owned(), text(&server)), ("type".to_owned(), text(kind)), ("column".to_owned(), if column.is_empty() { Null } else { text(column) })];
+        if let Some(pages) = resources.plain_entry(&text(kind)) {
+            properties.push(("pages".to_owned(), pages.clone()));
+        }
+        Ok(object(SCHEMA, properties))
+    }
 
     pub fn of(class: &str, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
         let has = |name: &str| property(properties, name).clone();
@@ -1815,7 +2138,12 @@ pub mod resources {
                 }
                 object(SERVER, vec![("resources".to_owned(), resources)])
             }
+            (SCHEMAS, "schemaForModel", [model]) if has("server") != Null => of_model(&has("server"), model, &has("resources"))?,
+            (SCHEMA, "id", []) if has("server") != Null => object(ID, vec![("server".to_owned(), has("server")), ("column".to_owned(), has("column"))]),
+            (ID, "column", []) => has("column"),
             (SERVER, "schemas", []) => object(SCHEMAS, properties.to_vec()),
+            (SCHEMAS, "types" | "exists" | "schemaFor", _) if has("resources") == Null => return Err(format!("needs PHP (->{name}() of the resources of a JSON:API server, without the helper Server::resources)").into()),
+            (SCHEMA, "pagination" | "defaultPagination", []) if !properties.iter().any(|(name, _)| name == "pages") => return Err(format!("needs PHP (->{name}() of a JSON:API resource, without the helper Server::resources)").into()),
             (SCHEMAS, "types", []) => list_of(array_items(has("resources")).into_iter().map(|(kind, _)| kind)),
             (SCHEMAS, "exists", [kind]) => Bool(has("resources").plain_entry(kind).is_some()),
             (SCHEMAS, "schemaFor", [kind]) => match has("resources").plain_entry(kind) {

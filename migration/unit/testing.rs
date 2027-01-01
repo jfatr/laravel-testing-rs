@@ -1988,7 +1988,8 @@ impl Value {
     /// The keys with their items: `for (name, value) in columns.entries() { ... }`
     pub fn entries(&self) -> impl Iterator<Item = (Value, Value)> + use<> {
         #[cfg(rust_data)]
-        let opened = rust_backend::data::objects::collection(self);
+        let opened = rust_backend::data::objects::collection(self)
+            .or_else(|| rust_backend::xml::is_simple(self).then(|| Array(rust_backend::xml::walked(self).or_raise())));
         #[cfg(rust_data)]
         let this = opened.as_ref().unwrap_or(self);
         #[cfg(not(rust_data))]
@@ -2605,28 +2606,33 @@ pub fn has_path(value: &Value, path: &str) -> bool {
 
 // Laravel's data_get: a missing path is null, and * reads every item.
 pub fn descend(value: &Value, path: &str) -> Value {
+    found_at(value, path).unwrap_or(Null)
+}
+
+// The same, where a missing path is told from a null one.
+pub fn found_at(value: &Value, path: &str) -> Option<Value> {
     let segments: Vec<&str> = path.split('.').collect();
     get_path(value, &segments)
 }
 
-pub fn get_path(value: &Value, segments: &[&str]) -> Value {
-    let Some((segment, rest)) = segments.split_first() else { return value.clone() };
+pub fn get_path(value: &Value, segments: &[&str]) -> Option<Value> {
+    let Some((segment, rest)) = segments.split_first() else { return Some(value.clone()) };
     if *segment == "*" {
-        let Array(items) = value else { return Null };
-        let found: Vec<Value> = items.iter().map(|(_, item)| get_path(item, rest)).collect();
+        let Array(items) = value else { return None };
+        let found: Vec<Value> = items.iter().map(|(_, item)| get_path(item, rest).unwrap_or(Null)).collect();
         let flat: Vec<Value> = if rest.contains(&"*") {
             found.into_iter().filter_map(|item| if let Array(items) = item { Some(items) } else { None }).flatten().map(|(_, item)| item).collect()
         } else {
             found
         };
-        return make_list(flat);
+        return Some(make_list(flat));
     }
     let found = match (*segment, value) {
         ("{first}", Array(items)) => items.first().map(|(_, item)| item),
         ("{last}", Array(items)) => items.last().map(|(_, item)| item),
         _ => value.plain_entry(&key_of(segment)),
     };
-    found.map_or(Null, |item| get_path(item, rest))
+    found.and_then(|item| get_path(item, rest))
 }
 
 // PHP's == for the values that JSON has.
@@ -2729,7 +2735,12 @@ pub fn escaped(value: Value) -> String {
 
 // json_decode($body, true). None when PHP would answer null for invalid JSON.
 pub fn parse_json(body: &[u8]) -> Option<Value> {
-    let mut parser = Json { body, at: 0 };
+    parse_json_with(body, 512, false)
+}
+
+// With json_decode()'s depth, and JSON_BIGINT_AS_STRING.
+pub fn parse_json_with(body: &[u8], most: usize, big_as_text: bool) -> Option<Value> {
+    let mut parser = Json { body, at: 0, most, big_as_text };
     let value = parser.value(0)?;
     parser.space();
     (parser.at == body.len()).then_some(value)
@@ -2738,6 +2749,8 @@ pub fn parse_json(body: &[u8]) -> Option<Value> {
 pub struct Json<'a> {
     pub body: &'a [u8],
     pub at: usize,
+    pub most: usize,
+    pub big_as_text: bool,
 }
 
 impl Json<'_> {
@@ -2755,9 +2768,6 @@ impl Json<'_> {
 
     pub fn value(&mut self, depth: usize) -> Option<Value> {
         self.space();
-        if depth > 512 {
-            return None;
-        }
         match self.body.get(self.at)? {
             b'{' | b'[' => self.items(depth),
             b'"' => self.string().map(Text),
@@ -2776,13 +2786,21 @@ impl Json<'_> {
                 if whole == 0 || (whole > 1 && digits.starts_with('0')) || decimals.is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit())) {
                     return None;
                 }
-                // PHP reads an integer that doesn't fit as a float.
-                number.parse().map(Int).ok().or_else(|| number.parse().ok().map(Float))
+                // PHP reads an integer that doesn't fit as a float, unless it is told to keep its digits.
+                match number.parse() {
+                    Ok(number) => Some(Int(number)),
+                    Err(_) if self.big_as_text && whole == digits.len() => Some(Text(number.as_bytes().to_vec())),
+                    Err(_) => number.parse().ok().map(Float),
+                }
             }
         }
     }
 
     pub fn items(&mut self, depth: usize) -> Option<Value> {
+        // What is in an array is one deeper, also when nothing is.
+        if depth + 1 >= self.most {
+            return None;
+        }
         let object = self.body[self.at] == b'{';
         let close: &[u8] = if object { b"}" } else { b"]" };
         self.at += 1;

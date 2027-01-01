@@ -21,6 +21,7 @@ pub fn configure() -> ApplicationBuilder {
             let postgres = url.starts_with("postgres");
             let mut central = connections::config(&url, if postgres { &["public"] } else { &[] });
             if let Some(file) = env.get::<String>("DB_BILLING") {
+                let file = file.replace('\'', "''");
                 central = central.initialize(AssertSqlSafe(format!("attach database '{file}' as billing")));
             }
             config.database.add_connection("central", central);

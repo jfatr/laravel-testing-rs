@@ -142,6 +142,20 @@ async fn measured_in(locator: &Locator, expression: &str, before: &str) -> Resul
     Ok((before == after).then_some(value))
 }
 
+/// Whether an entry of a list of the driver is so. It drops the first 20 when it passes 200, so a list from
+/// which some are gone has 181 or more: none is then not known. None for what is no list.
+fn any_entry(
+    list: &serde_json::Value,
+    is_so: impl Fn(&serde_json::Value) -> bool,
+) -> Option<Option<bool>> {
+    let list = list.as_array()?;
+    Some(if list.iter().any(is_so) {
+        Some(true)
+    } else {
+        (list.len() <= 180).then_some(false)
+    })
+}
+
 async fn read_count(locator: &Locator, expression: &str, limit: Duration) -> Result<usize> {
     confirmed(locator, limit, || measure(locator, expression)).await
 }
@@ -153,27 +167,22 @@ impl crate::TestApp {
         read_count(locator, COUNT, wait_limit()).await
     }
 
-    /// Whether the page called `console.log`, and whether an error of it went uncaught.
+    /// Whether the page called `console.log`, and whether an error of it went uncaught. None for what the
+    /// driver cannot know any more.
     ///
     /// The lists of playwright-rs can miss the latest events: it handles each in a task of its own.
     /// The driver writes them down itself, before it answers the navigation or script they came with.
     #[doc(hidden)]
-    pub async fn first_document_signals(tab: &Page) -> Result<(bool, bool)> {
+    pub async fn first_document_signals(tab: &Page) -> Result<(Option<bool>, Option<bool>)> {
         use laravel_browser::playwright_rs::server::channel_owner::ChannelOwner;
         let all = serde_json::json!({"filter": "all"});
         let messages: serde_json::Value = tab.channel().send("consoleMessages", &all).await?;
         let errors: serde_json::Value = tab.channel().send("pageErrors", &all).await?;
-        let list = |reply: &serde_json::Value, key: &str| {
-            reply[key]
-                .as_array()
-                .cloned()
-                .ok_or_else(|| Error::ProtocolError(format!("the driver sent no {key}")))
-        };
+        let lacks = |key: &str| Error::ProtocolError(format!("the driver sent no {key}"));
         Ok((
-            list(&messages, "messages")?
-                .iter()
-                .any(|entry| entry["type"] == "log"),
-            !list(&errors, "errors")?.is_empty(),
+            any_entry(&messages["messages"], |entry| entry["type"] == "log")
+                .ok_or_else(|| lacks("messages"))?,
+            any_entry(&errors["errors"], |_| true).ok_or_else(|| lacks("errors"))?,
         ))
     }
 
@@ -603,6 +612,22 @@ mod tests {
         browser.close().await;
     }
 
+    #[test]
+    fn a_list_that_the_driver_cut_does_not_say_none() {
+        let is_log = |entry: &serde_json::Value| entry["type"] == "log";
+        let found = |others: usize, log: bool| {
+            let mut list = vec![serde_json::json!({"type": "debug"}); others];
+            list.extend(log.then(|| serde_json::json!({"type": "log"})));
+            any_entry(&list.into(), is_log).unwrap()
+        };
+        assert_eq!(found(0, false), Some(false));
+        assert_eq!(found(180, false), Some(false));
+        assert_eq!(found(181, false), None);
+        assert_eq!(found(200, false), None);
+        assert_eq!(found(199, true), Some(true));
+        assert!(any_entry(&serde_json::Value::Null, is_log).is_none());
+    }
+
     // With 4 pages at a time, the lists of playwright-rs missed one of these in one run of eight.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_signals_of_the_first_document_are_complete_once_it_has_loaded() {
@@ -623,7 +648,7 @@ mod tests {
                         let seen = laravel_browser::run(async move {
                             TestApp::first_document_signals(&tab).await.unwrap()
                         });
-                        wrong += usize::from(seen.await != (true, true));
+                        wrong += usize::from(seen.await != (Some(true), Some(true)));
                         browser.close().await;
                     }
                     wrong

@@ -80,7 +80,8 @@ function pageCases(string $source, ?string $filename, array $hashes, bool $prese
 {
     static $compilers=[];
     $helpers=browserHelperPaths();
-    $root=$filename!==null && ($at=strrpos($filename,'/tests/'))!==false ? substr($filename,0,$at) : null;
+    $whole=$filename===null ? '' : (realpath($filename) ?: $filename);
+    $root=($at=strrpos($whole,'/tests/'))!==false ? substr($whole,0,$at) : null;
     $sources=array_map(static fn($dir)=>"--sources=$root/$dir",array_filter($root===null ? [] : ['app','tests'],static fn($dir)=>is_dir("$root/$dir")));
     $options=['--browser-page',...($preserveInactive ? ['--preserve-inactive'] : []),...$sources,...$helpers];
     $compiler=clone ($compilers[json_encode($options)] ??= new PestCompiler($options));
@@ -132,7 +133,7 @@ function pageCases(string $source, ?string $filename, array $hashes, bool $prese
     if (!$tests) return '';
     // A page of PHP goes to the hosts that the project declares, as one of Rust does.
     $hosts=BrowserCompiler::declaredHosts();
-    $files=array_filter(['bindings.php'=>$bindings,'project.php'=>$hosts ? file_get_contents(__DIR__.'/unit/project.php') : '','strict.php'=>$strict,'adapter.php'=>file_get_contents(__DIR__.'/unit/adapter.php'),
+    $files=array_filter(['bindings.php'=>$bindings,'project.php'=>$hosts || str_contains($bindings,"__DIR__.'/project.php'") ? file_get_contents(__DIR__.'/unit/project.php') : '','strict.php'=>$strict,'adapter.php'=>file_get_contents(__DIR__.'/unit/adapter.php'),
         'page.php'=>file_get_contents(__DIR__.'/unit/page.php'),'page-server.php'=>file_get_contents(__DIR__.'/unit/page-server.php'),
         'page.cjs'=>file_get_contents(__DIR__.'/unit/page.cjs')]+ProjectFunctions::given()->files,'strlen');
     // The wrappers above are the tests. One of an inactive declaration is in the other module.

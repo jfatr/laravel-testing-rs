@@ -21,7 +21,51 @@ fn watched(path: &std::path::Path) -> bool {
         .is_some_and(|end| end == "php" || end == "sql" || end == "json")
 }
 
-fn collect(root: &std::path::Path, path: &std::path::Path, found: &mut Vec<(String, u64)>) {
+/// What a run adds to the folders and files of `WATCHED`.
+pub struct More<'a> {
+    /// `[template] paths`: each file of them, of any kind, can be a row of the database.
+    pub paths: &'a [&'a str],
+    /// `databases`: the files of SQLite of the suite, which each run writes, don't count.
+    pub databases: &'a [&'a str],
+}
+
+/// Whether it is a database of the suite, or what the runner keeps beside it: as templateMark() of runner/suite.php.
+fn is_output(root: &std::path::Path, file: &std::path::Path, databases: &[&str]) -> bool {
+    let file = file.canonicalize().unwrap_or_else(|_| file.to_owned());
+    databases.iter().any(|database| {
+        let own = root.join(database);
+        let folder = own.parent().and_then(|folder| folder.canonicalize().ok());
+        let (Some(folder), Some(name)) = (folder, own.file_name()) else {
+            return false;
+        };
+        let journal = |rest: &str| ["", "-wal", "-shm", "-journal"].contains(&rest);
+        let linked = own.canonicalize().unwrap_or_else(|_| own.clone());
+        [(folder.join(name), true), (linked, false)]
+            .iter()
+            .any(|(own, has_copies)| {
+                let (own, file) = (own.to_string_lossy(), file.to_string_lossy());
+                let Some(rest) = file.strip_prefix(own.as_ref()) else {
+                    return false;
+                };
+                let copy = rest.strip_prefix("_test_").map(|rest| {
+                    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+                    let after = &rest[digits..];
+                    digits > 0 && journal(after.strip_prefix(".new").unwrap_or(after))
+                });
+                journal(rest)
+                    || *has_copies
+                        && (copy == Some(true)
+                            || rest.strip_prefix(".template").is_some_and(journal))
+            })
+    })
+}
+
+fn collect(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    is_read: &dyn Fn(&std::path::Path) -> bool,
+    found: &mut Vec<(String, u64)>,
+) {
     let full = root.join(path);
     if full.is_dir() {
         let mut entries: Vec<_> = std::fs::read_dir(&full)
@@ -33,8 +77,8 @@ fn collect(root: &std::path::Path, path: &std::path::Path, found: &mut Vec<(Stri
         entries.sort();
         for name in entries {
             let inner = path.join(name);
-            if root.join(&inner).is_dir() || watched(&inner) {
-                collect(root, &inner, found);
+            if root.join(&inner).is_dir() || is_read(&inner) {
+                collect(root, &inner, is_read, found);
             }
         }
     } else if let Ok(bytes) = std::fs::read(&full) {
@@ -47,10 +91,14 @@ fn collect(root: &std::path::Path, path: &std::path::Path, found: &mut Vec<(Stri
 }
 
 /// Each watched file with the digest of its content, one per line.
-pub fn state(root: &std::path::Path) -> String {
+pub fn state(root: &std::path::Path, more: &More) -> String {
     let mut found = Vec::new();
     for path in WATCHED {
-        collect(root, std::path::Path::new(path), &mut found);
+        collect(root, std::path::Path::new(path), &watched, &mut found);
+    }
+    for path in more.paths {
+        let is_read = |file: &std::path::Path| !is_output(root, &root.join(file), more.databases);
+        collect(root, std::path::Path::new(path), &is_read, &mut found);
     }
     found
         .iter()
@@ -59,11 +107,11 @@ pub fn state(root: &std::path::Path) -> String {
 }
 
 /// The first file that isn't as the record says, if any.
-pub fn changed(root: &std::path::Path, record: &std::path::Path) -> Option<String> {
+pub fn changed(root: &std::path::Path, more: &More, record: &std::path::Path) -> Option<String> {
     let Ok(before) = std::fs::read_to_string(record) else {
         return Some("nothing says from what they were written".to_owned());
     };
-    let now = state(root);
+    let now = state(root, more);
     if before == now {
         return None;
     }

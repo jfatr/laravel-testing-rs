@@ -187,6 +187,12 @@ async fn finish(Params(id): Params<i64>) -> laravel::Result<Redirect> {
     Ok(Redirect::to(format!("/projects/{}", task.project_id)))
 }
 
+async fn clock() -> View {
+    let micros = laravel::now().timestamp().subsec_microsecond();
+
+    view("clock", data! { micros => format!("{micros:06}") })
+}
+
 async fn me(user: Auth<User>) -> laravel::Result<View> {
     Ok(view("me", data! { name => user.user().await?.map(|user| user.name) }))
 }
@@ -230,6 +236,7 @@ pub fn configure() -> ApplicationBuilder {
                 route.post("/projects/{project}/rename", rename);
                 route.post("/projects/{project}/archive", archive);
                 route.post("/tasks/{task}/done", finish);
+                route.get("/clock", clock);
                 route.get("/me", me).middleware(Authenticate);
                 route.get("/login", login);
                 route.post("/login", enter);

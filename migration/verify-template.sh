@@ -522,7 +522,7 @@ config seeded 'seed = true' 'cached_boot = false' ''
 config forked '' 'shared = []' "TASK_LOG = \"$work/tasks\""
 config reading '' 'shared = []' 'READS_DATABASE = "1"'
 config double '' 'shared = []
-databases = ["double_testing", "123", "other_testing"]' 'OTHER_DATABASE = "1"'
+databases = ["double_testing", "123_testing", "other_testing"]' 'OTHER_DATABASE = "1"'
 # With cached_boot = false the second connection of a shared case names the suite's database itself.
 config direct '' 'cached_boot = false
 databases = ["direct_testing", "other_testing"]' 'OTHER_DATABASE = "1"'
@@ -723,6 +723,22 @@ php -r 'foreach (["other_testing"=>0,"other_testing_test_1"=>1] as $file=>$count
 }'
 expect single 1 --workers 1 tests/Feature/Plain # The template.
 for name in Plain Ids Mixed IdsAfter LazyAfter ConnectedAfter Other; do expect single 0 --workers 1 "tests/Feature/$name"; done
+# [template] empties every one of `databases`: none that is not of tests.
+config landlords '' 'databases = ["landlords_testing", "landlord"]' ''
+sed 's/^DB_CONNECTION = .*/DB_CONNECTION = "sqlite"/' landlords.toml > landlords-lite.toml
+psql -h 127.0.0.1 -p "$port" -U suite -d postgres -qc 'create database landlord'
+psql -h 127.0.0.1 -p "$port" -U suite -d landlord -qc 'create table kept as select 1 as id'
+php -r '(new PDO("sqlite:app/landlord"))->exec("create table kept as select 1 as id");'
+for name in landlords landlords-lite; do
+    if "$bin" laravel-test suite test --config "$name.toml" --workers 1 tests/Feature/Plain > run.log 2>&1; then cat run.log; echo "$name emptied a database that is not of tests"; exit 1; fi
+    # Laravel's console cuts a message in lines of 80.
+    tr -s ' \n' ' ' < run.log | grep -qF 'so each name must end with testing or test: "landlord" does not' || { cat run.log; exit 1; }
+done
+[[ $(psql -h 127.0.0.1 -p "$port" -U suite -d landlord -Atqc 'select count(*) from kept') == 1 ]]
+php -r 'exit((int) (new PDO("sqlite:app/landlord"))->query("select count(*) from kept")->fetchColumn()===1 ? 0 : 1);'
+sed '/^\[template\]/d' landlords.toml > landlords-plain.toml
+"$bin" laravel-test suite test --config landlords-plain.toml --workers 1 tests/Feature/Plain > run.log 2>&1 || { cat run.log; exit 1; }
+[[ $(psql -h 127.0.0.1 -p "$port" -U suite -d landlord -Atqc 'select count(*) from kept') == 1 ]]
 echo 'Verified the same with SQLite'
 
 # Every change that commits, on a copy of the seeded template.

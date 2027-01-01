@@ -67,7 +67,7 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
 }
 
 fn is_empty(cell: &Value) -> bool {
-    matches!(cell, Text(text) if text.is_empty())
+    *cell == Null || matches!(cell, Text(text) if text.is_empty())
 }
 
 // --- The spreadsheet ---------------------------------------------------------------
@@ -78,17 +78,22 @@ struct Sheet {
     visible: bool,
 }
 
-struct Book {
+pub(super) struct Book {
     zip: Zip,
     /// The files that the workbook names: identifier, type and path.
     parts: Vec<(String, String, String)>,
     since_1904: bool,
+    /// Whether a formula gives the result that the file has of it, as FastExcel reads it, or its text.
+    works_out: bool,
 }
+
+/// A cell that PhpSpreadsheet reads: its place, its value, whether the text has parts, and whether it has a format.
+type Placed = ((usize, usize), Value, bool, bool);
 
 type Cells = Vec<(usize, Value)>;
 
 impl Book {
-    fn open(path: &str) -> Result<Book> {
+    pub(super) fn open(path: &str) -> Result<Book> {
         let zip = Zip::open(path)?;
         let nodes = zip.xml("xl/_rels/workbook.xml.rels")?.ok_or("needs PHP (a spreadsheet without its relationships)")?;
         let parts = nodes.iter().filter(|node| node.starts("Relationship")).map(|node| {
@@ -100,7 +105,130 @@ impl Book {
             let last = nodes.iter().rfind(|node| node.starts("workbookPr"));
             last.and_then(|node| node.attribute("date1904")).is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
         });
-        Ok(Book { zip, parts, since_1904 })
+        Ok(Book { zip, parts, since_1904, works_out: false })
+    }
+
+    pub(super) fn names(&self) -> Result<Vec<String>> {
+        Ok(self.sheets()?.into_iter().map(|sheet| sheet.name).collect())
+    }
+
+    /// The rows of a sheet for FastExcel: the cells in their order with their places, and the result of each formula.
+    pub(super) fn worked_out(mut self, index: usize) -> Result<Vec<Vec<(usize, Value)>>> {
+        self.works_out = true;
+        let sheet = self.sheets()?.into_iter().nth(index).ok_or("a sheet")?;
+        // A text that starts as a formula has no result.
+        let value = |value: Value| if matches!(&value, Text(letters) if letters.starts_with(b"=")) { Null } else { value };
+        Ok(self.rows(&sheet.file)?.into_iter().map(|cells| cells.into_iter().map(|(at, cell)| (at, value(cell))).collect()).collect())
+    }
+
+    /// The sheets as PhpSpreadsheet reads them, each with the last row and column that it says something of, and the
+    /// one that is open. The text of a formula has a zero after its sign.
+    pub(super) fn pages(&self, plain: bool) -> Result<(Vec<(String, Vec<Placed>, (usize, usize))>, usize)> {
+        let (shared, formats) = (self.parts_of_texts()?, self.formats()?);
+        let on = |node: &Node, name: &str| node.attribute(name).is_some_and(|value| matches!(value.as_str(), "1" | "true"));
+        let mut pages = Vec::new();
+        for sheet in self.sheets()? {
+            let nodes = self.zip.xml(&sheet.file)?.ok_or("needs PHP (a spreadsheet without the file of a sheet)")?;
+            let (mut cells, mut edge): (Vec<Placed>, _) = (Vec::new(), (1, 1));
+            let (mut row, mut last) = (0, 0);
+            let mut at = 0;
+            while let Some(node) = nodes.get(at) {
+                at += 1;
+                if node.starts("col") {
+                    let has = ["style", "width"].iter().any(|name| node.attribute(name).is_some() && !(plain && *name == "style"));
+                    if has || on(node, "hidden") || on(node, "collapsed") || node.attribute("outlineLevel").is_some_and(|level| level != "0") {
+                        edge.1 = edge.1.max(node.attribute("max").and_then(|max| max.parse().ok()).unwrap_or(1).min(16_384));
+                    }
+                } else if node.starts("row") {
+                    row = node.attribute("r").map_or(Ok(row + 1), |row| row.parse::<usize>()).map_err(|_| "needs PHP (the number of a row)")?;
+                    last = 0;
+                    let says = ["ht", "s"].iter().any(|name| node.attribute(name).is_some()) || ["customFormat", "hidden", "collapsed"].iter().any(|name| on(node, name)) || node.attribute("outlineLevel").is_some_and(|level| level != "0");
+                    if says && !plain {
+                        edge.0 = edge.0.max(row);
+                    }
+                } else if node.starts("c") {
+                    let column = match node.attribute("r") {
+                        Some(cell) => column(&cell)? + 1,
+                        None => last + 1,
+                    };
+                    last = column;
+                    let end = if node.closed() { at } else { at + nodes[at..].iter().position(|node| node.ends("c")).ok_or("needs PHP (a cell without its end)")? };
+                    let inside = &nodes[at..end];
+                    at = end;
+                    let text_of = |name: &str| -> Option<String> {
+                        let start = inside.iter().position(|node| node.starts(name))?;
+                        Some(if inside[start].closed() { String::new() } else { inside[start..].iter().take_while(|node| !node.ends(name)).filter_map(Node::text).collect() })
+                    };
+                    let kind = node.attribute("t").unwrap_or_default();
+                    if inside.iter().any(|node| node.starts("f") && node.attribute("t").is_some_and(|kind| kind != "normal")) {
+                        return Err("needs PHP (a formula that cells share)".into());
+                    }
+                    let (value, rich) = if let Some(formula) = text_of("f").filter(|formula| !formula.is_empty()) {
+                        (text(&format!("=\0{}", formula.replace("_xlfn.", "").replace("_xlws.", ""))), false)
+                    } else {
+                        match kind.as_str() {
+                            "s" => match text_of("v").filter(|value| !value.is_empty()) {
+                                Some(value) => {
+                                    let (found, rich) = value.trim().parse::<usize>().ok().and_then(|at| shared.get(at)).ok_or("needs PHP (a cell with a text that isn't there)")?;
+                                    (text(found), *rich && !plain)
+                                }
+                                None => (text(""), false),
+                            },
+                            "inlineStr" => (text(&inside.iter().filter_map(Node::text).collect::<String>()), !plain),
+                            "b" => (text_of("v").map_or(Null, |value| Bool(value != "0")), false),
+                            "str" => (text_of("v").map_or(Null, |value| text(&value)), false),
+                            "" | "n" => match text_of("v") {
+                                None => (Null, false),
+                                Some(written) => match (written.trim().parse::<i64>(), written.trim().parse::<f64>()) {
+                                    (Ok(whole), _) => (Int(whole), false),
+                                    (_, Ok(number)) => (Float(number), false),
+                                    _ => return Err(format!("needs PHP (a cell with the number {written:?})").into()),
+                                },
+                            },
+                            kind => return Err(format!("needs PHP (a cell of the type {kind})").into()),
+                        }
+                    };
+                    // PhpSpreadsheet makes the empty cells of a file too, unless they are of no type.
+                    let style = node.attribute("s").and_then(|style| style.parse::<usize>().ok()).unwrap_or(0);
+                    cells.push(((row, column), value, rich, !plain && formats.get(style).copied().unwrap_or(false)));
+                }
+            }
+            pages.push((sheet.name, cells, edge));
+        }
+        let open = self.zip.xml("xl/workbook.xml")?.and_then(|nodes| nodes.iter().find(|node| node.starts("workbookView")).and_then(|node| node.attribute("activeTab"))).and_then(|tab| tab.parse().ok()).unwrap_or(0);
+        let open = if open < pages.len() { open } else { 0 };
+        Ok((pages, open))
+    }
+
+    /// The shared texts with their blanks, and whether each one has parts.
+    fn parts_of_texts(&self) -> Result<Vec<(String, bool)>> {
+        let Some(file) = self.part("sharedStrings") else { return Ok(Vec::new()) };
+        let nodes = self.zip.xml(&file)?.ok_or("needs PHP (a spreadsheet without its texts)")?;
+        let mut all: Vec<(String, bool)> = Vec::new();
+        let (mut within, mut aside) = (false, false);
+        for node in &nodes {
+            match node {
+                node if node.starts("si") => all.push((String::new(), false)),
+                node if node.starts("rPh") || node.ends("rPh") => aside = node.starts("rPh"),
+                node if node.starts("r") => all.last_mut().into_iter().for_each(|(_, rich)| *rich = true),
+                node if node.starts("t") || node.ends("t") => within = node.starts("t") && !node.closed(),
+                Node::Text(part) if within && !aside => all.last_mut().into_iter().for_each(|(text, _)| text.push_str(part)),
+                _ => {}
+            }
+        }
+        if all.iter().any(|(text, _)| text.contains("_x")) {
+            return Err("needs PHP (a spreadsheet with control characters)".into());
+        }
+        Ok(all)
+    }
+
+    /// Whether each style has another format than the general one or that of a text.
+    fn formats(&self) -> Result<Vec<bool>> {
+        let Some(file) = self.part("styles") else { return Ok(Vec::new()) };
+        let nodes = self.zip.xml(&file)?.unwrap_or_default();
+        let start = nodes.iter().position(|node| node.starts("cellXfs")).unwrap_or(nodes.len());
+        let end = nodes[start..].iter().position(|node| node.ends("cellXfs")).map_or(nodes.len(), |end| start + end);
+        Ok(nodes[start..end].iter().filter(|node| node.starts("xf")).map(|node| !matches!(node.attribute("numFmtId").as_deref(), None | Some("0" | "49"))).collect())
     }
 
     fn part(&self, kind: &str) -> Option<String> {
@@ -187,7 +315,7 @@ impl Book {
         let (shared, styles) = (self.shared()?, self.styles()?);
         let mut rows = Vec::new();
         let mut width = 0;
-        let mut row: Cells = Vec::new();
+        let mut row = std::collections::BTreeMap::new();
         let mut last = None;
         let mut at = 0;
         while let Some(node) = nodes.get(at) {
@@ -214,24 +342,18 @@ impl Book {
                 let end = if node.closed() { at } else { at + nodes[at..].iter().position(|node| node.ends("c")).ok_or("needs PHP (a cell without its end)")? };
                 let cell = self.cell(node, &nodes[at..end], &shared, &styles)?;
                 at = end;
-                match row.iter_mut().find(|(of, _)| *of == index) {
-                    Some((_, value)) => *value = cell,
-                    None => row.push((index, cell)),
-                }
+                row.insert(index, cell);
             } else if node.ends("row") {
-                if row.iter().all(|(_, cell)| is_empty(cell)) {
+                if row.values().all(is_empty) {
                     continue;
                 }
                 let mut done = std::mem::take(&mut row);
                 if width == 0 {
-                    for at in 0..done.iter().map(|(at, _)| at + 1).max().unwrap_or(0) {
-                        if !done.iter().any(|(of, _)| *of == at) {
-                            done.push((at, text("")));
-                        }
+                    for at in 0..done.last_key_value().map_or(0, |(at, _)| at + 1) {
+                        done.entry(at).or_insert_with(|| text(""));
                     }
-                    done.sort_by_key(|(at, _)| *at);
                 }
-                rows.push(done);
+                rows.push(done.into_iter().collect());
             }
         }
         Ok(rows)
@@ -246,7 +368,16 @@ impl Book {
         let value = text_of("v").unwrap_or_default();
         let kind = node.attribute("t").filter(|kind| !kind.is_empty()).unwrap_or_else(|| "n".into());
         if let Some(formula) = text_of("f") {
-            return Ok(text(&format!("={formula}")));
+            if !self.works_out {
+                return Ok(text(&format!("={formula}")));
+            }
+            // A number that isn't there is 0 for PHP, and an error is nothing.
+            if kind == "n" && value.is_empty() {
+                return Ok(Float(0.0));
+            }
+            if kind == "e" {
+                return Ok(Null);
+            }
         }
         if value.is_empty() && kind != "inlineStr" {
             return Ok(text(""));
@@ -592,6 +723,16 @@ fn archive(target: &Value, properties: &[(String, Value)], name: &str, args: &[V
         }
         ("getFromName", [name]) if reads => {
             Zip::open(&string(path)?)?.read(&string(name)?)?.map_or(Bool(false), Text)
+        }
+        // What was added is there before the file is closed.
+        ("getFromName", [name @ Text(_)]) if is_open => {
+            let mut found = Bool(false);
+            for (_, entry) in array_items(entries.clone()) {
+                if entry.get(&Int(0))? == *name {
+                    found = entry.get(&Int(1))?;
+                }
+            }
+            found
         }
         ("getNameIndex" | "getFromIndex", [at]) if reads => {
             let archive = Zip::open(&string(path)?)?;

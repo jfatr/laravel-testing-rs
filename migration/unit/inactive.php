@@ -150,7 +150,8 @@ PHP;
             return $rows;
         }
         if (called($base,['it'])) $title = 'it '.$title;
-        foreach (array_reverse($parents) as $parent) $title = "$parent → ".$title;
+        // As Pest names it: source.php knows by it that PHP doesn't have to run this case.
+        foreach (array_reverse($parents) as $parent) $title = "`$parent` → ".$title;
         return [['name'=>$title,'line'=>$base->getStartLine()]];
     }
 

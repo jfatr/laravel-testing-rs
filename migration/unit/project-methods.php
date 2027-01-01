@@ -224,6 +224,18 @@ trait UnitProjectMethods
         return null;
     }
 
+    // Whether a catch ends by throwing what it took: the failed assertion still fails the test.
+    private static function throwsAgain(T\Catch_ $catch): bool
+    {
+        $last = $catch->stmts[array_key_last($catch->stmts) ?? 0] ?? null;
+        $thrown = $last instanceof T\Expression && $last->expr instanceof E\Throw_ ? $last->expr->expr : null;
+        $finder = new PhpParser\NodeFinder;
+        $leaves = static fn($node)=>$node instanceof T\Return_ || $node instanceof T\Break_ || $node instanceof T\Continue_ || $node instanceof T\Goto_ ||
+            $node instanceof E\Exit_ || $node instanceof E\Assign && $node->var instanceof E\Variable && $node->var->name===$catch->var?->name;
+        return $thrown instanceof E\Variable && $catch->var!==null && $thrown->name===$catch->var->name && !$finder->findFirst($catch->stmts,$leaves) &&
+            count($finder->findInstanceOf($catch->stmts,E\Throw_::class))===1;
+    }
+
     // Whether a method of the project, or one of the same class that it calls, catches a failed assertion.
     private function catchesFailure(string $class, string $method, array $seen = []): bool
     {
@@ -232,13 +244,17 @@ trait UnitProjectMethods
         $this->sourceHashes[$entry['source']] = $entry['hash'];
         $finder = new PhpParser\NodeFinder;
         $body = $entry['method']->stmts ?? [];
-        foreach ($finder->findInstanceOf($body,T\Catch_::class) as $catch) foreach ($catch->types as $type)
+        // What runs once the failure is taken, and before it is thrown again, can't take it.
+        $after = [];
+        foreach ($finder->findInstanceOf($body,T\Catch_::class) as $catch) if (self::throwsAgain($catch)) {
+            foreach ($finder->find($catch->stmts,static fn()=>true) as $node) $after[spl_object_id($node)] = true;
+        } else foreach ($catch->types as $type)
             if (in_array(ltrim((string)$type,'\\'),['Throwable','Exception','RuntimeException','Stringable'],true) || str_starts_with(ltrim((string)$type,'\\'),'PHPUnit\\')) return true;
         if ($finder->findFirst($body,static fn($node)=>$node instanceof E\FuncCall && $node->name instanceof Name && strtolower($node->name->getLast())==='rescue')) return true;
         $own = static fn($name)=>$name instanceof Name && (in_array(strtolower((string)$name),['self','static'],true) || strcasecmp(ltrim((string)$name,'\\'),ltrim($class,'\\'))===0);
         foreach ($finder->find($body,static fn($node)=>$node instanceof E\MethodCall && ($node->var instanceof E\Variable && $node->var->name==='this' ||
             $node->var instanceof E\New_ && $own($node->var->class)) || $node instanceof E\StaticCall && $own($node->class)) as $call)
-            if ($call->name instanceof Identifier && $this->catchesFailure($class,strtolower((string)$call->name),$seen)) return true;
+            if (!isset($after[spl_object_id($call)]) && $call->name instanceof Identifier && $this->catchesFailure($class,strtolower((string)$call->name),$seen)) return true;
         return false;
     }
 
@@ -1213,7 +1229,11 @@ trait UnitProjectMethods
         $id = '_failure_'.count($this->lines);
         if ($message!==null) $this->lines[] = "let {$id}_text = Some(browser_string($message)?);";
         $this->lines[] = "let $id = catch_case(async {";
-        $this->withinBlock(function () use ($fn): string { $this->caseStatement(new T\Expression($this->named($fn->expr),$fn->expr->getAttributes())); return ''; },$x);
+        // The class of what it throws is read below.
+        if (!$isCheck) ++$this->tries;
+        try {
+            $this->withinBlock(function () use ($fn): string { $this->caseStatement(new T\Expression($this->named($fn->expr),$fn->expr->getAttributes())); return ''; },$x);
+        } finally { if (!$isCheck) --$this->tries; }
         $this->lines[] = 'Ok(()) }).await;';
         $this->lines[] = $isCheck ? "browser_failed($id, ".($message!==null ? "{$id}_text" : 'None').')?;' :
             "browser_thrown($id, ".quoteRs($class).', '.($message!==null ? "{$id}_text" : 'None').')?;';
@@ -1773,13 +1793,16 @@ trait UnitProjectMethods
         $null = static fn($x)=>$x instanceof E\ConstFetch && strtolower((string)$x->name)==='null';
         if ($x instanceof E\Variable && is_string($x->name)) return isset($this->inlineClosures[$x->name]) || isset($this->pageDrivers[$x->name]) || isset($this->pageNames()[$x->name]) ? true :
             (isset($this->knownNull[$x->name]) ? false : null);
+        // What named() writes for a variable of pageDrivers.
+        if ($x instanceof E\MethodCall && $x->var instanceof E\Variable && is_string($x->var->name) && isset($this->pageNames()[$x->var->name]) &&
+            $x->name instanceof Identifier && (string)$x->name==='page' && !$x->args) return true;
         // visit() gives one of two classes, and neither is a Webpage.
         if ($x instanceof E\Instanceof_ && $x->expr instanceof E\Variable && is_string($x->expr->name) && isset($this->pageNames()[$x->expr->name]) && $x->class instanceof Name)
             return ltrim($this->name($x->class,true),'\\')==='Pest\\Browser\\Api\\Webpage' ? false : null;
         if ($x instanceof E\BooleanNot) return ($truth=$this->knownTruth($x->expr))===null ? null : !$truth;
         if ($x instanceof E\BinaryOp\Identical || $x instanceof E\BinaryOp\NotIdentical) {
             $value = $null($x->right) ? $x->left : ($null($x->left) ? $x->right : null);
-            $truth = $value instanceof E\Variable ? $this->knownTruth($value) : null;
+            $truth = $value instanceof E\Variable || $value instanceof E\MethodCall ? $this->knownTruth($value) : null;
             return $truth===null ? null : ($x instanceof E\BinaryOp\Identical ? !$truth : $truth);
         }
         if (called($x,['is_callable']) && count($x->args)===1 || $x instanceof E\Isset_ && count($x->vars)===1) {
@@ -1990,7 +2013,8 @@ trait UnitProjectMethods
             $outer = $this->variables;
             foreach ($stmt->catches as $i=>$catch) {
                 $tests = [];
-                foreach ($catch->types as $type) $tests[] = 'error.classes.check("toContain",&text('.quoteRs(ltrim($this->name($type),'\\')).'))?';
+                // Only its name is read: nothing calls the class.
+                foreach ($catch->types as $type) $tests[] = 'error.classes.check("toContain",&text('.quoteRs(ltrim($this->name($type,true),'\\')).'))?';
                 $this->lines[] = ($i ? 'else ' : '').'if '.implode(' || ',$tests).' {';
                 if ($catch->var) {
                     $local = '_caught_'.count($this->lines);

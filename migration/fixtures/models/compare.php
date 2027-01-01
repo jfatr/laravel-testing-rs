@@ -2,11 +2,17 @@
 // compare.php RUST PHP PHP...: the rows that Rust left against those of PHP, column by column. What changes
 // from one run of PHP to another is random: there only whether it is null and its type count. In a JSON that is so
 // value by value, whatever the order of its keys.
-$read = static fn(string $file)=>json_decode(file_get_contents($file), true);
+// An object is its keys and one more: it is never equal to a list.
+$plain = static function (mixed $one) use (&$plain): mixed {
+    return is_object($one) ? ['{}'=>true]+array_map($plain, (array)$one) : (is_array($one) ? array_map($plain, $one) : $one);
+};
+$read = static fn(string $file)=>array_map(static fn($rows)=>array_map(static fn($row)=>array_map($plain, (array)$row), $rows), (array)json_decode(file_get_contents($file)));
+// The patterns that the factories of the fixture give to a column: where every run of PHP fits one, Rust does too.
+$shapes = ['code'=>['/^[1-9]\d\d$/','/^[1-9]\d{3}$/'],'label'=>['/^[0-9a-z][a-z]\d[1-9]$/'],'name'=>['/^[0-9a-f]{13}$/'],'color'=>['/^#[0-9a-f]{6}$/i']];
 [$rust, $php, $others] = [$read($argv[1]),$read($argv[2]),array_map($read, array_slice($argv, 3))];
 $wrong = []; $count = $random = 0;
 // What differs, as `path: ... in PHP and ... in Rust`.
-$compare = static function (mixed $value, mixed $found, array $runs, string $path) use (&$compare, &$random, &$wrong): void {
+$compare = static function (mixed $value, mixed $found, array $runs, string $path) use (&$compare, &$random, &$wrong, $shapes): void {
     if ($found===$value) return;
     $loose = array_filter($runs, static fn($one)=>$one!==$value)!==[];
     if (is_array($value) && is_array($found) && array_is_list($value)===array_is_list($found)) {
@@ -17,7 +23,11 @@ $compare = static function (mixed $value, mixed $found, array $runs, string $pat
         }
         // A list or an object whose size is random itself.
         if ($loose && array_filter($runs, static fn($one)=>!is_array($one) || $keys($one)!==$keys($value))) { $random++; return; }
-    } elseif ($loose && get_debug_type($found)===get_debug_type($value) && !is_array($value)) { $random++; return; }
+    } elseif ($loose && get_debug_type($found)===get_debug_type($value) && !is_array($value)) {
+        $fits = static fn(string $shape, array $all)=>array_all($all, static fn($one)=>preg_match($shape, (string)$one)===1);
+        $asked = array_filter($shapes[substr((string)strrchr($path, ' '), 1)] ?? [], static fn($shape)=>$fits($shape, [$value,...$runs]));
+        if (array_all($asked, static fn($shape)=>$fits($shape, [$found]))) { $random++; return; }
+    }
     $wrong[] = "$path: ".json_encode($value).' in PHP and '.json_encode($found).' in Rust';
 };
 foreach ($php+$rust as $table=>$_) {

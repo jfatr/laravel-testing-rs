@@ -25,6 +25,8 @@ function serveBatch($worker, array $streams, $bindings, $context, $suite, string
             if (!pcntl_fork()) { sleep(2); file_put_contents('forked','it went on'); sleep(20); }
             pcntl_wait($status);
         }
+        if ($case==='case_crashes') { echo 'half a line'; posix_kill(getmypid(),SIGSEGV); sleep(5); }
+        if ($case==='case_ended') posix_kill(getmypid(),SIGTERM);
         // Its end cannot be seen on the connections: the program has them too.
         if ($case==='case_leaves') exec('sleep 20 > /dev/null 2>&1 &');
         if ($case==='case_leaves' || $case==='case_exits') register_shutdown_function(static fn()=>sleep(20));
@@ -38,7 +40,7 @@ $batches = [['index'=>0,'binary'=>__DIR__.'/binary','bindings'=>__FILE__,'reuse'
 mkdir('pool');
 touch('pool/0.lock');
 $next = static function () use (&$batches): array|false { return array_shift($batches) ?? false; };
-echo json_encode(runPoolBatches(__DIR__.'/pool',1,$next,__DIR__.'/bootstrap.php',timeout:1));
+echo json_encode(runPoolBatches(__DIR__.'/pool',1,$next,__DIR__.'/bootstrap.php',timeout:(float)(getenv('LIMIT') ?: 1)));
 file_put_contents('took',intdiv(hrtime(true)-(int)file_get_contents('started'),1_000_000_000));
 "#;
 
@@ -47,6 +49,7 @@ const BOOTSTRAP: &str = r#"<?php
 if (in_array('--task',$_SERVER['argv'],true)) {
     require dirname($_SERVER['argv'][0]).'/runner/clock.php';
     PestRustUnit\caseClock('case_hangs');
+    if (getenv('CRASH')) posix_kill(getmypid(),SIGBUS);
     sleep(20);
 }
 return [null,null,static fn()=>true];
@@ -74,6 +77,10 @@ file_put_contents(getenv('ANSWERS'),implode(', ',$lines));
 
 /// What the binary was answered, and the output of the pool.
 fn run(mode: &str, cases: &str) -> (String, String) {
+    run_with(mode, cases, &[])
+}
+
+fn run_with(mode: &str, cases: &str, variables: &[(&str, &str)]) -> (String, String) {
     let folder = tempfile::tempdir().unwrap();
     let dir = folder.path().canonicalize().unwrap();
     std::fs::write(dir.join("pool.php"), POOL).unwrap();
@@ -88,6 +95,7 @@ fn run(mode: &str, cases: &str) -> (String, String) {
         .env("MODE", mode)
         .env("CASES", cases)
         .env("ANSWERS", dir.join("answers"))
+        .envs(variables.iter().copied())
         .output()
         .unwrap();
     let errors = String::from_utf8_lossy(&output.stderr).to_string();
@@ -114,6 +122,8 @@ fn a_shared_process_that_hangs_ends_and_the_slot_goes_on() {
     );
     assert_eq!(errors.matches("TIMEOUT").count(), 1, "{errors}");
     assert!(errors.contains("TIMEOUT case_hangs 1\n"), "{errors}");
+    // The pool ended it, so nothing crashed.
+    assert!(!errors.contains("CRASHED"), "{errors}");
 }
 
 #[test]
@@ -121,6 +131,8 @@ fn a_process_of_its_own_that_hangs_ends() {
     let (answers, errors) = run("private", r#"[["case_hangs"]]"#);
     assert_eq!(answers, "isolated, ended", "{errors}");
     assert!(errors.contains("TIMEOUT case_hangs 1\n"), "{errors}");
+    // The pool ended it, so nothing crashed.
+    assert!(!errors.contains("CRASHED"), "{errors}");
 }
 
 #[test]
@@ -139,4 +151,31 @@ fn a_process_that_hangs_at_its_end_does_not_stop_the_others() {
         assert_eq!(answers, expected, "{errors}");
         assert!(errors.contains("TIMEOUT exit 1\n"), "{errors}");
     }
+}
+
+#[test]
+fn a_process_that_dies_of_a_signal_names_it_and_its_case_every_time() {
+    // `LIMIT` of a negative number: a run without a time limit.
+    let (answers, errors) = run_with(
+        "shared",
+        r#"[["case_crashes"],["case_first","case_ended"],["case_crashes"]]"#,
+        &[("LIMIT", "-1")],
+    );
+    assert_eq!(
+        answers, "reuse, ended, reuse, done case_first, ended, reuse, ended",
+        "{errors}"
+    );
+    let crashes = errors.matches("\nCRASHED case_crashes SIGSEGV\n").count();
+    assert_eq!(crashes, 2, "{errors}");
+    assert!(
+        errors.contains("\nCRASHED case_ended SIGTERM\n"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn a_process_of_its_own_that_dies_of_a_signal_names_it_and_its_case() {
+    let (answers, errors) = run_with("private", r#"[["case_hangs"]]"#, &[("CRASH", "1")]);
+    assert_eq!(answers, "isolated, ended", "{errors}");
+    assert!(errors.contains("\nCRASHED case_hangs SIGBUS\n"), "{errors}");
 }

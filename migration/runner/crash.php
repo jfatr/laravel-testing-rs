@@ -24,6 +24,14 @@ function crashSettings(string $version): array
     return crashFix($version) ? ['opcache.interned_strings_buffer'=>'0'] : [];
 }
 
+function signalName(int $signal): string
+{
+    foreach (get_defined_constants(true)['pcntl'] ?? [] as $name=>$value) {
+        if ($value===$signal && preg_match('/^SIG[A-Z0-9]+$/D',$name)) return $name;
+    }
+    return "signal-$signal";
+}
+
 // PHP itself crashed: the test that ran is not to blame. A case that Rust gives up ends otherwise.
 // $opcache: whether the process had it on.
 function crashWarning(int $signal, string $version, bool $opcache): ?string

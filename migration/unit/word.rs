@@ -16,6 +16,8 @@ const BREAK: &str = "PhpOffice\\PhpWord\\Element\\TextBreak";
 const TABLE: &str = "PhpOffice\\PhpWord\\Element\\Table";
 const ROW: &str = "PhpOffice\\PhpWord\\Element\\Row";
 const CELL: &str = "PhpOffice\\PhpWord\\Element\\Cell";
+const IMAGE: &str = "PhpOffice\\PhpWord\\Element\\Image";
+const INFO: &str = "PhpOffice\\PhpWord\\Metadata\\DocInfo";
 const TEMPLATE: &str = "PhpOffice\\PhpWord\\TemplateProcessor";
 
 const START: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
@@ -47,7 +49,10 @@ fn unknown(class: &str, name: &str) -> Box<dyn std::error::Error> {
 
 pub(super) fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(match args {
-        [] if is(class, DOCUMENT) => Some(object(DOCUMENT, vec![("sections".into(), Array(Vec::new()))])),
+        [] if is(class, DOCUMENT) => {
+            let info = object(INFO, vec![("created".into(), super::php("date('c')", Vec::new())?)]);
+            Some(object(DOCUMENT, vec![("sections".into(), Array(Vec::new())), ("info".into(), info)]))
+        }
         [path] if is(class, TEMPLATE) => {
             let variables = variables(&string(path)?)?;
             Some(object(TEMPLATE, vec![("variables".into(), variables)]))
@@ -74,6 +79,14 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
     let list = || Array(Vec::new());
     Ok(Some(match (class.as_str(), name, args) {
         (DOCUMENT, "addSection", []) => added(target, "sections", SECTION, vec![("elements", list()), ("headers", list()), ("footers", list())]),
+        (DOCUMENT, "getDocInfo", []) => of("info"),
+        (INFO, "setTitle" | "setCreator" | "setSubject" | "setDescription" | "setKeywords" | "setCategory", [value]) => {
+            super::set_property(target, &name[3..].to_lowercase(), text(&string(value)?));
+            target.clone()
+        }
+        (INFO, "getTitle" | "getCreator" | "getSubject" | "getDescription" | "getKeywords" | "getCategory", []) => {
+            text(&string(&of(&name[3..].to_lowercase()))?)
+        }
         (DOCUMENT, "save", [path]) => {
             save(target, path)?;
             Bool(true)
@@ -89,6 +102,36 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
         (SECTION, "addHeader", []) => added(target, "headers", HEADER, vec![("elements", list())]),
         (SECTION, "addFooter", []) => added(target, "footers", FOOTER, vec![("elements", list())]),
         (SECTION | HEADER | FOOTER | CELL | RUN, "addText", [words]) => added(target, "elements", WORDS, vec![("text", text(&string(words)?))]),
+        // One in a header is listed in another part of the file.
+        (SECTION, "addImage", [path @ Text(_), style @ ..]) if matches!(style, [] | [Array(_)]) => {
+            let source = string(path)?;
+            let size = super::images::image_size(&std::fs::read(&source).map_err(|_| unknown(&class, name))?)?;
+            let extension = match size {
+                Bool(_) => return Err(unknown(&class, name)),
+                _ if size.get(&Int(2))? == Int(2) => "jpg",
+                _ => "png",
+            };
+            let (own_width, own_height) = (size.get(&Int(0))?, size.get(&Int(1))?);
+            let (mut width, mut height) = (Null, Null);
+            if let [Array(style)] = style {
+                for (key, value) in style {
+                    match (key, value) {
+                        (Text(key), Int(1..)) if key.as_slice() == b"width" => width = value.clone(),
+                        (Text(key), Int(1..)) if key.as_slice() == b"height" => height = value.clone(),
+                        _ => return Err(unknown(&class, name)),
+                    }
+                }
+            }
+            // The side that the test doesn't say keeps the shape of the picture.
+            let scaled = |own: &Value, side: &Value, of: &Value| super::php("$own * ($side / $of)", vec![own.clone(), side.clone(), of.clone()]);
+            let (width, height) = match (&width, &height) {
+                (Null, Null) => (own_width, own_height),
+                (_, Null) => (width.clone(), scaled(&own_height, &width, &own_width)?),
+                (Null, _) => (scaled(&own_width, &height, &own_height)?, height),
+                _ => (width, height),
+            };
+            added(target, "elements", IMAGE, vec![("source", path.clone()), ("extension", text(extension)), ("width", width), ("height", height)])
+        }
         (SECTION | HEADER | FOOTER | CELL, "addTextRun", []) => added(target, "elements", RUN, vec![("elements", list())]),
         (SECTION | HEADER | FOOTER | CELL, "addTable", []) => added(target, "elements", TABLE, vec![("rows", list())]),
         (SECTION | HEADER | FOOTER | CELL, "addTextBreak", [] | [Int(_)]) => {
@@ -116,7 +159,7 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
         }
         (WORDS, "getText", []) => of("text"),
         (TEMPLATE, "getVariables", []) => of("variables"),
-        (DOCUMENT | WRITER | SECTION | HEADER | FOOTER | WORDS | RUN | BREAK | TABLE | ROW | CELL | TEMPLATE, ..) => return Err(unknown(&class, name)),
+        (DOCUMENT | WRITER | SECTION | HEADER | FOOTER | WORDS | RUN | BREAK | TABLE | ROW | CELL | TEMPLATE | IMAGE | INFO, ..) => return Err(unknown(&class, name)),
         _ => return Ok(None),
     }))
 }
@@ -126,6 +169,7 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
 /// The parts of the document, in PHPWord's order.
 fn save(document: &Value, path: &Value) -> Result<()> {
     let mut files: Vec<(String, String)> = Vec::new();
+    let mut pictures: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let (mut types, mut relations, mut body) = (String::new(), String::new(), String::new());
     // The six first ones are of the parts that every document has.
     for (at, (kind, file)) in [("styles", "styles.xml"), ("numbering", "numbering.xml"), ("settings", "settings.xml")].into_iter().enumerate() {
@@ -134,40 +178,79 @@ fn save(document: &Value, path: &Value) -> Result<()> {
     }
     let mut last = 6;
     let sections = within(document, "sections");
+    // Each picture is once in the file, whatever the times that it is in the document.
+    let (mut images, mut extensions): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut defaults = String::new();
+    for image in sections.iter().flat_map(|section| within(section, "elements")) {
+        if !plain_object(&image).is_some_and(|(class, _)| class == IMAGE) {
+            continue;
+        }
+        let (source, extension) = (string(&property_of(&image, "source"))?, string(&property_of(&image, "extension"))?);
+        if images.contains(&source) {
+            continue;
+        }
+        images.push(source.clone());
+        last += 1;
+        let file = format!("media/section_image{}.{extension}", images.len());
+        relations += &format!("<Relationship Id=\"rId{last}\" Type=\"{KINDS}/image\" Target=\"{file}\"/>");
+        pictures.push((format!("word/{file}").into_bytes(), std::fs::read(&source)?));
+        if !extensions.contains(&extension) {
+            let kind = if extension == "jpg" { "jpeg" } else { "png" };
+            defaults += &format!("<Default Extension=\"{extension}\" ContentType=\"image/{kind}\"/>");
+            extensions.push(extension);
+        }
+    }
     for (place, section) in sections.iter().enumerate() {
         let mut settings = String::from("<w:sectPr>");
         for (kind, tag) in [("header", "hdr"), ("footer", "ftr")] {
             for (at, part) in within(section, &format!("{kind}s")).iter().enumerate() {
                 last += 1;
                 let file = format!("{kind}{}.xml", place * 3 + at + 1);
-                files.push((format!("word/{file}"), format!("{START}<w:{tag} {NAMES}>{}</w:{tag}>", content(part)?)));
+                files.push((format!("word/{file}"), format!("{START}<w:{tag} {NAMES}>{}</w:{tag}>", content(part, &[])?)));
                 types += &format!("<Override PartName=\"/word/{file}\" ContentType=\"{TYPES}.{kind}+xml\"/>");
                 relations += &format!("<Relationship Id=\"rId{last}\" Type=\"{KINDS}/{kind}\" Target=\"{file}\"/>");
                 settings += &format!("<w:{kind}Reference w:type=\"default\" r:id=\"rId{last}\"/>");
             }
         }
         settings += &format!("{PAGE}</w:sectPr>");
-        body += &content(section)?;
+        body += &content(section, &images)?;
         body += &if place + 1 == sections.len() { settings } else { format!("<w:p><w:pPr>{settings}</w:pPr></w:p>") };
     }
     let body = if body.is_empty() { "<w:body/>".to_owned() } else { format!("<w:body>{body}</w:body>") };
     let xml = |name: &str, content: String| (name.to_owned(), START.to_owned() + &content);
     let word = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"";
     let package = "http://schemas.openxmlformats.org/package/2006";
-    files.push(xml("[Content_Types].xml", format!("<Types xmlns=\"{package}/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"{TYPES}.document.main+xml\"/>{types}</Types>")));
-    files.push(xml("_rels/.rels", format!("<Relationships xmlns=\"{package}/relationships\"><Relationship Id=\"rId4\" Type=\"{KINDS}/officeDocument\" Target=\"word/document.xml\"/></Relationships>")));
+    files.push(xml("[Content_Types].xml", format!("<Types xmlns=\"{package}/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>{defaults}<Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/><Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"{TYPES}.document.main+xml\"/>{types}</Types>")));
+    files.push(xml("_rels/.rels", format!("<Relationships xmlns=\"{package}/relationships\"><Relationship Id=\"rId1\" Type=\"{package}/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/><Relationship Id=\"rId2\" Type=\"{KINDS}/extended-properties\" Target=\"docProps/app.xml\"/><Relationship Id=\"rId4\" Type=\"{KINDS}/officeDocument\" Target=\"word/document.xml\"/></Relationships>")));
     files.push(xml("word/_rels/document.xml.rels", format!("<Relationships xmlns=\"{package}/relationships\">{relations}</Relationships>")));
     files.push(xml("word/document.xml", format!("<w:document {NAMES}>{body}</w:document>")));
+    files.push(xml("docProps/app.xml", "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"><Application>PHPWord</Application><Company></Company><Manager></Manager></Properties>".to_owned()));
+    files.push(xml("docProps/core.xml", properties(&property_of(document, "info"))?));
     files.push(xml("word/styles.xml", format!("<w:styles {word}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Arial\" w:hAnsi=\"Arial\" w:eastAsia=\"Arial\" w:cs=\"Arial\"/><w:color w:val=\"000000\"/><w:sz w:val=\"20\"/><w:szCs w:val=\"20\"/><w:lang w:val=\"en-US\"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style></w:styles>")));
     files.push(xml("word/numbering.xml", format!("<w:numbering {NAMES}/>")));
     files.push(xml("word/settings.xml", format!("<w:settings {word}><w:defaultTabStop w:val=\"708\"/><w:updateFields w:val=\"false\"/><w:zoom w:percent=\"100\"/></w:settings>")));
-    let entries: Vec<(Vec<u8>, Vec<u8>)> = files.into_iter().map(|(name, content)| (name.into_bytes(), content.into_bytes())).collect();
+    let entries: Vec<(Vec<u8>, Vec<u8>)> = pictures.into_iter().chain(files.into_iter().map(|(name, content)| (name.into_bytes(), content.into_bytes()))).collect();
     super::php("file_put_contents($path, $content)", vec![path.clone(), Text(super::spreadsheets::zipped(&entries)?)])?;
     Ok(())
 }
 
-/// What a section, a header or a cell has inside.
-fn content(container: &Value) -> Result<String> {
+/// The title of the document and the rest that `getDocInfo()` keeps.
+fn properties(info: &Value) -> Result<String> {
+    let mut xml = String::from("<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">");
+    for tag in ["dc:creator", "dc:title", "dc:description", "dc:subject", "cp:keywords", "cp:category", "cp:lastModifiedBy"] {
+        let said = string(&property_of(info, &tag[3..]))?;
+        let said = said.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\r', "&#13;");
+        xml += &format!("<{tag}>{said}</{tag}>");
+    }
+    let created = string(&property_of(info, "created"))?;
+    for tag in ["created", "modified"] {
+        xml += &format!("<dcterms:{tag} xsi:type=\"dcterms:W3CDTF\">{created}</dcterms:{tag}>");
+    }
+    Ok(xml + "</cp:coreProperties>")
+}
+
+/// What a section, a header or a cell has inside. The pictures of the file are numbered after the six first parts.
+fn content(container: &Value, images: &[String]) -> Result<String> {
     let mut xml = String::new();
     let mut last = String::new();
     for element in within(container, "elements") {
@@ -179,6 +262,12 @@ fn content(container: &Value) -> Result<String> {
                 format!("<w:p><w:pPr/>{runs}</w:p>")
             }
             TABLE => table(&element)?,
+            IMAGE => {
+                let source = string(&property_of(&element, "source"))?;
+                let at = images.iter().position(|image| *image == source).ok_or("a picture of a document")? + 7;
+                let (width, height) = (string(&property_of(&element, "width"))?, string(&property_of(&element, "height"))?);
+                format!("<w:p><w:pPr/><w:r><w:pict><v:shape type=\"#_x0000_t75\" stroked=\"f\" style=\"width:{width}pt; height:{height}pt; margin-left:0pt; margin-top:0pt; mso-position-horizontal:left; mso-position-vertical:top; mso-position-horizontal-relative:char; mso-position-vertical-relative:line;\"><w10:wrap type=\"inline\"/><v:imagedata r:id=\"rId{at}\" o:title=\"\"/></v:shape></w:pict></w:r></w:p>")
+            }
             _ => "<w:p/>".to_owned(),
         };
         last = class;
@@ -227,7 +316,7 @@ fn table(table: &Value) -> Result<String> {
             if let span @ Int(_) = property_of(cell, "span") {
                 xml += &format!("<w:gridSpan w:val=\"{}\"/>", string(&span)?);
             }
-            xml += &format!("<w:noWrap/></w:tcPr>{}</w:tc>", content(cell)?);
+            xml += &format!("<w:noWrap/></w:tcPr>{}</w:tc>", content(cell, &[])?);
         }
         xml += "</w:tr>";
     }

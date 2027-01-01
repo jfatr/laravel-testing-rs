@@ -70,8 +70,8 @@ trait BrowserOperations
     private ?array $written=null;
 
     // Each one is asked for once, before the step, however many times Rust repeats the check. The plugin is strict:
-    // a parameter of texts takes no number.
-    private function computed(E $x, bool $isNumber=false): string
+    // a parameter of texts takes no number. 'nullable' is a text, a number or null.
+    private function computed(E $x, bool|string $isNumber=false): string
     {
         $id='browser_given_'.count($this->written);
         $this->written[$id]=[$x,$isNumber];
@@ -395,6 +395,12 @@ trait BrowserOperations
                 $own.='let '.$id.' = _'.$id.'; ';
                 continue;
             }
+            if ($isNumber==='nullable') {
+                $given.='let _'.$id.' = match '.$code.' { Null => None, value @ (Text(_) | Int(_) | Float(_)) => Some(String::from_utf8(value.concat_bytes()?)?), '.
+                    '_ => return Err("expected a text, a number or null for the browser".into()) }; ';
+                $own.='let '.$id.' = _'.$id.'.clone(); ';
+                continue;
+            }
             $given.='let _'.$id.' = '.($isNumber ? 'match '.$code.' { value @ (Text(_) | Int(_) | Float(_)) => String::from_utf8(value.concat_bytes()?)?, '.
                 '_ => return Err("expected a text or a number for the browser".into()) }' : 'browser_string('.$code.')?').'; ';
             $own.='let '.$id.' = _'.$id.'.clone(); ';
@@ -459,8 +465,10 @@ trait BrowserOperations
             $name=$method==='assertPathIsNot' && !$args[0] instanceof S ? '' : lit($args[0]);
             $given=$args[1] ?? null;
             if ($given && !$this->late() && $this->written!==null && !$given instanceof S && !($given instanceof E\ConstFetch && strtolower((string)$given->name)==='null')) {
-                $id=$this->computed($given,true);
-                return 'let predicate=format!("() => {} === {}", '.quoteRs(self::QUERY_VALUE.'('.json_encode($name,JSON_THROW_ON_ERROR).')').', serde_json::to_string(&'.$id.')?); '.
+                // Without a value it only has to be there.
+                $id=$this->computed($given,'nullable');
+                $read=quoteRs(self::QUERY_VALUE.'('.json_encode($name,JSON_THROW_ON_ERROR).')');
+                return 'let predicate=match &'.$id.' { None => format!("() => {} !== null", '.$read.'), Some(value) => format!("() => {} === {}", '.$read.', serde_json::to_string(value)?) }; '.
                     $this->driver('tab.wait_for_function(&predicate, pw::WaitForFunctionOptions::default().timeout('.BrowserWait::limit().')).await').';';
             }
             if ($method==='assertPathIsNot' && !$this->late() && $this->written!==null && !$args[0] instanceof S) {

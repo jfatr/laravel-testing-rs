@@ -115,29 +115,70 @@ pub fn shaped(pattern: &str, marks: &str, number: i64) -> String {
     text.into_iter().collect()
 }
 
-/// PHP's `strip_tags()`: a `<` before a space is no tag.
+/// What PHP takes for a space.
+const SPACES: [char; 6] = [' ', '\t', '\n', '\r', '\x0b', '\x0c'];
+
+/// PHP's `strip_tags()`: a `<` before a space is no tag, and each `<` in a tag asks for a `>` of its own.
 pub fn without_tags(text: &str) -> String {
     let mut kept = String::new();
-    let mut marks = text.chars().peekable();
-    let (mut inside, mut quote) = (false, None);
-    while let Some(mark) = marks.next() {
-        if !inside {
-            if mark == '<' && marks.peek().is_some_and(|next| !next.is_whitespace()) {
-                inside = true;
-            } else {
-                kept.push(mark);
+    let mut rest = text;
+    let (mut inside, mut depth, mut quote) = (false, 0_usize, None);
+    while let Some(mark) = rest.chars().next() {
+        rest = &rest[mark.len_utf8()..];
+        if mark == '<' && rest.starts_with(['!', '?']) {
+            if !inside && rest.starts_with("!--") {
+                rest = rest.split_once("-->").map_or("", |(_, after)| after);
+                continue;
             }
-        } else if let Some(open) = quote {
-            if mark == open {
-                quote = None;
-            }
-        } else if mark == '"' || mark == '\'' {
-            quote = Some(mark);
-        } else if mark == '>' {
-            inside = false;
+            let doctype = rest.get(..8).is_some_and(|name| name.eq_ignore_ascii_case("!doctype"));
+            assert!(!inside && doctype, "strip_tags() of this text needs PHP");
+        }
+        let opens = mark == '<' && !rest.starts_with(SPACES);
+        match mark {
+            '\0' => {}
+            _ if !inside && opens => inside = true,
+            _ if !inside => kept.push(mark),
+            '>' if depth > 0 => depth -= 1,
+            _ if quote == Some(mark) => quote = None,
+            _ if quote.is_some() => {}
+            _ if opens => depth += 1,
+            '>' => inside = false,
+            '"' | '\'' => quote = Some(mark),
+            _ => {}
         }
     }
     kept
+}
+
+/// PHP's `substr()`: its places are bytes, and may be out of the text.
+pub fn cut(text: &str, from: i64, length: Option<i64>) -> String {
+    let size = i64::try_from(text.len()).unwrap_or(i64::MAX);
+    let start = if from < 0 { (size + from).max(0) } else { from.min(size) };
+    let end = match length {
+        None => size,
+        Some(length) if length < 0 => (size + length).max(start),
+        Some(length) => start.saturating_add(length).min(size),
+    };
+    let at = |place: i64| usize::try_from(place).unwrap_or_default();
+    String::from_utf8(text.as_bytes()[at(start)..at(end)].to_vec()).expect("substr() that cuts a character in two needs PHP")
+}
+
+/// PHP's `(int)` of a text: the number that it begins with.
+pub fn whole(text: &str) -> i64 {
+    let text = text.trim_start_matches(SPACES);
+    let digits = |from: usize| from + text.bytes().skip(from).take_while(u8::is_ascii_digit).count();
+    let mut end = digits(usize::from(text.starts_with(['+', '-'])));
+    if text[end..].starts_with('.') {
+        end = digits(end + 1);
+    }
+    if text[end..].starts_with(['e', 'E']) {
+        let power = end + 1 + usize::from(text[end + 1..].starts_with(['+', '-']));
+        if digits(power) > power {
+            end = digits(power);
+        }
+    }
+    let number = &text[..end];
+    number.parse().unwrap_or_else(|_| number.parse::<f64>().ok().filter(|number| number.is_finite()).map_or(0, |number| number as i64))
 }
 
 /// `round()` of PHP 8.4: a half goes away from zero. 1.005 * 100 is 100.49999999999999, so it asks whether the

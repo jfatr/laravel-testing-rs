@@ -22,5 +22,6 @@ for name in ["anyhow", "serde_json"]:
 (dest / "Cargo.toml").write_text(manifest)
 PY
 mkdir "$dest/src"
-cp src/plan.rs "$dest/src/lib.rs"
+{ cat src/plan.rs; echo "#[allow(dead_code)] mod process;"; } > "$dest/src/lib.rs"
+cp src/process.rs "$dest/src/"
 cargo test --manifest-path "$dest/Cargo.toml" --lib

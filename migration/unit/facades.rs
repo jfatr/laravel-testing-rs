@@ -9,6 +9,7 @@ use super::steps::failed;
 
 const SESSION: &str = "Illuminate\\Session\\Store";
 const BROKER: &str = "Illuminate\\Auth\\Passwords\\PasswordBroker";
+const TOKENS: &str = "Illuminate\\Auth\\Passwords\\DatabaseTokenRepository";
 const DISPATCHER: &str = "Illuminate\\Events\\Dispatcher";
 pub const CONNECTION: &str = "Illuminate\\Database\\Connection";
 const QUEUE_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\QueueFake";
@@ -42,6 +43,8 @@ pub struct Held {
     broadcasts: bool,
     /// The requests that no fake answers go to the network, as before the client had a fake.
     strays: bool,
+    /// The addresses whose requests a client of Guzzle answers, as `Http::fake()` would write them.
+    guzzle: Vec<String>,
     exceptions: bool,
 }
 
@@ -123,7 +126,10 @@ fn signs_in(key: &Value) -> Result<()> {
 }
 
 fn signs_out() -> Result<()> {
-    STATE.with_borrow_mut(|state| (state.actor, state.token, state.held.user, state.held.untold) = (None, None, None, None));
+    STATE.with_borrow_mut(|state| {
+        leave_token(state);
+        (state.actor, state.held.user, state.held.untold) = (None, None, None);
+    });
     Ok(())
 }
 
@@ -199,7 +205,10 @@ pub fn untold(name: &str) -> Result<()> {
 /// `auth()->forgetGuards()`: the next one asks the session again.
 pub fn forget_guards() -> Result<()> {
     let user = held(|held| held.user.clone());
-    STATE.with_borrow_mut(|state| (state.actor, state.token) = (None, None));
+    STATE.with_borrow_mut(|state| {
+        leave_token(state);
+        state.actor = None;
+    });
     match user {
         // The application has that session, and it says whether the user is still in: the requests go without a token.
         Some(_) if held(|held| !held.jar.is_empty()) => Ok(()),
@@ -418,10 +427,11 @@ fn response(target: &Value, response: &Response, name: &str, args: &[Value]) -> 
         }
         ("assertSeeInOrder" | "assertSeeTextInOrder", [values, rest @ ..]) if rest.len() <= 1 => {
             // assertSeeInOrder() looks at the page as it is, with its tags.
-            let read = |html: &str| if name == "assertSeeInOrder" { super::answers::decoded(html) } else { text_of_html(html) };
+            let read = |html: &str| if name == "assertSeeInOrder" { super::answers::entities_decoded(html) } else { text_of_html(html) };
             let page = read(&body())?;
             let mut at = 0;
-            for part in texts(values, escapes(rest))? {
+            // PHP goes past what is empty() there.
+            for part in texts(values, escapes(rest))?.into_iter().filter(|part| !matches!(part.as_str(), "" | "0")) {
                 let part = read(&part)?;
                 match page[at..].find(&part) {
                     Some(found) => at += found + part.len(),
@@ -484,6 +494,12 @@ fn response(target: &Value, response: &Response, name: &str, args: &[Value]) -> 
                     this()
                 }
             }
+        }
+        ("assertJsonValidationErrorFor", [key, rest @ ..]) if rest.len() <= 1 => {
+            let under = rest.first().map(string).transpose()?.unwrap_or_else(|| "errors".to_owned());
+            let errors = at(response.json(), &under).cloned().unwrap_or(Null);
+            let wanted = super::rust_backend::function("array_key_exists", vec![key.clone(), Array(super::rust_backend::array_items(errors))])?;
+            holds(wanted.truthy(), format!("Failed to find a validation error in the response for key: '{}'\n{}", string(key)?, shown_body()))
         }
         // The errors of a page are in its session, which the test doesn't have.
         ("assertInvalid" | "assertOnlyInvalid", _) if response.header("content-type").as_deref() != Some("application/json") => Err(format!("needs PHP (->{name}() of a response whose errors are in its session)").into()),
@@ -735,6 +751,22 @@ fn answer_only(pattern: &str, handler: laravel::http::client::FakeHandler) -> Re
     })?;
     held(|held| held.strays |= !faked);
     Ok(())
+}
+
+/// The requests of the application in Rust to this address, which PHP sends with a client of Guzzle that answers itself.
+#[cfg(not(php_application))]
+pub fn answer_for_guzzle(address: &str, handler: laravel::http::client::FakeHandler) -> Result<()> {
+    if STATE.with_borrow(|state| state.http_patterns) {
+        return Err("needs PHP (a client of Guzzle that answers, after Http::fake() with addresses)".into());
+    }
+    answer_only(address, handler)?;
+    held(|held| held.guzzle.push(address.to_owned()));
+    Ok(())
+}
+
+/// Whether PHP sends the request with a client of Guzzle, and `Http` records nothing of it.
+pub fn is_of_guzzle(url: &str) -> bool {
+    held(|held| held.guzzle.clone()).iter().any(|address| like_star(address, url))
 }
 
 // --- The broadcasts -------------------------------------------------------------------------------
@@ -1209,12 +1241,13 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("Config", "set", [values @ Array(_)]) => super::rust_backend::function("config", vec![values.clone()])?,
         ("Config", "set", [key, value]) => super::rust_backend::function("config", vec![array![string(key)?.as_str() => value.clone()]])?,
         ("Config", "get" | "string" | "integer" | "boolean" | "float" | "array", [key @ Text(_), rest @ ..]) if rest.len() <= 1 => read_config(&string(key)?, rest.first())?,
-        ("Crypt", "encrypt", [value]) => function("encrypt", std::slice::from_ref(value))?.ok_or("encrypt()")?,
-        ("Crypt", "decrypt", [value]) => function("decrypt", std::slice::from_ref(value))?.ok_or("decrypt()")?,
+        // They keep the type of the value, as the helpers of the same name do.
+        ("Crypt", "encrypt" | "decrypt", _) => return function(name, args),
         ("Crypt", "encryptString", [value]) => text(&encrypt_string(&string(value)?)?),
         ("Crypt", "decryptString", [value]) => text(&decrypt_string(&string(value)?)?),
         ("Password", "broker", []) => object(BROKER, Vec::new()),
-        ("Password", "createToken", [user]) => reset_token(user)?,
+        ("Password", "broker", [broker @ Text(_)]) => object(BROKER, vec![("name".into(), broker.clone())]),
+        ("Password", "createToken", [user]) => reset_token(user, &Null)?,
         // The lines of a package have a name before theirs.
         ("Lang", "hasForLocale" | "has", [key, rest @ ..]) if !string(key)?.contains("::") => {
             let locale = rest.first().filter(|locale| **locale != Null).map(string).transpose()?;
@@ -1227,12 +1260,8 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("DB", "statement", [sql]) if cfg!(not(php_application)) => {
             let connection = super::data::connection()?;
             wait(connection.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(super::data::refused_statement)?;
+            super::data::schema_changed(&string(sql)?);
             Bool(true)
-        }
-        ("Schema", "drop" | "dropIfExists", [table]) if cfg!(not(php_application)) => {
-            let known = if name == "drop" { "" } else { "if exists " };
-            static_call("DB", "statement", &[text(&format!("drop table {known}\"{}\"", string(table)?.replace('"', "\"\"").replace('.', "\".\"")))])?;
-            Null
         }
         ("DB", "connection", []) | ("Schema", "getConnection", []) => object(CONNECTION, Vec::new()),
         // The fake itself, whose methods are those of the facade.
@@ -1282,27 +1311,74 @@ fn signed_route(route: &Value, parameters: Option<&Value>, expiration: Option<&V
     Ok(text(&address(parameters)?))
 }
 
-pub fn is_failed_connection(answer: &Value) -> bool {
-    let Some((_, properties)) = plain_object(answer).filter(|(class, _)| class == FAILED_CONNECTION) else { return false };
-    if let Some((_, Text(message))) = properties.into_iter().next() {
-        CONNECTION_FAILURE.set(Some(message));
+/// What Http::failedConnection() says of the connection, None for its usual words. None for any other answer.
+pub fn failed_reason(answer: &Value) -> Option<Option<Vec<u8>>> {
+    let (_, properties) = plain_object(answer).filter(|(class, _)| class == FAILED_CONNECTION)?;
+    Some(properties.into_iter().next().and_then(|(_, message)| if let Text(message) = message { Some(message) } else { None }))
+}
+
+/// The setting of a broker of passwords, the default one for null.
+fn of_broker(broker: &Value, setting: &str) -> Result<Value> {
+    let broker = match broker {
+        Null => match read_config("auth.defaults.passwords", None).or_else(|error| told("auth.defaults.passwords").ok_or(error)) {
+            Ok(Text(name)) => String::from_utf8_lossy(&name).into_owned(),
+            _ => "users".to_owned(),
+        },
+        broker => string(broker)?,
+    };
+    let key = format!("auth.passwords.{broker}.{setting}");
+    read_config(&key, None).or_else(|error| told(&key).ok_or(error))
+}
+
+/// What the application in PHP has for a key, for an application in Rust that tells its configuration and not that key.
+fn told(_key: &str) -> Option<Value> {
+    #[cfg(rust_data)]
+    if let Some((_, json)) = crate::app_facts::CONFIG.iter().find(|(name, _)| *name == _key) {
+        return parse_json(json.as_bytes());
     }
-    true
+    None
+}
+
+/// The rows of the links of a broker, which can be in another store than the database.
+fn links(broker: &Value) -> Result<Value> {
+    if matches!(of_broker(broker, "driver"), Ok(Text(driver)) if driver != b"database") {
+        return Err("needs PHP (a broker of passwords that keeps its tokens out of the database)".into());
+    }
+    let table = match of_broker(broker, "table") {
+        Ok(Text(table)) => String::from_utf8_lossy(&table).into_owned(),
+        // The one that Laravel comes with.
+        _ if *broker == Null => "password_reset_tokens".to_owned(),
+        Err(error) => return Err(error),
+        Ok(_) => return Err(format!("needs PHP (the table of the broker {})", shown(broker)).into()),
+    };
+    Ok(query_new(Null, &table))
+}
+
+/// `->getRepository()->exists($user, $token)`: whether the user has that token, and it is still of use.
+fn has_token(broker: &Value, user: &Value, token: &Value) -> Result<Value> {
+    let own = data::query_method(&links(broker)?, "where", &[text("email"), attribute(user, "email")?])?;
+    let row = data::query_method(&own, "first", &[])?;
+    if row == Null {
+        return Ok(Bool(false));
+    }
+    let minutes = of_broker(broker, "expire")?;
+    let is_past = super::rust_backend::php("Carbon::parse($row->created_at)->addSeconds($minutes * 60)->isPast()\0row\0minutes", vec![row.clone(), minutes])?;
+    if is_past.truthy() {
+        return Ok(Bool(false));
+    }
+    let hash = super::rust_backend::php("$row->token\0row", vec![row])?;
+    super::rust_backend::static_call("Hash", "check", vec![token.clone(), hash])
 }
 
 /// `Password::createToken()`: the link of the user in the table of the resets, where it replaces the one before.
-fn reset_token(user: &Value) -> Result<Value> {
-    let table = match read_config("auth.passwords.users.table", None) {
-        Ok(Text(table)) => String::from_utf8_lossy(&table).into_owned(),
-        _ => "password_reset_tokens".to_owned(),
-    };
+fn reset_token(user: &Value, broker: &Value) -> Result<Value> {
     let email = attribute(user, "email")?;
-    let links = || query_new(Null, &table);
-    let own = data::query_method(&links(), "where", &[text("email"), email.clone()])?;
+    let links = || links(broker);
+    let own = data::query_method(&links()?, "where", &[text("email"), email.clone()])?;
     data::query_method(&own, "delete", &[])?;
     let token = hmac_sha256_hex(crate::php_env::APP_KEY.unwrap_or_default().as_bytes(), random_text(40).as_bytes());
     let hash = super::rust_backend::static_call("Hash", "make", vec![text(&token)])?;
-    data::query_method(&links(), "insert", &[array!["email" => email, "token" => hash, "created_at" => text(&now())]])?;
+    data::query_method(&links()?, "insert", &[array!["email" => email, "token" => hash, "created_at" => text(&now())]])?;
     Ok(text(&token))
 }
 
@@ -1316,9 +1392,11 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     let Some((class, properties)) = plain_object(target) else { return Ok(None) };
     Ok(Some(match (class.as_str(), name, args) {
         (SESSION, ..) => session(name, args)?,
-        (BROKER, "createToken", [user]) => reset_token(user)?,
+        (BROKER, "createToken", [user]) => reset_token(user, property(&properties, "name"))?,
+        (BROKER, "getRepository", []) => object(TOKENS, properties.clone()),
+        (TOKENS, "exists", [user, token @ Text(_)]) => has_token(property(&properties, "name"), user, token)?,
         (QUEUE_FAKE, ..) => fake_call("Queue", name, args)?,
-        (CONNECTION, "getDriverName", []) => text("pgsql"),
+        (CONNECTION, "getDriverName", []) => super::data::static_call("DB", "getDriverName", &[])?.ok_or("the driver of the database")?,
         (CONNECTION, "transactionLevel", []) => transaction_level()?,
         // The one of the facade, as each connection has it.
         (DISPATCHER, "listen", args) => super::static_call("Illuminate\\Support\\Facades\\Event", "listen", args.to_vec())?,

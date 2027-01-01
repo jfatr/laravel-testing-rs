@@ -236,35 +236,3 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<()> {
         || matches!((name, args), ("map" | "each" | "filter" | "reject" | "contains" | "every" | "first" | "last", [Callback(_)]) | ("first" | "last", []));
     if moves && hidden(target).is_none() { Ok(()) } else { Err(needs(&format!("->{name}()"))) }
 }
-
-/// A static method of the project that narrows a value, as `Payload::string($value)`: what it does with any value of the
-/// type is known when it gives back each of these, or the same thing for all.
-pub fn narrowed(name: &str, args: &[Value], call: &dyn Fn(Vec<Value>) -> Result<Value>) -> Result<Option<Value>> {
-    if !args.iter().any(is_in) {
-        return Ok(None);
-    }
-    let ([value], Some(kind)) = (args, args.first().and_then(hidden)) else { return Err(needs(name)) };
-    let texts = [text(""), text(" "), text("0"), text("a B-1"), text("é\n")];
-    let others: Vec<Value> = match kind.trim_end_matches('?') {
-        "s" => Vec::new(),
-        "i" => vec![Int(0), Int(1), Int(-1), Int(i64::MAX)],
-        "f" => vec![Float(0.0), Float(-1.5), Float(1e300)],
-        "b" => vec![Bool(false), Bool(true)],
-        _ => vec![Int(0), Int(1), Float(-1.5), Bool(false), Bool(true), Array(Vec::new()), list![Int(1)]],
-    };
-    let may_be_null = kind.is_empty() || kind.ends_with('?');
-    let others: Vec<Value> = others.into_iter().chain(may_be_null.then_some(Null)).collect();
-    let given = |samples: &[Value]| samples.iter().map(|sample| call(vec![sample.clone()])).collect::<Result<Vec<_>>>();
-    let of_others = given(&others)?;
-    let of_texts = if matches!(kind, "" | "s" | "s?") { given(&texts)? } else { Vec::new() };
-    let mut all = of_texts.iter().chain(&of_others);
-    let first = all.next().ok_or("a sample")?;
-    if all.all(|one| one == first) {
-        return Ok(Some(first.clone()));
-    }
-    // What isn't a text gives null.
-    if of_texts == texts && of_others.iter().all(|one| *one == Null) {
-        return Ok(Some(if of_others.is_empty() { value.clone() } else { stand_in("s?") }));
-    }
-    if of_others == others && (of_texts.is_empty() || of_texts == texts) { Ok(Some(value.clone())) } else { Err(needs(name)) }
-}

@@ -43,3 +43,7 @@ it('reads a language without a text', function () {
         ->and($letter->getTranslation('title', 'es', false))->toBe('')
         ->and(Letter::create(['owner_id' => null])->fresh()->title)->toBeNull();
 });
+
+it('reads a text with the marks of its direction', function () {
+    expect(__('quota.up_to', ['count' => 3]))->toBe("Hasta \u{2068}3\u{2069} cuentas");
+});

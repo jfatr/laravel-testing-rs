@@ -4,7 +4,7 @@ use App\Domain\Shipping\Parcel;
 use App\Models\{Booking, Comment, Invoice, Listing, Membership, Order, OrderLine, Reaction, Seat, Ticket, Trail, User};
 use App\Models\Billing\Invoice as Bill;
 use App\Enums\Tier;
-use App\Models\Edge\{ABadge, ABag, ABlank, ABorn, AChild, ADue, AGuest, AHeed, AHost, AKin, AShout, ATagged, ALodger, ALooked, AEarly, ARenamed, AMarked, AOwner, APair, APaired, APriced, ASeam, ASum, ATag, ATied, ATwice, AUnit, Basket, Binned, BinnedAsker, Coded, Coin, Door, Egg, EmptyId, HalvedGiver, Knob, Leaf, LoadEnds, Mark, Near, NullCasted, NullGiver, Pa, Plant, Plot, ProbeCached, ProbeCastCreate, ProbeCastWrite, ProbeFlat, ProbeHash, ProbeNewAttribute, ProbeNull, ProbeNumber, ProbeNumerify, ProbeOrder, ProbeRound, ProbeScopes, ProbeTrashed, ProbeUniqid, Returned, Rock, ShoutConstant, Site, Slugged, Stone, Tally, TwiceMutated, Undead, UniqueShape, UnsetEnds, ZPet};
+use App\Models\Edge\{Chore, Clocked, Configured, Dated, EmptyLabel, Pairing, Shaped, Sheltered, Stripped, TextCut, Ticking, ABadge, ABag, ABlank, ABorn, AChild, ADue, AGuest, AHeed, AHost, AKin, AShout, ATagged, ALodger, ALooked, AEarly, ARenamed, AMarked, AOwner, APair, APaired, APriced, ASeam, ASum, ATag, ATied, ATwice, AUnit, Basket, Binned, BinnedAsker, Coded, Coin, Door, Egg, EmptyId, HalvedGiver, Knob, Leaf, LoadEnds, Mark, Near, NullCasted, NullGiver, Pa, Plant, Plot, Preset, ProbeCached, ProbeCastCreate, ProbeCastWrite, ProbeFlat, ProbeHash, ProbeNewAttribute, ProbeNull, ProbeNumber, ProbeNumerify, ProbeOrder, ProbeRound, ProbeScopes, ProbeTrashed, ProbeUniqid, Returned, Rock, ShoutConstant, Site, Slugged, Stone, Tally, TwiceMutated, Undead, UniqueShape, UnsetEnds, ZPet};
 use App\Models\Tenant\{Project, User as Member};
 use Domain\Rooted;
 use Illuminate\Support\Facades\DB;
@@ -12,8 +12,10 @@ use Modules\Blog\Models\Post;
 
 require __DIR__.'/vendor/autoload.php';
 (require __DIR__.'/bootstrap/app.php')->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
-Carbon\CarbonImmutable::setTestNow('2026-03-31 10:20:30');
-Carbon\Carbon::setTestNow('2026-03-31 10:20:30');
+// The same moment whatever the clock of the application.
+$now = Carbon\CarbonImmutable::parse('2026-03-31 10:20:30', 'UTC')->setTimezone(config('app.timezone'));
+Carbon\CarbonImmutable::setTestNow($now);
+Carbon\Carbon::setTestNow($now);
 
 $steps = [
     'schemas'=>static function (): void {
@@ -159,6 +161,9 @@ $steps = [
         ProbeCastWrite::query()->create(['size'=>Listing::factory()->create()->id]);
         ProbeCastCreate::query()->create(['name'=>'cast']);
         Ticket::factory()->create(['slug'=>'my-slug']);
+        // strtoupper() leaves alone what is not ASCII.
+        ProbeOrder::query()->create(['code'=>'ñandú-é']);
+        foreach (['x<!-- a > b -->y',"<!-- don't --> text",'a<b <c> d>e','x<!-->y-->z','ends<','x<(a>b)>y','<a title="1>2">link</a>','1 < 2','open <b'] as $name) Stripped::query()->create(['name'=>$name]);
     },
     'values'=>static function (): void {
         ProbeFlat::factory()->create();
@@ -178,6 +183,8 @@ $steps = [
         check([3,1,4], [$mine()->picky(true, true)->count(),$mine()->picky(true, false)->count(),$mine()->picky(false, true)->count()]);
         check([4,4,3], [$mine()->over(null)->count(),$mine()->over(0.0)->count(),$mine()->over(-0.5)->count()]);
         check(2, ProbeScopes::query()->mix()->count());
+        check([2,0,4], [$mine()->top(2)->get()->count(),$mine()->top(0)->get()->count(),$mine()->top(-1)->get()->count()]);
+        check([3,4], [$mine()->few()->get()->count(),$mine()->sized()->count()]);
         foreach ([['a','b'],['a','c'],['d','c']] as [$event,$about]) Trail::query()->create(['event'=>$event,'about'=>$about,'order_id'=>$last->id]);
         check(1, $last->logs()->count());
         Order::factory()->create(['code'=>'T-1'])->delete();
@@ -194,6 +201,7 @@ $steps = [
         EmptyId::query()->create(['uid'=>'']);
         TwiceMutated::query()->create(['name'=>'A B']);
         UniqueShape::factory()->create();
+        Preset::factory()->create();
         $back = Returned::query()->create([]);
         $back->delete();
         $back->restore();
@@ -263,6 +271,43 @@ $steps = [
     },
     'key refused'=>static function (): void {
         // Eloquent would change every seat, and Rust refuses: neither does it here.
+    },
+    'texts'=>static function (): void {
+        foreach ([['short','INV-12abc',null],[str_repeat('b', 60),'INV- 7',3],['xéyz','INV-2.1',-4],['ab','INV-1e3x',123456],['abc','INV-.5',0],['abc','INV-99999999999999999999',null],['abc','',null]] as [$name,$copy,$size]) TextCut::query()->create(['name'=>$name,'copy'=>$copy,'size'=>$size]);
+        foreach (['','0',null,'there'] as $label) EmptyLabel::query()->create(['label'=>$label]);
+        Configured::factory()->create();
+        Shaped::query()->create(['state'=>Tier::Paid,'label'=>'some']);
+        Shaped::query()->create([]);
+    },
+    'dates'=>static function (): void {
+        $one = Dated::query()->create(['name'=>'one','due_on'=>'2026-02-01 15:20:00','seen_on'=>'2026-02-01 15:20:00','published_at'=>'2026-01-02 00:00:00','created_at'=>'2026-01-01 00:00:00']);
+        $two = Dated::query()->create(['name'=>'two','published_at'=>'2026-01-01 00:00:00','created_at'=>'2026-01-02 00:00:00']);
+        check('one', Dated::query()->newest()->first()->name);
+        $one->copyDay();
+        $two->ends();
+    },
+    'clocks'=>static function (): void {
+        // The hour that Madrid has twice, the one that it has not, and any other.
+        foreach (['2026-10-25 02:30:00','2026-03-29 02:30:00','2026-07-01 12:00:00'] as $text) Clocked::query()->create(['name'=>'clock','text'=>$text]);
+        $before = Ticking::query()->create(['name'=>'before','starts_at'=>now()->subHour()]);
+        Ticking::factory()->tagged()->create(['name'=>'after','starts_at'=>now()->addHour()]);
+        check(1, Ticking::query()->late()->count());
+        $before->turn(); $before->see();
+    },
+    'chores'=>static function (): void {
+        Pairing::query()->create(['name'=>'pair']);
+        $new = static fn(string $name, ?string $code = null)=>Chore::query()->create(['name'=>$name,'code'=>$code,'copy'=>'chore']);
+        $new('a'); $new('c', 'a'); $last = $new('c');
+        $last->turns();
+        $new('gone')->delete(); $new('here');
+        $last->purge();
+        check(3, Chore::withTrashed()->where('copy', 'chore')->count());
+        $new('late')->delete(); $new('late');
+        $last->purgeTrashed();
+        check(4, Chore::withTrashed()->where('copy', 'chore')->count());
+        $new('held'); $last->forget(); $last->hold();
+        $basket = Basket::query()->create(['name'=>'shelter']);
+        check([true,false], [Sheltered::query()->create(['basket_id'=>$basket->id,'note'=>'in'])->real(),Sheltered::query()->create(['basket_id'=>0,'note'=>'out'])->real()]);
     },
 ];
 

@@ -184,11 +184,25 @@ impl BrowserContext {
     ) -> Result<()> {
         let context = &self.0.0.context;
         let Some(ClearCookiesOptions {
-            name, domain, path, ..
+            name,
+            name_regex_source,
+            domain,
+            domain_regex_source,
+            path,
+            path_regex_source,
+            ..
         }) = options.into()
         else {
             return Ok(context.clear_cookies().await?);
         };
+        if [name_regex_source, domain_regex_source, path_regex_source]
+            .iter()
+            .any(Option::is_some)
+        {
+            return Err(other(
+                "the direct engine clears cookies by their exact name, domain and path only",
+            ));
+        }
         if (&name, &domain, &path) == (&None, &None, &None) {
             return Ok(context.clear_cookies().await?);
         }

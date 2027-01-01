@@ -16,7 +16,10 @@ trait UnitDatasetExpressions
     {
         if ($this->sourcePath===null || ($at=strrpos($path=realpath($this->sourcePath) ?: $this->sourcePath,'/tests/'))===false) return null;
         for ($folder=dirname($path); strlen($folder)>=$at+6; $folder=dirname($folder)) {
-            foreach ($this->datasetFiles[$folder] ??= $this->readDatasets($folder) as [$file,$hash,$datasets]) {
+            [$read,$asked] = $this->datasetFiles[$folder] ??= $this->readDatasets($folder);
+            // A file that is written here later can have the name that a folder above gives now.
+            $this->lookups += $asked;
+            foreach ($read as [$file,$hash,$datasets]) {
                 if (!isset($datasets[$name])) continue;
                 $this->sourceHashes['dataset:'.substr($file,$at+1)] = $hash;
                 return $datasets[$name];
@@ -32,9 +35,10 @@ trait UnitDatasetExpressions
         if (is_dir("$folder/Datasets")) foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$folder/Datasets",FilesystemIterator::SKIP_DOTS)) as $file)
             if ($file->isFile() && !$file->isLink() && $file->getExtension()==='php') $files[] = $file->getPathname();
         sort($files);
-        $found = [];
+        $found = $hashes = [];
         foreach ($files as $file) {
             $source = $this->readSource($file,$file);
+            $hashes[$file] = hash('sha256',$source);
             try {
                 $tree = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\NameResolver))->traverse($parser->parse($source) ?? []);
             } catch (PhpParser\Error) { continue; }
@@ -44,9 +48,11 @@ trait UnitDatasetExpressions
                     (string)$stmt->expr->name==='dataset' && count($stmt->expr->args)===2 &&
                     ($stmt->expr->args[0]->value ?? null) instanceof S\String_ && isset($stmt->expr->args[1]->value))
                     $datasets[$stmt->expr->args[0]->value->value] = $stmt->expr->args[1]->value;
-            $found[] = [$file,hash('sha256',$source),$datasets];
+            $found[] = [$file,$hashes[$file],$datasets];
         }
-        return $found;
+        $own = $hashes["$folder/Datasets.php"] ?? null;
+        unset($hashes["$folder/Datasets.php"]);
+        return [$found,["$folder/Datasets.php"=>$own,"$folder/Datasets/"=>is_dir("$folder/Datasets") ? self::folderDigest("$folder/Datasets",$hashes) : null]];
     }
 
     // function () { $draft = ['title' => 'x']; return ['a post' => [$draft]]; }: the rows with each

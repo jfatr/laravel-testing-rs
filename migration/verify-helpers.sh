@@ -10,6 +10,7 @@ throw new RuntimeException('the generator must never execute this file');
 const SHARED_BYTES = "A\nB";
 const SHARED_INPUT = ['value'=>42];
 function addPair(int $a, int $b): int { return $a + $b; }
+function gathered(mixed ...$given): array { return $given; }
 function calculate(array $input, int $default = 10): int
 {
     $number = $input['number'] ?? $default;
@@ -60,6 +61,10 @@ test('uses defaults', function () {
     expect(SHARED_BYTES)->toBe("A\nB");
     $pairs = ['sample'=>[5,7]];
     expect(addPair(...$pairs['sample']))->toBe(12);
+    [$first,$second,$named] = [[1,2],[3],['number'=>4]];
+    expect(gathered(...$first, ...$second))->toBe([1,2,3]);
+    expect(gathered(...$second, ...$named))->toBe([3,'number'=>4]);
+    expect(fn()=>gathered(...$named, ...$named))->toThrow(Error::class,'overwrites previous argument');
     expect(SHARED_INPUT['value'])->toBe(42);
     $mapped = array_map(fn(int $value): int => $value + 1, ['left'=>1,'right'=>2]);
     expect($mapped)->toBe(['left'=>2,'right'=>3]);
@@ -86,13 +91,18 @@ grep -q 'wrong exception message' "$dest/log"
 echo '<?php test("cycle",function(){ expect(recursiveHelper())->toBeNull(); });' > "$dest/cycle.php"
 echo '<?php test("bad name",function(){ expect(calculate(input: [], missing: 1))->toBe(20); });' > "$dest/unknown.php"
 status=0
-php migration/unit.php "$dest/unknown.php" "$dest/unknown" "$dest/shared.php" || status=$?
-test "$status" = 2
-test ! -f "$dest/unknown/tests.rs"
-status=0
-php migration/unit.php "$dest/cycle.php" "$dest/blocked" "$dest/shared.php" || status=$?
-test "$status" = 2
-test ! -f "$dest/blocked/tests.rs"
+# PHP makes this call, so the case fails with PHP's own error, as in Pest.
+php migration/unit.php "$dest/unknown.php" "$dest/unknown" "$dest/shared.php"
+rustc --edition 2021 --test -D warnings "$dest/unknown/tests.rs" -o "$dest/unknown/run"
+if "$dest/unknown/run" > "$dest/unknown.log" 2>&1; then exit 1; fi
+grep -q 'ServiceException at PHP binding .*(Error)' "$dest/unknown.log"
+# PHP runs a helper that calls itself, so one without an end stops at PHP's limit of memory, which this sets.
+php migration/unit.php "$dest/cycle.php" "$dest/cycle" "$dest/shared.php"
+rustc --edition 2021 --test -D warnings "$dest/cycle/tests.rs" -o "$dest/cycle/run"
+mkdir "$dest/ini"
+echo 'memory_limit=64M' > "$dest/ini/limit.ini"
+if PHP_INI_SCAN_DIR=":$dest/ini" "$dest/cycle/run" > "$dest/cycle.log" 2>&1; then exit 1; fi
+grep -q 'Allowed memory size' "$dest/cycle.log"
 cat > "$dest/nested.php" <<'PHP'
 <?php
 function verifiedValue($inner) {
@@ -242,8 +252,13 @@ function migrationVersion(string $file): int {
 }
 test('dated migration that a helper names',function(){
     expect(migrationVersion('2020_01_01_000000_example.php'))->toBe(4);
-    expect(fn()=>migrationVersion('../context.php'))->toThrow(LogicException::class,'Invalid migration path');
 });
+PHP
+# A path out of the folder of migrations stops the case, and no test can expect that.
+cat > "$dest/outside.php" <<'PHP'
+<?php
+function load(string $file): mixed { return require database_path('migrations/'.$file); }
+test('outside',function(){ expect(fn()=>load('../context.php'))->toThrow(LogicException::class); });
 PHP
 php migration/unit.php "$dest/fixture.php" "$dest/fixture"
 rustc --edition 2021 --test -Dwarnings "$dest/fixture/tests.rs" -o "$dest/fixture/run"
@@ -251,3 +266,7 @@ export UNIT_BOOTSTRAP="$dest/context.php"
 SAMPLE_ENV=testing "$dest/fixture/run"
 if SAMPLE_ENV=local "$dest/fixture/run" > "$dest/blocked.log" 2>&1; then exit 1; fi
 grep -q '2 failed' "$dest/blocked.log"
+php migration/unit.php "$dest/outside.php" "$dest/outside"
+rustc --edition 2021 --test -Dwarnings "$dest/outside/tests.rs" -o "$dest/outside/run"
+if SAMPLE_ENV=testing "$dest/outside/run" > "$dest/outside.log" 2>&1; then exit 1; fi
+grep -q 'Invalid migration path' "$dest/outside.log"

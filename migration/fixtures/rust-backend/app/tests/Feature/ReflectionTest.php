@@ -13,3 +13,10 @@ it('has the keys of the array that a private method gives', function () {
         ->and($coins['notes'])->toBeNull()
         ->and($coins['cents'])->toBe(5);
 });
+
+it('calls a private method with the arguments of a list', function () {
+    $till = new ReflectionClass(Till::class);
+    $coins = (new ReflectionMethod(Till::class, 'withEmpty'))->invokeArgs($till->newInstanceWithoutConstructor(), [['cents' => 7]]);
+
+    expect($coins)->toBe(['cents' => 7, 'notes' => null]);
+});

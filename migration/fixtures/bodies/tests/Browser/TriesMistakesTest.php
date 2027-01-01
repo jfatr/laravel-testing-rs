@@ -27,3 +27,7 @@ it('does not take the exception of another class', function () {
 it('expects another path', function () {
     expect($this->refuses(visit('/orders'), '/second'))->toBe('there');
 });
+it('expects another class than what a method throws in the place of a check', function () {
+    $page = visit('/orders');
+    expect(fn () => $this->mustBeAt($page, '/nowhere'))->toThrow(DomainException::class);
+});

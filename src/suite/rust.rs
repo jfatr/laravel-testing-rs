@@ -9,6 +9,7 @@
 //! - `files/`: the test files, a few in each crate, so that a change of one compiles only those.
 //! - `tests/suite.rs`: the cases of the selected files, and the tables of `facts.rs`.
 use super::{Suite, workers};
+use crate::process::Start;
 use crate::source;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
@@ -270,6 +271,133 @@ pub(super) fn lock(suite: &Suite, phase: &str) -> Result<File> {
     Ok(lock)
 }
 
+/// The files in PHP that every test may use, in the order that they load: Pest.php and `[translate] helpers`.
+fn shared_files(suite: &Suite) -> Result<Vec<PathBuf>> {
+    let mut found = vec![suite.root.join("tests/Pest.php")];
+    for pattern in &suite.config.translate.helpers {
+        let mut files;
+        if pattern.contains(['*', '[', '?', '{']) {
+            let glob = globset::GlobBuilder::new(pattern)
+                .literal_separator(true)
+                .build()?
+                .compile_matcher();
+            // The folder before the first mark.
+            let plain = pattern
+                .split(['*', '[', '?', '{'])
+                .next()
+                .unwrap_or_default();
+            let folder = suite
+                .root
+                .join(plain.rsplit_once('/').map_or("", |(folder, _)| folder));
+            files = super::check::under(&folder, "php");
+            files.retain(|file| {
+                file.strip_prefix(&suite.root)
+                    .is_ok_and(|path| glob.is_match(path))
+            });
+        } else {
+            files = vec![suite.root.join(pattern)];
+        }
+        for file in files {
+            if file.is_file() && !found.contains(&file) {
+                found.push(file);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// `suite rust --check`: which of the cases have no step that needs PHP, read from their steps. It runs none and
+/// compiles nothing.
+pub(super) fn check(
+    suite: &Suite,
+    only: &[String],
+    assumed: &[String],
+    report: Option<&Path>,
+    jobs: usize,
+) -> Result<()> {
+    let backend = suite.backend()?;
+    let targets = suite.select(&backend.tests)?;
+    let _lock = lock(suite, "rust")?;
+    let mut all: BTreeSet<String> = suite.test_files(&[])?.into_iter().collect();
+    all.extend(source::read_manifest(&suite.tests)?.into_keys());
+    all.retain(|path| source::selected(&targets, path));
+    let apart = apart(&backend.not_applicable, &all)?;
+    // The tests of [rust] tests that changed are translated again, as `suite test` does.
+    let mut selected = suite.test_files(only)?;
+    selected.retain(|path| source::selected(&targets, path));
+    super::prepare(suite, jobs, &selected)?;
+    suite.check_enums()?;
+    let manifest = source::read_manifest(&suite.tests)?;
+    let files: Vec<(&String, &serde_json::Value)> = manifest
+        .iter()
+        .filter(|(path, row)| {
+            source::selected(&targets, path)
+                && row["cases"]
+                    .as_array()
+                    .is_some_and(|cases| !cases.is_empty())
+        })
+        .collect();
+    let plan = plan(&files, &suite.excluded()?, &apart, only, &backend.cases)?;
+    let mut cases = Vec::new();
+    for file in &plan {
+        let chosen: std::collections::HashSet<&String> = file.chosen.iter().collect();
+        let of_file = file.cases.iter().filter(|(.., test)| chosen.contains(test));
+        let of_file: Vec<_> = of_file
+            .map(|(function, name, test)| super::check::Case {
+                function: (*function).to_owned(),
+                name: (*name).to_owned(),
+                test: test.clone(),
+            })
+            .collect();
+        if !of_file.is_empty() {
+            cases.push((file.path.to_owned(), of_file));
+        }
+    }
+    ensure!(
+        !cases.is_empty(),
+        "No translated test of [rust] tests is selected"
+    );
+    let krate = suite
+        .resolve(&backend.krate)
+        .canonicalize()
+        .context("The [rust] crate does not exist")?;
+    let home = suite.base.join(".laravel-test/rust");
+    fs::create_dir_all(&home)?;
+    super::browser::Project::of_rust(suite, backend, &home)?.write_facts(&home)?;
+    let read = |name: &str| fs::read_to_string(suite.asset(&format!("unit/{name}")));
+    let mut evaluator = Vec::new();
+    for name in super::browser::EVALUATOR
+        .iter()
+        .chain(&["backend.rs", "language.rs"])
+    {
+        evaluator.push((name.trim_end_matches(".rs").to_owned(), read(name)?));
+    }
+    let checked = super::check::check(&super::check::Input {
+        root: suite.root.clone(),
+        tests: suite.tests.clone(),
+        helpers: backend.helpers.as_ref().map(|path| suite.resolve(path)),
+        assumed: assumed.to_vec(),
+        jobs: super::jobs::table(suite, Some(&krate))?,
+        krate,
+        facts: home.clone(),
+        evaluator,
+        natives: vec![read("testing.rs")?, read("runtime.rs")?],
+        translation: read("project-methods.php")?,
+        bases: bases(suite),
+        shared: shared_files(suite)?,
+        cases,
+    })?;
+    let rows = report.map_or_else(|| home.join("check.jsonl"), Path::to_path_buf);
+    fs::write(&rows, super::check::rows(&checked))
+        .with_context(|| format!("write {}", rows.display()))?;
+    println!(
+        "{}\nEach case with all its reasons: {}",
+        super::check::report(&checked, 40),
+        rows.display()
+    );
+    Ok(())
+}
+
 /// How long the phases of a run took.
 #[derive(Default)]
 struct Times {
@@ -405,6 +533,10 @@ pub(super) fn run(
         "language.rs",
         "spreadsheets.rs",
         "word.rs",
+        "images.rs",
+        "workbooks.rs",
+        "pdfs.rs",
+        "validators.rs",
         "xml.rs",
         "openssl.rs",
     ] {
@@ -571,9 +703,12 @@ pub(super) fn run(
         command
     };
     times.written = lap(&mut clock);
-    project.fit(super::browser::Side::Rust, &home.join("typed.rs"), &|| {
+    let program = project.fit(super::browser::Side::Rust, &home.join("typed.rs"), &|| {
         Ok(cargo())
     })?;
+    if let Some(program) = program {
+        super::programs::clean(&target, &program);
+    }
     times.compiled = lap(&mut clock);
     let mut command = cargo();
     command
@@ -598,11 +733,37 @@ pub(super) fn run(
     if std::env::var_os("RUST_MIN_STACK").is_none() {
         command.env("RUST_MIN_STACK", (16 << 20).to_string());
     }
-    let passed = command.status().context("Cannot start cargo")?.success();
+    let failures = home.join("failures.txt");
+    write_if_changed(&failures, b"")?;
+    command.env("LARAVEL_TESTING_RS_RUST_FAILURES", &failures);
+    let ran = super::skips::run(command, &failures)?;
     times.ran = lap(&mut clock);
+    let mut names: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    for file in &plan {
+        for (_, title, test) in &file.cases {
+            names.insert(test, (file.path, title));
+        }
+    }
+    print!("{}", ran.summary(chosen.len(), times.ran, &names));
+    print!("{}", failed(&fs::read_to_string(&failures)?));
     print!("{reasons}");
     println!("{times}");
-    Ok(passed)
+    Ok(ran.success)
+}
+
+/// Why the cases of a run failed: those that need PHP, and apart those that lack only a class that the project has to
+/// register. Both totals are said, as which of them counts is the project's to decide.
+fn failed(lines: &str) -> String {
+    let count = |kind: &str| lines.lines().filter(|line| *line == kind).count();
+    let (php, class, own) = (count("php"), count("class"), count("own"));
+    if php + class + own == 0 {
+        return String::new();
+    }
+    format!(
+        "Of {} that failed, {php} need PHP, {class} lack a class of the application in Rust and {own} fail for another reason.\nNeed PHP: {php}, or {} with those that lack a class.\n",
+        php + class + own,
+        php + class
+    )
 }
 
 /// The Rust helpers of the project, or none, and their file: the queries that they make are no query of the application.
@@ -720,9 +881,39 @@ fn signatures(tests: &Path) -> Result<String> {
 fn php_test_env(suite: &Suite) -> String {
     let key = php_test_value(suite, "APP_KEY").filter(|key| !key.is_empty());
     let cipher = php_test_value(suite, "APP_CIPHER").filter(|cipher| !cipher.is_empty());
+    // Only their names: a value may be a secret.
+    let defined: Vec<String> = php_test_names(suite).into_iter().collect();
     format!(
-        "\n// The APP_KEY and APP_CIPHER of the PHP tests.\npub mod php_env {{\n    pub static APP_KEY: Option<&str> = {key:?};\n    pub static APP_CIPHER: Option<&str> = {cipher:?};\n}}\n"
+        "\n// The APP_KEY and APP_CIPHER of the PHP tests, and the names of their variables.\npub mod php_env {{\n    pub static APP_KEY: Option<&str> = {key:?};\n    pub static APP_CIPHER: Option<&str> = {cipher:?};\n    pub static DEFINED: &[&str] = &{defined:?};\n}}\n"
     )
+}
+
+/// The variables that the PHP tests start with, which env() finds before one that `putenv()`
+/// changes: those of the suite's `[env]`, of phpunit.xml, and of the one file that Laravel loads.
+/// One that only the shell has is not here.
+fn php_test_names(suite: &Suite) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = suite.config.env.keys().cloned().collect();
+    names.extend(suite.phpunit.variables().into_iter().map(|(name, ..)| name));
+    let text = [".env.testing", ".env"]
+        .iter()
+        .find_map(|name| fs::read_to_string(suite.root.join(name)).ok());
+    names.extend(
+        env_lines(&text.unwrap_or_default())
+            .into_iter()
+            .map(|(name, _)| name),
+    );
+    names
+}
+
+/// The variables of a `.env`.
+fn env_lines(text: &str) -> Vec<(String, String)> {
+    let variable = |line: &str| {
+        let (key, value) = line.split_once('=')?;
+        let key = key.trim().trim_start_matches("export ").to_string();
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        (!key.starts_with('#')).then(|| (key, value.to_string()))
+    };
+    text.lines().filter_map(variable).collect()
 }
 
 /// A variable of the environment of the PHP tests.
@@ -1024,8 +1215,36 @@ pub(super) fn begins_with_rows(root: &Path) -> bool {
     };
     files.flatten().map(|file| file.path()).any(|path| {
         path.extension().is_some_and(|kind| kind == "php")
-            && fs::read_to_string(path)
-                .is_ok_and(|code| code.contains("Testing\\DatabaseTransactions;"))
+            && fs::read_to_string(path).is_ok_and(|code| names_transactions(&code))
+    })
+}
+
+/// Whether the code names Laravel's DatabaseTransactions: whole, or in a list of imports.
+fn names_transactions(code: &str) -> bool {
+    let mut read = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(next) = rest.chars().next() {
+        if let Some(length) = source::skip_php_literal(rest) {
+            rest = &rest[length..];
+        } else {
+            read.push(next);
+            rest = &rest[next.len_utf8()..];
+        }
+    }
+    let is_it = |text: &str| {
+        text.strip_prefix("DatabaseTransactions")
+            .is_some_and(|rest| {
+                !rest.starts_with(|c: char| {
+                    c.is_ascii_alphanumeric() || c == '_' || c == '\\' || !c.is_ascii()
+                })
+            })
+    };
+    read.split("Testing\\").skip(1).any(|after| {
+        let list = after.trim_start().strip_prefix('{');
+        match list.and_then(|list| list.split_once('}')) {
+            Some((list, _)) => list.split(',').any(|name| is_it(name.trim_start())),
+            None => is_it(after),
+        }
     })
 }
 
@@ -1079,6 +1298,11 @@ fn test_crates(
         // The class that it tests by its name, whose PHP says nothing of the application in Rust.
         let stem = Path::new(path).file_stem().and_then(|stem| stem.to_str());
         uses.extend(stem.and_then(|stem| Some(format!("$tests {}", stem.strip_suffix("Test")?))));
+        // `__DIR__` and `__FILE__` are in the folder of the application, and this program runs in its own.
+        let code = code.replace(
+            "std::env::current_dir()",
+            "rust_backend::environment::folder()",
+        );
         let code = source::raising(&code)
             .with_context(|| format!("Cannot read the Rust of {}", source.display()))?;
         let module = module_name(path);
@@ -1091,7 +1315,7 @@ fn test_crates(
             };
             writeln!(
                 cases,
-                "// {title}\n#[test]\nfn {test}() {{\n    rust_backend::run({title:?}, application, {module}::PHP_USES, {call});\n}}"
+                "// {title}\n#[test]\nfn {test}() {{\n    rust_backend::run_case({test:?}, {title:?}, application, {module}::PHP_USES, {call});\n}}"
             )?;
         }
         // PHP_FILE tells the PHP of one file from that of another, and here no PHP runs.
@@ -1493,7 +1717,7 @@ pub(super) fn dump(env: &BTreeMap<String, String>, database: &str, rows: bool) -
             command.env(var, value);
         }
     }
-    let output = command.output().context("Cannot start pg_dump")?;
+    let output = command.answer().context("Cannot start pg_dump")?;
     ensure!(
         output.status.success(),
         "pg_dump of {} failed: {}",
@@ -1511,7 +1735,9 @@ fn clean_schema(dump: &str) -> String {
     let mut sql = String::new();
     let mut open = false;
     let mut quote: Option<String> = None;
-    for line in dump.lines() {
+    for line in dump.split_inclusive('\n') {
+        // A text keeps its \r\n, which str::lines() takes.
+        let line = line.strip_suffix('\n').unwrap_or(line);
         let between = !open && quote.is_none();
         let skip = line.starts_with("--")
             || line.starts_with('\\')
@@ -1609,8 +1835,8 @@ fn quotes(line: &str, open: &mut Option<String>) {
     }
 }
 
-// The database connection of the PHP tests: the application's .env, its .env.testing, the
-// <env> of phpunit.xml, this process's environment and the suite's [env], each over the one
+// The database connection of the PHP tests: the application's .env, its .env.testing, this
+// process's environment, the <env> of phpunit.xml and the suite's [env], each over the one
 // before, as the PHP tests get them (the suite's [env] is set last when it starts PHP).
 pub(super) fn php_env(suite: &Suite) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
@@ -1618,31 +1844,16 @@ pub(super) fn php_env(suite: &Suite) -> BTreeMap<String, String> {
         let Ok(text) = fs::read_to_string(suite.root.join(name)) else {
             continue;
         };
-        for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let key = key.trim().trim_start_matches("export ").to_string();
-            if key.starts_with('#') {
-                continue;
-            }
-            env.insert(
-                key,
-                value
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'')
-                    .to_string(),
-            );
-        }
-    }
-    for (name, value, _) in suite.phpunit.variables() {
-        env.insert(name, value);
+        env.extend(env_lines(&text));
     }
     for key in ["DB_HOST", "DB_PORT", "DB_USERNAME", "DB_PASSWORD"] {
         if let Ok(value) = std::env::var(key) {
             env.insert(key.to_string(), value);
         }
+    }
+    // With the shell's value for those that phpunit.xml does not force.
+    for (name, value) in suite.variables() {
+        env.insert(name, value.to_string_lossy().into_owned());
     }
     env.extend(suite.config.env.clone());
     env
@@ -1668,6 +1879,32 @@ mod tests {
         let grouped = says("use laravel::{\n    db,\n    notification,\n};");
         fs::remove_dir_all(&base).unwrap();
         assert!(!own && whole && grouped);
+    }
+
+    #[test]
+    fn the_transactions_of_laravel_are_known_by_any_of_their_names() {
+        let testing = "Illuminate\\Foundation\\Testing\\";
+        for code in [
+            "use T\\DatabaseTransactions;",
+            "use T\\DatabaseTransactions as Rows;",
+            "use T\\{RefreshDatabase,\n    DatabaseTransactions as Rows, WithFaker};",
+            "uses(\\T\\DatabaseTransactions::class)->in('Feature');",
+            "pest()->extend(TestCase::class)->use(\\T\\DatabaseTransactions::class);",
+        ] {
+            let code = code.replace("T\\", testing);
+            assert!(names_transactions(&code), "{code}");
+        }
+        for code in [
+            "use T\\RefreshDatabase;",
+            "use T\\{RefreshDatabase, WithFaker}; class DatabaseTransactions {}",
+            "use T\\DatabaseTransactionsManager;",
+            "// use T\\DatabaseTransactions;",
+            "use T\\{RefreshDatabase, /* DatabaseTransactions */ WithFaker};",
+            "it('says T\\DatabaseTransactions;');",
+        ] {
+            let code = code.replace("T\\", testing);
+            assert!(!names_transactions(&code), "{code}");
+        }
     }
 
     #[test]
@@ -1783,7 +2020,7 @@ mod tests {
         assert!(
             code.contains(r#"pub const PHP_USES: &[&str] = &["App\\Jobs\\B", "$file tests/BTest.php", "$tests B"];"#)
                 && selected.cases.contains(&format!(
-                    r#"run("it b", application, {b}::PHP_USES, {b}::it_b);"#
+                    r#"run_case("BTest__it_b", "it b", application, {b}::PHP_USES, {b}::it_b);"#
                 )),
             "{code}{}",
             selected.cases
@@ -1862,6 +2099,15 @@ mod tests {
         assert_eq!(
             facts,
             "#[export_name = \"laravel_test_app_NAMES\"]\npub static APP_NAMES: &[(&str, &[&str])] = &[(\"a; b\", &[\"pub static X: &str = \"])];\n"
+        );
+    }
+
+    #[test]
+    fn a_run_counts_what_lacks_a_class_apart_from_what_needs_php() {
+        assert_eq!(failed(""), "");
+        assert_eq!(
+            failed("php\nclass\nown\nphp\nclass\nphp\n"),
+            "Of 6 that failed, 3 need PHP, 2 lack a class of the application in Rust and 1 fail for another reason.\nNeed PHP: 3, or 5 with those that lack a class.\n"
         );
     }
 
@@ -2036,6 +2282,12 @@ mod tests {
             clean_schema(dump),
             "CREATE FUNCTION f() RETURNS void AS $body$\nBEGIN\nSET LOCAL search_path TO reporting;\n-- inside\n\nEND;\n$body$ LANGUAGE plpgsql;\nCREATE TABLE t (\n    note text DEFAULT '\n-- kept'\n);\n"
         );
+    }
+
+    #[test]
+    fn schema_keeps_the_ends_of_line_of_a_text() {
+        let dump = "INSERT INTO public.t VALUES ('a\r\nb\r\n');\n";
+        assert_eq!(clean_schema(dump), dump);
     }
 
     #[test]

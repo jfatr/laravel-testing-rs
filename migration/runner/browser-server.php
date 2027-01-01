@@ -126,8 +126,8 @@ require $root.'/vendor/autoload.php';
         });
         if ($user === null) return;
         // actingAs(): until the page signs out, or signs somebody else in.
-        [$class, $key] = $user;
-        $out = "$lane/signed-out";
+        [$class, $key, $turn] = $user;
+        $out = "$lane/signed-out-$turn";
         if (is_file($out)) return;
         $app->make('events')->listen([Illuminate\Auth\Events\Logout::class, Illuminate\Auth\Events\Login::class], static fn () => touch($out));
         $model = $class::query()->find($key);
@@ -162,8 +162,8 @@ require $root.'/vendor/autoload.php';
         return ['__object' => [$value::class, (object) $properties]];
     };
     $lines = '';
-    $caught = static function (string $facade, object $what, string $how, array $with = []) use (&$lines, $plain): void {
-        $lines .= json_encode(['facade' => $facade, 'class' => $what::class, 'how' => $how, 'with' => $with, 'object' => $plain($what)], JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION)."\n";
+    $caught = static function (string $facade, object $what, string $how, array $with = [], ?array $to = null) use (&$lines, $plain): void {
+        $lines .= json_encode(['facade' => $facade, 'class' => $what::class, 'how' => $how, 'with' => $with, 'to' => $to, 'object' => $plain($what)], JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION)."\n";
     };
     $chain = static fn (object $job): array => array_map(static fn ($next) => (is_string($next) ? unserialize($next) : $next)::class, $job->chained ?? []);
     if (isset($fakes['Mail'])) {
@@ -174,8 +174,9 @@ require $root.'/vendor/autoload.php';
     if (isset($fakes['Notification'])) {
         $fake = $app->make(Illuminate\Notifications\ChannelManager::class);
         foreach ($fake->sentNotifications() as $keys) foreach ($keys as $classes) foreach ($classes as $sent) foreach ($sent as $one) {
+            // Laravel's fake tells them apart by these two: two users may have one address.
             $to = $one['notifiable'];
-            $caught('Notification', $one['notification'], 'sent', array_values(array_filter([(string) ($to->email ?? ''), ...array_filter((array) ($to->routes['mail'] ?? []), is_string(...))])));
+            $caught('Notification', $one['notification'], 'sent', to: [$to::class, $plain($to->getKey())]);
         }
     }
     if (isset($fakes['Queue'])) foreach ($app->make('queue')->pushedJobs() as $pushed) foreach ($pushed as $one) {

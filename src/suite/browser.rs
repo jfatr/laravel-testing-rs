@@ -5,6 +5,7 @@
 //! `.laravel-test/browser/` that compile it: `php`, over the models that `models.php` writes from the
 //! application in PHP, and `rust`, over the application's own.
 use super::{Suite, rust, workers};
+use crate::process::Start;
 use crate::source;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -49,7 +50,7 @@ fn tests() -> Vec<String> {
 }
 
 /// The files of migration/unit that the evaluator (backend.rs) has as modules, in every crate.
-const EVALUATOR: &[&str] = &[
+pub(super) const EVALUATOR: &[&str] = &[
     "laravel_data.rs",
     "doubles.rs",
     "doubled_disks.rs",
@@ -69,8 +70,15 @@ const EVALUATOR: &[&str] = &[
     "wire.rs",
     "checkout.rs",
     "fixtures.rs",
+    "caches.rs",
+    "guzzle.rs",
+    "support.rs",
     "spreadsheets.rs",
     "word.rs",
+    "images.rs",
+    "workbooks.rs",
+    "pdfs.rs",
+    "validators.rs",
     "xml.rs",
     "openssl.rs",
     "processes.rs",
@@ -301,12 +309,9 @@ pub(super) fn run(
         .iter()
         .any(|row| matches!(row.verdict, PASSES | "passes"));
     Ok(passed
-        && rows.iter().all(|row| {
-            matches!(
-                row.verdict,
-                PASSES | "passes" | CANNOT | "needs PHP" | "skipped by the test"
-            )
-        }))
+        && rows
+            .iter()
+            .all(|row| is_accepted(row.verdict, row.php.as_ref(), row.rust.as_ref())))
 }
 
 /// `rust_data`: the process that makes the rows of the factories in Rust, compiled for the application as it
@@ -330,7 +335,7 @@ pub(super) fn data(suite: &Suite) -> Result<PathBuf> {
         .current_dir(home.join("process"))
         .args(["build", "--quiet"])
         .env("CARGO_TARGET_DIR", home.join("target"))
-        .status()
+        .finish()
         .context("Cannot start cargo")?;
     ensure!(
         status.success(),
@@ -339,11 +344,16 @@ pub(super) fn data(suite: &Suite) -> Result<PathBuf> {
     Ok(home.join("target/debug/laravel-test-data"))
 }
 
+/// What `models` writes of `created`, `updated` and `deleted` is in listeners, which an application has to ask for.
+const MODEL_LISTENERS: &str =
+    ".with_events(|events, _| { events.discover(\"laravel_test_models\"); })";
+
 const PASSES: &str = "passes on both";
 const FAILS: &str = "fails on both";
 const ONLY_PHP: &str = "only PHP passes";
 const ONLY_RUST: &str = "only Rust passes";
 const CANNOT: &str = "can't be compared";
+const LACKS: &str = "the application in Rust lacks a class";
 const LOST: &str = "didn't run";
 
 struct Row<'a> {
@@ -386,6 +396,7 @@ impl<'a> Row<'a> {
                     "passed" => ("passes", String::new()),
                     "skipped" => ("skipped by the test", one.message.clone()),
                     "needs_php" => ("needs PHP", one.message.clone()),
+                    "lacks_class" => (LACKS, one.message.clone()),
                     "not_run" => (LOST, one.message.clone()),
                     _ => ("fails", one.message.clone()),
                 },
@@ -412,6 +423,18 @@ impl<'a> Row<'a> {
     }
 }
 
+/// Whether the command can end well with this case: what cannot be compared does not hide a failure.
+fn is_accepted(verdict: &str, php: Option<&Outcome>, rust: Option<&Outcome>) -> bool {
+    match verdict {
+        PASSES | "passes" | "needs PHP" | "skipped by the test" => true,
+        CANNOT | LACKS => ![php, rust]
+            .iter()
+            .flatten()
+            .any(|one| one.status == "failed"),
+        _ => false,
+    }
+}
+
 /// What two results of a case say. One that is missing or skipped is never a pass.
 fn compared(php: Option<&Outcome>, rust: Option<&Outcome>) -> (&'static str, String) {
     let (Some(php), Some(rust)) = (php, rust) else {
@@ -425,15 +448,19 @@ fn compared(php: Option<&Outcome>, rust: Option<&Outcome>) -> (&'static str, Str
     for (verdict, statuses) in [
         (LOST, &["not_run"][..]),
         (CANNOT, &["needs_php", "skipped"]),
+        (LACKS, &["lacks_class"]),
     ] {
-        let said: Vec<String> = [(php, Side::Php), (rust, Side::Rust)]
+        let sides = [(php, Side::Php), (rust, Side::Rust)];
+        let is_so = |one: &Outcome| statuses.contains(&one.status.as_str());
+        if !sides.iter().any(|(one, _)| is_so(one)) {
+            continue;
+        }
+        let said: Vec<String> = sides
             .iter()
-            .filter(|(one, _)| statuses.contains(&one.status.as_str()))
+            .filter(|(one, _)| is_so(one) || verdict == CANNOT && one.status == "failed")
             .map(|(one, side)| format!("against {}: {}", side.application(), one.message))
             .collect();
-        if !said.is_empty() {
-            return (verdict, said.join("; "));
-        }
+        return (verdict, said.join("; "));
     }
     match (php.status.as_str(), rust.status.as_str()) {
         ("passed", "passed") => (PASSES, String::new()),
@@ -579,7 +606,7 @@ impl<'a> Project<'a> {
         let template = if driver == "sqlite" {
             home.join("template.sqlite").display().to_string()
         } else {
-            format!("{}_{kind}", suite.config.database)
+            template_name(&suite.config.database, kind, &home)?
         };
         Ok(Self {
             suite,
@@ -657,6 +684,7 @@ impl<'a> Project<'a> {
         let mut command = Command::new("php");
         command
             .current_dir(&self.suite.root)
+            .envs(self.suite.variables())
             .envs(&self.suite.config.env)
             .env("APP_ENV", "testing")
             .env("DB_CONNECTION", &self.driver)
@@ -690,16 +718,27 @@ impl<'a> Project<'a> {
     fn models(&self) -> Result<()> {
         let template_exists = self.template_exists()?;
         let record = self.home.join("inputs.txt");
-        let state = inputs::state(&self.suite.root);
+        let (paths, databases) = self.more_inputs();
+        let more = inputs::More {
+            paths: &paths,
+            databases: &databases,
+        };
+        let state = inputs::state(&self.suite.root, &more);
         let read = self.home.join("sources.txt");
         let sources = sources(&self.suite.root)?;
-        let version = format!(
-            "{} {} {} {} {} {} {} {}\n",
+        // What the database comes from, and then what only the models and the facts do.
+        let built = format!(
+            "{} {} {} {} {} {} {} {} {}",
             env!("CARGO_PKG_VERSION"),
             self.driver,
-            self.data_folders(),
             runner_digest(self.suite)?,
-            self.browser.database.as_deref().unwrap_or_default(),
+            match &self.browser.database {
+                Some(database) if self.driver == "pgsql" => {
+                    let dump = rust::dump(&self.env, database, true)?;
+                    format!("{database} {}", contents(&String::from_utf8_lossy(&dump)))
+                }
+                _ => String::new(),
+            },
             match &self.browser.boot {
                 Some(boot) => super::digest(&self.suite.resolve(boot))?,
                 None => String::new(),
@@ -710,19 +749,31 @@ impl<'a> Project<'a> {
             },
             // What the configuration gives to its PHP.
             super::digest_text(&format!(
-                "{:?} {:?} {:?}",
+                "{:?} {:?}",
                 self.suite.config.env,
-                self.browser.tests,
                 self.suite
                     .config
                     .template
                     .as_ref()
                     .map(|template| (&template.seeder, template.seed))
+            )),
+            self.php_identity()?,
+            self.shell(&state, &sources),
+        );
+        let rust = self.suite.config.rust.as_ref();
+        let sorted = |names: &[String]| names.iter().cloned().collect::<BTreeSet<_>>();
+        let version = format!(
+            "{built}\n{}\n",
+            super::digest_text(&format!(
+                "{:?} {:?}",
+                sorted(&self.browser.tests),
+                sorted(rust.map_or(&[][..], |rust| &rust.data))
             ))
         );
         let mark = self.home.join("inputs.version");
-        let changed = inputs::changed(&self.suite.root, &record);
-        let same = fs::read_to_string(&mark).is_ok_and(|known| known == version);
+        let changed = inputs::changed(&self.suite.root, &more, &record);
+        let written = fs::read_to_string(&mark).unwrap_or_default();
+        let same = written.lines().next() == Some(built.as_str());
         let known = fs::read_to_string(&read).unwrap_or_default();
         let mut others = other_sources(&known, &sources);
         if self.remote {
@@ -733,7 +784,7 @@ impl<'a> Project<'a> {
             || !same
             || !template_exists
             || others.iter().any(|path| !path.starts_with("tests/"));
-        if !whole && others.is_empty() {
+        if !whole && others.is_empty() && written == version {
             return Ok(());
         }
         println!(
@@ -741,26 +792,109 @@ impl<'a> Project<'a> {
             changed
                 .or_else(|| others.first().map(|path| (*path).to_owned()))
                 .filter(|_| same)
-                .unwrap_or_else(|| if same {
+                .unwrap_or_else(|| if !same {
+                    "its first time, another version of this command or of PHP, or another environment or database".into()
+                } else if !template_exists {
                     format!("its database {} is gone", self.template)
                 } else {
-                    "its first time, or another version of this command".into()
+                    "other tests or folders of data in the configuration".into()
                 })
         );
         // Until everything is written nothing says that it is.
         let _ = fs::remove_file(&mark);
         if whole {
+            // The application can ask the database as it boots, and gets the empty one that migrate:fresh takes.
+            if self.driver == "sqlite" && !Path::new(&self.template).exists() {
+                fs::write(&self.template, b"")?;
+            }
+            self.done(
+                self.php("runner/browser-schema.php").arg("check"),
+                "use a database of its own",
+            )?;
             self.make_template()?;
         }
         self.read_application()?;
         ensure!(
-            inputs::state(&self.suite.root) == state && self::sources(&self.suite.root)? == sources,
+            inputs::state(&self.suite.root, &more) == state
+                && self::sources(&self.suite.root)? == sources,
             "The application in PHP changed while its models were written: run the command again"
         );
         fs::write(&record, state)?;
         fs::write(&read, sources)?;
         fs::write(&mark, version)?;
         Ok(())
+    }
+
+    /// `[template] paths`, and the databases of the suite, which may be files in them.
+    fn more_inputs(&self) -> (Vec<&str>, Vec<&str>) {
+        let config = &self.suite.config;
+        let paths = config.template.as_ref().map_or(&[][..], |one| &one.paths);
+        (
+            paths.iter().map(String::as_str).collect(),
+            config.databases.iter().map(String::as_str).collect(),
+        )
+    }
+
+    /// The PHP of the application: its version, its extensions and its configuration, as a template's mark has them.
+    fn php_identity(&self) -> Result<String> {
+        const ASK: &str = "$known = get_defined_constants(true); unset($known['user']);
+            $loaded = array_map(phpversion(...), array_combine(get_loaded_extensions(), get_loaded_extensions()));
+            $files = array_filter([(string) php_ini_loaded_file(), ...array_map(trim(...), explode(',', (string) php_ini_scanned_files()))]);
+            echo \"\\n\", hash('sha256', serialize([$known, $loaded, array_map(static fn ($file) => hash_file('sha256', $file), $files)]));";
+        let output = self
+            .template_php()
+            .args(["-r", ASK])
+            .answer_with(Stdio::inherit())
+            .context("Cannot start php")?;
+        ensure!(output.status.success(), "Cannot ask php for its version");
+        let said = String::from_utf8_lossy(&output.stdout);
+        Ok(said.lines().last().unwrap_or_default().to_owned())
+    }
+
+    /// The variables of the shell that the PHP of the application names, with their values, as a digest. A name that it
+    /// makes as it runs, or that only a class of a package has, is not seen.
+    fn shell(&self, state: &str, sources: &str) -> String {
+        let root = &self.suite.root;
+        let listed = [state, sources];
+        let listed = listed.iter().flat_map(|list| list.lines());
+        let mut files: BTreeSet<PathBuf> = listed
+            .filter_map(|line| line.split_once(' '))
+            .map(|(_, path)| root.join(path))
+            .collect();
+        // The defaults of a package, which Laravel joins with the application's.
+        let inside = |folder: PathBuf| {
+            fs::read_dir(folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+        };
+        for package in inside(root.join("vendor")).flat_map(inside) {
+            files.extend(inside(package.join("config")));
+        }
+        // Those that the PHP of this command gets from elsewhere.
+        let mut given: BTreeSet<String> = [
+            "APP_ENV",
+            "DB_CONNECTION",
+            "DB_DATABASE",
+            "DB_URL",
+            "DATABASE_URL",
+        ]
+        .map(str::to_owned)
+        .into();
+        given.extend(self.suite.config.env.keys().cloned());
+        let forced = self.suite.phpunit.variables().into_iter();
+        given.extend(
+            forced
+                .filter(|(_, _, forced)| *forced)
+                .map(|(name, _, _)| name),
+        );
+        let shell = std::env::vars_os().filter_map(|(name, value)| {
+            let name = name.into_string().ok()?;
+            let value = value.to_string_lossy().into_owned();
+            (!given.contains(&name)).then_some((name, value))
+        });
+        super::digest_text(&format!("{:?}", named(&files, shell.collect())))
     }
 
     /// The database of the application, and its schema.
@@ -845,7 +979,7 @@ impl<'a> Project<'a> {
     }
 
     fn done(&self, command: &mut Command, what: &str) -> Result<()> {
-        let status = command.status().context("Cannot start php")?;
+        let status = command.finish().context("Cannot start php")?;
         ensure!(
             status.success(),
             "Cannot {what}: the tests would run on old models. See the error above"
@@ -873,8 +1007,7 @@ impl<'a> Project<'a> {
             }
         }
         let output = command
-            .stderr(Stdio::inherit())
-            .output()
+            .answer_with(Stdio::inherit())
             .context("Cannot start php")?;
         ensure!(
             output.status.success(),
@@ -936,7 +1069,7 @@ impl<'a> Project<'a> {
                 },
                 None => Vec::new(),
             })
-            .output()
+            .answer()
             .context("Cannot start php")?;
         // Laravel makes a database that is missing when it may ask, and --force doesn't.
         ensure!(
@@ -953,7 +1086,7 @@ impl<'a> Project<'a> {
         if self.driver == "pgsql" {
             return rust::dump(&self.env, &self.template, true);
         }
-        let output = self.php("runner/browser-schema.php").output()?;
+        let output = self.php("runner/browser-schema.php").answer()?;
         ensure!(
             output.status.success(),
             "Cannot read the schema: {}",
@@ -1365,44 +1498,133 @@ impl<'a> Project<'a> {
         self.home.join(format!("missing-{}.json", side.name()))
     }
 
-    /// What the crate of this side lacks of typed.rs: the item => what rustc says. It holds while the
-    /// application's own source is the same.
+    /// What the crate of this side lacks of typed.rs: the item => what rustc says. After an edit of the application it
+    /// still holds for what no edited file may define; the compiler says the rest again.
     fn missing(&self, side: Side) -> Result<BTreeMap<String, String>> {
         let Ok(text) = fs::read(self.missing_file(side)) else {
             return Ok(BTreeMap::new());
         };
         let known: Value = serde_json::from_slice(&text)?;
-        if known["source"].as_str() != Some(self.source(side)?.as_str()) {
+        let source = self.source(side)?;
+        // Of a command before this one.
+        let Ok(before) =
+            serde_json::from_value::<BTreeMap<String, String>>(known["source"].clone())
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let mut missing: BTreeMap<String, String> =
+            serde_json::from_value(known["missing"].clone())?;
+        if before == source {
+            return Ok(missing);
+        }
+        // What the crate takes of others, and each state as PHP has it.
+        if [MANIFEST, FACTS]
+            .iter()
+            .any(|name| before.get(*name) != source.get(*name))
+        {
             return Ok(BTreeMap::new());
         }
-        Ok(serde_json::from_value(known["missing"].clone())?)
+        let root = self.models_source(side)?;
+        let edited = source
+            .iter()
+            .filter(|(path, digest)| before.get(*path) != Some(digest))
+            .map(|(path, _)| declared(&root.join(path)))
+            .collect::<Result<Vec<_>>>()?;
+        let edited: Vec<Edited> = edited.iter().map(|code| Edited::new(code)).collect();
+        missing.retain(|item, why| !edited.iter().any(|file| file.may_define(item, why)));
+        Ok(missing)
     }
 
-    /// A digest of the models of this side.
-    fn source(&self, side: Side) -> Result<String> {
-        let root = match side {
+    fn models_source(&self, side: Side) -> Result<PathBuf> {
+        Ok(match side {
             Side::Php => self.home.join("models/src"),
             Side::Rust => self.krate()?.join("src"),
-        };
-        let mut hash = String::new();
-        let mut pending = vec![root];
-        while let Some(folder) = pending.pop() {
-            let mut entries: Vec<PathBuf> = fs::read_dir(&folder)?
-                .flatten()
-                .map(|entry| entry.path())
-                .collect();
-            entries.sort();
-            for path in entries {
-                if path.is_dir() {
-                    pending.push(path);
-                } else {
-                    hash.push_str(&super::digest(&path)?);
+        })
+    }
+
+    /// What rustc gets of the application in Rust besides its source, and the folders of its local packages: the
+    /// features, the versions, the flags and the compiler decide which models there are too.
+    fn rust_inputs(&self) -> Result<(String, Vec<PathBuf>)> {
+        let output = Command::new("cargo")
+            .current_dir(&self.home)
+            .args(["metadata", "--format-version", "1", "--manifest-path"])
+            .arg(self.krate()?.join("Cargo.toml"))
+            .answer_with(Stdio::inherit())
+            .context("Cannot start cargo")?;
+        ensure!(
+            output.status.success(),
+            "Cargo cannot read the crate of the application in Rust: see the error above"
+        );
+        let known: Value = serde_json::from_slice(&output.stdout)?;
+        let mut folders = BTreeSet::new();
+        for package in known["packages"].as_array().into_iter().flatten() {
+            if !package["source"].is_null() {
+                continue;
+            }
+            for target in package["targets"].as_array().into_iter().flatten() {
+                let kinds = target["kind"].as_array().into_iter().flatten();
+                let is_library = kinds
+                    .filter_map(Value::as_str)
+                    .any(|kind| kind.ends_with("lib") || kind == "proc-macro");
+                let path = target["src_path"].as_str().map(Path::new);
+                if let Some(folder) = path.and_then(Path::parent).filter(|_| is_library) {
+                    folders.insert(folder.to_owned());
                 }
             }
         }
-        hash.push_str(&super::digest(&self.home.join("facts/typed.rs"))?);
-        use sha2::Digest;
-        Ok(super::hex(&sha2::Sha256::digest(hash)))
+        let rustc = Command::new("rustc")
+            .current_dir(&self.home)
+            .arg("-vV")
+            .answer()
+            .context("Cannot start rustc")?;
+        let flags = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"].map(std::env::var_os);
+        let configured = crate::codegen::configured_flags(&self.home);
+        let given = format!(
+            "{} {flags:?} {:?} {}",
+            super::digest_text(&String::from_utf8_lossy(&output.stdout)),
+            configured.map(|path| super::digest(&path)).transpose()?,
+            String::from_utf8_lossy(&rustc.stdout)
+        );
+        Ok((given, folders.into_iter().collect()))
+    }
+
+    /// The digest of what each file declares, of those that the models of this side come from, and of what else Cargo gets.
+    fn source(&self, side: Side) -> Result<BTreeMap<String, String>> {
+        let root = self.models_source(side)?;
+        let (given, mut pending) = match side {
+            Side::Php => (String::new(), vec![root.clone()]),
+            Side::Rust => self.rust_inputs()?,
+        };
+        let mut digests = BTreeMap::new();
+        while let Some(folder) = pending.pop() {
+            for entry in fs::read_dir(&folder)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    // What Cargo makes, when the library is beside its manifest.
+                    if !path.join("CACHEDIR.TAG").is_file() && !path.ends_with(".git") {
+                        pending.push(path);
+                    }
+                } else {
+                    // That of another local package keeps its whole path.
+                    let name = path.strip_prefix(&root).unwrap_or(&path);
+                    let name = name.display().to_string();
+                    digests.insert(name, super::digest_text(&declared(&path)?));
+                }
+            }
+        }
+        digests.insert(
+            FACTS.into(),
+            super::digest(&self.home.join("facts/typed.rs"))?,
+        );
+        let mut manifests = given;
+        for name in ["Cargo.toml", "Cargo.lock"] {
+            let path = root.with_file_name(name);
+            if path.is_file() {
+                manifests.push_str(&super::digest(&path)?);
+            }
+        }
+        digests.insert(MANIFEST.into(), manifests);
+        Ok(digests)
     }
 
     fn suite_rs(&self, side: Side, cases: &[Case]) -> Result<String> {
@@ -1453,7 +1675,7 @@ impl<'a> Project<'a> {
                 .collect();
             write!(
                 out,
-                "pub const CONFIGURE: Option<rust_backend::Configure> = None;\npub fn application() -> laravel::foundation::ApplicationBuilder {{\n    laravel::Application::configure().for_testing(env!(\"CARGO_MANIFEST_DIR\")).with_envs([(\"APP_KEY\", php_env::APP_KEY.unwrap_or_default()){stores}])\n}}\n"
+                "pub const CONFIGURE: Option<rust_backend::Configure> = None;\npub fn application() -> laravel::foundation::ApplicationBuilder {{\n    laravel::Application::configure().for_testing(env!(\"CARGO_MANIFEST_DIR\")){MODEL_LISTENERS}.with_envs([(\"APP_KEY\", php_env::APP_KEY.unwrap_or_default()){stores}])\n}}\n"
             )?;
         } else {
             writeln!(
@@ -1518,7 +1740,7 @@ impl<'a> Project<'a> {
                 // the application in Rust do. What it configures comes with its crate, and wants its environment.
                 writeln!(
                     out,
-                    "pub fn application() -> laravel::foundation::ApplicationBuilder {{\n    laravel::Application::configure().for_testing(env!(\"CARGO_MANIFEST_DIR\")).with_envs([{envs}])\n}}\n"
+                    "pub fn application() -> laravel::foundation::ApplicationBuilder {{\n    laravel::Application::configure().for_testing(env!(\"CARGO_MANIFEST_DIR\")){MODEL_LISTENERS}.with_envs([{envs}])\n}}\n"
                 )?;
             }
         }
@@ -1608,16 +1830,18 @@ impl<'a> Project<'a> {
         } else {
             "format!(\"{TEMPLATE}_{number}\")".to_owned()
         };
+        let (paths, databases) = self.more_inputs();
         let marked = self.database_url("\u{1}");
         let (before, after) = marked.split_once('\u{1}').context("a database URL")?;
         Ok(format!(
-            "mod settings {{\n    pub const DRIVER: &str = {:?};\n    pub const TEMPLATE: &str = {:?};\n    pub const ROOT: &str = {:?};\n    pub const LANES: &str = {:?};\n    pub const SERVER: &str = {:?};\n    pub const INPUTS: &str = {:?};\n    pub static ENV: &[(&str, &str)] = &[{env}];\n    pub fn lane(number: usize) -> String {{\n        {lane}\n    }}\n    pub fn database_url(database: &str) -> String {{\n        format!(\"{{}}{{database}}{{}}\", {before:?}, {after:?})\n    }}\n}}\n",
+            "mod settings {{\n    pub const DRIVER: &str = {:?};\n    pub const TEMPLATE: &str = {:?};\n    pub const ROOT: &str = {:?};\n    pub const LANES: &str = {:?};\n    pub const SERVER: &str = {:?};\n    pub const INPUTS: &str = {:?};\n    pub const SCHEMA: &str = {:?};\n    pub const PATHS: &[&str] = &{paths:?};\n    pub const DATABASES: &[&str] = &{databases:?};\n    pub static ENV: &[(&str, &str)] = &[{env}];\n    pub fn lane(number: usize) -> String {{\n        {lane}\n    }}\n    pub fn database_url(database: &str) -> String {{\n        format!(\"{{}}{{database}}{{}}\", {before:?}, {after:?})\n    }}\n}}\n",
             self.driver,
             self.template,
             self.suite.root.display().to_string(),
             lanes.display().to_string(),
             server.display().to_string(),
             self.home.join("inputs.txt").display().to_string(),
+            self.home.join("facts/schema.sql").display().to_string(),
         ))
     }
 
@@ -1640,23 +1864,23 @@ impl<'a> Project<'a> {
         self.fit(side, &self.home.join(side.name()).join("typed.rs"), &|| {
             self.cargo(side)
         })
+        .map(|_| ())
     }
 
-    /// Compiles with `cargo` until typed.rs has only what the models of the side have.
+    /// Compiles with `cargo` until typed.rs has only what the models of the side have, and gives the program.
     pub(super) fn fit(
         &self,
         side: Side,
         typed: &Path,
         cargo: &dyn Fn() -> Result<Command>,
-    ) -> Result<()> {
+    ) -> Result<Option<PathBuf>> {
         for _ in 0..4 {
             let output = cargo()?
                 .args(["--no-run", "--message-format=json"])
-                .stderr(Stdio::inherit())
-                .output()
+                .answer_with(Stdio::inherit())
                 .context("Cannot start cargo")?;
             if output.status.success() {
-                return Ok(());
+                return Ok(program(&String::from_utf8_lossy(&output.stdout)));
             }
             let (found, others) = self.lacking(typed, &String::from_utf8_lossy(&output.stdout))?;
             if found.is_empty() {
@@ -1775,7 +1999,7 @@ impl<'a> Project<'a> {
         let status = command
             .stdout(output.try_clone()?)
             .stderr(output)
-            .status()
+            .finish()
             .context("Cannot start cargo")?;
         let mut found = BTreeMap::new();
         for line in fs::read_to_string(&files.results)?.lines() {
@@ -1809,9 +2033,12 @@ impl<'a> Project<'a> {
             "A case that wasn't chosen ran"
         );
         // The exit of the tests and their results say the same, or something isn't counted.
-        let failed = found
-            .values()
-            .any(|one| matches!(one.status.as_str(), "failed" | "needs_php" | "not_run"));
+        let failed = found.values().any(|one| {
+            matches!(
+                one.status.as_str(),
+                "failed" | "needs_php" | "lacks_class" | "not_run"
+            )
+        });
         if !status.success() || failed || found.len() < known.len() {
             println!(
                 "The run against {} ended with {status}: its output is in {}",
@@ -2164,24 +2391,182 @@ fn without(typed: &str, missing: &BTreeMap<String, String>) -> String {
         })
 }
 
+/// The keys of `Project::source` that are no file of it.
+const MANIFEST: &str = "the manifest";
+const FACTS: &str = "the facts";
+
+/// What a file of the application declares: what its functions do gives the tests no name that they lacked.
+fn declared(path: &Path) -> Result<String> {
+    let code = fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?;
+    let code = String::from_utf8_lossy(&code);
+    // An image or a page that the application embeds is no Rust.
+    if path.extension().is_none_or(|extension| extension != "rs") {
+        return Ok(code.into_owned());
+    }
+    Ok(crate::source::declarations(&code).unwrap_or_else(|_| code.into_owned()))
+}
+
+/// A file of the application that declares something else since the build that said what the application lacks.
+struct Edited<'c> {
+    code: &'c str,
+    words: BTreeSet<&'c str>,
+    /// The names that its types and its `impl` have before their braces: of what it may add something to.
+    heads: BTreeSet<&'c str>,
+    /// It may show or write what has its name in another file.
+    shows: bool,
+}
+
+impl<'c> Edited<'c> {
+    fn new(code: &'c str) -> Self {
+        let has = |texts: &[&str]| texts.iter().any(|text| code.contains(text));
+        let words = |text: &'c str| {
+            text.split(|letter: char| !letter.is_alphanumeric() && letter != '_')
+                .filter(|word| !word.is_empty())
+        };
+        let all: BTreeSet<&str> = words(code).collect();
+        // A macro writes types of any name that it is given.
+        let heads = if has(&["!(", "! {", "!{", "!["]) {
+            all.clone()
+        } else {
+            ["struct ", "enum ", "union ", "trait ", "impl ", "impl<"]
+                .iter()
+                .flat_map(|word| code.split(word).skip(1))
+                .flat_map(|rest| words(rest.split(['{', ';']).next().unwrap_or_default()))
+                .collect()
+        };
+        Self {
+            code,
+            words: all,
+            heads,
+            shows: has(&[
+                "pub mod ",
+                "pub use ",
+                "pub type ",
+                "macro_rules!",
+                "include!",
+            ]),
+        }
+    }
+
+    /// Whether it may have an item that an earlier build lacked (`why`, of rustc). In doubt it may: the compiler says
+    /// it again, and a wrong "no" would leave out what the application has by now.
+    fn may_define(&self, item: &str, why: &str) -> bool {
+        if self.shows {
+            return true;
+        }
+        let words: Vec<&str> = item.split(' ').collect();
+        // A type may have another name in the application: rustc says that one.
+        let real = why
+            .split_once("for struct `")
+            .and_then(|(_, rest)| rest.split('`').next())
+            .and_then(|path| path.rsplit("::").next());
+        let heads = |model: &str| {
+            self.heads.contains(model) || real.is_some_and(|real| self.heads.contains(real))
+        };
+        match words[..] {
+            ["the", "model", model] => self.heads.contains(model),
+            ["the", "factory", "of", model] => heads(model) && self.code.contains("actory"),
+            // The macro of the model makes the columns: what it makes of an edited struct, it says.
+            ["the", "column", column, "of", model] => {
+                heads(model) && (self.words.contains(column) || self.code.contains("struct "))
+            }
+            // A state lacks the first name that it calls.
+            ["the", "state", ..] if why.starts_with("cannot find ") => why
+                .split('`')
+                .nth(1)
+                .is_none_or(|name| self.words.contains(name)),
+            _ => true,
+        }
+    }
+}
+
+/// The program of the tests that Cargo names among its messages.
+fn program(messages: &str) -> Option<PathBuf> {
+    messages
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact")
+        .filter_map(|message| message["executable"].as_str().map(PathBuf::from))
+        .next_back()
+}
+
+/// The database of a server that is only of this folder: two checkouts can have the same `database`. PostgreSQL cuts
+/// a name at 63 bytes, and the number of a copy goes after it.
+fn template_name(database: &str, kind: &str, home: &Path) -> Result<String> {
+    let home = home
+        .canonicalize()
+        .with_context(|| format!("There is no {}", home.display()))?;
+    let digest = super::digest_text(&format!("{}\n{database}", home.display()));
+    let mut end = database.len().min(36);
+    while !database.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(format!("{}_{kind}_{}", &database[..end], &digest[..8]))
+}
+
+/// A digest of what a dump of pg_dump says that a database has. Where its sequences are is left out: they also move with
+/// a transaction that goes back, as those of the project's own tests, and the copy puts them after the rows. So one that
+/// somebody moves by hand is not seen.
+fn contents(dump: &str) -> String {
+    let lines = dump.split_inclusive('\n');
+    super::digest_text(
+        &lines
+            .filter(|line| !line.starts_with("SELECT pg_catalog.setval("))
+            .collect::<String>(),
+    )
+}
+
+/// The variables that one of these files of PHP, or of an environment, names.
+fn named(
+    files: &BTreeSet<PathBuf>,
+    variables: BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut found = BTreeSet::new();
+    for path in files {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        // `${NAME}` of an environment file.
+        let marks: &[char] = if name.starts_with(".env") {
+            &['{', '}']
+        } else if name.ends_with(".php") {
+            &['\'', '"']
+        } else {
+            continue;
+        };
+        let text = fs::read(path).unwrap_or_default();
+        for part in String::from_utf8_lossy(&text).split(marks) {
+            if variables.contains_key(part) {
+                found.insert(part.to_owned());
+            }
+        }
+    }
+    let mut variables = variables;
+    variables.retain(|name, _| found.contains(name));
+    variables
+}
+
+/// What writes the models and the facts, besides the files of `models/`.
+const RUNNER: [&str; 8] = [
+    "models.php",
+    "tenant-tables.php",
+    "relation-type.php",
+    "runner/browser-app.php",
+    "runner/reaches.php",
+    "runner/steady.php",
+    "runner/factories.php",
+    "runner/browser-schema.php",
+];
+
 /// The PHP of this command: what it wrote before with another is old.
 fn runner_digest(suite: &Suite) -> Result<String> {
+    let mut names = RUNNER.map(str::to_owned).to_vec();
+    for entry in fs::read_dir(suite.asset("models"))? {
+        names.push(format!("models/{}", entry?.file_name().to_string_lossy()));
+    }
+    names.sort();
     let mut all = String::new();
-    for name in [
-        "models.php",
-        "tenant-tables.php",
-        "relation-type.php",
-        "models/tables.php",
-        "models/deeds.php",
-        "models/dates.rs",
-        "models/backend.rs",
-        "models/fake.rs",
-        "runner/browser-app.php",
-        "runner/reaches.php",
-        "runner/factories.php",
-        "runner/browser-schema.php",
-    ] {
-        all.push_str(&super::digest(&suite.asset(name))?);
+    for name in names {
+        all.push_str(&super::digest(&suite.asset(&name))?);
+        all.push_str(&name);
     }
     use sha2::Digest;
     Ok(super::hex(&sha2::Sha256::digest(all)[..8]))
@@ -2203,6 +2588,7 @@ fn sources(root: &Path) -> Result<String> {
         "resources/lang",
         ".env",
         "composer.json",
+        "phpunit.dist.xml",
         "phpunit.xml.dist",
     ]
     .map(PathBuf::from)
@@ -2343,6 +2729,7 @@ fn remove_others(root: &Path, folder: &Path, written: &BTreeSet<&str>) -> Result
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::suite_of;
     use super::*;
 
     fn outcome(status: &str) -> Outcome {
@@ -2402,7 +2789,19 @@ mod tests {
             assert_eq!(of(Some(other), Some("passed")), CANNOT);
             assert_eq!(of(Some("passed"), Some(other)), CANNOT);
             assert_eq!(of(Some("failed"), Some(other)), CANNOT);
+            // The failure of the other side is said, and the command does not end well with it.
+            let (failed, lacks) = (outcome("failed"), outcome(other));
+            let (verdict, message) = compared(Some(&failed), Some(&lacks));
+            assert!(message.contains("said failed") && message.contains(&format!("said {other}")));
+            assert!(!is_accepted(verdict, Some(&failed), Some(&lacks)));
+            let passed = outcome("passed");
+            let (verdict, message) = compared(Some(&passed), Some(&lacks));
+            assert!(!message.contains("said passed"));
+            assert!(is_accepted(verdict, Some(&passed), Some(&lacks)));
         }
+        // Counted apart from what only PHP does, and never as a pass.
+        assert_eq!(of(Some("passed"), Some("lacks_class")), LACKS);
+        assert_eq!(of(Some("needs_php"), Some("lacks_class")), CANNOT);
     }
 
     #[test]
@@ -2430,6 +2829,175 @@ mod tests {
     }
 
     #[test]
+    fn the_template_is_looked_for_where_its_php_makes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let suite = suite_of(
+            dir.path(),
+            &[
+                ("app/.env", "DB_HOST=of-env\nDB_USERNAME=of-env\n"),
+                (
+                    "app/phpunit.xml",
+                    r#"<phpunit><php><env name="DB_CONNECTION" value="pgsql"/><env name="DB_HOST" value="of-phpunit"/><env name="DB_PORT" value="6543" force="true"/></php></phpunit>"#,
+                ),
+            ],
+        );
+        let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let project = Project::new(&suite, Browser::default(), home, "models").unwrap();
+        let command = project.template_php();
+        for name in ["DB_HOST", "DB_PORT"] {
+            let (_, given) = command.get_envs().find(|(key, _)| *key == name).unwrap();
+            assert_eq!(
+                given.unwrap().to_str().unwrap(),
+                project.env[name],
+                "{name}"
+            );
+        }
+        assert_eq!(project.env["DB_PORT"], "6543");
+        let (_, database) = command
+            .get_envs()
+            .find(|(key, _)| *key == "DB_DATABASE")
+            .unwrap();
+        assert_eq!(database.unwrap().to_str(), Some(project.template.as_str()));
+    }
+
+    #[test]
+    fn the_database_of_the_models_is_of_one_folder() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let name = |database: &str, home: &Path| template_name(database, "browser", home).unwrap();
+        let first = name("app_testing", one.path());
+        assert!(first.starts_with("app_testing_browser_"), "{first}");
+        assert_eq!(first, name("app_testing", one.path()));
+        assert_ne!(first, name("app_testing", two.path()));
+        let long = |end: &str| format!("{}{end}", "á".repeat(28));
+        let cut = name(&long("_one_testing"), one.path());
+        assert!(format!("{cut}_999").len() < 64, "{cut}");
+        assert_ne!(cut, name(&long("_two_testing"), one.path()));
+        let whole = "a".repeat(63);
+        for kind in ["data", "browser", "models"] {
+            let cut = template_name(&whole, kind, one.path()).unwrap();
+            assert!(cut != whole && format!("{cut}_9999").len() < 64, "{cut}");
+        }
+    }
+
+    #[test]
+    fn a_database_is_the_same_wherever_its_sequences_are() {
+        let dump = |last: u32, name: &str| {
+            format!(
+                "CREATE TABLE public.roles (\n    name text\n);\nINSERT INTO public.roles VALUES ('{name}');\nSELECT pg_catalog.setval('public.roles_id_seq', {last}, true);\n"
+            )
+        };
+        assert_eq!(contents(&dump(1, "admin")), contents(&dump(9, "admin")));
+        assert_ne!(contents(&dump(1, "admin")), contents(&dump(1, "guest")));
+    }
+
+    #[test]
+    fn only_the_variables_that_the_application_names_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let files = BTreeSet::from([
+            write(
+                "shop.php",
+                "<?php return ['plan' => env('SHOP_PLAN'), 'term' => $TERM];",
+            ),
+            write(".env", "SHOP_NAME=\"${SHOP_OWNER} 'TERM'\"\n"),
+            write("rows.json", "{\"TERM\": 1}"),
+        ]);
+        let shell =
+            ["SHOP_PLAN", "SHOP_OWNER", "TERM"].map(|name| (name.to_owned(), "a".to_owned()));
+        let found: Vec<String> = named(&files, shell.into()).into_keys().collect();
+        assert_eq!(found, ["SHOP_OWNER", "SHOP_PLAN"]);
+    }
+
+    #[test]
+    fn what_the_application_in_rust_lacks_is_asked_again_when_its_build_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let suite = suite_of(
+            dir.path(),
+            &[
+                (
+                    "api/Cargo.toml",
+                    "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nnear = { path = \"../near\" }\n\n[workspace]\n",
+                ),
+                ("api/src/lib.rs", ""),
+                // A library beside its manifest, without a folder `src`.
+                (
+                    "near/Cargo.toml",
+                    "[package]\nname = \"near\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\npath = \"near.rs\"\n\n[features]\nusers = []\n",
+                ),
+                ("near/near.rs", ""),
+                ("home/facts/typed.rs", ""),
+            ],
+        );
+        let browser = Browser {
+            krate: Some("api".into()),
+            ..Browser::default()
+        };
+        let home = dir.path().join("home");
+        let project = Project::new(&suite, browser, home, "browser").unwrap();
+        let mut known = project.source(Side::Rust).unwrap();
+        assert_eq!(project.source(Side::Rust).unwrap(), known);
+        for (name, from, to) in [
+            (
+                "near/Cargo.toml",
+                "users = []",
+                "users = []\ndefault = [\"users\"]",
+            ),
+            ("near/near.rs", "", "pub struct User;\n"),
+            ("api/src/lib.rs", "", "pub use near::User;\n"),
+        ] {
+            let path = dir.path().join(name);
+            let text = fs::read_to_string(&path).unwrap();
+            let text = if from.is_empty() {
+                to.to_owned()
+            } else {
+                text.replace(from, to)
+            };
+            fs::write(&path, text).unwrap();
+            let now = project.source(Side::Rust).unwrap();
+            assert_ne!(now, known, "{name}");
+            known = now;
+        }
+    }
+
+    #[test]
+    fn the_digest_of_the_runner_has_every_file_that_writes_the_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let suite = suite_of(dir.path(), &[]);
+        let before = runner_digest(&suite).unwrap();
+        fs::write(suite.asset("models/reads.php"), "<?php\n").unwrap();
+        assert_ne!(runner_digest(&suite).unwrap(), before);
+        // A file that one of them loads is in the folder or in the list.
+        for name in [
+            "models.php",
+            "runner/browser-app.php",
+            "runner/factories.php",
+        ] {
+            let text = fs::read_to_string(suite.asset(name)).unwrap();
+            let folder = Path::new(name).parent().unwrap();
+            for line in text.lines().filter(|line| line.starts_with("require ")) {
+                let (above, rest) = match line.split_once("dirname(__DIR__).'/") {
+                    Some((_, rest)) => (folder.parent().unwrap(), rest),
+                    None => match line.split_once("__DIR__.'/") {
+                        Some((_, rest)) => (folder, rest),
+                        None => continue,
+                    },
+                };
+                let loaded = above.join(rest.split('\'').next().unwrap());
+                let loaded = loaded.to_str().unwrap();
+                assert!(
+                    loaded.starts_with("models/") || RUNNER.contains(&loaded),
+                    "{name} loads {loaded}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_change_of_the_application_is_found() {
         let root = tempfile::tempdir().unwrap();
         let write = |name: &str, text: &str| {
@@ -2440,10 +3008,14 @@ mod tests {
         write("app/Models/Task.php", "one");
         write("database/factories/TaskFactory.php", "one");
         let record = root.path().join("record");
-        assert!(inputs::changed(root.path(), &record).is_some());
-        let keep = || fs::write(&record, inputs::state(root.path())).unwrap();
+        let none = inputs::More {
+            paths: &[],
+            databases: &[],
+        };
+        assert!(inputs::changed(root.path(), &none, &record).is_some());
+        let keep = || fs::write(&record, inputs::state(root.path(), &none)).unwrap();
         keep();
-        assert_eq!(inputs::changed(root.path(), &record), None);
+        assert_eq!(inputs::changed(root.path(), &none, &record), None);
         for name in [
             "app/Models/Task.php",
             "app/Observers/TaskObserver.php",
@@ -2453,13 +3025,111 @@ mod tests {
             "database/migrations/2026_01_01_tasks.php",
         ] {
             write(name, "two");
-            assert_eq!(inputs::changed(root.path(), &record).as_deref(), Some(name));
+            assert_eq!(
+                inputs::changed(root.path(), &none, &record).as_deref(),
+                Some(name)
+            );
             keep();
         }
         fs::remove_file(root.path().join("app/Casts/Money.php")).unwrap();
         assert_eq!(
-            inputs::changed(root.path(), &record).as_deref(),
+            inputs::changed(root.path(), &none, &record).as_deref(),
             Some("app/Casts/Money.php")
         );
+
+        // `[template] paths` has files of any kind, and can have the databases of the suite.
+        keep();
+        write("seed-data/rows.csv", "one");
+        assert_eq!(inputs::changed(root.path(), &none, &record), None);
+        let more = inputs::More {
+            paths: &["seed-data"],
+            databases: &["seed-data/app_testing.sqlite"],
+        };
+        let keep = || fs::write(&record, inputs::state(root.path(), &more)).unwrap();
+        let changed = || inputs::changed(root.path(), &more, &record);
+        assert_eq!(changed().as_deref(), Some("seed-data/rows.csv"));
+        keep();
+        for (name, text) in [("seed-data/rows.csv", "two"), ("seed-data/more", "one")] {
+            write(name, text);
+            assert_eq!(changed().as_deref(), Some(name));
+            keep();
+        }
+        for name in [
+            "",
+            "-wal",
+            ".template",
+            "_test_2",
+            "_test_2.new",
+            "_test_2-shm",
+        ] {
+            write(&format!("seed-data/app_testing.sqlite{name}"), "one");
+            assert_eq!(changed(), None, "{name}");
+        }
+        write("seed-data/app_testing.sqlite.csv", "one");
+        assert_eq!(
+            changed().as_deref(),
+            Some("seed-data/app_testing.sqlite.csv")
+        );
+        keep();
+        fs::remove_file(root.path().join("seed-data/more")).unwrap();
+        assert_eq!(changed().as_deref(), Some("seed-data/more"));
+    }
+
+    #[test]
+    fn an_edited_file_may_define_what_it_names() {
+        let lacks = |item: &str| match item.split(' ').nth(1) {
+            Some("model") => "unresolved import `crate::models::Order`",
+            Some("state") => "cannot find function `morphed` in this scope",
+            _ => {
+                "no associated function or constant named `paid` found for struct `app::models::Sale` in the current scope"
+            }
+        };
+        let all = [
+            "the model Order",
+            "the column paid of Order",
+            "the factory of Order",
+            "the state old of OrderFactory",
+        ];
+        let may = |code: &str| {
+            let file = Edited::new(code);
+            all.map(|item| file.may_define(item, lacks(item)))
+        };
+        // To name a model isn't to have it.
+        assert_eq!(
+            may("fn total(tax: Tax, order: Order) -> paid {}"),
+            [false; 4]
+        );
+        assert_eq!(may("enum Of { Order { paid: bool } }"), [false; 4]);
+        assert_eq!(may("struct Order {}"), [true, true, false, false]);
+        assert_eq!(
+            may("impl Order { fn total() {} }"),
+            [true, false, false, false]
+        );
+        assert_eq!(
+            may("impl<T> Of<T> for Order { const paid: T; }"),
+            [true, true, false, false]
+        );
+        assert_eq!(may("model! { Order { paid } }"), [true, true, false, false]);
+        // The name that the type has in the application.
+        assert_eq!(
+            may("struct Sale { paid: bool }"),
+            [false, true, false, false]
+        );
+        assert_eq!(
+            may("impl HasFactory for Sale {}"),
+            [false, false, true, false]
+        );
+        assert_eq!(may("pub fn morphed() {}"), [false, false, false, true]);
+        // What these show or write has its name in another file.
+        for code in [
+            "pub mod shop;",
+            "pub use shop::*;",
+            "macro_rules! model {}",
+            "include!(\"a.rs\");",
+        ] {
+            assert_eq!(may(code), [true; 4]);
+        }
+        // Nothing is known of an error of another kind.
+        assert!(Edited::new("fn a() {}").may_define(all[3], "mismatched types"));
     }
 }

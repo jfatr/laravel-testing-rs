@@ -45,6 +45,8 @@ try {
     require_once __DIR__.'/rows.php';
     require_once __DIR__.'/outline.php';
     require_once __DIR__.'/source.php';
+    try { $left=rustFile('tests/../../src/ExampleTest.php'); } catch (RuntimeException) { $left=null; }
+    check($left===null && rustFile('tests/Feature/UserTest.php')==='Feature/UserTest.rs','a Rust file outside of the tests');
     $name = static fn(string $name): string => $name;
     $steps = new RustSteps($name,$name);
     $lowered = $steps->apply('let ok = php!(app, "$args[0]->assertOk()", response)?;'
@@ -65,6 +67,33 @@ try {
     $manifest = json_decode(file_get_contents("$dir/tests/grouped.rs.json"), true, flags: JSON_THROW_ON_ERROR);
     check($manifest['review'] === 1 && count($manifest['cases']) === 3, 'per-file parser state');
     check(substr_count(file_get_contents("$dir/tests/grouped.rs"),'pub struct ServiceException')===1,'one runtime for the files of a program');
+    // A process without room for its answer gives none, and the file is translated here.
+    require_once __DIR__.'/jobs.php';
+    if (function_exists('pcntl_fork') && function_exists('posix_setrlimit')) {
+        file_put_contents("$dir/one.php",'<?php');
+        file_put_contents("$dir/two.php",'<?php');
+        $jobs=getenv('LARAVEL_TEST_JOBS');
+        putenv('LARAVEL_TEST_JOBS=2');
+        $apart=doneApart(["$dir/one.php","$dir/two.php"],static function (string $path): array {
+            if (str_ends_with($path,'one.php')) return ['small'];
+            pcntl_signal(SIGXFSZ,SIG_IGN);
+            posix_setrlimit(POSIX_RLIMIT_FSIZE,1000,1000);
+            return [str_repeat('a',5000)];
+        });
+        putenv($jobs===false ? 'LARAVEL_TEST_JOBS' : "LARAVEL_TEST_JOBS=$jobs");
+        check($apart("$dir/one.php")===['small'] && $apart("$dir/two.php")===null,'an answer that was not written whole');
+        unlink("$dir/one.php");
+        unlink("$dir/two.php");
+    }
+    // Each file is a program of its own, also when other processes translate them.
+    mkdir("$dir/apart");
+    foreach (['A','B','C'] as $name) file_put_contents("$dir/apart/{$name}Test.php",$sample."\n// $name\n");
+    $proc=proc_open([PHP_BINARY,__DIR__.'/batch.php','apart','apart'],[],$pipes,$dir,['LARAVEL_TEST_JOBS'=>'2']+getenv());
+    check(proc_close($proc)===0,'files translated apart');
+    check(count($apart=glob("$dir/tests/apart_*.rs"))===3,'one program for each file');
+    foreach ($apart as $file) check(str_contains($code=file_get_contents($file),'mod pest_cases_') && !str_contains($code,'use super::pest_runtime_'),'a program of one file has its runtime');
+    array_map(unlink(...),[...glob("$dir/apart/*"),...glob("$dir/tests/apart_*")]);
+    rmdir("$dir/apart");
     // Rows share their function when a value is all that differs, whatever is in its text.
     $row=static fn(int $n,string $value,string $rest='')=>"pub(super) async fn pest_1_a_row_$n(browser: TestApp) -> Result<()> {\n    // it's\n    let _dataset_0 = $value;\n$rest    Ok(())\n}\n";
     $folded=foldRows($row(1,'text("a; \"b\"")').$row(2,'Null').$row(3,'text("a; \"b\"")'));
@@ -105,8 +134,8 @@ try {
     check(substr_count($shared,'page.click("a")')===1 && substr_count($shared,'page.click("b")')===1,"a function that calls a shared one is shared: $shared");
     $long=str_repeat('a \"',200_000);
     check(str_contains(foldRows($row(1,"text(\"$long\")").$row(2,'Null')),'match _row'),'a text of any length');
-    $report=static fn(int $n)=>"    if std::env::var_os(\"UNIT_REPORT_CHECKS\").is_some() { eprintln!(\"case_1_$n: {} checks\", _checks.get()); }\n";
-    check(str_contains(foldRows($row(1,'Null',$report(0)).$row(2,'one()',$report(1))),'eprintln!("case_1_{row}: {} checks", _checks.get(), row = _row - 1)'),'each row reports its number');
+    $report=static fn(int $n)=>"    if std::env::var_os(\"UNIT_REPORT_CHECKS\").is_some() { eprintln!(\"case_1_$n: {} checks\", _checks.get() + ASSERTED.get()); }\n";
+    check(str_contains(foldRows($row(1,'Null',$report(0)).$row(2,'one()',$report(1))),'eprintln!("case_1_{row}: {} checks", _checks.get() + ASSERTED.get(), row = _row - 1)'),'each row reports its number');
     $subset = static function (array $files) use ($dir): int {
         $cmd=[PHP_BINARY,'-d','display_errors=stderr',__DIR__.'/batch.php','src','selected','--combined','.','--only-files',json_encode($files)];
         return proc_close(proc_open($cmd,[2=>['file',"$dir/errors",'w']],$pipes,$dir));
@@ -399,6 +428,61 @@ test('computed',function(string $color){ expect($color)->toBe($color); })->with(
 SOURCE);
     check(array_map(static fn($case)=>$case['calls']>0,$report['cases'])===[false,false,true,true] &&
         str_contains($code,'let color = text("red")'),'a data set written whole says its own rows');
+    // What no name of ours can say has the one that Pest gives it.
+    $compiler = new UnitCompiler();
+    $compiler->knownRows = ['codes'=>[["(404, 'Not found')",[]],["(500, 'Error')",[]]],'bytes'=>[["dataset \"a\0b\"",[]]]];
+    [$report,$code] = $compiler->compile(<<<'SOURCE'
+<?php
+test('codes',function(string $text){ expect($text)->toBe($text); })->with([404=>['Not found'],500=>['Error']]);
+test('bytes',function(string $text){ expect($text)->toBe($text); })->with(["a\0b"=>['x']]);
+SOURCE);
+    check(count($report['cases'])===3 && !$report['review'],'rows that only Pest can name: '.json_encode($report['review']));
+    // A closure that takes another name of the test case gets the test case, and keeps what else it takes.
+    $aliases = (new PhpParser\NodeTraverser(new CaseAliases))->traverse((new PhpParser\ParserFactory)->createForNewestSupportedVersion()->parse(
+        '<?php test("a",function(){ $test = $this; $other = 1; $run(function () use ($test, $other) { return function () use ($test) { return $test; }; }); });'));
+    check(str_contains($aliases = (new PhpParser\PrettyPrinter\Standard)->prettyPrint($aliases),'use ($other)') && !str_contains($aliases,'$test') &&
+        substr_count($aliases,'use (')===1,"the other names of the test case: $aliases");
+    $compiler = new UnitCompiler();
+    $compiler->testingApi = true;
+    [$report] = $compiler->compile('<?php test("files",function(){ expect(array_filter(["/none"],is_file(...)))->toBe([])->and(collect([])->every(\Illuminate\Support\Facades\File::exists(...)))->toBeTrue(); });');
+    check(count($report['cases'])===1 && !$report['review'],'a function that reads files, given as a callable: '.json_encode($report['review']));
+    // `??` guards every read of the path, and each is one call.
+    foreach (['$rows["b"]->name ?? null'=>'($args[0][$args[1]]->name ?? null)','$rows["b"]?->name ?? "d"'=>'($args[0][$args[1]]?->name ?? null)',
+        '$rows->data->name ?? "x"'=>'($args[0]->data->name ?? null)','$rows->b["c"] ?? 1'=>'($args[0]->b[$args[1]] ?? null)',
+        '$rows?->name ?? 2'=>'($args[0]?->name ?? null)','$rows["a"]["b"] ?? 1'=>'($args[0][$args[1]][$args[2]] ?? null)',
+        // A key that PHP would not evaluate stays out.
+        '$rows?->b[count([1])] ?? 1'=>'($args[0][$args[1]] ?? null)'] as $read=>$guarded) {
+        $compiler = new UnitCompiler();
+        $compiler->testingApi = true;
+        [$report,$code,$bindings] = $compiler->compile('<?php test("read",function(){ $rows=json_decode("{}"); expect('.$read.')->toBeNull(); });');
+        check(!$report['review'] && str_contains($code.$bindings,$guarded) && !str_contains($code,'.at('),"a guarded read: $read ".json_encode($report['review']).$code.$bindings);
+    }
+    // A method of the application named dispatch() that writes in its argument gives it back.
+    file_put_contents("$dir/shop/app/Sender.php",'<?php namespace App; class Sender { public static function make(): self { return new self; } public function dispatch(string &$status): void { $status="sent"; } }');
+    file_put_contents("$dir/shop/app/Mailer.php",'<?php namespace App; class Mailer { public static function dispatch(string &$status): void { $status="sent"; } }');
+    file_put_contents("$dir/shop/app/Ship.php",'<?php namespace App; class Ship { public static function dispatch(string $id): void {} }');
+    file_put_contents("$dir/shop/tests/SendTest.php",'<?php');
+    foreach (['$sender=new App\Sender; $sender->dispatch($status);'=>false,'App\Mailer::dispatch($status);'=>false,'App\Sender::make()->dispatch($status);'=>false,
+        'App\Ship::dispatch($status);'=>true] as $call=>$isDiscarded) {
+        $compiler = new UnitCompiler(["--sources=$dir/shop/app"]);
+        $compiler->testingApi = true;
+        [$report,$code,$bindings] = $compiler->compile('<?php test("sends",function(){ $status="new"; '.$call.' expect($status)->toBe("sent"); });',"$dir/shop/tests/SendTest.php");
+        check(!$report['review'] && str_contains($code.$bindings,'(static function() use ($args)')===$isDiscarded,"what dispatch() writes: $call ".json_encode($report['review']).$code.$bindings);
+    }
+    // The root of the project can begin another path, and one of the project in the translation leaves that file to Pest.
+    $root = "$dir/shop";
+    check(diskPath("a $root b",$root,'')===$root && diskPath("\"$root/tests/out.txt\"",$root,'')==="$root/tests/out.txt" &&
+        diskPath("$root/tests/out.txt",$root,"x('$root/tests/out.txt')")===null &&
+        diskPath("$root/dashboard {$root}ping/x /api$root",$root,'')===null,'what is a path of the project');
+    foreach (["{$root}ping/x"=>1,"$root/dashboard"=>1] as $address=>$count) {
+        file_put_contents("$root/tests/SendTest.php",'<?php test("opens",function(){ expect("'.$address.'")->toBeString(); });');
+        $compiler = new UnitCompiler();
+        $compiler->testingApi = true;
+        $compiler->applicationRoot = $root;
+        $enums = [];
+        $row = translate($compiler,'tests/SendTest.php',$root,"$dir/shop/tests",$enums);
+        check(count($row['cases'])===$count && !isset($row['review']),"an address that begins as the project: $address ".json_encode($row));
+    }
     echo "Verified shared Pest registration, datasets, hook counts and atomic rejection\n";
     $report = auditTree("$dir/src");
     check($report['total'] === 3 && $report['generated'] === 2, 'audit generated count');
@@ -437,12 +521,40 @@ require __DIR__.'/unit/tidy-test.php';
 require __DIR__.'/unit/rust-data-test.php';
 check(proc_close(proc_open([PHP_BINARY,__DIR__.'/tenant-tables-test.php'],[], $pipes))===0,'the tables of a tenant');
 
+// A failure of a script is no answer of it: the message goes to STDERR, and the status says so.
+$fails = static function (array $command, int $status, string $text, ?array $env = null): void {
+    $process = proc_open([PHP_BINARY,...$command],[1=>['pipe','w'],2=>['pipe','w']],$pipes,null,$env);
+    [$out,$errors] = [stream_get_contents($pipes[1]),stream_get_contents($pipes[2])];
+    check(proc_close($process)===$status && str_contains($errors,$text) && !str_contains($out,$text),basename($command[0])." fails with $status: $out$errors");
+};
+$fails([__DIR__.'/runner/factories.php',sys_get_temp_dir().'/there-is-no-such-folder','out.rs'],2,'No application at');
+$fails([__DIR__.'/runner/contexts.php'],2,'Usage');
+if (is_file(__DIR__.'/../php/vendor/autoload.php')) {
+    $dir = sys_get_temp_dir().'/record-'.bin2hex(random_bytes(6));
+    mkdir("$dir/bin",0700,true);
+    mkdir("$dir/tmp");
+    file_put_contents("$dir/bin/cargo","#!/bin/sh\nexit 1\n");
+    chmod("$dir/bin/cargo",0755);
+    $env = ['PATH'=>"$dir/bin:/usr/bin:/bin",'TMPDIR'=>"$dir/tmp"];
+    try {
+        $fails([__DIR__.'/record.php','1','3',"$dir/answers"],1,'The evaluator stopped before the end',$env);
+        check(!is_file("$dir/answers") && !glob("$dir/tmp/*"),'record.php leaves no file when the evaluator stops');
+        file_put_contents("$dir/answers",'mine');
+        $fails([__DIR__.'/record.php','1','3',"$dir/answers"],2,'ANSWERS is a new file',$env);
+        check(file_get_contents("$dir/answers")==='mine','record.php writes over no file');
+    } finally {
+        foreach (["$dir/answers","$dir/bin/cargo",...glob("$dir/tmp/*")] as $file) if (is_file($file)) unlink($file);
+        foreach (['bin','tmp',''] as $folder) rmdir("$dir/$folder");
+    }
+}
+
 // Public fixtures use separate Composer projects for Laravel and PHPUnit.
 if (getenv('GITHUB_ACTIONS')==='true' || getenv('VERIFY_RUST_UNITS')==='1') {
     check(proc_close(proc_open([PHP_BINARY,__DIR__.'/test-lifecycle.php'],[], $pipes))===0,'PHPUnit lifecycle');
     $phpunit = __DIR__.'/../baseline/vendor/autoload.php';
     $laravel = getenv('FIXTURE_LARAVEL') ?: __DIR__.'/../tenancy/vendor/autoload.php';
     check(proc_close(proc_open([PHP_BINARY,__DIR__.'/runner/factories-kept-test.php',$laravel],[], $pipes))===0,'what factories.php keeps');
+    check(proc_close(proc_open([PHP_BINARY,__DIR__.'/runner/browser-schema-test.php',$laravel],[], $pipes))===0,'the rows that browser-schema.php writes');
     foreach ([
         ['verify-plan.sh'],
         ['verify-browser.sh'],

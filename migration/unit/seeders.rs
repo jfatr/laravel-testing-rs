@@ -3,9 +3,12 @@
 
 pub const SEEDER: &str = "Illuminate\\Database\\Seeder";
 /// The trait whose run() has no events, which factories.rs writes as an interface.
-const WITHOUT_EVENTS: &str = "Illuminate\\Database\\Console\\Seeds\\WithoutModelEvents";
+pub const WITHOUT_EVENTS: &str = "Illuminate\\Database\\Console\\Seeds\\WithoutModelEvents";
 /// What `$this->command` is when `db:seed` runs the seeder: its output is nobody's.
 const COMMAND: &str = "Illuminate\\Database\\Console\\Seeds\\SeedCommand";
+
+/// What `$this->container` is when Laravel makes the seeder, as `app()` gives it.
+const CONTAINER: &str = "Illuminate\\Foundation\\Application";
 
 /// Whether the evaluator has what a parent of a class of these gives.
 pub fn is_framework(parent: &str) -> bool {
@@ -44,24 +47,42 @@ pub fn seed(args: &[Value]) -> Result<Value> {
         [class] => list![class.clone()],
         _ => return Err("$this->seed() with these arguments".into()),
     };
-    for (_, class) in array_items(classes) {
-        run(&string(&class)?, &object(COMMAND, Vec::new()), &[])?;
-    }
-    Ok(Null)
+    let work = || {
+        for (_, class) in array_items(classes) {
+            run(&string(&class)?, &object(COMMAND, Vec::new()), &object(CONTAINER, Vec::new()), &[])?;
+        }
+        Ok(Null)
+    };
+    #[cfg(rust_data)]
+    return super::data::unguarded(work);
+    #[cfg(not(rust_data))]
+    work()
 }
 
-fn run(class: &str, command: &Value, parameters: &[(Value, Value)]) -> Result<Value> {
+fn run(class: &str, command: &Value, container: &Value, parameters: &[(Value, Value)]) -> Result<Value> {
     let seeder = make(class)?;
     set_property(&seeder, "command", command.clone());
+    if *container != Null {
+        set_property(&seeder, "container", container.clone());
+    }
     invoked(&seeder, class, parameters)
 }
 
-/// `$seeder->__invoke([...])`: run(), whose parameters are those given by name and what the container makes.
+/// `$seeder->__invoke([...])`: run(). With a container its parameters are those given by name or by class and what the
+/// container makes; without one PHP calls it with them as they are.
 fn invoked(seeder: &Value, class: &str, parameters: &[(Value, Value)]) -> Result<Value> {
     let Some(function) = language::parameters(class, "run") else {
         return Err(format!("Method [run] missing from {class}").into());
     };
-    let given = |index, name: &str| parameters.iter().find(|(known, _)| *known == text(name) || *known == Int(index as i64)).map(|(_, value)| value.clone());
+    let has_container = super::answers::property_of(seeder, "container") != Null;
+    let given = |index: usize, name: &str| {
+        let is_of = |known: &Value| match known {
+            Int(at) => !has_container && *at == index as i64,
+            known if *known == text(name) => true,
+            known => has_container && *known == text(function.params[index].kind.trim_start_matches('\\')),
+        };
+        parameters.iter().find(|(known, _)| is_of(known)).map(|(_, value)| value.clone())
+    };
     let args = language::container_args(&function.params, &given, &format!("{}::run()", short(class)))?;
     let work = || language::method(seeder, "run", &args)?.ok_or_else(|| "a seeder without run()".into());
     #[cfg(rust_data)]
@@ -95,9 +116,9 @@ pub fn method(target: &Value, class: &str, name: &str, args: &[Value]) -> Result
     };
     let classes = if let Array(_) = classes { classes.clone() } else { list![classes.clone()] };
     let parameters = array_items(parameters.unwrap_or(Null));
-    let command = super::answers::property_of(target, "command");
+    let (command, container) = (super::answers::property_of(target, "command"), super::answers::property_of(target, "container"));
     for (_, class) in array_items(classes) {
-        run(&string(&class)?, &command, &parameters)?;
+        run(&string(&class)?, &command, &container, &parameters)?;
     }
     Ok(Some(target.clone()))
 }

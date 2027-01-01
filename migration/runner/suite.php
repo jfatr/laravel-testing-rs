@@ -60,11 +60,17 @@ final class Suite
             if (!array_key_exists($key,$config)) throw new \RuntimeException("Suite configuration lacks $key");
         }
         if (!in_array($config['isolated'],['process','fork'],true)) throw new \RuntimeException('isolated must be process or fork');
-        // Keep this in step with is_test_database() in suite.rs. The runner empties it.
-        if ($config['database']!==':memory:' && !preg_match('/(?:^|[^a-z0-9])test(?:ing)?(?:\.(?:sqlite3?|db))?$/iD',$config['database'])) {
+        // The runner empties it.
+        if (!self::isTestDatabase($config['database'])) {
             throw new \RuntimeException('Expected a database ending in test or testing, or :memory: for SQLite');
         }
         return self::$config = $config;
+    }
+
+    // Keep this in step with is_test_database() in suite.rs.
+    private static function isTestDatabase(string $name): bool
+    {
+        return $name===':memory:' || preg_match('/(?:^|[^a-z0-9])test(?:ing)?(?:\.(?:sqlite3?|db))?$/iD',$name)===1;
     }
 
     public static function root(): string
@@ -319,6 +325,10 @@ final class Suite
         if ($main===':memory:') {
             fwrite(STDERR,"NOTE [template] SQLite :memory: uses Laravel's in-memory migrations.\n");
             return;
+        }
+        // What follows empties them all, except on MySQL, which returns when there are others.
+        foreach ($mysql ? [] : $others as $name) {
+            if (!self::isTestDatabase($name)) throw new \RuntimeException('[template] makes the databases of `databases` again, so each name must end with testing or test: "'.$name.'" does not');
         }
         if ($mysql) {
             $settings = $app['config']['database.connections.'.$app['config']['database.default']];
@@ -1528,10 +1538,9 @@ final class Suite
         $context = context();
         $class = TestClass::has($context::class);
         $rows = $class ? PestRows::ofMethod($context::class,$context->name()) : PestRows::of(self::root().'/'.self::$test,$test);
-        if (count($rows)!==$count || !isset($rows[$label]))
-            throw new \RuntimeException("The data set of \"$test\" is not the one that was translated: run suite translate ".self::$test);
-        if ($class) return $rows[$label];
-        return PestRows::arguments($rows[$label],new \ReflectionFunction(\Pest\TestSuite::getInstance()->tests->get(self::root().'/'.self::$test)->methods[$test]->closure),$context);
+        $row = PestRows::row($rows,$label,$count,$test,self::$test);
+        if ($class) return $row;
+        return PestRows::arguments($row,new \ReflectionFunction(\Pest\TestSuite::getInstance()->tests->get(self::root().'/'.self::$test)->methods[$test]->closure),$context);
     }
 
     // The files that the test file loads itself, before its test case, as PHP does when it reads it.

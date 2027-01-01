@@ -31,8 +31,24 @@ final class PestRows
         }
     }
 
+    // What the data sets of each test gave. PHP computes them once for all its rows, which share their objects.
+    private static array $known = [];
+
+    // The arguments of a row, of a data set with the rows that it had when it was translated.
+    public static function row(array $rows, string $label, int $count, string $test, string $file): array
+    {
+        if (count($rows)!==$count || $label!=='' && !isset($rows[$label]))
+            throw new \RuntimeException("The data set of \"$test\" is not the one that was translated: run suite translate $file");
+        return $rows[$label] ?? [];
+    }
+
     // Name of the row => its arguments, for a test by its description.
     public static function of(string $path, string $description): array
+    {
+        return self::$known["$path\0$description"] ??= self::resolve($path,$description);
+    }
+
+    private static function resolve(string $path, string $description): array
     {
         $method = TestSuite::getInstance()->tests->get($path)?->methods[$description] ?? throw new \RuntimeException("Pest has no test \"$description\"");
         // repeat(3) gives the test a number of its own before the others.
@@ -42,6 +58,11 @@ final class PestRows
 
     // The same for the providers of a method of a PHPUnit class.
     public static function ofMethod(string $class, string $method): array
+    {
+        return self::$known["$class::$method"] ??= self::provided($class,$method);
+    }
+
+    private static function provided(string $class, string $method): array
     {
         $method = new \ReflectionMethod($class,$method);
         $providers = array_map(static fn($attribute)=>$attribute->getArguments()[0],$method->getAttributes(\PHPUnit\Framework\Attributes\DataProvider::class));

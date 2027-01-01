@@ -1,5 +1,6 @@
 //! `suite init` writes the configuration of a project, and `suite doctor` checks what a run needs.
 use super::{Phpunit, Suite};
+use crate::process::Start;
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -160,7 +161,7 @@ pub fn doctor(suite: &Suite) -> Result<bool> {
         }
     };
     for tool in ["rustc", "rustfmt"] {
-        let found = Command::new(tool).arg("--version").output();
+        let found = Command::new(tool).arg("--version").answer();
         let version = found
             .ok()
             .filter(|out| out.status.success())
@@ -181,8 +182,7 @@ pub fn doctor(suite: &Suite) -> Result<bool> {
         .arg(suite.asset("runner/doctor.php"))
         .arg(&suite.config.database)
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit())
-        .output();
+        .answer_with(std::process::Stdio::inherit());
     let Ok(out) = out else {
         tell(Some(false), "php", "Put PHP 8.4 or later on PATH");
         return Ok(false);

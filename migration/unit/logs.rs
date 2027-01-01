@@ -10,12 +10,35 @@ const VERIFICATION: &str = "Mockery\\VerificationDirector";
 /// What a case reads of the log.
 #[derive(Default)]
 pub struct Logs {
-    /// The level, the message and the context of each line, in order.
-    lines: Vec<(String, Value, Value)>,
+    lines: Vec<Line>,
     spied: bool,
     listeners: Vec<Value>,
+    /// What `Log::shouldReceive()` put in the place of the logger.
+    double: Option<Value>,
     /// How many of the lines the listeners had.
     told: usize,
+}
+
+#[derive(Clone)]
+struct Line {
+    level: String,
+    message: Value,
+    /// None when the call gave none. `tracing` doesn't tell that from an empty one.
+    context: Option<Value>,
+    /// Whether the test wrote it, and not the application.
+    own: bool,
+}
+
+/// The levels that a line of the application may have here: `tracing` has no others.
+const LEVELS: [&str; 4] = ["debug", "info", "warning", "error"];
+
+thread_local! {
+    /// Whether the application did something since the spy came: a step that it answers, or a helper of the project.
+    static WORKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn worked() {
+    WORKED.set(true);
 }
 
 fn log<T>(read: impl FnOnce(&mut Logs) -> T) -> T {
@@ -25,27 +48,79 @@ fn log<T>(read: impl FnOnce(&mut Logs) -> T) -> T {
 /// The lines that the application wrote since the last time.
 fn read_lines() -> Result<()> {
     let lines = crate::browser_data::logged()?;
+    let lines = lines.into_iter().map(|(level, message, context)| {
+        let has_context = !matches!(&context, Array(items) if items.is_empty());
+        Line { level, message, context: has_context.then_some(context), own: false }
+    });
     log(|log| log.lines.extend(lines));
     Ok(())
 }
 
-/// The listeners run before the step that could read what they wrote.
+/// The listeners, and the double, hear them before the step that could read what they wrote.
 pub fn tell() -> Result<()> {
-    if log(|log| log.listeners.is_empty()) {
+    if log(|log| log.listeners.is_empty() && log.double.is_none()) {
         return Ok(());
     }
     read_lines()?;
-    let (lines, listeners) = log(|log| {
+    let (lines, listeners, double) = log(|log| {
         let told = std::mem::replace(&mut log.told, log.lines.len());
-        (log.lines[told..].to_vec(), log.listeners.clone())
+        (log.lines[told..].to_vec(), log.listeners.clone(), log.double.clone())
     });
-    for (level, message, context) in lines {
+    for Line { level, message, context, .. } in lines {
+        let context = context.unwrap_or_else(|| list![]);
+        if let Some(double) = &double {
+            give(double, &level, &message, &context)?;
+            // No logger is left that tells what it writes.
+            continue;
+        }
         for listener in &listeners {
             let event = object("Illuminate\\Log\\Events\\MessageLogged", vec![("level".into(), text(&level)), ("message".into(), message.clone()), ("context".into(), context.clone())]);
             invoke(listener, vec![event])?;
         }
     }
     Ok(())
+}
+
+/// Whether PHP's log has a method of this name that writes a line, which is all that is known of the application's.
+fn is_level(name: &str) -> bool {
+    matches!(name, "debug" | "info" | "notice" | "warning" | "error" | "critical" | "alert" | "emergency")
+}
+
+/// A line of the application, as the call that PHP's makes to the double. One that the double doesn't expect ends the
+/// case: PHP would throw in the middle of the application, if it wrote that line at all.
+fn give(double: &Value, level: &str, message: &Value, context: &Value) -> Result<()> {
+    let call = |args: &[Value]| doubles::call(double, level, args);
+    let alone = matches!(context, Array(items) if items.is_empty());
+    let mut heard = if alone { call(std::slice::from_ref(message)) } else { call(&[message.clone(), context.clone()]) };
+    if alone && heard.is_err() {
+        // The application may have given an empty context, which its line doesn't tell from none.
+        heard = call(&[message.clone(), context.clone()]).or(heard);
+    }
+    match heard {
+        Ok(_) => Ok(()),
+        Err(failed) if failed.is::<Failed>() => Err(failed),
+        Err(error) => Err(format!("needs PHP (the application in Rust wrote {level}: {} to its log, and the double of Log answers: {error})", shown(message)).into()),
+    }
+}
+
+/// `Log::shouldReceive('warning')`: the double that the application's lines go to from now on.
+fn double(name: &str, args: &[Value]) -> Result<Value> {
+    let known = |method: &Value| matches!(method, Text(_)) && string(method).is_ok_and(|method| is_level(&method));
+    if let Some(other) = args.iter().find(|method| !known(method)) {
+        return Err(format!("needs PHP (Log::{name}({}): the application in Rust only tells the lines of its log)", shown(other)).into());
+    }
+    tell()?;
+    let double = match log(|log| log.double.clone()) {
+        Some(double) => double,
+        None => {
+            crate::browser_data::logs()?;
+            read_lines()?;
+            let double = doubles::of_the_log()?;
+            log(|log| (log.told, log.double) = (log.lines.len(), Some(double.clone())));
+            double
+        }
+    };
+    doubles::method(&double, name, args)?.ok_or_else(|| "a double of the log".into())
 }
 
 pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
@@ -62,8 +137,14 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             crate::browser_data::logs()?;
             // The lines of before are not of this spy.
             crate::browser_data::logged()?;
+            WORKED.set(false);
             log(|log| *log = Logs { spied: true, listeners: std::mem::take(&mut log.listeners), ..Logs::default() });
             object(LOG_SPY, Vec::new())
+        }
+        ("Illuminate\\Support\\Facades\\Log" | "Log", "shouldReceive" | "shouldNotReceive" | "expects", [_, ..]) if !log(|log| log.spied) => double(name, args)?,
+        ("Illuminate\\Support\\Facades\\Log" | "Log", level, args) if is_level(level) && log(|log| log.double.is_some()) => {
+            tell()?;
+            doubles::call(&log(|log| log.double.clone()).ok_or("a double of the log")?, level, args)?
         }
         ("Illuminate\\Support\\Facades\\Log" | "Log", "getFacadeRoot", []) if log(|log| log.spied) => object(LOG_SPY, Vec::new()),
         ("Illuminate\\Support\\Facades\\Log" | "Log", "shouldHaveReceived" | "shouldNotHaveReceived", _) if log(|log| log.spied) => received(name, args)?,
@@ -74,8 +155,7 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             if log(|log| log.spied || !log.listeners.is_empty()) {
                 // The application's come first: they were written before.
                 read_lines()?;
-                let context = rest.first().cloned().unwrap_or_else(|| list![]);
-                log(|log| log.lines.push((name.to_owned(), message.clone(), context)));
+                log(|log| log.lines.push(Line { level: name.to_owned(), message: message.clone(), context: rest.first().cloned(), own: true }));
             }
             Null
         }
@@ -111,7 +191,7 @@ fn received(name: &str, args: &[Value]) -> Result<Value> {
         _ => return Err(format!("needs PHP ({name}() with these arguments)").into()),
     };
     if name == "shouldNotHaveReceived" {
-        let count = matching(level, &asked)?;
+        let count = matching(level, &asked, 0, Some(0))?;
         return if count == 0 { Ok(Null) } else { failed(format!("the log had {count} lines of {} like that", string(level)?)) };
     }
     checked(level.clone(), asked, 1, None)
@@ -119,9 +199,9 @@ fn received(name: &str, args: &[Value]) -> Result<Value> {
 
 /// Mockery checks the calls again after each condition, with the limits that it has by then.
 fn checked(level: Value, asked: Value, least: i64, most: Option<i64>) -> Result<Value> {
-    let count = matching(&level, &asked)?;
+    let count = matching(&level, &asked, least, most)?;
     if count < least || most.is_some_and(|most| count > most) {
-        let lines = log(|log| log.lines.iter().map(|(level, message, context)| format!("{level}: {} {}", shown(message), shown(context))).collect::<Vec<_>>());
+        let lines = log(|log| log.lines.iter().map(|line| format!("{}: {} {}", line.level, shown(&line.message), line.context.as_ref().map(shown).unwrap_or_default())).collect::<Vec<_>>());
         return failed(format!("the log had {count} lines of {} like that; it has {lines:?}", string(&level)?));
     }
     Ok(object(VERIFICATION, vec![("level".into(), level), ("asked".into(), asked), ("least".into(), Int(least)), ("most".into(), most.map_or(Null, Int))]))
@@ -151,15 +231,18 @@ fn verification(properties: &[(String, Value)], name: &str, args: &[Value]) -> R
     }
 }
 
-/// The lines of a level whose arguments, the message and its context when there is one, are those asked.
-fn matching(level: &Value, asked: &Value) -> Result<i64> {
+/// How many lines of a level have the arguments asked, the message and its context when there is one. An error when that
+/// doesn't say whether there are `least` and no more than `most`.
+fn matching(level: &Value, asked: &Value, least: i64, most: Option<i64>) -> Result<i64> {
     read_lines()?;
     let level = string(level)?;
     let mut count = 0;
-    for (_, message, context) in log(|log| log.lines.clone()).into_iter().filter(|(of, ..)| *of == level) {
-        let mut args = vec![message];
-        if !matches!(&context, Array(items) if items.is_empty()) {
-            args.push(context);
+    for Line { message, context, own, .. } in log(|log| log.lines.clone()).into_iter().filter(|line| line.level == level) {
+        let args: Vec<Value> = std::iter::once(message).chain(context).collect();
+        if let ([message], false, [asked, Array(context)]) = (args.as_slice(), own, wrapped(asked).as_slice()) {
+            if context.is_empty() && accepts(asked, message)? {
+                return Err("needs PHP (whether the application gave its line of the log an empty context)".into());
+            }
         }
         let fits = match asked {
             Null => true,
@@ -175,14 +258,18 @@ fn matching(level: &Value, asked: &Value) -> Result<i64> {
         };
         count += i64::from(fits);
     }
+    let is_settled = most.map_or(count >= least, |most| count > most);
+    if !is_settled && WORKED.get() && !LEVELS.contains(&level.as_str()) {
+        return Err(format!("needs PHP (Log::{level}() of the application, which `tracing` has no level for)").into());
+    }
     Ok(count)
 }
 
-/// Whether Mockery takes this argument for the one asked, which it compares as `==` does.
+/// Whether Mockery takes this argument for the one asked, as a double does.
 fn accepts(asked: &Value, arg: &Value) -> Result<bool> {
     match plain_object(asked) {
         Some((class, _)) if class == super::doubles::MATCHER => super::doubles::fits(asked, arg),
         Some((class, _)) => Err(format!("needs PHP (the matcher {class})").into()),
-        None => Ok(loosely(arg, asked)),
+        None => super::doubles::fits(asked, arg),
     }
 }

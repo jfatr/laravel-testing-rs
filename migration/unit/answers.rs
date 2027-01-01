@@ -337,44 +337,7 @@ pub fn text_of_html(html: &str) -> Result<String> {
         rest = end.map_or("", |(end, _)| &tag[end + 1..]);
     }
     out.push_str(rest);
-    decoded(&out)
-}
-
-/// html_entity_decode() of a page.
-pub fn decoded(html: &str) -> Result<String> {
-    let mut decoded = String::new();
-    let mut rest = html;
-    while let Some(at) = rest.find('&') {
-        decoded.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let name = rest.find(';').filter(|end| *end <= 10).map(|end| &rest[1..end]);
-        let letter = match name {
-            Some("amp") => Some('&'),
-            Some("lt") => Some('<'),
-            Some("gt") => Some('>'),
-            Some("quot") => Some('"'),
-            Some("apos") => Some('\''),
-            Some("nbsp") => Some('\u{a0}'),
-            Some(name) if name.starts_with('#') => match name[1..].strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                None => name[1..].parse().ok(),
-            }
-            .and_then(char::from_u32),
-            Some(name) if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric()) => return Err(format!("needs PHP (the entity &{name}; of a page)").into()),
-            _ => None,
-        };
-        match (letter, name) {
-            (Some(letter), Some(name)) => {
-                decoded.push(letter);
-                rest = &rest[name.len() + 2..];
-            }
-            _ => {
-                decoded.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    decoded.push_str(rest);
+    let decoded = entities_decoded(&out)?;
     let trimmed = decoded.trim_matches([' ', '\n', '\r', '\t', '\u{b}', '\0']);
     let mut line = String::new();
     let mut space = false;

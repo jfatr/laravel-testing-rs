@@ -198,12 +198,13 @@ final class BrowserCompiler
 
     // A URL that PHP computes: route('login'), url('/'), a variable. The path of an application's URL
     // is the same whatever origin its process gives it. An origin of another site fails in PHP.
-    private function computedVisit(E $url, callable $input): ?string
+    // $ofHost: the caller puts another host before the path.
+    private function computedVisit(E $url, callable $input, bool $ofHost = false): ?string
     {
         if (($url instanceof S\String_ && !($this->hosts() && preg_match('~^https?://~i',$url->value))) || (browserContextCall($url) && (!$this->served || browserFrontendCall($url))) || browserFrontendPath($url) || baseUrl($url) ||
             ($url instanceof E\BinaryOp\Concat && baseUrl($url->left))) return null;
         $this->usesOperations=true;
-        return '&browser_string('.$input(new E\Variable('@path',['applicationPath'=>$url])).')?';
+        return '&browser_string('.$input(new E\Variable('@path',['applicationPath'=>$url,'ofHost'=>$ofHost])).')?';
     }
 
     private function recordRoute(?string $path): void
@@ -618,7 +619,7 @@ final class BrowserCompiler
             $hosts=$this->hosts();
             if ($hosts && $this->portable) return 'browser_data::address('.$value($url).', &['.implode(', ',array_map(quoteRs(...),$hosts)).'])?';
             return $hosts ? $invoke('Project::address($args[0], '.var_export($hosts,true).')',[$value($url)]) :
-                $invoke('applicationPath($args[0])',[$value($url)]);
+                $invoke(($this->served && !$this->portable && !$x->getAttribute('ofHost') ? 'applicationAddress' : 'applicationPath').'($args[0])',[$value($url)]);
         }
         if ($preview=$x->getAttribute('changedPreview')) {
             [$count,$before]=$preview;
@@ -947,7 +948,7 @@ final class BrowserCompiler
             $path=null;
             if ($dynamic) {
                 [$nextFrontend,$target]=$dynamic;
-            } elseif (($path=$this->computedVisit($url,$input))!==null) {
+            } elseif (($path=$this->computedVisit($url,$input,$host!==null))!==null) {
                 [$nextFrontend,$target]=[false,$path];
             } else {
                 $path=frontendVisit($url,$this->pages);
@@ -1572,6 +1573,9 @@ final class BrowserCompiler
     public function render(string $title, string $label, string $index, int $line,
         array $lines, int $checks, int $calls, bool $disk, array $symbols=[]): array
     {
+        [$number,$row] = array_pad(explode('_',$index,2),2,null);
+        // The next test takes the page of this one.
+        if ($this->contextPair && $number==='0') $lines[]='retained.set(page.playwright().clone()).map_err(|_| "duplicate page capture")?;';
         if ($this->served) $lines=self::hoistRoles(self::lateVisits($lines,$symbols,$line));
         if (array_filter($this->fakes) && $this->frontend===null) throw new DomainException('browser fake without a visit');
         // A request could call it while Rust waits for the browser, and not for PHP. A portable file runs its closures itself.
@@ -1582,7 +1586,6 @@ final class BrowserCompiler
             $calls = 0;
             $disk = false;
         }
-        [$number,$row] = array_pad(explode('_',$index,2),2,null);
         $id = 'pest_'.($number+1).'_'.
             trim(substr(preg_replace('/[^a-z0-9]+/','_',strtolower($title)),0,64),'_');
         if ($row!==null) $id .= '_row_'.($row+1);
@@ -1600,7 +1603,6 @@ final class BrowserCompiler
         $parameter='';
         if ($this->contextPair) {
             $parameter=', retained: &std::sync::OnceLock<laravel_browser::playwright_rs::protocol::Page>';
-            if ($number==='0') $lines[]='retained.set(page.playwright().clone()).map_err(|_| "duplicate page capture")?;';
         }
         $lines[] = $calls ? 'app.finish()' : 'Ok(())';
         $code = "pub(super) async fn $id(browser: TestApp$parameter) -> Result<()> {\n    let _ = &browser;\n    ".implode("\n    ",$lines)."\n}";
@@ -1686,7 +1688,8 @@ final class BrowserCompiler
     // What one file gave to the programs, for the process that writes them all, and none here.
     public static function takePrograms(): array
     {
-        $given=self::$programs ?? [];
+        if (self::$programs===null) return [];
+        $given=self::$programs;
         self::$programs=[];
         return $given;
     }

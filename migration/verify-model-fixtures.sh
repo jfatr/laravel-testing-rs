@@ -29,10 +29,27 @@ printf '{"listings":[{"id":1,"shape":{"unit":"cm","width":3}}]}' > "$work/out/sh
 printf '{"listings":[{"id":1,"shape":{"unit":"cm","width":8}}]}' > "$work/out/shape-2.json"
 printf '{"listings":[{"id":1,"shape":{"width":5}}]}' > "$work/out/shape-rust.json"
 if php "$fixture/compare.php" "$work/out/shape-rust.json" "$work/out/shape-1.json" "$work/out/shape-2.json" > /dev/null; then echo "a JSON without one of its keys passes" >&2; exit 1; fi
+# An object is no list, and a random value has the shape of those that PHP gives.
+tells() {
+    printf '{"probes":[{"id":1,%s}]}' "$1" > "$work/out/shape-1.json"
+    printf '{"probes":[{"id":1,%s}]}' "$2" > "$work/out/shape-2.json"
+    printf '{"probes":[{"id":1,%s}]}' "$3" > "$work/out/shape-rust.json"
+    if php "$fixture/compare.php" "$work/out/shape-rust.json" "$work/out/shape-1.json" "$work/out/shape-2.json" > /dev/null; then echo "$3 passes for $1" >&2; exit 1; fi
+}
+tells '"shape":{}' '"shape":{}' '"shape":[]'
+tells '"shape":[{"born":"l"}]' '"shape":[{"born":"l"}]' '"shape":{"0":{"born":"l"}}'
+tells '"code":"123"' '"code":"456"' '"code":""'
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$work/target}
-for driver in "${@:-pgsql}"; do
-    unset DB_BILLING
+asked=${STEPS:-}
+drivers=()
+# After SQLite, the steps that look at the clock once more where it is not that of UTC.
+for driver in "${@:-pgsql}"; do drivers+=("$driver"); if [[ $driver == sqlite ]]; then drivers+=(clocks); fi; done
+for driver in "${drivers[@]}"; do
+    unset DB_BILLING APP_TIMEZONE STEPS
+    if [[ -n $asked ]]; then export STEPS=$asked; fi
+    only_clocks=
+    if [[ $driver == clocks ]]; then only_clocks=1 driver=sqlite; export APP_TIMEZONE=Europe/Madrid STEPS=clocks; fi
     export CACHE_STORE=array APP_KEY=base64:QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=
     export FIXTURE_DRIVER=$driver DB_DATABASE=models_fixture DB_TENANT=models_tenant
     case "$driver" in
@@ -61,7 +78,7 @@ for driver in "${@:-pgsql}"; do
             export DATABASE_URL=mysql://$server/models_fixture TENANT_URL=mysql://$server/models_tenant ;;
         sqlite)
             server=
-            export DB_DATABASE=$work/central.sqlite DB_TENANT=$work/tenant.sqlite DB_BILLING=$work/billing.sqlite
+            export DB_DATABASE=$work/central.sqlite DB_TENANT=$work/tenant.sqlite DB_BILLING="$work/bill'ing.sqlite"
             export DATABASE_URL=sqlite://$DB_DATABASE TENANT_URL=sqlite://$DB_TENANT ;;
         *) echo "No driver $driver" >&2; exit 2 ;;
     esac
@@ -70,7 +87,7 @@ for driver in "${@:-pgsql}"; do
         DB_PASSWORD=$(cut -d: -f2 <<< "${server%@*}"); DB_HOST=$(cut -d: -f1 <<< "${server#*@}")
     fi
     fresh() { if [[ $driver == sqlite ]]; then for file in "$DB_DATABASE" "$DB_TENANT" "$DB_BILLING"; do rm -f "$file"; touch "$file"; done; fi; php "$work/app/setup.php"; }
-    out=$work/out/$driver
+    out=$work/out/$driver${only_clocks:+-clocks}
     mkdir -p "$out"
     fresh
     rm -rf "$work/crate/src" "$work/crate/tests"
@@ -91,19 +108,29 @@ for driver in "${@:-pgsql}"; do
     php "$work/app/dump.php" > "$out/rust.json"
     php "$fixture/compare.php" "$out/rust.json" "$out"/php-[1-4].json || { cat "$out/rust.log"; exit 1; }
     diff <(tr -d ' ' < "$out/php-1.ended") <(tr -d ' ' < "$out/rust.ended"; echo)
+    # Only what the row writes has the fraction of its model: a query has the format of the database.
+    if [[ -n $only_clocks && $(grep -c 'dates::finely' "$work/crate/src/models/ticking.rs") != 1 ]]; then echo "a query of Ticking binds a fraction" >&2; exit 1; fi
+    if [[ -n $only_clocks ]]; then echo "models on $driver in $APP_TIMEZONE: the clocks leave the same rows"; continue; fi
     # What a test may count on, by name.
     php "$root/migration/models.php" --safe "$work/crate/src" User::factory TicketFactory OrderFactory BookingFactory::enlarged Ticket::close Ticket.urgent Order::sortedLines > "$out/safe.json" || { cat "$out/safe.json"; exit 1; }
     # Those of Edge do something around the write that Rust doesn't.
-    for name in OrderLine::update OrderLine Order::delete Nobody Ticket::nothing Vault::delete Vault::restore Safe::delete Club::update Twig::mark Shelf::factory Pen::finish Paper::delete Paper::restore Memo::create Page::create Hit::create ProbeDigest::create Heard::create PairGiver::create ShoutGiven::create CachedRead::create Undead::finish Undead::follow Undead::caught Undead::purged Order::deleteChildren Undead::doubt Undead::keeps ZPetFactory::slipped AOwnerFactory::kinded AOwnerFactory::shaped ATagFactory::paid ABadgeFactory::paid AUnitFactory::yen AChildFactory::yen APricedFactory::dinar ATwiceFactory::dear AHemFactory::spread APairFactory::kinded APairFactory::copied AEcho::factory ATaggedFactory::noted AHostFactory::turned AHeir::factory AFlock::factory ADueFactory::relabelled ADueFactory::paired AEarlyFactory::echoed ALookedFactory::late ATiedFactory::by ZPetFactory::twofold ZPetFactory::hemmed ZPetFactory::summed Tally::bumps Tally::bump_and_read Tally::bumpAndRead Undead::sweep NullMark::mark Quiet::whisper Shoot::create; do
+    for name in OrderLine::update OrderLine Order::delete Nobody Ticket::nothing Vault::delete Vault::restore Safe::delete Club::update Twig::mark Shelf::factory Pen::finish Paper::delete Paper::restore Memo::create Page::create Hit::create ProbeDigest::create Heard::create PairGiver::create ShoutGiven::create CachedRead::create Undead::finish Undead::follow Undead::caught Undead::purged Order::deleteChildren Undead::doubt Undead::keeps ZPetFactory::slipped AOwnerFactory::kinded AOwnerFactory::shaped ATagFactory::paid ABadgeFactory::paid AUnitFactory::yen AChildFactory::yen APricedFactory::dinar ATwiceFactory::dear AHemFactory::spread APairFactory::kinded APairFactory::copied AEcho::factory ATaggedFactory::noted AHostFactory::turned AHeir::factory AFlock::factory ADueFactory::relabelled ADueFactory::paired AEarlyFactory::echoed ALookedFactory::late ATiedFactory::by ZPetFactory::twofold ZPetFactory::hemmed ZPetFactory::summed Tally::bumps Tally::bump_and_read Tally::bumpAndRead Undead::sweep NullMark::mark Quiet::whisper Shoot::create TextOfBool::create ShapeAsked::create Weighed::create Weighed.subject ShelterRead::create Sheltered::shelter ProbeScopes::ranked ProbeScopes::scopeOrPinned ProbeScopes::scopeVisible ProbeScopes::scopeOrLogged ProbeScopes::loud ProbeScopes::scopeUnsized ProbeScopes::scopeOrUnnamed ProbeScopes::scopeNotIn ProbeScopes::scopeOrSize; do
         if php "$root/migration/models.php" --safe "$work/crate/src" "$name" > /dev/null; then echo "$name is not safe" >&2; exit 1; fi
     done
+    grep -A3 'Edge.*Reset"' "$out/report.json" | grep -q 'something else sets' || { echo "the property that a state of Reset sets is not told" >&2; exit 1; }
+    # What a method does besides its rows is told.
+    php "$root/migration/models.php" --safe "$work/crate/src" Chore::forget Chore::hold > "$out/but.json"
+    for what in 'from the cache' 'to the log' 'locks the rows'; do grep -q "$what" "$out/but.json" || { echo "nobody tells what it does: $what" >&2; exit 1; }; done
     # A setter that nobody read as one that settles is told, whatever its getter does.
     grep -A3 'Edge.*Halfway"' "$out/report.json" | grep -q 'its mutator may change it again' || { echo "the setter of Halfway is not told" >&2; exit 1; }
     # A model written by hand stays, and nobody answers for it.
     rm -rf "$work/kept"; mkdir -p "$work/kept/models"
     printf '// By hand.\nuse laravel::model::model;\n\n#[model]\npub struct Basket {\n    pub id: i64,\n    pub name: String,\n}\n' > "$work/kept/models/basket.rs"
+    # An empty file is one that a run which was stopped left.
+    : > "$work/kept/fake.rs"
     php "$root/migration/models.php" "$work/app" "$work/kept" > /dev/null
     grep -q '^// By hand' "$work/kept/models/basket.rs"
+    cmp "$work/kept/fake.rs" "$work/crate/src/fake.rs"
     if php "$root/migration/models.php" --safe "$work/kept" Basket::create > /dev/null; then echo "a model written by hand is safe" >&2; exit 1; fi
     # In an app of one connection, what is written names only what is written with it.
     rm -rf "$work/one"; cp -R "$work/app" "$work/one"

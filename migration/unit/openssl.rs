@@ -122,6 +122,20 @@ fn key_in(pem: &str, password: Option<&str>, public: bool) -> Result<Option<Stri
     Ok(run(&args, pem.as_bytes(), password)?.ok().map(written))
 }
 
+/// The public key of a certificate, or the one that the argument is. None for a private one.
+fn public_of(value: &Value) -> Result<Option<String>> {
+    if let Some(pem) = pem_of(value, KEY) {
+        return Ok(Some(pem).filter(|pem| is_public(pem)));
+    }
+    match value {
+        Text(pem) if !String::from_utf8_lossy(pem).contains("-----BEGIN CERTIFICATE") => key_in(&String::from_utf8_lossy(pem), None, true),
+        _ => match certificate_of(value)? {
+            Some(pem) => Ok(run(&["x509", "-noout", "-pubkey"], pem.as_bytes(), None)?.ok().map(written)),
+            None => Ok(None),
+        },
+    }
+}
+
 fn certificate_of(value: &Value) -> Result<Option<String>> {
     if let Some(pem) = pem_of(value, CERTIFICATE) {
         return Ok(Some(pem));
@@ -276,8 +290,8 @@ fn parsed(pem: &str) -> Result<Value> {
     };
     let hex = ask(&["-serial"])?;
     let hex = hex.trim().trim_start_matches("serial=").to_owned();
-    // PHP writes a number that fits in 64 bits, and the others as they are in hexadecimal.
-    let serial = i64::from_str_radix(&hex, 16).map_or_else(|_| format!("0x{hex}"), |serial| serial.to_string());
+    // PHP writes a number of less than 128 bits, and the others as they are in hexadecimal.
+    let serial = i128::from_str_radix(&hex, 16).map_or_else(|_| format!("0x{hex}"), |serial| serial.to_string());
     let dates = ask(&["-dates", "-dateopt", "iso_8601"])?;
     let date = |name: &str| -> Result<i64> {
         let said = dates.lines().find_map(|line| line.strip_prefix(name)).ok_or("needs PHP (the dates of a certificate)")?;
@@ -318,6 +332,32 @@ fn bundle(certificate: &Value, key: &Value, password: &Value, options: Option<&V
     }
     // A key that isn't the one of the certificate has no bundle.
     Ok(run(&command, b"", Some(&string(password)?))?.ok())
+}
+
+/// `OPENSSL_CMS_DETACHED` and `OPENSSL_CMS_BINARY`.
+const DETACHED: i64 = 64;
+const BINARY: i64 = 128;
+
+/// The signature of a file by `openssl_cms_sign()`, which it writes in another one.
+fn cms(content: &Value, signature: &Value, certificate: &Value, key: &Value, form: &str, flags: i64, others: Option<&Value>) -> Result<Value> {
+    let (Some(certificate), Some(key)) = (certificate_of(certificate)?, key_of(key)?) else { return Ok(Bool(false)) };
+    let (content, signature) = (string(content)?, string(signature)?);
+    let folder = Folder::new()?;
+    let (certificate, key) = (folder.file("certificate", certificate.as_bytes())?, folder.file("key", key.as_bytes())?);
+    let others = others.filter(|others| **others != Null).map(string).transpose()?;
+    let mut command = vec!["cms", "-sign", "-binary", "-in", &content, "-signer", &certificate, "-inkey", &key, "-outform", form];
+    if flags & DETACHED == 0 {
+        command.push("-nodetach");
+    }
+    if let Some(others) = &others {
+        command.extend(["-certfile", others]);
+    }
+    // A file that isn't there is what PHP refuses too. What else a command refuses depends on which one it is.
+    if std::iter::once(&content).chain(&others).any(|file| std::fs::read(file).is_err()) {
+        return Ok(Bool(false));
+    }
+    let made = sure(&command, b"", None)?;
+    Ok(Bool(std::fs::write(signature, made).is_ok()))
 }
 
 fn unbundled(bundle: &Value, password: &Value) -> Result<Option<Value>> {
@@ -418,14 +458,7 @@ pub(super) fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             _ => one(key_of(key)?, KEY),
         },
-        ("openssl_pkey_get_public" | "openssl_get_publickey", [Text(pem)]) => {
-            let pem = String::from_utf8_lossy(pem).into_owned();
-            if pem.contains("-----BEGIN CERTIFICATE") {
-                one(run(&["x509", "-noout", "-pubkey"], pem.as_bytes(), None)?.ok().map(written), KEY)
-            } else {
-                one(key_in(&pem, None, true)?, KEY)
-            }
-        }
+        ("openssl_pkey_get_public" | "openssl_get_publickey", [key]) => one(public_of(key)?, KEY),
         ("openssl_pkey_get_details", [key]) => details(key)?,
         ("openssl_csr_new", [names, key, rest @ ..]) if rest.len() <= 1 => request(names, key, rest.first())?,
         ("openssl_csr_sign", [_, _, _, _, rest @ ..]) if rest.len() <= 2 => signed(args)?,
@@ -436,11 +469,20 @@ pub(super) fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             Bool(sure(&["x509", "-noout", "-pubkey"], certificate.as_bytes(), None)? == sure(&["pkey", "-pubout"], key.as_bytes(), None)?)
         }
         ("openssl_verify", [data, signature, key, rest @ ..]) if rest.len() <= 1 => {
-            let Some(key) = key_of(key)? else { return Ok(Some(Bool(false))) };
-            let key = if is_public(&key) { key } else { written(sure(&["pkey", "-pubout"], key.as_bytes(), None)?) };
+            let Some(key) = public_of(key)? else { return Ok(Some(Bool(false))) };
             let folder = Folder::new()?;
             let (key, signature) = (folder.file("key", key.as_bytes())?, folder.file("signature", &bytes_of(signature)?)?);
             Int(run(&["dgst", &algorithm(rest.first())?, "-verify", &key, "-signature", &signature], &bytes_of(data)?, None)?.is_ok() as i64)
+        }
+        ("openssl_x509_export_to_file", [certificate, file] | [certificate, file, Bool(true)]) => {
+            let Some(pem) = certificate_of(certificate)? else { return Ok(Some(Bool(false))) };
+            Bool(std::fs::write(string(file)?, pem).is_ok())
+        }
+        // Without BINARY it changes the ends of the lines, and a header goes only in a message.
+        ("openssl_cms_sign", [content, signature, certificate, key, Null | Array(_), Int(flags), Int(encoding @ (0 | 2)), rest @ ..])
+            if flags & !(DETACHED | BINARY) == 0 && flags & BINARY != 0 && rest.len() <= 1 =>
+        {
+            cms(content, signature, certificate, key, if *encoding == 0 { "DER" } else { "PEM" }, *flags, rest.first())?
         }
         _ if name.starts_with("sodium_") => return sodium(name, args),
         _ if name.starts_with("openssl_") => return Err(format!("needs PHP ({name}() with these arguments)").into()),

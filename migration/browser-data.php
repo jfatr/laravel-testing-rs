@@ -49,6 +49,7 @@ $translate=static function (string $path) use ($shared,$pages,$parser,$root,$fac
         if ($around=$facts[$browser->served ? 'around' : 'test_case'] ?? null) foreach ($cases as &$case) $case['setup']=$around;
         unset($case);
         $code=$browser->suite($body,$bindings,$strict,$cases);
+        if (diskPath($code,$root,$source)!==null) throw new DomainException('an absolute path in the translation');
         foreach ($cases as $case) $row['cases'][]=array_intersect_key($case,array_flip(['line','pest_name','rust','assertions','status','data','data_reason','gaps','engine','engine_reason','runtime_skip','setup']));
         foreach ($result['review'] as $review) $row['cases'][]=['line'=>$review['line'] ?? null,'pest_name'=>$review['name'] ?? null,'status'=>'review','reason'=>$review['reason']];
         foreach ($result['inactive'] ?? [] as $entry) $row['cases'][]=['line'=>$entry['line'] ?? null,'pest_name'=>$entry['name'],'status'=>'inactive','reason'=>trim($entry['kind'].' '.$entry['reason'])];
@@ -58,7 +59,6 @@ $translate=static function (string $path) use ($shared,$pages,$parser,$root,$fac
         $code='';
     }
     usort($row['cases'],static fn($a,$b)=>($a['line'] ?? 0)<=>($b['line'] ?? 0));
-    if (str_contains($code,$root)) throw new RuntimeException("The translation of $path contains an absolute path");
     return [$row,$code,$enums];
 };
 $apart=doneApart(array_map(static fn($path)=>"$root/$path",$config['files']),static fn(string $path): array=>$translate(substr($path,strlen($root)+1)));

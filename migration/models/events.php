@@ -516,10 +516,10 @@ trait Events
         if ((string)$x->name==='detach') return "$before$table.filter(".$by($relation->getForeignPivotKeyName()).".eq($own)".($type ? ' & '.$by($type[0]).".eq({$type[1]})" : '').($given ? ' & '.$by($relation->getRelatedPivotKeyName()).'.is_in(['.implode(', ', $ids).'])' : '').').delete().await?; ';
         if (isset($x->args[1])) throw new NoRust('it calls attach() with values');
         $stamps = '';
-        if ($relation->withTimestamps) foreach ([$relation->createdAt(),$relation->updatedAt()] as $column) $stamps .= '.set('.quote($column).', crate::dates::now_as_stored())';
-        $lines = '';
-        foreach ($ids as $id) $lines .= "$table.insert(laravel::db::Values::new().set(".quote($relation->getForeignPivotKeyName()).", $own).set(".quote($relation->getRelatedPivotKeyName()).", $id)".($type ? '.set('.quote($type[0]).", {$type[1]})" : '')."$stamps).await?; ";
-        return $before.$lines;
+        if ($relation->withTimestamps) foreach ([$relation->createdAt(),$relation->updatedAt()] as $column) $stamps .= '.set('.quote($column).', '.$this->stampOf($m, $relation->getTable(), $column).')';
+        // All of them at once: one that the database refuses leaves none.
+        $rows = array_map(static fn($id)=>'laravel::db::Values::new().set('.quote($relation->getForeignPivotKeyName()).", $own).set(".quote($relation->getRelatedPivotKeyName()).", $id)".($type ? '.set('.quote($type[0]).", {$type[1]})" : '').$stamps, $ids);
+        return $before.($rows ? "$table.insert([".implode(', ', $rows).']).await?; ' : '');
     }
 
     // What these bodies ask of the row: [type, Rust], or null.
@@ -557,9 +557,14 @@ trait Events
             $field = $m['fields'][$this->constant($x->args[0]->value)] ?? throw new NoRust('no such column');
             $own = self::ident($field['field']);
             if ($name==='getOriginal') $this->shown($m, $field['column'], null);
-            if ($this->moment==='created') return ['const',null];
+            if ($this->moment==='created') {
+                // What a model has before it is filled.
+                $value = $m['model']->newInstance()->$name($field['column']);
+                return $value===null || is_scalar($value) || $value instanceof BackedEnum ? ['const',$value] : throw new NoRust("it asks $name() of {$field['column']}, whose default is a ".get_debug_type($value));
+            }
             $type = 'column:'.($field['nullable'] ? '?' : '').$field['type'];
-            return $this->moment!=='updated' ? [$type,"row.$own.clone()"] : [$type,"(if changes.has({$m['name']}::$own) { changes.old({$m['name']}::$own).clone() } else { row.$own.clone() })"];
+            $old = $this->moment!=='updated' ? "row.$own.clone()" : "(if changes.has({$m['name']}::$own) { changes.old({$m['name']}::$own).clone() } else { row.$own.clone() })";
+            return [$type,$name==='getOriginal' ? $this->showsDay($m, $field, $old, $field['nullable']) : $old];
         }
         return null;
     }

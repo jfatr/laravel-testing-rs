@@ -8,6 +8,7 @@ const TRANSPORT: &str = "Illuminate\\Mail\\Transport\\ArrayTransport";
 const SENT: &str = "Symfony\\Component\\Mailer\\SentMessage";
 const EMAIL: &str = "Symfony\\Component\\Mime\\Email";
 const ADDRESS: &str = "Symfony\\Component\\Mime\\Address";
+const PART: &str = "Symfony\\Component\\Mime\\Part\\DataPart";
 const MAILER: &str = "Illuminate\\Mail\\Mailer";
 
 /// What the application sends while a helper runs it: laravel-rust's fake, which keeps the emails, unless `Mail::fake()`
@@ -125,7 +126,9 @@ pub fn told() -> Result<()> {
             STATE.with_borrow_mut(|state| state.mails.open_when_sent = Some(open));
             let told = invoke(listener, vec![heard]);
             STATE.with_borrow_mut(|state| state.mails.open_when_sent = None);
-            told?;
+            if told? == Bool(false) {
+                return Err(format!("needs PHP (a listener of {event} that stops what the application in Rust sent already)").into());
+            }
         }
     }
     Ok(())
@@ -186,13 +189,100 @@ fn transport() -> Result<Value> {
 
 pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(match (class.trim_start_matches('\\'), args) {
+        (EMAIL, []) => {
+            let empty = ["subject", "html", "text"].map(|part| (part.to_owned(), Null));
+            Some(object(EMAIL, empty.into_iter().chain(["from", "replyTo", "to", "cc", "bcc", "attachments"].map(|part| (part.to_owned(), list![]))).collect()))
+        }
+        ("Illuminate\\Mail\\Events\\MessageSending", [message @ Object(_), rest @ ..]) if rest.len() <= 1 => {
+            Some(object("Illuminate\\Mail\\Events\\MessageSending", vec![("message".into(), message.clone()), ("data".into(), rest.first().cloned().unwrap_or(list![]))]))
+        }
+        (PART, args @ [Text(_), ..]) if args.len() <= 3 => Some(part(args)?),
         (ADDRESS, [email]) => Some(addressed(string(email)?.trim(), "")),
         (ADDRESS, [email, name]) => Some(addressed(string(email)?.trim(), string(name)?.replace(['\n', '\r'], "").trim())),
         _ => None,
     })
 }
 
+/// A file of an email, from its content, its name and its type.
+fn part(args: &[Value]) -> Result<Value> {
+    let kind = match args.get(2) {
+        None | Some(Null) => text("application/octet-stream"),
+        Some(kind) => kind.clone(),
+    };
+    Ok(object(PART, vec![("body".into(), Text(bytes_of(&args[0])?)), ("name".into(), args.get(1).cloned().unwrap_or(Null)), ("type".into(), kind)]))
+}
+
+/// `Address::create()`: an address, or `Ana <ana@example.com>`.
+fn address_of(given: &Value) -> Result<Value> {
+    if plain_object(given).is_some_and(|(class, _)| class == ADDRESS) {
+        return Ok(given.clone());
+    }
+    let given = string(given)?;
+    let (name, email) = match given.split_once('<') {
+        None => ("", given.trim()),
+        Some((name, rest)) => match rest.strip_suffix('>') {
+            Some(email) if !name.contains(['"', '\\', '\'']) => (name.trim_matches(' '), email),
+            _ => return Err(format!("needs PHP (the address {given:?})").into()),
+        },
+    };
+    // The plain ones, which Symfony takes without asking its validator.
+    let word = |part: &str, more: &str| !part.is_empty() && part.chars().all(|letter| letter.is_ascii_alphanumeric() || more.contains(letter));
+    let plain = email.split_once('@').is_some_and(|(user, host)| {
+        let label = |part: &str| word(part, "-") && part.len() <= 30 && !part.starts_with('-') && !part.ends_with('-');
+        let last = host.rsplit('.').next().unwrap_or_default();
+        user.len() <= 64 && host.len() <= 63 && user.split('.').all(|part| word(part, "_+-")) && host.contains('.') && host.split('.').all(label) && last.starts_with(|first: char| first.is_ascii_alphabetic())
+    });
+    if plain { Ok(addressed(email, name)) } else { Err(format!("needs PHP (the address {given:?})").into()) }
+}
+
+/// What a test writes in an email of its own. One that the application sent has no list of files here.
+fn written(target: &Value, class: &str, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let of = |name: &str| steps::property(properties, name).clone();
+    let list = |name: &str| match name {
+        "from" | "addFrom" => Some("from"),
+        "replyTo" | "addReplyTo" => Some("replyTo"),
+        "to" | "addTo" => Some("to"),
+        "cc" | "addCc" => Some("cc"),
+        "bcc" | "addBcc" => Some("bcc"),
+        _ => None,
+    };
+    Ok(Some(match (class, name, args) {
+        (EMAIL, "subject", [Text(_)]) | (EMAIL, "text" | "html", [Text(_) | Null]) => {
+            put(target, name, args[0].clone())?;
+            target.clone()
+        }
+        (EMAIL, name, given) if !given.is_empty() && list(name).is_some() => {
+            let part = list(name).unwrap_or_default();
+            let before = if name.starts_with("add") { array_items(of(part)) } else { Vec::new() };
+            let given = given.iter().map(address_of).collect::<Result<Vec<_>>>()?;
+            put(target, part, super::answers::list_of(before.into_iter().map(|(_, address)| address).chain(given)))?;
+            target.clone()
+        }
+        (EMAIL, "attach", [Text(_), ..]) | (EMAIL, "addPart", [Object(_)]) if matches!(of("attachments"), Array(_)) => {
+            let file = if name == "attach" { part(args)? } else { args[0].clone() };
+            let before = array_items(of("attachments"));
+            put(target, "attachments", super::answers::list_of(before.into_iter().map(|(_, file)| file).chain([file])))?;
+            target.clone()
+        }
+        (EMAIL, "getAttachments", []) if matches!(of("attachments"), Array(_)) => {
+            let files = of("attachments");
+            data::objects::listed_by_helper(&files);
+            files
+        }
+        (PART, "getBody", []) => of("body"),
+        (PART, "getFilename" | "getName", []) => of("name"),
+        (PART, "getContentType", []) => of("type"),
+        (PART, ..) => return Err(format!("needs PHP (->{name}() of {class})").into()),
+        _ => return Ok(None),
+    }))
+}
+
 pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if let Some((class, properties)) = plain_object(target) {
+        if let Some(value) = written(target, &class, &properties, name, args)? {
+            return Ok(Some(value));
+        }
+    }
     let Some((class, properties)) = plain_object(target).filter(|_| !by_hand()) else { return Ok(None) };
     let property = |name: &str| Ok(Some(steps::property(&properties, name).clone()));
     match (class.as_str(), name, args) {

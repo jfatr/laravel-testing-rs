@@ -24,6 +24,35 @@ it('goes on in an application made with another environment', function () {
     $this->getJson('/api/accounts')->assertOk()->assertJsonPath('count', 0);
 });
 
+it('finds a variable of its environment where env() looks first', function () {
+    putenv('APP_LOCALE=fr');
+    $this->refreshApplication();
+    expect(config('app.locale'))->toBe('es');
+
+    $_SERVER['APP_LOCALE'] = 'fr';
+    $_ENV['APP_LOCALE'] = 'fr';
+    $this->refreshApplication();
+    expect(config('app.locale'))->toBe('fr');
+
+    $_SERVER['APP_LOCALE'] = 'es';
+    $_ENV['APP_LOCALE'] = 'es';
+    putenv('APP_LOCALE=es');
+});
+
+it('reads the configuration around and inside what it sets', function () {
+    config(['services.shop' => ['key' => 'a', 'deep' => ['on' => true]]]);
+    expect(config('services.shop.key'))->toBe('a')
+        ->and(config('services.shop.deep.on'))->toBeTrue()
+        ->and(config('services.shop.none', 'usual'))->toBe('usual');
+
+    config(['services.shop.key' => 'b']);
+    expect(config('services.shop'))->toBe(['key' => 'b', 'deep' => ['on' => true]]);
+
+    config(['services.shop' => ['key' => 'c']]);
+    expect(config('services.shop.key'))->toBe('c')
+        ->and(config('services.shop.deep'))->toBeNull();
+});
+
 it('has the functions of an extension, and knows what can be called', function () {
     expect(function_exists('mb_strlen'))->toBeTrue();
     expect(fn () => 1)->toBeCallable();
@@ -149,4 +178,13 @@ it('encrypts any value with the key of the application, and a text alone in anot
     expect(\Illuminate\Support\Facades\Crypt::decrypt($kept))->toBe(['a' => 'one', 'b' => 2])
         ->and(\Illuminate\Support\Facades\Crypt::decryptString($kept))->toBe(serialize(['a' => 'one', 'b' => 2]))
         ->and(decrypt(\Illuminate\Support\Facades\Crypt::encrypt('one')))->toBe('one');
+});
+
+it('reads a variable as the configuration does', function () {
+    $read = fn (string $value) => \Tests\Support\Programs::variable('NAME_OF_THIS_TEST', $value);
+
+    expect(array_map($read, ['(true)', 'FALSE', 'empty', 'null', '"a \'b\'"', "'c'", '12', '']))->toBe([true, false, '', null, "a 'b'", 'c', '12', ''])
+        ->and(env('NAME_OF_THIS_TEST'))->toBeNull()
+        ->and(env('NAME_OF_THIS_TEST', 'other'))->toBe('other')
+        ->and(env('NAME_OF_THIS_TEST', fn () => 7))->toBe(7);
 });

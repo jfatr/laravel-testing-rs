@@ -22,7 +22,8 @@ it('forbids a member what only an admin sees',function(){
 });
 it('changes from one role to another',function(){
     $screen = visit($this->frontendUrl('/open'));
-    $this->browsingAsMember($screen,'eva@example.test',['invoices']);
+    // Another email than the case whose session ends: an adapter can share a session between cases.
+    $this->browsingAsMember($screen,'ada@example.test',['invoices']);
     $screen->assertSee('Invoices')->navigate($this->frontendUrl('/admin'))->assertSee('Forbidden');
     $this->browsingAsAdmin('root@example.test',$screen);
     $screen->assertDontSee('Invoices')->navigate($this->frontendUrl('/admin'))->assertSee('Users');
@@ -33,7 +34,6 @@ it('goes back to a role whose session it kept',function(){
     $this->browsingAsEditor($screen);
     $screen->assertSee('editor');
     $this->browsingAsMember($screen,'ada@example.test',['reports']);
-    // The local storage of the role came back with its cookies.
     $screen->assertSee('Reports')->assertSeeIn('#theme','member')->navigate($this->frontendUrl('/admin'))->assertSee('Forbidden');
 });
 it('signs in again when the session that it kept ended',function(){

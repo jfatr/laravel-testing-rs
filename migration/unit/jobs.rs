@@ -46,7 +46,7 @@ pub fn app_job(class: &str) -> Option<&'static AppJob> {
         found.next().filter(|_| found.next().is_none())
     };
     // The first name of the documentation is whose port it is; the others may be of jobs that it only mentions.
-    only(&|job| job.says.first() == Some(&class)).or_else(|| only(&|job| plain(job.name) == plain(class))).or_else(|| only(&|job| job.says.contains(&class)))
+    only(&|job| job.says.first() == Some(&class)).or_else(|| only(&|job| plain(job.name) == plain(class)))
 }
 
 /// The class in PHP of a job that the queue names, when it is one.
@@ -56,8 +56,13 @@ pub fn php_class(queued: &str) -> Option<&'static str> {
     match classes.as_slice() {
         [class] => Some(class),
         // One job in Rust for two of PHP: the helper `X::params` of each one tells which are its own.
-        several => several.iter().copied().find(|class| plain(class.trim_start_matches('\\').rsplit('\\').next().unwrap_or(class)) == plain(job.name)),
+        several => called_as(several, job),
     }
+}
+
+/// The class that has the name of the job.
+fn called_as(classes: &[&'static str], job: &AppJob) -> Option<&'static str> {
+    classes.iter().copied().find(|class| plain(class.trim_start_matches('\\').rsplit('\\').next().unwrap_or(class)) == plain(job.name))
 }
 
 /// The classes in PHP of the jobs that a fake recorded, by the names it has of them. Of a job that stands for several
@@ -72,14 +77,14 @@ pub fn php_classes(fake: &QueueFake, queued: Vec<String>) -> Result<Vec<String>>
             (Some(job), Some(several)) => {
                 if !told.contains_key(job.name) {
                     let stored = (job.recorded)(fake).map_err(|error| error.to_string())?;
-                    let which = stored.iter().map(|(stored, ..)| told_by_fields(&several, stored)).collect::<Result<Vec<_>>>()?;
+                    let which = stored.iter().map(|(stored, ..)| told_by_fields(job, &several, stored)).collect::<Result<Vec<_>>>()?;
                     told.insert(job.name, which.into_iter());
                 }
                 told.get_mut(job.name).and_then(Iterator::next).flatten()
             }
-            _ => None,
+            _ => php_class(&name),
         };
-        classes.push(class.or_else(|| php_class(&name)).map_or(name, str::to_owned));
+        classes.push(class.map_or(name, str::to_owned));
     }
     Ok(classes)
 }
@@ -99,15 +104,18 @@ fn queue_of(queue: &str) -> Value {
     if queue == "default" { Null } else { text(queue) }
 }
 
-/// Whose fields these are, of the classes that a job stands for.
-fn told_by_fields(classes: &[&'static str], stored: &serde_json::Value) -> Result<Option<&'static str>> {
-    for class in classes {
-        let Some(params) = helper(&format!("{}::params", short(class))) else { continue };
-        if params(vec![in_value(stored)?])? != Null {
-            return Ok(Some(class));
+/// Whose fields these are, of the classes that a job stands for: the one whose helper takes them, or else one that no
+/// helper refuses, the only one or that with the name of the job.
+fn told_by_fields(job: &AppJob, classes: &[&'static str], stored: &serde_json::Value) -> Result<Option<&'static str>> {
+    let mut left = Vec::new();
+    for class in classes.iter().copied() {
+        match helper(&format!("{}::params", short(class))) {
+            Some(params) if params(vec![in_value(stored)?])? != Null => return Ok(Some(class)),
+            Some(_) => {}
+            None => left.push(class),
         }
     }
-    Ok(None)
+    Ok(if let [class] = left[..] { Some(class) } else { called_as(&left, job) })
 }
 
 fn classes_in_php(job: &AppJob) -> Vec<&'static str> {
@@ -219,7 +227,8 @@ fn held_as(job: Option<&AppJob>, class: &str, mut properties: Vec<(String, Value
         let options = (job.options)();
         let backoff: Vec<Value> = options.backoff.iter().copied().map(seconds).collect();
         for (name, value) in [
-            ("tries", options.tries.map_or(Null, |tries| Int(tries.into()))),
+            // With a time to retry and no count, tries have no limit: PHP says it with a 0.
+            ("tries", options.tries.map_or(if options.retry_for.is_some() { Int(0) } else { Null }, |tries| Int(tries.into()))),
             ("maxExceptions", options.max_errors.map_or(Null, |errors| Int(errors.into()))),
             ("timeout", options.timeout.map_or(Null, seconds)),
             ("uniqueFor", options.unique_for.map_or(Null, seconds)),
@@ -285,7 +294,7 @@ pub fn is_service(value: &Value) -> bool {
 /// What the test throws at `$job->failed(...)`. The application may tell one of its own from others by its type.
 pub(super) fn error_of(value: &Value) -> Result<laravel::Error> {
     match plain_object(value) {
-        _ if *value == Null => Ok(laravel::Error::msg("the job failed")),
+        _ if *value == Null => Err("needs PHP (->failed() of a job without an exception)".into()),
         Some((class, properties)) if class == THROWN && !string(property(&properties, "class"))?.contains('\\') => Ok(laravel::Error::msg(string(property(&properties, "message"))?)),
         Some((class, properties)) => {
             let message = properties.iter().find(|(name, _)| name == "message").map_or(Ok(String::new()), |(_, message)| string(message))?;
@@ -363,6 +372,7 @@ fn run(target: &Value, class: &str, properties: &[(String, Value)], error: Optio
 /// The same with the fields of the job in Rust.
 fn run_with(target: &Value, class: &str, properties: &[(String, Value)], job: &'static AppJob, fields: Json, error: Option<laravel::Error>) -> Result<()> {
     super::events::unheard()?;
+    let _turn = super::steps::Turn::of_application();
     reconfigured()?;
     let running = app()?;
     let built = wait(running.scope({
@@ -387,15 +397,31 @@ fn run_with(target: &Value, class: &str, properties: &[(String, Value)], job: &'
         Ended::Deleted => deleted = true,
         Ended::Failed(error) => failed = Some(error),
         Ended::Threw(error) if error.to_string().contains("panicked") => return Err(format!("the job {} {error}", job.name).into()),
-        // For a test that asks how the job ended, the error of one that has a single try is its end.
-        Ended::Threw(error) if property(properties, "interacts").truthy() && (job.options)().tries == Some(1) => failed = Some(error),
         Ended::Threw(error) => thrown = Some(error),
     }
-    set_property(target, "released", released);
-    set_property(target, "deleted", Bool(deleted));
-    let kind = failed.as_ref().map_or(Null, |error| text(errors().and_then(|errors| (errors.class_of)(error)).unwrap_or(error.type_name())));
-    set_property(target, "failure as", kind);
-    set_property(target, "failure", failed.map_or(Null, |error| text(&error.to_string())));
+    // The fake of the interactions keeps what each run did to it.
+    let interacts = property(properties, "interacts").truthy();
+    if thrown.is_some() && interacts && (job.options)().tries == Some(1) {
+        super::skip(format!("the job {} gives its error back, where the one of PHP may call fail()", job.name));
+    }
+    if released != Null || !interacts {
+        set_property(target, "released", released);
+    }
+    if deleted || !interacts {
+        set_property(target, "deleted", Bool(deleted));
+    }
+    if failed.is_some() || !interacts {
+        let (message, kind) = failed.as_ref().map_or((Null, Null), |error| (text(&error.to_string()), text(error.type_name())));
+        set_property(target, "failure", message);
+        set_property(target, "failure as", kind);
+        // Its class in PHP and those that it extends, when something tells it.
+        let told = match failed.map(|error| exception_of(class, error)).transpose()? {
+            Some(thrown) => thrown.downcast_ref::<ServiceException>().map_or(Null, |thrown| thrown.classes.clone()),
+            None => Null,
+        };
+        let is_told = array_items(told.clone()).iter().any(|(_, class)| *class != text("Exception") && *class != text("Throwable"));
+        set_property(target, "failure is", if is_told { told } else { Null });
+    }
     match thrown {
         Some(error) => Err(exception_of(class, error)?),
         None => Ok(()),
@@ -406,6 +432,7 @@ fn run_with(target: &Value, class: &str, properties: &[(String, Value)], job: &'
 #[cfg(not(php_application))]
 pub fn run_fields(job: &'static AppJob, fields: Json) -> Result<()> {
     super::events::unheard()?;
+    let _turn = super::steps::Turn::of_application();
     reconfigured()?;
     let ended = wait(crate::app_jobs::by_hand(app()?, (job.body)(fields, None), 1)).map_err(|error| error.to_string())?;
     super::events::heard()?;
@@ -474,7 +501,62 @@ fn exception_of(class: &str, error: laravel::Error) -> Result<Box<dyn std::error
     Ok(Box::new(ServiceException { binding: None, code: None, classes, message, exception: Null }))
 }
 
-fn send(target: &Value, now: bool) -> Result<Value> {
+/// A dispatch of the test that took the lock of its unique job in PHP, where the application in Rust locks in its own way.
+pub struct Locked {
+    class: String,
+    /// Its `uniqueId()` by the helper of the project, or all that the job has: two that are equal have one id.
+    id: std::result::Result<String, Vec<(String, Value)>>,
+    now: laravel::time::Timestamp,
+    at: std::time::Instant,
+}
+
+impl Locked {
+    pub fn class(&self) -> &str {
+        &self.class
+    }
+
+    /// Whether what the job has tells its lock from every other one of the class.
+    pub fn is_by_id(&self) -> bool {
+        self.id.is_ok()
+    }
+}
+
+const SHOULD_BE_UNIQUE: &str = "Illuminate\\Contracts\\Queue\\ShouldBeUnique";
+
+fn is_unique(class: &str) -> bool {
+    let class = class.trim_start_matches('\\');
+    crate::factories::ANCESTORS.iter().any(|(own, ancestors)| *own == class && ancestors.contains(&SHOULD_BE_UNIQUE))
+}
+
+/// Whether the lock of `laravel_unique_job:...` is kept where `Cache::lock()` doesn't see it: in laravel-rust's fake, or here.
+pub fn locks_apart(key: &str) -> bool {
+    let Some(class) = key.strip_prefix("laravel_unique_job:").and_then(|key| key.split(':').next()) else { return false };
+    FAKES.with_borrow(|fakes| fakes.queue.is_some() && (fakes.locked.iter().any(|locked| locked.class == class) || app_job(class).is_some_and(|job| (job.options)().unique_for.is_some())))
+}
+
+/// `PendingDispatch` takes the lock of a unique job before any fake sees it, and nothing runs the job to free it: true when another
+/// dispatch of the test has it. A new `Queue::fake()` frees those of the one before.
+fn is_locked(class: &str, target: &Value, properties: Vec<(String, Value)>) -> Result<bool> {
+    let id = match helper(&format!("{}->uniqueId", short(class))) {
+        Some(helper) => Ok(string(&helper(vec![target.clone()])?)?),
+        None => Err(properties),
+    };
+    let (now, at) = (laravel::now().timestamp(), std::time::Instant::now());
+    let held = FAKES.with_borrow(|fakes| fakes.locked.iter().find(|locked| locked.class == class && locked.id == id).map(|locked| (locked.now, locked.at)));
+    let Some((since, began)) = held else {
+        FAKES.with_borrow_mut(|fakes| fakes.locked.push(Locked { class: class.to_owned(), id, now, at }));
+        return Ok(false);
+    };
+    // How long it lasts is a property of the class in PHP. Only a test that moves the clock waits for it.
+    let waited = std::time::Duration::try_from(now.duration_since(since)).unwrap_or_default();
+    if waited > at - began + std::time::Duration::from_secs(1) {
+        return Err(format!("needs PHP ({} is unique, and the test moves the clock between two: the job in Rust doesn't say for how long)", short(class)).into());
+    }
+    Ok(true)
+}
+
+/// `takes_lock`: what `dispatch()` does and `Bus::dispatch($job)` and `Queue::push($job)` don't.
+fn send(target: &Value, now: bool, takes_lock: bool) -> Result<Value> {
     let (class, properties) = plain_object(target).ok_or("a job")?;
     if cfg!(php_application) {
         return Err(format!("needs PHP (the job {} of the application in PHP)", short(&class)).into());
@@ -488,9 +570,27 @@ fn send(target: &Value, now: bool) -> Result<Value> {
     }
     let job = in_rust(&class)?;
     let fields = fields(&class, job, &properties)?;
+    if !now && is_unique(&class) && FAKES.with_borrow(|fakes| fakes.queue.is_some()) {
+        let locks_itself = (job.options)().unique_for.is_some();
+        if locks_itself && !takes_lock {
+            return Err(format!("needs PHP ({} is unique: Bus::dispatch() and Queue::push() don't ask for its lock in PHP, and laravel-rust does)", short(&class)).into());
+        }
+        if !locks_itself && takes_lock && is_locked(class.trim_start_matches('\\'), target, properties)? {
+            return Ok(object("Illuminate\\Foundation\\Bus\\PendingDispatch", Vec::new()));
+        }
+    }
     super::events::unheard()?;
     reconfigured()?;
-    let sent = wait(app()?.scope(async move || (job.send)(fields, now).await));
+    let app = app()?;
+    let sent = wait(async move {
+        // What the job does is in the transaction that the test has open, as in PHP.
+        let open = laravel_core::db::callbacks::current();
+        app.scope(async move || match open {
+            Some(open) => laravel_core::db::callbacks::scope(open, (job.send)(fields, now)).await,
+            None => (job.send)(fields, now).await,
+        })
+        .await
+    });
     super::events::heard()?;
     sent.map_err(|error| exception(&error))?;
     Ok(if now { Null } else { object("Illuminate\\Foundation\\Bus\\PendingDispatch", Vec::new()) })
@@ -505,23 +605,34 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
     match (name, args) {
         // The adapter's check of what is a job.
         ("queueJob", [job]) if is_job(job) => Ok(Some(job.clone())),
-        ("dispatch" | "dispatch_sync", [job]) if is_job(job) => send(job, name == "dispatch_sync").map(Some),
+        ("dispatch" | "dispatch_sync", [job]) if is_job(job) => send(job, name == "dispatch_sync", true).map(Some),
         _ => Ok(None),
     }
 }
 
 /// `SendInvoiceJob::dispatch($order)`, `Bus::dispatchSync(new SendInvoiceJob($order))` and `Queue::push(...)`.
 pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if let ("Queue", "push", [job]) = (facade(class), name, args) {
+        let class = plain_object(job).map(|(class, _)| class).unwrap_or_default();
+        // A push passes by no dispatcher: PHP's Bus::fake() doesn't have it.
+        if is_job(job) && super::rust_backend::dispatches_to_a_fake(class.trim_start_matches('\\')) {
+            return Err("needs PHP (Queue::push() with Bus::fake(): laravel-rust's fake records the jobs of both)".into());
+        }
+    }
     if let ("Bus" | "Queue", "dispatch" | "dispatchSync" | "dispatchNow" | "push", [job]) = (facade(class), name, args) {
-        return if is_job(job) { send(job, matches!(name, "dispatchSync" | "dispatchNow")).map(Some) } else { Ok(None) };
+        return if is_job(job) { send(job, matches!(name, "dispatchSync" | "dispatchNow"), false).map(Some) } else { Ok(None) };
     }
     if php_job(class).is_none() || helper(&format!("{}::{name}", short(class))).is_some() {
         return Ok(None);
     }
     let made = |args: &[Value]| -> Result<Value> { construct(class, args)?.ok_or_else(|| "a job".into()) };
     Ok(Some(match (name, args) {
-        ("dispatch" | "dispatchSync" | "dispatchNow", args) => send(&made(args)?, name != "dispatch")?,
-        ("dispatchIf" | "dispatchUnless", [holds, args @ ..]) if holds.truthy() == (name == "dispatchIf") => send(&made(args)?, false)?,
+        ("dispatch" | "dispatchSync" | "dispatchNow", args) => send(&made(args)?, name != "dispatch", true)?,
+        ("dispatchIf" | "dispatchUnless", [holds @ Callback(_), args @ ..]) => {
+            let job = made(args)?;
+            if super::asked(holds, &job)?.truthy() == (name == "dispatchIf") { send(&job, false, true)? } else { Null }
+        }
+        ("dispatchIf" | "dispatchUnless", [holds, args @ ..]) if holds.truthy() == (name == "dispatchIf") => send(&made(args)?, false, true)?,
         ("dispatchIf" | "dispatchUnless", _) => Null,
         _ => return Ok(None),
     }))
@@ -618,9 +729,18 @@ pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name:
         super::events::heard_by_service();
         return helper(std::iter::once(target.clone()).chain(args.iter().cloned()).collect()).map(Some);
     }
-    // What a run left, with withFakeQueueInteractions().
+    // What a run left. With withFakeQueueInteractions() there may have been none.
     let left = |name: &str| -> Result<&Value> {
-        properties.iter().find(|(own, _)| own == name).map(|(_, value)| value).ok_or_else(|| "a job that hasn't run".into())
+        let known = properties.iter().any(|(own, _)| own == name) || property(properties, "interacts").truthy();
+        if known { Ok(property(properties, name)) } else { Err("a job that hasn't run".into()) }
+    };
+    let fakes = |job: Value| {
+        set_property(target, "interacts", Bool(true));
+        set_property(target, "job", job);
+        for (left, _) in properties.iter().filter(|(name, _)| matches!(name.as_str(), "released" | "deleted" | "failure" | "failure as" | "failure is")) {
+            set_property(target, left, Null);
+        }
+        Ok(Some(target.clone()))
     };
     let check = |holds: bool, why: &str| if holds { Ok(Some(target.clone())) } else { failed(format!("the job {} {why}", short(class))) };
     match (name, args) {
@@ -629,35 +749,44 @@ pub fn method(target: &Value, class: &str, properties: &[(String, Value)], name:
         ("failed", [error]) => run(target, class, properties, Some(error_of(error)?)).map(|()| Some(Null)),
         ("assertFailedWith", [error]) => {
             let said = left("failure")?;
-            let (wanted, class) = match error {
-                Text(_) => (error.clone(), String::new()),
-                _ => match plain_object(error) {
-                    Some((class, properties)) if class == THROWN => (property(&properties, "message").clone(), string(property(&properties, "class"))?),
-                    Some((class, properties)) if properties.iter().any(|(name, _)| name == "message") => (property(&properties, "message").clone(), class),
-                    _ => return Err(format!("needs PHP (->assertFailedWith() with {})", shown(error)).into()),
-                },
+            if *said == Null {
+                return check(false, "did not fail");
+            }
+            const MANUALLY: &str = "Illuminate\\Queue\\ManuallyFailedException";
+            let is_class = |name: &str| !name.contains(' ') && (name.contains('\\') || super::language::known_parents(name).is_some());
+            let (wanted, message, code) = match (error, plain_object(error)) {
+                (Text(_), _) if is_class(&string(error)?) => (string(error)?, None, Null),
+                (Text(_), _) => (MANUALLY.to_owned(), Some(error.clone()), Null),
+                (_, Some((class, properties))) if properties.iter().any(|(name, _)| name == "message") => {
+                    let class = if class == THROWN { string(property(&properties, "class"))? } else { class };
+                    (class, Some(property(&properties, "message").clone()), property(&properties, "code").clone())
+                }
+                _ => return Err(format!("needs PHP (->assertFailedWith() with {})", shown(error)).into()),
             };
-            // An exception by its class: the application in Rust may have an error of that name.
-            if matches!(error, Text(_)) && string(error)?.contains('\\') {
-                let class = string(error)?;
-                let same = *said != Null && short(string(left("failure as")?)?.trim_end_matches('>').rsplit("::").next().unwrap_or_default()) == short(&class);
-                return if same { Ok(Some(target.clone())) } else { Err(format!("needs PHP (->assertFailedWith({}): the job in Rust failed with {})", short(&class), shown(said)).into()) };
+            let wanted = wanted.trim_start_matches('\\');
+            let told = array_items(left("failure is")?.clone());
+            // An error that nothing tells the class of may have its name in Rust, or be only a message, as what PHP
+            // makes of fail('...').
+            let kind = string(left("failure as")?)?;
+            let kind = short(kind.trim_end_matches('>').rsplit("::").next().unwrap_or_default());
+            let is = match wanted {
+                _ if !told.is_empty() => Some(told.iter().any(|(_, class)| *class == text(wanted))),
+                "Exception" | "Throwable" => Some(true),
+                MANUALLY if matches!(kind, "Message" | "Error") => Some(true),
+                _ if kind == short(wanted) => Some(true),
+                _ => None,
+            };
+            let differs = message.as_ref().is_some_and(|message| message != said);
+            if is == Some(false) || differs && (is.is_some() || wanted == MANUALLY) {
+                return check(false, &format!("failed with {}, expected {}", shown(said), message.as_ref().map_or_else(|| short(wanted).to_owned(), shown)));
             }
-            // An exception of the application may be only its message in Rust.
-            if class.contains('\\') && *said != wanted {
-                return Err(format!("needs PHP (->assertFailedWith({}): the job in Rust failed with {})", short(&class), shown(said)).into());
+            if is.is_none() || !matches!(code, Null | Int(0)) {
+                return Err(format!("needs PHP (->assertFailedWith({}): the job in Rust failed with {})", short(wanted), shown(said)).into());
             }
-            check(*said == wanted, &format!("failed with {}, expected {}", shown(said), shown(&wanted)))
-        }
-        ("withFakeQueueInteractions", []) => {
-            set_property(target, "interacts", Bool(true));
             Ok(Some(target.clone()))
         }
-        ("setJob", [given]) if plain_object(given).is_some_and(|(class, _)| class == FAKE) => {
-            set_property(target, "interacts", Bool(true));
-            set_property(target, "job", given.clone());
-            Ok(Some(target.clone()))
-        }
+        ("withFakeQueueInteractions", []) => fakes(Null),
+        ("setJob", [given]) if plain_object(given).is_some_and(|(class, _)| class == FAKE) => fakes(given.clone()),
         // One that only says that a queue runs the job, as it always does in Rust. What it expects is told at the end.
         ("setJob", [given]) if super::doubles::is_double(given) => Ok(Some(target.clone())),
         ("assertReleased", []) => check(*left("released")? != Null, "was not released"),
@@ -725,10 +854,17 @@ fn chained(chain: &laravel::queue::JobList) -> Result<Vec<Value>> {
         let mut one = object("a job that waits in a chain", Vec::new());
         for job in all() {
             let Some(stored) = (job.chained)(chain, index).map_err(|error| error.to_string())? else { continue };
-            for (class, params) in classes_in_php(job).into_iter().filter_map(php_job) {
-                if let Some(properties) = in_php(class, params, &stored, 0)? {
-                    one = held(class, properties)?;
-                }
+            let classes = classes_in_php(job);
+            let several = classes.len() > 1;
+            let class = if several { told_by_fields(job, &classes, &stored)? } else { classes.first().copied() };
+            let made = match class.and_then(php_job) {
+                Some((class, params)) => in_php(class, params, &stored, 0)?.map(|properties| held(class, properties)).transpose()?,
+                None => None,
+            };
+            match made {
+                Some(made) => one = made,
+                None if several => return Err(format!("needs PHP (which job of PHP waits in the chain as {})", job.name).into()),
+                None => {}
             }
             break;
         }

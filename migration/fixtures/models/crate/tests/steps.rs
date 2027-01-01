@@ -218,6 +218,10 @@ async fn mutators() -> laravel::Result<()> {
     ProbeCastWrite::create().size(listing.id).await?;
     ProbeCastCreate::create().name("cast").await?;
     Ticket::factory().create().slug("my-slug").await?;
+    ProbeOrder::create().code("ñandú-é").await?;
+    for name in ["x<!-- a > b -->y", "<!-- don't --> text", "a<b <c> d>e", "x<!-->y-->z", "ends<", "x<(a>b)>y", "<a title=\"1>2\">link</a>", "1 < 2", "open <b"] {
+        Stripped::create().name(name).await?;
+    }
     Ok(())
 }
 
@@ -248,6 +252,11 @@ async fn conditions() -> laravel::Result<()> {
     let over = async |min| ProbeScopes::over(mine(), min).count().await;
     assert_eq!((4, 4, 3), (over(None).await?, over(Some(0.0)).await?, over(Some(-0.5)).await?));
     assert_eq!(2, ProbeScopes::query().filter(ProbeScopes::mix()).count().await?);
+    for (many, found) in [(2, 2), (0, 0), (-1, 4)] {
+        assert_eq!(found, ProbeScopes::top(mine(), many).get().await?.len());
+    }
+    assert_eq!(3, ProbeScopes::few(mine()).get().await?.len());
+    assert_eq!(4, mine().filter(ProbeScopes::sized()).count().await?);
     for (event, about) in [("a", "b"), ("a", "c"), ("d", "c")] {
         Trail::create().event(event).about(about).order_id(last.id).await?;
     }
@@ -270,6 +279,7 @@ async fn rewrites() -> laravel::Result<()> {
     EmptyId::create().uid("").await?;
     TwiceMutated::create().name("A B").await?;
     UniqueShape::factory().create().await?;
+    Preset::factory().create().await?;
     let mut back = Returned::create().await?;
     back.trash().await?;
     back.restore().await?;
@@ -466,6 +476,84 @@ async fn key_refused() -> laravel::Result<()> {
     Ok(())
 }
 
+async fn texts() -> laravel::Result<()> {
+    for (name, copy, size) in [
+        ("short".to_owned(), "INV-12abc", None),
+        ("b".repeat(60), "INV- 7", Some(3)),
+        ("xéyz".to_owned(), "INV-2.1", Some(-4)),
+        ("ab".to_owned(), "INV-1e3x", Some(123_456)),
+        ("abc".to_owned(), "INV-.5", Some(0)),
+        ("abc".to_owned(), "INV-99999999999999999999", None),
+        ("abc".to_owned(), "", None),
+    ] {
+        TextCut::create().name(name).copy(copy).size(size).await?;
+    }
+    for label in [Some(""), Some("0"), None, Some("there")] {
+        EmptyLabel::create().label(label.map(str::to_owned)).await?;
+    }
+    Configured::factory().create().await?;
+    Shaped::create().state(Tier::Paid).label("some").await?;
+    Shaped::create().await?;
+    Ok(())
+}
+
+fn at(text: &str) -> laravel::time::Timestamp {
+    text.parse().unwrap()
+}
+
+async fn dates() -> laravel::Result<()> {
+    let day = at("2026-02-01T15:20:00Z");
+    let (first, second) = (at("2026-01-01T00:00:00Z"), at("2026-01-02T00:00:00Z"));
+    let mut one = Dated::create().name("one").due_on(day).seen_on(day).published_at(second).created_at(first).await?;
+    let mut two = Dated::create().name("two").published_at(first).created_at(second).await?;
+    assert_eq!("one", Dated::newest(Dated::query()).first_or_fail().await?.name);
+    one.copy_day().await?;
+    two.ends().await?;
+    Ok(())
+}
+
+async fn clocks() -> laravel::Result<()> {
+    for text in ["2026-10-25 02:30:00", "2026-03-29 02:30:00", "2026-07-01 12:00:00"] {
+        Clocked::create().name("clock").text(text).await?;
+    }
+    let madrid = std::env::var("APP_TIMEZONE").is_ok_and(|zone| zone == "Europe/Madrid");
+    for (stored, there) in [("2026-10-25T02:30:00Z", "2026-10-25T01:30:00Z"), ("2026-07-01T12:00:00Z", "2026-07-01T10:00:00Z")] {
+        assert_eq!(Some(at(if madrid { there } else { stored })), app::dates::moment_of(at(stored)));
+    }
+    let (before, after) = if madrid { ("2026-03-31T11:20:30Z", "2026-03-31T13:20:30Z") } else { ("2026-03-31T09:20:30Z", "2026-03-31T11:20:30Z") };
+    let mut before = Ticking::create().name("before").starts_at(at(before)).await?;
+    Ticking::factory().tagged().create().name("after").starts_at(at(after)).await?;
+    assert_eq!(1, Ticking::query().filter(Ticking::late()).count().await?);
+    before.turn().await?;
+    before.see().await?;
+    Ok(())
+}
+
+async fn chores() -> laravel::Result<()> {
+    Pairing::create().name("pair").await?;
+    let new = |name: &'static str, code: Option<&'static str>| Chore::create().name(name).code(code.map(str::to_owned)).copy("chore");
+    new("a", None).await?;
+    new("c", Some("a")).await?;
+    let mut last = new("c", None).await?;
+    last.turns().await?;
+    new("gone", None).await?.trash().await?;
+    new("here", None).await?;
+    last.purge().await?;
+    let all = || Chore::query().filter(Chore::copy.eq("chore")).count();
+    assert_eq!(3, all().await?);
+    new("late", None).await?.trash().await?;
+    new("late", None).await?;
+    last.purge_trashed().await?;
+    assert_eq!(4, all().await?);
+    new("held", None).await?;
+    last.forget().await?;
+    last.hold().await?;
+    let basket = Basket::create().name("shelter").await?;
+    assert!(Sheltered::create().basket_id(basket.id).note("in").await?.real().await?);
+    assert!(!Sheltered::create().basket_id(0).note("out").await?.real().await?);
+    Ok(())
+}
+
 #[laravel::test]
 async fn steps(app: Application) {
     app.travel_to("2026-03-31T10:20:30Z".parse::<laravel::time::Timestamp>().unwrap());
@@ -484,6 +572,7 @@ async fn steps(app: Application) {
         "schemas" => schemas, "connections" => connections, "strays" => strays, "tenants" => tenants, "folders" => folders,
         "morphs" => morphs, "events" => events, "casts" => casts, "methods" => methods, "factories" => factories, "queries" => queries, "keys" => keys, "listeners" => listeners, "mutators" => mutators,
         "values" => values, "conditions" => conditions, "rewrites" => rewrites, "deleted rows" => deleted_rows, "changed values" => changed_values, "chosen" => chosen, "key refused" => key_refused,
+        "texts" => texts, "dates" => dates, "clocks" => clocks, "chores" => chores,
     }
     if let Ok(path) = std::env::var("STEPS_OUT") {
         std::fs::write(path, serde_json::to_string_pretty(&ended).unwrap()).unwrap();

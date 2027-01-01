@@ -3,6 +3,7 @@
 
 use laravel::queue::__queueable::ModelRows;
 use laravel::queue::{Attempt, Job, JobList, JobOptions, QueueFake};
+use laravel_core::db::callbacks;
 use laravel_queue::queue::{EncodedJob, Outcome, Payload, Place};
 use std::future::Future;
 use std::pin::Pin;
@@ -123,7 +124,12 @@ pub async fn run_queued(payload: &str) -> laravel::Result<()> {
 }
 
 /// Calls the body as PHP does: with no connection of a queue, since a job that knows it runs on `sync` may do otherwise.
+/// It is in the transaction that the test has open, as in PHP, where the queue would leave it.
 pub async fn by_hand(app: laravel::Application, body: Body, attempt: u32) -> laravel::Result<Ended> {
+    let body: Body = match callbacks::current() {
+        Some(open) => Box::new(move |attempt| Box::pin(async move { callbacks::scope(open, body(attempt)).await })),
+        None => body,
+    };
     let id = {
         let mut bodies = BODIES.lock().unwrap_or_else(PoisonError::into_inner);
         bodies.0 += 1;

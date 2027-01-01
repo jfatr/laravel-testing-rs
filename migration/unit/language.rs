@@ -150,6 +150,10 @@ pub(super) fn constant(name: &str) -> Option<Value> {
     let number = match name {
         "E_ERROR" => 1,
         "ZipArchive::CREATE" => 1,
+        "Imagick::NOISE_UNIFORM" => 1,
+        "Imagick::NOISE_RANDOM" => 7,
+        "Imagick::INTERLACE_PLANE" => 3,
+        "Imagick::ORIENTATION_RIGHTTOP" => 6,
         "ZipArchive::OVERWRITE" => 8,
         "LIBXML_NOBLANKS" => 256,
         "FILTER_VALIDATE_IP" => 275,
@@ -171,6 +175,10 @@ pub(super) fn constant(name: &str) -> Option<Value> {
         "E_USER_DEPRECATED" => 16384,
         "OPENSSL_KEYTYPE_RSA" => 0,
         "OPENSSL_KEYTYPE_EC" => 3,
+        "OPENSSL_CMS_DETACHED" => 64,
+        "OPENSSL_CMS_BINARY" => 128,
+        "OPENSSL_ENCODING_DER" => 0,
+        "OPENSSL_ENCODING_PEM" => 2,
         "OPENSSL_ALGO_SHA1" => 1,
         "OPENSSL_ALGO_SHA256" => 7,
         "OPENSSL_ALGO_SHA384" => 8,
@@ -231,6 +239,10 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("Exception", ""),
     ("Error", ""),
     ("ErrorException", "Exception"),
+    ("setasign\\Fpdi\\FpdiException", "Exception"),
+    ("setasign\\Fpdi\\PdfParser\\PdfParserException", "setasign\\Fpdi\\FpdiException"),
+    ("setasign\\Fpdi\\PdfParser\\CrossReference\\CrossReferenceException", "setasign\\Fpdi\\PdfParser\\PdfParserException"),
+    (SOAP_FAULT, "Exception"),
     ("TypeError", "Error"),
     ("ValueError", "Error"),
     ("ArithmeticError", "Error"),
@@ -260,11 +272,13 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("UnexpectedValueException", "RuntimeException"),
 ];
 
+const SOAP_FAULT: &str = "SoapFault";
+
 /// What a request that isn't valid throws.
 const VALIDATION: &str = "Illuminate\\Validation\\ValidationException";
 
 /// The exception of `findOrFail()`, which says the model and the keys that it had.
-const NOT_FOUND: &str = "Illuminate\\Database\\Eloquent\\ModelNotFoundException";
+pub(super) const NOT_FOUND: &str = "Illuminate\\Database\\Eloquent\\ModelNotFoundException";
 
 /// `->setModel()`, `->getModel()` and `->getIds()` of a ModelNotFoundException.
 fn not_found(target: &Value, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
@@ -319,10 +333,18 @@ pub(super) fn exception(class: &str, args: &[Value]) -> Option<Result<Value>> {
     if class == "Illuminate\\Database\\QueryException" {
         return failed_query(class, args).map(Ok);
     }
+    // It is made of the code of SOAP and its text, and PHP gives it these properties.
+    if let (SOAP_FAULT, [code @ (Text(_) | Null), message @ Text(_)]) = (class, args) {
+        let mut properties = vec![("message".into(), message.clone()), ("code".into(), Int(0)), ("previous".into(), Null)];
+        properties.extend([("faultstring".into(), message.clone()), ("faultcode".into(), code.clone())]);
+        properties.extend(["faultcodens", "faultactor", "detail", "_name", "headerfault"].map(|name| (name.into(), Null)));
+        properties.push(("lang".into(), text("en")));
+        return Some(Ok(object(class, properties)));
+    }
     if let Some(name) = class.strip_prefix("Symfony\\Component\\HttpKernel\\Exception\\") {
         return http_exception(class, name, args).map(Ok);
     }
-    let plain = EXCEPTIONS.iter().any(|(name, _)| *name == class && *name != "ErrorException") || crate::factories::EXCEPTIONS.iter().any(|(name, _, plain)| *name == class && *plain);
+    let plain = EXCEPTIONS.iter().any(|(name, _)| *name == class && *name != "ErrorException" && *name != SOAP_FAULT) || crate::factories::EXCEPTIONS.iter().any(|(name, _, plain)| *name == class && *plain);
     // PHP makes a text and a number of others, or throws, as the file declares strict types or not.
     let typed = matches!(args.first(), None | Some(Text(_))) && matches!(args.get(1), None | Some(Int(_)));
     if !plain || args.len() > 3 {
@@ -654,7 +676,7 @@ pub(super) fn catches(thrown: &ServiceException, classes: &[String]) -> Result<b
     }
 }
 
-pub(super) fn caught(thrown: &ServiceException) -> Value {
+pub fn caught(thrown: &ServiceException) -> Value {
     if plain_object(&thrown.exception).is_some() {
         return thrown.exception.clone();
     }
@@ -925,6 +947,9 @@ pub(super) fn new_of_test(class: &str, args: &[Value]) -> Result<Option<Value>> 
     if let (HTML, [] | [Text(_)]) = (class.trim_start_matches('\\'), args) {
         return Ok(Some(object(HTML, vec![("html".into(), args.first().cloned().unwrap_or_else(|| text("")))])));
     }
+    if let (tools::REQUEST, [] | [Array(_)]) = (class.trim_start_matches('\\'), args) {
+        return Ok(Some(object(tools::REQUEST, vec![("arguments".into(), args.first().cloned().unwrap_or_else(|| list![]))])));
+    }
     if let ("ArrayObject", [] | [Array(_)]) = (class.trim_start_matches('\\'), args) {
         return Ok(Some(object("ArrayObject", vec![("storage".into(), args.first().cloned().unwrap_or_else(|| Array(Vec::new())))])));
     }
@@ -995,21 +1020,65 @@ fn thrown_class(value: &Value) -> Option<Value> {
     (class == "Throwable").then(|| properties.into_iter().find(|(name, _)| name == "class").map(|(_, class)| class))?
 }
 
+/// The interfaces of PHP that say nothing more of a class, and those that make it a Traversable.
+const INTERFACES: [&str; 6] = ["Countable", "ArrayAccess", "JsonSerializable", "Stringable", "Serializable", "Traversable"];
+const ITERATORS: [&str; 2] = ["Iterator", "IteratorAggregate"];
+
 pub(super) fn is_kind(actual: &str, class: &str) -> bool {
-    let class = class.trim_start_matches('\\');
-    if matches!((actual, short(class)), (STRINGABLE, "Stringable" | "JsonSerializable" | "ArrayAccess") | (HTML, "Stringable" | "Htmlable")) {
-        return true;
+    kind_of(actual, class) == Some(true)
+}
+
+/// Whether the tests, or the seeders of the application, have the PHP of the class.
+pub(super) fn is_written(class: &str) -> bool {
+    !matches!(class_of(class), Ok(None))
+}
+
+/// Whether a class is, extends or implements another one. None when nobody wrote down what one of its parents is.
+pub(super) fn kind_of(actual: &str, class: &str) -> Option<bool> {
+    let (actual, class) = (actual.trim_start_matches('\\'), class.trim_start_matches('\\'));
+    if matches!((actual, short(class)), (STRINGABLE, "Stringable" | "JsonSerializable" | "ArrayAccess") | (HTML, "Stringable" | "Htmlable") | (tools::TEXT | tools::STRUCTURED, "Stringable" | "Content"))
+        || (actual, class) == (tools::STRUCTURED, tools::TEXT) {
+        return Some(true);
     }
-    if known_parents(actual).is_some_and(|parents| parents.iter().any(|parent| parent == class)) {
-        return true;
+    let known = known_parents(actual);
+    if known.as_ref().is_some_and(|parents| parents.iter().any(|parent| parent == class)) {
+        return Some(true);
     }
-    if actual.trim_start_matches('\\') == "Laravel\\Ai\\AnonymousAgent" && matches!(class, "Laravel\\Ai\\Contracts\\Agent" | "Laravel\\Ai\\Contracts\\Conversational" | "Laravel\\Ai\\Contracts\\HasTools") {
-        return true;
+    if actual == "Laravel\\Ai\\AnonymousAgent" && matches!(class, "Laravel\\Ai\\Contracts\\Agent" | "Laravel\\Ai\\Contracts\\Conversational" | "Laravel\\Ai\\Contracts\\HasTools") {
+        return Some(true);
     }
-    match class_of(actual) {
-        Ok(Some(found)) => found.parents.iter().chain(&found.interfaces).any(|parent| parent.trim_start_matches('\\') == class || is_kind(parent, class)),
-        _ => false,
+    let Ok(Some(found)) = class_of(actual) else {
+        #[cfg(rust_data)]
+        if let Some(line) = super::data::class_line(actual).filter(|line| !line.is_empty()) {
+            return Some(line.iter().any(|one| one.trim_start_matches('\\') == class));
+        }
+        if ITERATORS.contains(&actual) {
+            return Some(class == "Traversable");
+        }
+        let is_known = known.is_some() || INTERFACES.contains(&actual) || [super::seeders::SEEDER, super::seeders::WITHOUT_EVENTS].contains(&actual);
+        return is_known.then_some(false);
+    };
+    // PHP gives the interface to whoever has the method.
+    if class == "Stringable" && found.method("__toString").is_some() {
+        return Some(true);
     }
+    let mut answer = Some(false);
+    for parent in found.parents.iter().chain(&found.interfaces) {
+        let parent = parent.trim_start_matches('\\');
+        match if parent == class { Some(true) } else { kind_of(parent, class) } {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => answer = None,
+        }
+    }
+    answer
+}
+
+/// Whether the methods of Throwable may be those of the class: not of one of the tests that extends no exception.
+fn may_be_thrown(class: &str) -> bool {
+    let Ok(Some(found)) = class_of(class) else { return true };
+    let Ok(lineage) = lineage(&found) else { return true };
+    known_parents(class).is_some() || lineage.last().and_then(|last| last.parents.first()).is_some_and(|parent| known_parents(parent).is_some())
 }
 
 /// A method of an object that a test wrote the class of, or of an exception.
@@ -1025,16 +1094,21 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
             _ => Err(format!("needs PHP (->{name}() of an HtmlString)").into()),
         };
     }
+    if let Some(answer) = tools::method(&class, &properties, name, args)? {
+        return Ok(Some(answer));
+    }
     if class == CURSOR {
         let [(_, Array(parameters)), (_, next)] = properties.as_slice() else { return Ok(None) };
-        if name != "encode" || !args.is_empty() {
-            return Err(format!("needs PHP (->{name}() of a cursor)").into());
-        }
-        // Laravel's own base64 for addresses, of the parameters and of which way the cursor goes.
-        let mut items = parameters.clone();
-        items.push((text("_pointsToNextItems"), next.clone()));
-        let json = bytes_of(&super::rust_backend::function("json_encode", vec![Array(items)])?)?;
-        return Ok(Some(text(&super::rust_backend::base64_encode(&json).replace('+', "-").replace('/', "_").replace('=', ""))));
+        return Ok(Some(match (name, args) {
+            // Laravel's own base64 for addresses, of the parameters and of which way the cursor goes.
+            ("encode", []) => {
+                let mut items = parameters.clone();
+                items.push((text("_pointsToNextItems"), next.clone()));
+                let json = bytes_of(&super::rust_backend::function("json_encode", vec![Array(items)])?)?;
+                text(&super::rust_backend::base64_encode(&json).replace('+', "-").replace('/', "_").replace('=', ""))
+            }
+            _ => return Err(format!("needs PHP (->{name}() of a cursor)").into()),
+        }));
     }
     if class == "ArrayObject" {
         let mut storage = properties[0].1.clone();
@@ -1058,7 +1132,7 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
             return Ok(Some(value));
         }
     }
-    if let ("getMessage" | "getCode" | "getPrevious", []) = (name, args) {
+    if let ("getMessage" | "getCode" | "getPrevious", [], true) = (name, args, may_be_thrown(&class)) {
         let property = name[3..].to_ascii_lowercase();
         return Ok(properties.into_iter().find(|(key, _)| *key == property).map(|(_, value)| value));
     }
@@ -1101,6 +1175,9 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
 
 /// A static method that a class of the tests has from its parent.
 pub(super) fn static_method(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    if let Some(answer) = tools::static_call(class.trim_start_matches('\\'), name, args)? {
+        return Ok(Some(answer));
+    }
     let Some(found) = class_of(class)? else {
         // FormRequest::factory(), which the package adds: the factory of the tests has the name of the request.
         // The package leaves out `App\Http\Requests`, where the requests are.
@@ -1370,6 +1447,14 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
         let after = with_path(before, &keys, value, over)?;
         return Ok((after.clone(), after));
     }
+    if let ("data_forget", [path]) = (name, args) {
+        let keys: Vec<Value> = match path {
+            Array(keys) => keys.iter().map(|(_, key)| key.clone()).collect(),
+            path => string(path)?.split('.').map(text).collect(),
+        };
+        let after = without_path(before, &keys)?;
+        return Ok((after.clone(), after));
+    }
     let Array(items) = before else { return Err(format!("{name}() of {}", shown(before)).into()) };
     let keep = |items: Vec<(Value, Value)>| (Bool(true), Array(items));
     let relist = |items: Vec<(Value, Value)>| (Bool(true), list_of(items.into_iter().map(|(_, item)| item)));
@@ -1391,7 +1476,7 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
         ("shuffle", []) => {
             let mut items = items.clone();
             for index in (1..items.len()).rev() {
-                items.swap(index, (next_random() % (index as u64 + 1)) as usize);
+                items.swap(index, drawn(0, index as i64) as usize);
             }
             relist(items)
         }
@@ -1430,6 +1515,26 @@ pub(super) fn changing(name: &str, before: &Value, args: &[Value]) -> Result<(Va
         }
         _ => return Err(format!("{name}() with these arguments").into()),
     })
+}
+
+/// `data_forget()`: the array without what the path leads to, where `*` is each item.
+fn without_path(before: &Value, keys: &[Value]) -> Result<Value> {
+    let ([key, rest @ ..], Array(items)) = (keys, before) else {
+        return if matches!(before, Object(_)) { Err("needs PHP (data_forget() of an object)".into()) } else { Ok(before.clone()) };
+    };
+    if *key == text("*") {
+        let inside = |item: &Value| if rest.is_empty() { Ok(item.clone()) } else { without_path(item, rest) };
+        return Ok(Array(items.iter().map(|(name, item)| Ok((name.clone(), inside(item)?))).collect::<Result<_>>()?));
+    }
+    let key = array_key(key)?;
+    if before.plain_entry(&key).is_none() {
+        // Arr::forget() reads the dots of a key that isn't there.
+        return if matches!(&key, Text(name) if name.contains(&b'.')) { Err("needs PHP (data_forget() of a key with dots)".into()) } else { Ok(before.clone()) };
+    }
+    if rest.is_empty() {
+        return Ok(Array(items.iter().filter(|(name, _)| *name != key).cloned().collect()));
+    }
+    Ok(Array(items.iter().map(|(name, item)| Ok((name.clone(), if *name == key { without_path(item, rest)? } else { item.clone() }))).collect::<Result<_>>()?))
 }
 
 /// The methods that change the collection they are called on.
@@ -1659,6 +1764,9 @@ pub fn equal_in_any_order(a: &Value, b: &Value, equal: &dyn Fn(&Value, &Value) -
 }
 
 fn matched(a: &Value, b: &Value, by_type: bool, equal: &dyn Fn(&Value, &Value) -> Result<bool>) -> Result<bool> {
+    if super::is_changing(a) && super::is_changing(b) {
+        return equal(a, b);
+    }
     let (Array(items), Array(others)) = (a, b) else { return equal(a, b) };
     if items.len() != others.len() {
         return Ok(false);
@@ -2336,9 +2444,12 @@ fn preg_split(pattern: &str, subject: &[u8], limit: i64, flags: i64) -> Result<V
             left -= i64::from(left > 0);
         }
         if delimiters {
-            for group in (1..captures.len()).filter_map(|index| captures.get(index)) {
+            // A group that took no part is empty, and after the last one that did there is none.
+            let last = (1..captures.len()).rev().find(|index| captures.get(*index).is_some()).unwrap_or(0);
+            for index in 1..=last {
+                let group = captures.get(index).map(|group| group.as_bytes().to_vec()).unwrap_or_default();
                 if !some || !group.is_empty() {
-                    parts.push(Text(group.as_bytes().to_vec()));
+                    parts.push(Text(group));
                 }
             }
         }
@@ -2386,32 +2497,119 @@ fn url_decoded(value: &[u8], plus: bool) -> Vec<u8> {
 /// What `expect($value)` gives where the evaluator reads it: in a function or a class of the tests.
 const EXPECTATION: &str = "Pest\\Expectation";
 
-fn expect(value: &Value, negated: bool) -> Value {
-    object(EXPECTATION, vec![("value".into(), value.clone()), ("negated".into(), Bool(negated))])
+/// `sent` when the value is of a request whose values went as text.
+pub(super) fn expect(value: &Value, negated: bool, sent: bool) -> Value {
+    object(EXPECTATION, vec![("value".into(), value.clone()), ("negated".into(), Bool(negated)), ("sent".into(), Bool(sent))])
 }
 
-/// The value of an expectation, and whether `not` came before.
-fn expected(target: &Value) -> Option<(Value, bool)> {
+pub(super) fn is_expectation(target: &Value) -> bool {
+    expected(target).is_some()
+}
+
+/// The value of an expectation, whether `not` came before, and whether the value was sent as text.
+fn expected(target: &Value) -> Option<(Value, bool, bool)> {
     let (_, properties) = plain_object(target).filter(|(class, _)| class == EXPECTATION)?;
     let of = |name: &str| properties.iter().find(|(own, _)| own == name).map(|(_, value)| value.clone());
-    Some((of("value")?, of("negated")? == Bool(true)))
+    Some((of("value")?, of("negated")? == Bool(true), of("sent")? == Bool(true)))
+}
+
+/// What could have been sent where an address or a form has this text: PHP writes a number and a boolean as it does.
+pub(super) fn readings(sent: &Value) -> Vec<Value> {
+    let mut could = vec![sent.clone()];
+    let Text(bytes) = sent else { return could };
+    let Ok(written) = std::str::from_utf8(bytes) else { return could };
+    let numbers = [written.parse().ok().map(Int), written.parse().ok().filter(|number: &f64| number.is_finite()).map(Float)];
+    could.extend(numbers.into_iter().flatten().filter(|number| string(number).is_ok_and(|number| number == written)));
+    if matches!(written, "0" | "1") {
+        could.push(Bool(written == "1"));
+    }
+    could
+}
+
+pub(super) fn lost_type(asked: &str) -> Box<dyn std::error::Error> {
+    format!("needs PHP ({asked} of a value of an address, which has lost its type)").into()
+}
+
+/// Whether what was sent is the other value, as === tells it. None when that hangs on the type that it had.
+pub(super) fn typeless(sent: &Value, other: &Value) -> Option<bool> {
+    let (Array(items), Array(others)) = (sent, other) else {
+        return if *sent != *other && readings(sent).contains(other) || *sent == *other && has_doubt(sent) { None } else { Some(sent == other) };
+    };
+    // An address has no null and no empty array.
+    let unwritten = |value: &Value| matches!(value, Null) || matches!(value, Array(items) if items.is_empty());
+    let written: Vec<_> = others.iter().filter(|(key, value)| !unwritten(value) || items.iter().any(|(own, _)| own == key)).collect();
+    if items.len() != written.len() {
+        return Some(false);
+    }
+    let mut same = (written.len() == others.len()).then_some(true);
+    for ((own, item), (key, other)) in items.iter().zip(written) {
+        match typeless(item, other) {
+            _ if own != key => return Some(false),
+            Some(false) => return Some(false),
+            Some(true) => {}
+            None => same = None,
+        }
+    }
+    same
+}
+
+/// Whether a value that was sent, or one in it, could have had another type.
+pub(super) fn has_doubt(sent: &Value) -> bool {
+    match sent {
+        Array(items) => items.iter().any(|(_, item)| has_doubt(item)),
+        value => readings(value).len() > 1,
+    }
+}
+
+/// Whether one of these is the same surely, or none could be.
+pub(super) fn is_sure(mut answers: impl Iterator<Item = Option<bool>>) -> bool {
+    let mut doubt = false;
+    answers.any(|answer| {
+        doubt |= answer.is_none();
+        answer == Some(true)
+    }) || !doubt
+}
+
+/// Whether a matcher says the same of a value that was sent, whichever type it had.
+fn is_told(value: &Value, matcher: &str, want: &Value) -> bool {
+    if let Array(items) = value {
+        return match (matcher, want) {
+            ("toBe", _) => typeless(value, want).is_some(),
+            ("toContain", _) => is_sure(items.iter().map(|(_, item)| typeless(item, want))),
+            ("toBeIn", Array(wants)) => is_sure(wants.iter().map(|(_, want)| typeless(value, want))),
+            _ => true,
+        };
+    }
+    // For == a number is as its text. A boolean is not, which stays as it is.
+    let is_loose = matches!(matcher, "toEqual" | "toEqualCanonicalizing" | "toEqualWithDelta");
+    let could: Vec<Value> = readings(value).into_iter().filter(|one| !is_loose || !matches!(one, Bool(_))).collect();
+    if could.len() < 2 {
+        return true;
+    }
+    let mut answers = could.iter().map(|one| one.holds(matcher, want).ok());
+    let first = answers.next().flatten();
+    answers.all(|answer| answer == first)
 }
 
 /// `expect($value)->not`, and `expect($value)->name`, which is what `$value->name` gives to it.
 pub(super) fn expectation_property(target: &Value, name: &str) -> Result<Option<Value>> {
-    let Some((value, negated)) = expected(target) else { return Ok(None) };
+    let Some((value, negated, sent)) = expected(target) else { return Ok(None) };
     match name {
-        "not" => Ok(Some(expect(&value, !negated))),
+        "not" => Ok(Some(expect(&value, !negated, sent))),
         "value" => Ok(Some(value)),
         _ => Err(format!("needs PHP (->{name} of an expectation)").into()),
     }
 }
 
 pub(super) fn expectation_method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
-    let Some((value, negated)) = expected(target) else { return Ok(None) };
+    let Some((value, negated, sent)) = expected(target) else { return Ok(None) };
+    #[cfg(rust_data)]
+    if !matches!(name, "not" | "and" | "toBeNull" | "toHaveCount" | "toHaveKey") {
+        super::data::objects::told_apart(name, &value)?;
+    }
     let wants: Vec<(&str, Value)> = match (name, args) {
-        ("not", []) => return Ok(Some(expect(&value, !negated))),
-        ("and", [other]) => return Ok(Some(expect(other, false))),
+        ("not", []) => return Ok(Some(expect(&value, !negated, sent))),
+        ("and", [other]) => return Ok(Some(expect(other, false, false))),
         // Each text that follows is one more that it has to contain, and not a message.
         ("toContain", [_, ..]) => {
             if negated && args.len() > 1 {
@@ -2424,7 +2622,14 @@ pub(super) fn expectation_method(target: &Value, name: &str, args: &[Value]) -> 
             let Array(items) = &value else { return Err("needs PHP (a key of an object)".into()) };
             super::super::asserted();
             let same = match items.iter().find(|(own, _)| own == key) {
-                Some((_, found)) => loosely_equal(want, found).ok_or("needs PHP (a key with a value that PHP compares)")?,
+                Some((_, found)) => {
+                    let could = if sent { readings(found) } else { Vec::new() };
+                    let same = loosely_equal(want, found);
+                    if could.iter().any(|one| !matches!(one, Bool(_)) && loosely_equal(want, one) != same) {
+                        return Err(lost_type(name));
+                    }
+                    same.ok_or("needs PHP (a key with a value that PHP compares)")?
+                }
                 None if matches!(key, Text(key) if key.contains(&b'.')) => return Err("needs PHP (a key with dots)".into()),
                 None => false,
             };
@@ -2432,7 +2637,7 @@ pub(super) fn expectation_method(target: &Value, name: &str, args: &[Value]) -> 
                 let not = if negated { "not " } else { "" };
                 return Err(Box::new(super::Failed(format!("{not}toHaveKey({}, {}): got {}", shown(key), shown(want), shown(&value)))));
             }
-            return Ok(Some(expect(&value, false)));
+            return Ok(Some(expect(&value, false, sent)));
         }
         ("toEqualWithDelta", [want, delta, ..]) => vec![(name, list_of([want.clone(), delta.clone()]))],
         // What is left of the arguments is a message.
@@ -2443,6 +2648,9 @@ pub(super) fn expectation_method(target: &Value, name: &str, args: &[Value]) -> 
         },
     };
     for (matcher, want) in wants {
+        if sent && !is_told(&value, matcher, &want) {
+            return Err(lost_type(matcher));
+        }
         super::super::asserted();
         let expectation = super::super::Expectation { value: value.clone(), negated };
         if let Some(why) = expectation.missed(matcher, &want)? {
@@ -2450,7 +2658,7 @@ pub(super) fn expectation_method(target: &Value, name: &str, args: &[Value]) -> 
         }
     }
     // The next matcher is of the same value, without the `not`.
-    Ok(Some(expect(&value, false)))
+    Ok(Some(expect(&value, false, sent)))
 }
 
 // --- Functions ---------------------------------------------------------------------
@@ -2462,8 +2670,8 @@ pub(super) fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
     }
     let name = name.trim_start_matches('\\');
     match (name, args) {
-        ("strtotime", [value]) => return Ok(Some(Int(parse_time(string(value)?.trim_end_matches(" UTC"))?.as_second()))),
-        ("expect", [value]) => return Ok(Some(expect(value, false))),
+        ("strtotime", [value]) => return seconds_of(&string(value)?).map(|seconds| Some(Int(seconds))),
+        ("expect", [value]) => return Ok(Some(expect(value, false, false))),
         ("html_entity_decode", [value]) => return Ok(Some(text(&super::answers::entities_decoded(&string(value)?)?))),
         _ => {}
     }
@@ -2686,7 +2894,7 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             out
         }
-        ("array_rand", [Array(items)]) if !items.is_empty() => items[(next_random() % items.len() as u64) as usize].0.clone(),
+        ("array_rand", [Array(items)]) if !items.is_empty() => items[drawn(0, items.len() as i64 - 1) as usize].0.clone(),
         // The largest or the smallest of some texts. Which one PHP gives of two that are equal and not the same isn't said here.
         ("max" | "min", [Array(items)]) if !items.is_empty() => {
             let found = sorted(items, name == "max")?;
@@ -2861,6 +3069,7 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
             )
         }
         ("strrev", [_]) => Text(bytes(0)?.into_iter().rev().collect()),
+        ("strip_tags", [_] | [_, Null]) => Text(without_tags(&bytes(0)?)),
         ("nl2br", [_]) => {
             let value = bytes(0)?;
             let (mut out, mut at) = (Vec::new(), 0);
@@ -3174,7 +3383,7 @@ fn of_texts(name: &str, args: &[Value]) -> Result<Option<Value>> {
     }))
 }
 
-fn of_values(name: &str, args: &[Value]) -> Result<Option<Value>> {
+pub(super) fn of_values(name: &str, args: &[Value]) -> Result<Option<Value>> {
     let numeric = |value: &Value| -> Result<f64> {
         match value {
             Int(_) | Float(_) => value.number(),
@@ -3218,7 +3427,14 @@ fn of_values(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("is_nan", [Int(_) | Float(_)]) => Bool(args[0].number()?.is_nan()),
         ("is_finite", [Int(_) | Float(_)]) => Bool(args[0].number()?.is_finite()),
         ("is_infinite", [Int(_) | Float(_)]) => Bool(args[0].number()?.is_infinite()),
-        ("random_int" | "rand" | "mt_rand", [Int(from), Int(to)]) if from <= to => Int((i128::from(*from) + i128::from(next_random()) % (i128::from(*to) - i128::from(*from) + 1)) as i64),
+        ("rand" | "mt_rand", [Int(from), Int(to)]) if from <= to => Int(drawn(*from, *to)),
+        ("rand" | "mt_rand", []) => Int(drawn(0, i64::from(u32::MAX)) >> 1),
+        ("mt_getrandmax" | "getrandmax", []) => Int(i64::from(i32::MAX)),
+        ("mt_srand" | "srand", [Int(seed)]) => {
+            STATE.with_borrow_mut(|state| state.twister = Some(Twister::new(*seed as u32)));
+            Null
+        }
+        ("random_int", [Int(from), Int(to)]) if from <= to => Int((i128::from(*from) + i128::from(next_random()) % (i128::from(*to) - i128::from(*from) + 1)) as i64),
         ("floatval" | "doubleval", [value]) => super::function("(float)", vec![value.clone()])?,
         ("boolval", [value]) => Bool(value.truthy()),
         ("is_integer" | "is_long", [value]) => Bool(matches!(value, Int(_))),
@@ -3330,11 +3546,30 @@ fn of_values(name: &str, args: &[Value]) -> Result<Option<Value>> {
     }))
 }
 
+/// strtotime(): a relative time is from the clock of the machine, which no test moves, and `UTC` is the zone of its text.
+fn seconds_of(value: &str) -> Result<i64> {
+    let value = value.trim();
+    let (moment, is_utc) = value.strip_suffix(" UTC").map_or((value, false), |moment| (moment.trim_end(), true));
+    let has_year = moment.get(..5).is_some_and(|year| year.ends_with('-') && year[..4].bytes().all(|byte| byte.is_ascii_digit()));
+    if let Some(time) = if has_year { None } else { time_from(std::time::SystemTime::now().try_into()?, moment) } {
+        if is_utc && !moment.eq_ignore_ascii_case("now") {
+            return Err("needs PHP (strtotime() of a relative time in UTC)".into());
+        }
+        return Ok(time.as_second());
+    }
+    Ok(match (is_utc, moment.len()) {
+        (true, 10) => parse_time(&format!("{moment}T00:00:00Z")),
+        (true, _) => parse_time(&format!("{moment}Z")),
+        (false, _) => parse_time(moment),
+    }?
+    .as_second())
+}
+
 /// Laravel's blank(): null, a text of spaces and an empty array.
 fn blank(value: &Value) -> Result<bool> {
     Ok(match value {
         Null => true,
-        Text(_) => utf8(value)?.trim_matches(|letter: char| letter.is_whitespace() || letter == '\0').is_empty(),
+        Text(bytes) => crate::trim_bytes("trim", bytes, b" \n\r\t\x0b\0").is_empty(),
         Array(items) => items.is_empty(),
         Bool(_) | Int(_) | Float(_) => false,
         other => return Err(format!("blank() of {}", shown(other)).into()),
@@ -3343,25 +3578,27 @@ fn blank(value: &Value) -> Result<bool> {
 
 // --- Laravel's Arr, Str and Number ----------------------------------------------------
 
+/// What an array has at `a.b` as Arr reads it: the whole key first, and then each part, where `*` is a key as any other.
+fn entry_at<'a>(target: &'a Value, path: &Value) -> Result<Option<&'a Value>> {
+    if !matches!(path, Int(_) | Text(_)) {
+        return Err(format!("needs PHP (the key {} of an array)", shown(path)).into());
+    }
+    if let Some(found) = target.plain_entry(&array_key(path)?) {
+        return Ok(Some(found));
+    }
+    let mut found = target;
+    for key in string(path)?.split('.') {
+        match found.plain_entry(&array_key(&text(key))?) {
+            Some(next) if matches!(found, Array(_)) => found = next,
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(found))
+}
+
 /// A static method of Laravel's helpers that needs no application.
 pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
-    let has = |target: &Value, path: &Value| -> Result<bool> {
-        if !matches!(path, Int(_) | Text(_)) {
-            return Err(format!("needs PHP (the key {} of an array)", shown(path)).into());
-        }
-        let whole = array_key(path)?;
-        if target.plain_entry(&whole).is_some() {
-            return Ok(true);
-        }
-        let mut found = target;
-        for key in string(path)?.split('.') {
-            match found.plain_entry(&array_key(&text(key))?) {
-                Some(next) if matches!(found, Array(_)) => found = next,
-                _ => return Ok(false),
-            }
-        }
-        Ok(true)
-    };
+    let has = |target: &Value, path: &Value| -> Result<bool> { Ok(entry_at(target, path)?.is_some()) };
     // As `(array) $keys` reads them.
     let listed_keys = |keys: &Value| match keys {
         Array(keys) => keys.iter().map(|(_, key)| key.clone()).collect(),
@@ -3392,12 +3629,10 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         }
         ("Arr", "get", [Array(_), Null, rest @ ..]) if rest.len() <= 1 => args[0].clone(),
         ("Arr", "get", [target, path, rest @ ..]) if rest.len() <= 1 => {
-            if matches!(target, Array(_)) && has(target, path)? {
-                let whole = array_key(path)?;
-                return match target.plain_entry(&whole) {
-                    Some(found) => Ok(Some(found.clone())),
-                    None => super::function("data_get", vec![target.clone(), path.clone()]).map(Some),
-                };
+            if matches!(target, Array(_)) {
+                if let Some(found) = entry_at(target, path)? {
+                    return Ok(Some(found.clone()));
+                }
             }
             return super::function("value", vec![rest.first().cloned().unwrap_or(Null)]).map(Some);
         }
@@ -3624,14 +3859,24 @@ pub(super) fn line_breaks(pattern: &str, unicode: bool) -> String {
 
 /// json_decode() with what follows the text: arrays when it says so, and stdClass objects otherwise.
 pub(super) fn decoded(json: &[u8], rest: &[Value]) -> Result<Option<Value>> {
+    let depth = usize::try_from(rest.get(1).map_or(Ok(512), int_of)?).ok().filter(|depth| *depth > 0).ok_or("needs PHP (json_decode() with a depth of less than 1)")?;
     let flags = rest.get(2).map_or(Ok(0), int_of)?;
+    // JSON_INVALID_UTF8_IGNORE and JSON_INVALID_UTF8_SUBSTITUTE
+    if flags & (1 << 20 | 1 << 21) != 0 && std::str::from_utf8(json).is_err() {
+        return Err("needs PHP (json_decode() of bytes that are no UTF-8, with a flag for them)".into());
+    }
+    // JSON_BIGINT_AS_STRING
+    let is_big_text = flags & 2 != 0;
+    let found = crate::parse_json_with(json, depth, is_big_text);
     if rest.first().is_some_and(Value::truthy) || flags & 1 != 0 && rest.first().is_none_or(|given| *given == Null) {
-        return Ok(parse_json(json));
+        return Ok(found);
     }
     // What the parser refuses is no JSON. One without an object is the same in both ways.
-    let found = parse_json(json);
     if found.is_none() || !json.contains(&b'{') {
         return Ok(found);
+    }
+    if is_big_text && found != crate::parse_json_with(json, depth, false) {
+        return Err("needs PHP (json_decode() of an object with a number that is too big)".into());
     }
     const NAMELESS: &str = "a property that starts with \\0";
     struct Seen;
@@ -3761,6 +4006,75 @@ pub(super) fn laid_out(json: &str, flags: i64) -> String {
     out
 }
 
+// --- What a tool of laravel/mcp is asked, and what it answers ------------------------------
+
+/// `app(CreateTask::class)->handle(new Request([...]))->content()`: the tool is the application's, so a helper of the
+/// project answers for it (`CreateTask->handle`), with `tools::answer()`.
+pub mod tools {
+    use super::*;
+
+    pub const REQUEST: &str = "Laravel\\Mcp\\Request";
+    pub const RESPONSE: &str = "Laravel\\Mcp\\Response";
+    pub const RESPONSES: &str = "Laravel\\Mcp\\ResponseFactory";
+    pub const TEXT: &str = "Laravel\\Mcp\\Server\\Content\\Text";
+    pub const STRUCTURED: &str = "Laravel\\Mcp\\Server\\Content\\StructuredContentText";
+
+    fn property(properties: &[(String, Value)], name: &str) -> Value {
+        properties.iter().find(|(known, _)| known == name).map_or(Null, |(_, value)| value.clone())
+    }
+
+    /// `Response::text($said)`, or `Response::error($said)`.
+    pub fn answer(said: &str, is_error: bool) -> Value {
+        response(TEXT, text(said), is_error)
+    }
+
+    fn response(content: &str, said: Value, is_error: bool) -> Value {
+        object(RESPONSE, vec![("content".into(), object(content, vec![("text".into(), said)])), ("isError".into(), Bool(is_error))])
+    }
+
+    /// Laravel's flags: JSON_UNESCAPED_SLASHES and JSON_UNESCAPED_UNICODE.
+    fn json(value: &Value) -> Result<Value> {
+        match super::super::rust_backend::function("json_encode", vec![value.clone(), Int(64 | 256)])? {
+            said @ Text(_) => Ok(said),
+            _ => Err("needs PHP (an answer of a tool that JSON can't tell)".into()),
+        }
+    }
+
+    pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+        if class != RESPONSE {
+            return Ok(None);
+        }
+        Ok(Some(match (name, args) {
+            ("text" | "error", [said @ Text(_)]) => response(TEXT, said.clone(), name == "error"),
+            ("json", [content]) => response(TEXT, json(content)?, false),
+            ("structured", [given @ Array(items)]) if !items.is_empty() => {
+                object(RESPONSES, vec![("responses".into(), list![response(STRUCTURED, json(given)?, false)]), ("structured".into(), given.clone())])
+            }
+            ("make", [one]) if plain_object(one).is_some_and(|(class, _)| class == RESPONSE) => object(RESPONSES, vec![("responses".into(), list![one.clone()]), ("structured".into(), Null)]),
+            _ => return Err(format!("needs PHP (Response::{name}() of a tool)").into()),
+        }))
+    }
+
+    pub fn method(class: &str, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Option<Value>> {
+        let has = |name: &str| property(properties, name);
+        Ok(Some(match (class, name, args) {
+            (RESPONSE, "content", []) => has("content"),
+            (RESPONSE, "isError", []) => has("isError"),
+            (RESPONSE, "isNotification", []) => Bool(false),
+            (RESPONSES, "responses", []) => has("responses"),
+            (RESPONSES, "getStructuredContent", []) => has("structured"),
+            (TEXT | STRUCTURED, "__toString", []) => has("text"),
+            (TEXT | STRUCTURED, "toArray", []) => Array(vec![(text("type"), text("text")), (text("text"), has("text"))]),
+            (REQUEST, "all" | "toArray", []) => has("arguments"),
+            (REQUEST, "get", [key @ Text(_), rest @ ..]) if rest.len() <= 1 => {
+                super::super::rust_backend::function("data_get", [&[has("arguments"), key.clone()], rest].concat())?
+            }
+            (RESPONSE | RESPONSES | TEXT | STRUCTURED | REQUEST, ..) => return Err(format!("needs PHP (->{name}() of what a tool of laravel/mcp is asked or answers)").into()),
+            _ => return Ok(None),
+        }))
+    }
+}
+
 // --- Str::of() -----------------------------------------------------------------------
 
 const STRINGABLE: &str = "Illuminate\\Support\\Stringable";
@@ -3787,7 +4101,10 @@ fn in_a_mask(name: &str, set: &[u8]) -> Result<Vec<u8>> {
 
 /// The text of `str('...')`, of Str::of() and of an HtmlString.
 pub(super) fn stringable(value: &Value) -> Option<Value> {
-    plain_object(value).filter(|(class, _)| class == STRINGABLE || class == HTML).map(|(_, parts)| parts[0].1.clone())
+    if let Some(text) = super::xml::simple_text(value) {
+        return Some(text);
+    }
+    plain_object(value).filter(|(class, _)| class == STRINGABLE || class == HTML || class == tools::TEXT || class == tools::STRUCTURED).map(|(_, parts)| parts[0].1.clone())
 }
 
 pub(super) fn is_html(value: &Value) -> bool {
@@ -3937,6 +4254,7 @@ pub(super) fn in_php(class: &str, name: &str) -> Option<&'static str> {
         }
         // From one that can't start a word to one that can't end it.
         ("", "str_word_count") | ("Str", "wordCount") => "fn (string $text) => preg_match_all('/[A-Za-z\\'\\-]+/', preg_replace('/^[\\'\\-]|-$/', '', $text))",
+        ("", "rescue") => "function (callable $callback, $rescue = null, $report = true) { try { return $callback(); } catch (\\Throwable $thrown) { if (value($report, $thrown)) { report($thrown); } return value($rescue, $thrown); } }",
         ("", "when") => "function ($given, $then, $else = null) { $given = value($given); return $given ? value($then, $given) : value($else, $given); }",
         ("Str", "basename") => "fn (string $text, string $end = '') => basename($text, $end)",
         ("Str", "between") => "fn (string $text, string $from, string $to) => $from === '' || $to === '' ? $text : Str::beforeLast(Str::after($text, $from), $to)",
@@ -4061,7 +4379,7 @@ pub(super) fn in_php(class: &str, name: &str) -> Option<&'static str> {
         }
         ("Collection", "first") => "fn (array $items, $function, $default = null) => Arr::first($items, $function, $default)",
         ("Collection", "groupBy") => {
-            "function (array $items, $by, bool $keep) { $all = []; foreach ($items as $key => $value) { $group = $by instanceof Closure ? $by($value, $key) : data_get($value, $by); $group = is_bool($group) ? (int) $group : ($group ?? ''); if ($keep) { $all[$group][$key] = $value; } else { $all[$group][] = $value; } } return $all; }"
+            "function (array $items, $by, bool $keep = false) { $next = []; if (is_array($by)) { $next = $by; $by = array_shift($next); } $all = []; foreach ($items as $key => $value) { $groups = $by instanceof Closure ? $by($value, $key) : data_get($value, $by); $groups = is_array($groups) ? $groups : [$groups]; foreach ($groups as $group) { $group = is_bool($group) ? (int) $group : ($group ?? ''); if ($keep) { $all[$group][$key] = $value; } else { $all[$group][] = $value; } } } return $next ? array_map(fn ($rows) => collect($rows)->groupBy($next, $keep)->all(), $all) : $all; }"
         }
         ("Collection", "join") => "fn (array $items, string $glue, string $last = '') => Arr::join($items, $glue, $last)",
         ("Collection", "last") => "fn (array $items, $function, $default = null) => Arr::last($items, $function, $default)",
@@ -4192,6 +4510,22 @@ fn moved(time: Time, unit: &str, amount: i64) -> Result<Option<Time>> {
         "year" => calendar(amount.years())?,
         _ => return Ok(None),
     }))
+}
+
+/// `$from->diffInDays($to)` when the clocks change between them: the days of the calendar that passed, and the part of the
+/// next one, which has 23 or 25 hours when it is that day.
+fn days_between(from: Time, to: Time) -> Result<f64> {
+    let (start, end) = if to < from { (to, from) } else { (from, to) };
+    let (first, last) = (clock(start).datetime(), clock(end).datetime());
+    let days = i64::from(first.date().until(last.date())?.get_days()) - i64::from(last.time() < first.time());
+    let after = |days: i64| -> Result<Time> { moved(start, "day", days)?.ok_or_else(|| "a day".into()) };
+    let whole: Time = after(days)?;
+    let other = days + if whole <= end { 1 } else { -1 };
+    let next: Time = after(other)?;
+    let micros = |from: Time, to: Time| (to.as_microsecond() - from.as_microsecond()) as f64;
+    let (between, passed) = (micros(whole, next), micros(whole, end));
+    let found = (days as f64 * (between - passed) + other as f64 * passed) / between;
+    Ok(if to < from { -found } else { found })
 }
 
 /// The first moment of the unit that a time is in.
@@ -4499,6 +4833,10 @@ pub(super) fn of_time(time: Time, name: &str, args: &[Value]) -> Result<Option<V
         let micros = from.as_microsecond() - time.as_microsecond();
         // Days are counted on the calendar: these say as many when the clocks don't change between them.
         let even = clock(from).offset() == clock(time).offset();
+        if let (false, "Day" | "Week") = (even, unit.trim_end_matches('s')) {
+            let found = days_between(time, from)? / if unit.starts_with("Week") { 7.0 } else { 1.0 };
+            return Ok(Some(Float(if absolute { found.abs() } else { found })));
+        }
         // Carbon divides from one unit to the next, and each division rounds.
         let steps: &[f64] = match unit.trim_end_matches('s') {
             "Microsecond" => &[],
@@ -4506,8 +4844,8 @@ pub(super) fn of_time(time: Time, name: &str, args: &[Value]) -> Result<Option<V
             "Second" => &[1e3, 1e3],
             "Minute" => &[1e3, 1e3, 60.0],
             "Hour" => &[1e3, 1e3, 60.0, 60.0],
-            "Day" if even => &[8.64e10],
-            "Week" if even => &[8.64e10, 7.0],
+            "Day" => &[8.64e10],
+            "Week" => &[8.64e10, 7.0],
             _ => return Ok(None),
         };
         let found = steps.iter().fold(micros as f64, |found, step| found / step);
@@ -5278,6 +5616,7 @@ struct Stream {
 /// The file of a stream that isn't in memory, and what its mode lets do with it.
 struct OpenFile {
     file: std::fs::File,
+    path: std::path::PathBuf,
     reads: bool,
     writes: bool,
     appends: bool,
@@ -5303,12 +5642,14 @@ impl OpenFile {
 
     /// Whether PHP does that with a file of this mode. Else it warns, or what it gives depends on its buffer.
     fn allows(&self, name: &str) -> Result<bool> {
+        let is_read = self.reads && !self.appends;
+        let is_as_seen = || -> Result<bool> { Ok(self.seen == Self::state(&self.file)?) };
         Ok(match name {
-            "fwrite" | "fputs" | "fputcsv" => self.writes,
+            "fwrite" | "fputs" | "fputcsv" => self.writes && (!is_read || is_as_seen()?),
             "ftell" => true,
-            "ftruncate" => self.writes && !self.appends,
+            "ftruncate" => self.writes && !self.appends && (!is_read || is_as_seen()?),
             "rewind" | "fseek" => !self.appends,
-            _ => self.reads && !self.appends && self.seen == Self::state(&self.file)?,
+            _ => is_read && is_as_seen()?,
         })
     }
 }
@@ -5339,7 +5680,12 @@ pub fn open_file(path: &std::path::Path, mode: &str) -> Result<Value> {
         file.read_to_end(&mut bytes)?;
     }
     let seen = OpenFile::state(&file)?;
-    Ok(new_stream(Stream { bytes, at: 0, ended: false, file: Some(OpenFile { file, reads, writes, appends: kind == 'a', seen }) }))
+    Ok(new_stream(Stream { bytes, at: 0, ended: false, file: Some(OpenFile { file, path: path.canonicalize()?, reads, writes, appends: kind == 'a', seen }) }))
+}
+
+/// At the end of a case, which closes the files that it left open.
+pub fn forget_streams() {
+    STREAMS.with_borrow_mut(Vec::clear);
 }
 
 fn new_stream(stream: Stream) -> Value {
@@ -5348,6 +5694,19 @@ fn new_stream(stream: Stream) -> Value {
         streams.len() - 1
     });
     object(STREAM, vec![("id".into(), Int(id as i64))])
+}
+
+/// Which stream STDERR is. The test only writes to it, for who looks at the run.
+const ERRORS: i64 = -1;
+
+/// The lines that `file()` gives, with FILE_IGNORE_NEW_LINES (2) and FILE_SKIP_EMPTY_LINES (4).
+pub(super) fn lines_of_file(bytes: &[u8], flags: i64) -> Value {
+    let lines = bytes.split_inclusive(|byte| *byte == b'\n').map(|line| match line.strip_suffix(b"\n") {
+        Some(bare) if flags & 2 != 0 => bare.strip_suffix(b"\r").unwrap_or(bare),
+        _ => line,
+    });
+    // Without the first flag no line is empty: each has its end.
+    super::answers::list_of(lines.filter(|line| flags & 4 == 0 || !line.is_empty()).map(|line| Text(line.to_vec())))
 }
 
 thread_local! {
@@ -5368,10 +5727,22 @@ fn of_streams(name: &str, args: &[Value]) -> Result<Option<Value>> {
     let Some((class, parts)) = args.first().and_then(plain_object).filter(|(class, _)| class == STREAM) else {
         return Ok(match (name, args) {
             ("is_resource", [_]) => Some(Bool(false)),
+            ("constant STDERR", []) => Some(object(STREAM, vec![("id".into(), Int(ERRORS))])),
             _ => None,
         });
     };
     debug_assert_eq!(class, STREAM);
+    if parts[0].1 == Int(ERRORS) {
+        return match (name, args) {
+            ("fwrite" | "fputs", [_, value]) => {
+                let bytes = bytes_of(&text_of(value)?)?;
+                eprint!("{}", String::from_utf8_lossy(&bytes));
+                Ok(Some(Int(bytes.len() as i64)))
+            }
+            ("is_resource", [_]) => Ok(Some(Bool(true))),
+            _ => Err(format!("needs PHP ({name}() of STDERR)").into()),
+        };
+    }
     let id = int_of(&parts[0].1)? as usize;
     let is_open = STREAMS.with_borrow(|streams| streams[id].is_some());
     match (name, args) {
@@ -5386,12 +5757,19 @@ fn of_streams(name: &str, args: &[Value]) -> Result<Option<Value>> {
         _ => {}
     }
     STREAMS.with_borrow_mut(|streams| {
-        let stream = streams[id].as_mut().ok_or("a closed stream")?;
-        if let Some(file) = &stream.file {
+        let mut written = None;
+        if let Some(file) = streams[id].as_ref().and_then(|stream| stream.file.as_ref()) {
             if !file.allows(name)? {
                 return Err(format!("needs PHP ({name}() of a file opened in this mode, or that changed since)").into());
             }
+            written = matches!(name, "fwrite" | "fputs" | "fputcsv" | "ftruncate").then(|| file.path.clone());
         }
+        // What the others read of this file is old, also where its size and its time stay the same.
+        if let Some(path) = written {
+            let others = streams.iter_mut().enumerate().filter(|(other, _)| *other != id).filter_map(|(_, stream)| stream.as_mut()?.file.as_mut());
+            others.filter(|file| file.path == path).for_each(|file| file.seen = (u64::MAX, std::time::UNIX_EPOCH));
+        }
+        let stream = streams[id].as_mut().ok_or("a closed stream")?;
         let write = |stream: &mut Stream, bytes: &[u8]| -> Result<Value> {
             if let Some(file) = &mut stream.file {
                 file.write(stream.at, bytes)?;
@@ -5520,4 +5898,83 @@ pub(super) fn signature(name: &str) -> Option<&'static [(&'static str, &'static 
         "bcadd" | "bcsub" | "bcmul" | "bcdiv" | "bcmod" | "bccomp" => &[("num1", ""), ("num2", ""), ("scale", "null")],
         _ => return None,
     })
+}
+
+/// `strip_tags()` without tags to keep, letter by letter as PHP reads it: the text, a tag, `<?` and `<!`, a comment.
+fn without_tags(given: &[u8]) -> Vec<u8> {
+    #[derive(PartialEq)]
+    enum Inside {
+        Text,
+        Tag,
+        Code,
+        Declaration,
+        Comment,
+    }
+    let before = |at: usize, back: usize| at.checked_sub(back).map(|at| given[at]);
+    let blank = |at: usize| given.get(at).is_some_and(|byte| matches!(byte, b' ' | b'\t'..=b'\r'));
+    let mut out = Vec::new();
+    let (mut inside, mut quote, mut last) = (Inside::Text, 0_u8, 0_u8);
+    let (mut depth, mut parentheses, mut xml) = (0_usize, 0_i64, false);
+    for (at, &byte) in given.iter().enumerate() {
+        // A quote opens what the same one closes.
+        let quoted = |quote: u8| if quote == 0 { byte } else { 0 };
+        match (&inside, byte) {
+            (Inside::Text, 0) => {}
+            (Inside::Text, b'<') if quote != 0 => {}
+            (Inside::Text, b'<') if blank(at + 1) => out.push(byte),
+            (Inside::Text, b'<') => (inside, last) = (Inside::Tag, b'<'),
+            (Inside::Comment, b'>') => {
+                if quote == 0 && before(at, 1) == Some(b'-') && before(at, 2) == Some(b'-') {
+                    inside = Inside::Text;
+                }
+            }
+            (Inside::Comment, _) => {}
+            (_, b'>') if depth > 0 => depth -= 1,
+            (_, b'>') if quote != 0 => {}
+            (Inside::Text, _) => out.push(byte),
+            (Inside::Tag, b'<') if quote == 0 && !blank(at + 1) => depth += 1,
+            (Inside::Tag, b'>') => {
+                last = b'>';
+                if !(xml && before(at, 1) == Some(b'-')) {
+                    (inside, xml) = (Inside::Text, false);
+                }
+            }
+            (Inside::Tag, b'"' | b'\'') if quote == 0 || quote == byte => quote = quoted(quote),
+            (Inside::Tag, b'!') if before(at, 1) == Some(b'<') => (inside, last) = (Inside::Declaration, byte),
+            (Inside::Tag, b'?') if before(at, 1) == Some(b'<') => (inside, parentheses) = (Inside::Code, 0),
+            (Inside::Tag, _) => {}
+            (Inside::Code, b'(') if !matches!(last, b'"' | b'\'') => {
+                last = byte;
+                parentheses += 1;
+            }
+            (Inside::Code, b')') if !matches!(last, b'"' | b'\'') => {
+                last = byte;
+                parentheses -= 1;
+            }
+            (Inside::Code, b'>') => {
+                if parentheses == 0 && last != b'"' && before(at, 1) == Some(b'?') {
+                    inside = Inside::Text;
+                }
+            }
+            (Inside::Code, b'"' | b'\'') if before(at, 1) != Some(b'\\') => {
+                if last == byte {
+                    last = 0;
+                } else if last != b'\\' {
+                    last = byte;
+                }
+                if quote == 0 || quote == byte {
+                    quote = quoted(quote);
+                }
+            }
+            // `<?xml` is a tag, and no code; PHP does not see it at the very start.
+            (Inside::Code, b'l' | b'L') if at > 4 && given[at - 4..at].eq_ignore_ascii_case(b"<?xm") => (inside, xml) = (Inside::Tag, true),
+            (Inside::Code, _) => {}
+            (Inside::Declaration, b'>') => inside = Inside::Text,
+            (Inside::Declaration, b'"' | b'\'') if before(at, 1) != Some(b'\\') && (quote == 0 || quote == byte) => quote = quoted(quote),
+            (Inside::Declaration, b'-') if before(at, 1) == Some(b'-') && before(at, 2) == Some(b'!') => inside = Inside::Comment,
+            (Inside::Declaration, b'E' | b'e') if at > 6 && given[at - 6..at].eq_ignore_ascii_case(b"doctyp") => inside = Inside::Tag,
+            (Inside::Declaration, _) => {}
+        }
+    }
+    out
 }

@@ -30,9 +30,14 @@ class Team extends Model
 
     protected static function booted(): void
     {
-        static::creating(function (Team $team): void {
+        static::creating(function (Team $team): ?bool {
             self::$begun++;
             $team->slug ??= strtolower($team->name);
+            if ($team->name === 'Unpriced') {
+                unset($team->price);
+            }
+
+            return $team->name === 'Refused' ? false : null;
         });
     }
 

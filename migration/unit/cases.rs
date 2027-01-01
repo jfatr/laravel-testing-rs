@@ -172,7 +172,7 @@ pub mod browser_data {
         *locked(&signed) = None;
         let routes = rust_backend::routes::all();
         rust_backend::routes::locked(&routes).clear();
-        Front { signed, stale: Arc::default(), handled, locale, routes }
+        Front { signed, stale: Arc::default(), handled, locale, routes, open: rust_backend::front::open() }
     }
 
     /// Where the URLs of the application in PHP start in its tests.

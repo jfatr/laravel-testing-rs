@@ -151,9 +151,9 @@ trait UnitReadable
         $code = preg_replace('/_checks\.set\(_checks\.get\(\) \+ (.+?)\);/','checks.record($1);',$code);
         $code = str_replace(['let _checks = std::rc::Rc::new(std::cell::Cell::new(0usize));','std::rc::Rc<std::cell::Cell<usize>>'],
             ['let checks = Checks::default();','Checks'],$code);
-        $code = preg_replace('/if _checks\.get\(\) == _setup_checks \{ without_checks\(\)\?; \}\n(\s*)if std::env::var_os\("UNIT_REPORT_CHECKS"\)\.is_some\(\) \{ eprintln!\("(case_\w+): \{\} checks", _checks\.get\(\)\); \}/',
+        $code = preg_replace('/if _checks\.get\(\) == _setup_checks \{ without_checks\(\)\?; \}\n(\s*)if std::env::var_os\("UNIT_REPORT_CHECKS"\)\.is_some\(\) \{ eprintln!\("(case_\w+): \{\} checks", _checks\.get\(\) \+ ASSERTED\.get\(\)\); \}/',
             'finish_checks("$2", &checks, setup_checks)?;',$code);
-        $code = preg_replace('/if std::env::var_os\("UNIT_REPORT_CHECKS"\)\.is_some\(\) \{ eprintln!\("(case_\w+): \{\} checks", _checks\.get\(\)\); \}/',
+        $code = preg_replace('/if std::env::var_os\("UNIT_REPORT_CHECKS"\)\.is_some\(\) \{ eprintln!\("(case_\w+): \{\} checks", _checks\.get\(\) \+ ASSERTED\.get\(\)\); \}/',
             'report_checks("$1", &checks);',$code);
         return self::rewriteCode($code,static fn($part)=>preg_replace(['/\b_setup_checks\b/','/\b_checks\b/'],['setup_checks','checks'],$part));
     }

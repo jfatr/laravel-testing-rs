@@ -83,7 +83,7 @@ final class RustData
                     $again = $code!==$before;
                 }
                 // A value that it does not know how to make, such as Str::slug($name), is one that PHP gives.
-                elseif (!$valued && str_contains($answer['php'] ?? '','needs PHP')) {
+                elseif (!$valued && self::cannot($answer['php'] ?? '')) {
                     $valued = self::$valued[$step] = true;
                     $before = $code;
                     [$code,$args] = self::values($code,$args,$strict);
@@ -96,7 +96,7 @@ final class RustData
         if (isset($answer['php'])) {
             // PHP would run the events of the row again, only to hear the same of PostgreSQL.
             if (self::$heard && in_array($answer['state'] ?? '',['23503','23505','23514','23P01'],true)) throw self::denied($connection,$step,$answer);
-            return self::refuse($step,$answer['php'],str_contains($answer['php'],'needs PHP'));
+            return self::refuse($step,$answer['php'],self::cannot($answer['php']));
         }
         self::note('rust',$step,'');
         $made = [self::in($answer['value'])];
@@ -343,6 +343,15 @@ final class RustData
     }
 
     /**
+     * The functions and methods, in lower case, that take their arguments by value: another one could change a
+     * variable that it gets by reference. The same as BY_VALUE of src/source.rs.
+     */
+    private const BY_VALUE = ['create','createone','createmany','for','has','hasattached','state','count','recycle','sequence',
+        'factory','make','raw','json_encode','implode','sprintf','str','strtolower','strtoupper','ucfirst',
+        'trim','substr','round','bcrypt','now','array','in_array','array_merge','array_keys','array_values',
+        'array_map','from','tryfrom','parse','lower','upper','slug'];
+
+    /**
      * The factory that starts at this token: where it ends, its code with a mark for each value, the values, and
      * whether it makes its rows.
      *
@@ -353,7 +362,7 @@ final class RustData
     {
         $isKept = $kept && $tokens[$from]->text==='$args' && ($tokens[$from+1] ?? null)?->text==='[' && ($tokens[$from+4] ?? null)?->text==='->' && ($tokens[$from-1] ?? null)?->is(['&',T_ELLIPSIS])!==true;
         if (!$isKept && (!$tokens[$from]->is(T_NAME_FULLY_QUALIFIED) || ($tokens[$from+1] ?? null)?->text!=='::' || $tokens[$from+2]->text!=='factory')) return null;
-        [$code,$values,$depth,$method,$again] = ['',[],0,'',true];
+        [$code,$values,$depth,$method,$again,$open,$called] = ['',[],0,'',true,[],''];
         for ($i = $from; $token = $tokens[$i] ?? null; $i++) {
             $text = $token->text;
             if ($token->is([T_FN,T_FUNCTION,T_MATCH,T_NEW,T_STATIC,T_YIELD,T_INC,T_DEC,T_COMMENT,T_DOC_COMMENT,T_START_HEREDOC,T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG,T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG,T_COALESCE,T_ISSET,T_EMPTY,'"','`','='])
@@ -373,8 +382,10 @@ final class RustData
                     $text .= '['.$tokens[$i+2]->text.']';
                     $i += 3;
                 }
+                if (!$kept && end($open)) return null;
                 $values[] = $text;
                 $code .= "\1";
+                $called = null;
                 continue;
             }
             // The test of an adapter.
@@ -384,6 +395,15 @@ final class RustData
                 continue;
             }
             $code .= $text;
+            // Whether the function of each open parenthesis can change a variable; parentheses alone are of the call around them.
+            if ($text==='(') $open[] = $called===null || ($called==='' ? (bool)end($open) : !in_array($called,self::BY_VALUE,true));
+            elseif ($text==='[' || $text==='{') $open[] = false;
+            elseif ($text===')' || $text===']' || $text==='}') array_pop($open);
+            if (!$token->is(T_WHITESPACE)) $called = match (true) {
+                $token->is([T_STRING,T_ARRAY,T_NAME_FULLY_QUALIFIED,T_NAME_QUALIFIED,T_NAME_RELATIVE])=>strtolower(substr(strrchr('\\'.$text,'\\'),1)),
+                $token->is(T_CONSTANT_ENCAPSED_STRING), in_array($text,[')',']','}'],true)=>null,
+                default=>'',
+            };
             if (in_array($text,['(','[','{'],true)) $depth++;
             if (!in_array($text,[')',']','}'],true) || --$depth>0) continue;
             if ($depth<0) return null;
@@ -450,7 +470,7 @@ final class RustData
         $name = ['','','assertDatabaseHas','assertDatabaseCount','assertModelExists'][$step] ?? $args[0];
         if (isset(self::$php[$name])) return self::refuse($name,self::$php[$name],false,'reads');
         $why = null;
-        $model = is_string($args[0]) ? null : $args[0]::class;
+        $model = is_string($args[0]) && !is_subclass_of($args[0],Model::class) ? null : $args[0];
         if ($step===20) {
             if (!preg_match('/^\\\\?([\w\\\\]+)::/',$args[0],$class) || !is_subclass_of($class[1],Model::class)) return null;
             $model = $class[1];
@@ -466,6 +486,7 @@ final class RustData
         if ($connection instanceof \Illuminate\Database\SQLiteConnection) {
             return self::readSqlite($connection,$path,$name,$step,$args);
         }
+        if ($connection->getTablePrefix()!=='') return self::refuse($name,'its tables have a prefix',false,'reads');
         if ($step===20 && $why = self::scoped($args[0])) return self::refuse($name,$why,false,'reads');
         try {
             if ($step===20) {
@@ -478,7 +499,7 @@ final class RustData
             return self::refuse($name,$value->getMessage(),false,'reads');
         }
         if ($answer===null) return null;
-        if (isset($answer['php'])) return self::refuse($name,$answer['php'],$step===20 && str_contains($answer['php'],'needs PHP'),'reads');
+        if (isset($answer['php'])) return self::refuse($name,$answer['php'],$step===20 && self::cannot($answer['php']),'reads');
         self::note('rust',$name,'','reads');
         return [self::in($answer['value'])];
     }
@@ -1013,9 +1034,9 @@ final class RustData
             return self::changed($model,$columns);
         }
         $fire = (static fn(string $event) => $model->fireModelEvent($event))->bindTo(null,$class);
-        if ($fire('saving')===false) throw new \LogicException("An event of $class stopped the insert, which rust_data does not follow");
+        if ($fire('saving')===false) throw new NeedsPhp("an event of $class stops the insert");
         if ($model->usesUniqueIds()) $model->setUniqueIds();
-        if ($fire('creating')===false) throw new \LogicException("An event of $class stopped the insert, which rust_data does not follow");
+        if ($fire('creating')===false) throw new NeedsPhp("an event of $class stops the insert");
         self::$pending[] = $model;
         return self::changed($model,$columns);
     }
@@ -1033,6 +1054,7 @@ final class RustData
     private static function changed(Model $model, array $columns): array
     {
         $changed = [];
+        foreach (array_diff_key($columns,$model->getAttributes()) as $name=>$_) throw new NeedsPhp("an event takes the column $name away");
         foreach ($model->getAttributes() as $name=>$value) {
             if (!array_key_exists($name,$columns) || $value!==$columns[$name]) $changed[] = [$name,self::column($value)];
         }
@@ -1055,6 +1077,12 @@ final class RustData
         return ['columns'=>['array'=>[]]];
     }
 
+    // What Rust says of a step that it will not do the next time either: as rust_backend::is_refusal().
+    private static function cannot(string $why): bool
+    {
+        return preg_match('/needs PHP|the application in Rust lacks the (?:class|method) /',$why)===1;
+    }
+
     private static function refuse(string $code, ?string $why, bool $always, string $kind = 'rows'): null
     {
         if ($always) self::$php[$code] = $why;
@@ -1070,13 +1098,13 @@ final class RustData
         if ($log!=='') file_put_contents($log,json_encode([$who,str_replace("\1",'$value',$code),$why,$kind],JSON_UNESCAPED_SLASHES|JSON_INVALID_UTF8_SUBSTITUTE)."\n",FILE_APPEND|LOCK_EX);
     }
 
-    /** @param class-string|null $class the model of the step, or null for a table */
-    private static function connection(?string $class, ?string &$why): ?\Illuminate\Database\Connection
+    /** @param Model|class-string|null $class the model of the step, or null for a table */
+    private static function connection(Model|string|null $class, ?string &$why): ?\Illuminate\Database\Connection
     {
         if ($class!==null && !is_subclass_of($class,Model::class)) return null;
         $database = app('db');
         if (!$database instanceof \Illuminate\Database\DatabaseManager || $database instanceof \Mockery\MockInterface) { $why = 'the case has its own database'; return null; }
-        $connection = $class===null ? $database->connection() : (new $class)->getConnection();
+        $connection = $class===null ? $database->connection() : (is_object($class) ? $class : new $class)->getConnection();
         $sqlite = getenv('LARAVEL_TESTING_RS_DATA_DRIVER')==='sqlite';
         if ($sqlite ? !$connection instanceof \Illuminate\Database\SQLiteConnection : !$connection instanceof \Illuminate\Database\PostgresConnection) {
             $why = $sqlite ? 'needs PHP (the case connection is not SQLite)' : 'it is not PostgreSQL';

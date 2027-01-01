@@ -3,6 +3,7 @@
 # both engines. What PHP refuses to a test in Pest, such as a private member of the parent, fails on the three.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export PAO_DISABLE=1  # with laravel/pao, Pest writes JSON when an agent runs it
 fixtures="$PWD/migration/fixtures/members"
 dest=$(mktemp -d "$PWD/baseline/MembersXXXXXX")
 suite=$(basename "$dest")

@@ -59,6 +59,42 @@ it('reads what PHP says before the page opens', function () {
         $page->assertSee('Lamp');
     }
 });
+it('opens the page only when something looks at it', function () {
+    $seen = 0;
+    Event::listen('shop.seen', function (string $path) use (&$seen): void {
+        ++$seen;
+    });
+    $page = visit('/bound');
+    $isThere = Order::query()->where('name', 'Nobody')->exists() && $page->script('1') === 1;
+    if ($isThere) {
+        $page->assertSee('Nobody');
+    }
+    foreach (Order::query()->where('name', 'Nobody')->get() as $order) {
+        $page->assertSee($order->name);
+    }
+    expect($isThere)->toBeFalse()->and($seen)->toBe(0);
+    $page->assertSee('No title');
+    expect($seen)->toBe(1);
+});
+it('opens the page after what the same run did', function () {
+    $page = visit('/orders');
+    if (Order::query()->where('name', 'Nobody')->exists()) {
+        $page->assertSee('Nobody');
+    } else {
+        $this->order('Chair');
+        $page->assertSee('Chair');
+    }
+});
+it('opens the page in the condition that is reached', function () {
+    $page = visit('/orders');
+    if (Order::query()->where('name', 'Nobody')->exists()) {
+        $this->order('Lamp');
+    } elseif ($page->script('1') === 1) {
+        $this->order('Chair');
+    }
+    $page->assertDontSee('Chair');
+    expect(Order::query()->where('name', 'Chair')->exists())->toBeTrue();
+});
 it('uses the methods that Laravel keeps for the test case', function () {
     $this->withoutExceptionHandling();
     $this->mock(ArrayObject::class, function ($mock): void {

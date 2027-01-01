@@ -30,7 +30,7 @@ mod pest_cases_25b0e9a11190 {
     pub(super) async fn pest_1_press_button(browser: TestApp) -> Result<()> {
         let _ = &browser;
         let _checks = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        let _setup_checks = _checks.get();
+        let _setup_checks = body_starts(&_checks);
         let page = browser.visit("/").await;
         let _pest_desktop = browser.pest_desktop(&page).await?;
         let actual_0 = {
@@ -55,14 +55,14 @@ mod pest_cases_25b0e9a11190 {
             without_checks()?;
         }
         if std::env::var_os("UNIT_REPORT_CHECKS").is_some() {
-            eprintln!("case_0: {} checks", _checks.get());
+            eprintln!("case_0: {} checks", _checks.get() + ASSERTED.get());
         }
         Ok(())
     }
     pub(super) async fn pest_2_click_link(browser: TestApp) -> Result<()> {
         let _ = &browser;
         let _checks = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        let _setup_checks = _checks.get();
+        let _setup_checks = body_starts(&_checks);
         let page = browser.visit("/").await;
         let _pest_desktop = browser.pest_desktop(&page).await?;
         {
@@ -124,14 +124,14 @@ mod pest_cases_25b0e9a11190 {
             without_checks()?;
         }
         if std::env::var_os("UNIT_REPORT_CHECKS").is_some() {
-            eprintln!("case_1: {} checks", _checks.get());
+            eprintln!("case_1: {} checks", _checks.get() + ASSERTED.get());
         }
         Ok(())
     }
     pub(super) async fn pest_3_issue_receipt(browser: TestApp) -> Result<()> {
         let _ = &browser;
         let _checks = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        let _setup_checks = _checks.get();
+        let _setup_checks = body_starts(&_checks);
         let page = browser.visit("/").await;
         let _pest_desktop = browser.pest_desktop(&page).await?;
         let _needle = "Issue".to_owned();
@@ -175,7 +175,7 @@ mod pest_cases_25b0e9a11190 {
             without_checks()?;
         }
         if std::env::var_os("UNIT_REPORT_CHECKS").is_some() {
-            eprintln!("case_2: {} checks", _checks.get());
+            eprintln!("case_2: {} checks", _checks.get() + ASSERTED.get());
         }
         Ok(())
     }

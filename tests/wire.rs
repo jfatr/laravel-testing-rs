@@ -408,9 +408,24 @@ fn an_update_may_ask_whether_the_row_changes_but_no_other_condition() {
     let sets = "name = $1, color = $2, updated_at = $3";
     assert!(only_if_changed("(name != $5 or color != $6)", sets));
     assert!(only_if_changed("(name is distinct from $5)", sets));
+    assert!(only_if_changed(
+        "(name != cast($5 as uuid) or color <> $6)",
+        sets
+    ));
+    assert!(only_if_changed("(name != $5 or name is null)", sets));
     // What Eloquent writes through a query, which fires no event.
     assert!(!only_if_changed("status = $5", sets));
     assert!(!only_if_changed("(status != $5)", sets));
     assert!(!only_if_changed("(name = $5)", sets));
     assert!(!only_if_changed("(name != $5) and (status = $6)", sets));
+    for other in [
+        "(name != $5 and status = $6)",
+        "(name != $5 or status = $6)",
+        "(name != $5 or status != $6)",
+        "(name != $5 or color is null)",
+        "(name is null)",
+        "(name != $5 + status)",
+    ] {
+        assert!(!only_if_changed(other, sets), "{other}");
+    }
 }

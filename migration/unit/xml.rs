@@ -1,4 +1,4 @@
-// DOMDocument and DOMXPath, with which a test reads the XML that the application wrote. A document is read once, and its
+// DOMDocument, DOMXPath and SimpleXMLElement, with which a test reads the XML that the application wrote. A document is read once, and its
 // elements are plain objects. What is asked of them besides this needs PHP. Compiled inside backend.rs.
 
 use super::answers::{list_of, property_of as of};
@@ -42,14 +42,31 @@ pub(super) fn construct(class: &str, args: &[Value]) -> Option<Value> {
         (XPATH, [document]) if is(document, DOCUMENT) => {
             Some(object(XPATH, vec![("document".into(), document.clone()), ("__namespaces".into(), list![])]))
         }
+        // One that isn't well formed throws, and PHP says what.
+        (SIMPLE, [source @ Text(_)]) => read(source, true).ok().map(|root| simple(vec![root], false)),
         _ => None,
     }
 }
 
 pub(super) fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
     Ok(Some(match (name, args) {
-        // Only that it reads: its elements are read with PHP.
-        ("simplexml_load_string", [source @ Text(_)]) => object(SIMPLE, vec![("__root".into(), read(source, true)?)]),
+        ("simplexml_load_string", [source @ Text(_)]) => simple(vec![read(source, true)?], false),
+        ("count" | "iterator_count", [value]) if is(value, SIMPLE) => Int(walked(value)?.len() as i64),
+        ("iterator_to_array", [value, rest @ ..]) if is(value, SIMPLE) => {
+            let items = walked(value)?;
+            if rest.first().is_some_and(|keeps| !keeps.truthy()) {
+                return Ok(Some(list_of(items.into_iter().map(|(_, item)| item))));
+            }
+            // The elements of one name have one key, and the last one stays.
+            let mut kept: Vec<(Value, Value)> = Vec::new();
+            for (name, item) in items {
+                match kept.iter_mut().find(|(known, _)| *known == name) {
+                    Some((_, held)) => *held = item,
+                    None => kept.push((name, item)),
+                }
+            }
+            Array(kept)
+        }
         _ => return Ok(None),
     }))
 }
@@ -118,14 +135,40 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
             }
             scope.extend(pairs(&of(target, "__namespaces"))?.into_iter().rev());
             let source = string(expression)?;
+            let here = context.unwrap_or_else(|| root.clone());
             let paths = Paths { root, scope };
             let read = Reader { rest: &source, whole: &source }.whole()?;
-            match paths.value(&read, &context.unwrap_or(Null), (1, 1))? {
+            match paths.value(&read, &here, (1, 1))? {
                 Found::Nodes(found) => nodes(found),
                 _ if name == "query" => return Err("needs PHP (DOMXPath->query() of something that is no node)".into()),
                 Found::Text(found) => text(&found),
                 Found::Number(found) => Float(found),
                 Found::Bool(found) => Bool(found),
+            }
+        }
+        (SIMPLE, "count", []) => Int(walked(target)?.len() as i64),
+        (SIMPLE, "getName", []) => of(&first(target)?, "localName"),
+        (SIMPLE, "__toString", []) => simple_text(target).ok_or_else(wrong)?,
+        (SIMPLE, "registerXPathNamespace", [prefix, space]) => {
+            let mut known = of(target, "__namespaces");
+            known.push_item(list![prefix.clone(), space.clone()])?;
+            set_property(target, "__namespaces", known);
+            Bool(true)
+        }
+        (SIMPLE, "xpath", [expression]) => {
+            let here = first(target)?;
+            if !is(&here, ELEMENT) {
+                return Err("needs PHP (SimpleXMLElement->xpath() of an attribute)".into());
+            }
+            // The prefixes of the element come before those that the test registers.
+            let mut scope = pairs(&of(&here, "__scope"))?;
+            scope.extend(pairs(&of(target, "__namespaces"))?.into_iter().rev());
+            let source = string(expression)?;
+            let read = Reader { rest: &source, whole: &source }.whole()?;
+            let paths = Paths { root: of(target, "__root"), scope };
+            match paths.value(&read, &here, (1, 1))? {
+                Found::Nodes(found) => list_of(found.into_iter().map(|node| simple_within(target, vec![node], false))),
+                _ => return Err("needs PHP (SimpleXMLElement->xpath() of something that is no node)".into()),
             }
         }
         (DOCUMENT | ELEMENT | ATTRIBUTE | LIST | MAP | XPATH | SIMPLE, ..) => {
@@ -134,6 +177,79 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
         _ => return Ok(None),
     };
     Ok(Some(value))
+}
+
+// --- SimpleXMLElement ---------------------------------------------------------------
+
+/// An element as SimpleXML has it, or all those of one name inside another: these are walked and counted by themselves,
+/// and read as the first one.
+fn simple(found: Vec<Value>, many: bool) -> Value {
+    let root = found.first().cloned().unwrap_or(Null);
+    simple_of(root, found, many)
+}
+
+fn simple_within(whole: &Value, found: Vec<Value>, many: bool) -> Value {
+    simple_of(of(whole, "__root"), found, many)
+}
+
+fn simple_of(root: Value, found: Vec<Value>, many: bool) -> Value {
+    object(SIMPLE, vec![("__nodes".into(), list_of(found)), ("__many".into(), Bool(many)), ("__namespaces".into(), list![]), ("__root".into(), root)])
+}
+
+pub fn is_simple(value: &Value) -> bool {
+    is(value, SIMPLE)
+}
+
+fn first(target: &Value) -> Result<Value> {
+    array_items(of(target, "__nodes")).into_iter().next().map(|(_, node)| node).ok_or_else(wrong)
+}
+
+/// Without `children('...')`, only what has no prefix is seen.
+fn is_plain(node: &Value) -> bool {
+    of(node, "prefix") == text("")
+}
+
+/// `$xml->Name`.
+pub(super) fn simple_property(target: &Value, name: &str) -> Result<Value> {
+    let wanted = text(name);
+    let found: Vec<Value> = children(&first(target)?).into_iter().filter(|child| is_plain(child) && of(child, "localName") == wanted).collect();
+    if found.is_empty() {
+        return Err(format!("->{name} of {SIMPLE} is not set").into());
+    }
+    Ok(simple_within(target, found, true))
+}
+
+/// `$xml->Name[1]`, and `$xml['attribute']`.
+pub(super) fn simple_element(target: &Value, key: &Value) -> Result<Value> {
+    let node = match key {
+        Int(at) if *at >= 0 => array_items(of(target, "__nodes")).into_iter().nth(usize::try_from(*at)?).map(|(_, node)| node),
+        Text(name) if !name.first().is_some_and(u8::is_ascii_digit) => {
+            let listed = array_items(of(&of(&first(target)?, "attributes"), "getIterator()"));
+            listed.into_iter().map(|(_, attribute)| attribute).find(|attribute| is_plain(attribute) && of(attribute, "localName") == *key)
+        }
+        _ => return Err(format!("needs PHP ({SIMPLE}[{}])", shown(key)).into()),
+    };
+    Ok(node.map_or(Null, |node| simple_within(target, vec![node], false)))
+}
+
+/// What PHP walks, and counts: the elements of a name, or those inside one.
+pub fn walked(target: &Value) -> Result<Vec<(Value, Value)>> {
+    let found = if of(target, "__many").truthy() {
+        array_items(of(target, "__nodes")).into_iter().map(|(_, node)| node).collect()
+    } else {
+        let here = first(target)?;
+        if !is(&here, ELEMENT) {
+            return Err("needs PHP (an attribute of SimpleXML, walked or counted)".into());
+        }
+        children(&here).into_iter().filter(is_plain).collect::<Vec<_>>()
+    };
+    Ok(found.into_iter().map(|node| (of(&node, "localName"), simple_within(target, vec![node], false))).collect())
+}
+
+/// Its own text, without that of the elements inside it.
+pub(super) fn simple_text(target: &Value) -> Option<Value> {
+    let node = is(target, SIMPLE).then(|| first(target).ok()).flatten()?;
+    Some(of(&node, if is(&node, ELEMENT) { "__text" } else { "value" }))
 }
 
 fn pairs(listed: &Value) -> Result<Scope> {
@@ -179,17 +295,38 @@ fn below(node: &Value, is_document: bool) -> Result<Vec<Value>> {
 
 // --- Reading ------------------------------------------------------------------------
 
+/// The declaration, with its encoding.
+static DECLARATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    let pattern = r#"(?x)^<\?xml [\ \t\r\n]+ version B=B (?: "1\.[0-9]*" | '1\.[0-9]*' )
+        (?: [\ \t\r\n]+ encoding B=B (?: "([A-Za-z][A-Za-z0-9._-]*)" | '([A-Za-z][A-Za-z0-9._-]*)' ) )?
+        (?: [\ \t\r\n]+ standalone B=B (?: "(?:yes|no)" | '(?:yes|no)' ) )? B \?>"#;
+    regex::Regex::new(&pattern.replace('B', r"[\ \t\r\n]*")).expect("the pattern of a declaration")
+});
+
+/// The characters that XML may have.
+fn is_of_xml(letter: char) -> bool {
+    matches!(letter, '\t' | '\n' | '\r' | ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..)
+}
+
 /// The root element of a document.
 fn read(source: &Value, keeps_blanks: bool) -> Result<Value> {
     let Text(bytes) = source else { return Err(wrong()) };
     let source = std::str::from_utf8(bytes).map_err(|_| "needs PHP (XML that isn't UTF-8)")?.trim_start_matches('\u{feff}').replace("\r\n", "\n");
-    if let Some((declared, _)) = source.strip_prefix("<?xml").and_then(|rest| rest.split_once("?>")) {
-        let said = declared.split_once("encoding").and_then(|(_, rest)| rest.split(['"', '\'']).nth(1));
+    if !source.chars().all(is_of_xml) {
+        return Err(wrong());
+    }
+    let is_declared = source.strip_prefix("<?xml").is_some_and(|rest| rest.starts_with([' ', '\t', '\n', '\r']) || rest.starts_with("?>"));
+    let rest = if is_declared {
+        let declared = DECLARATION.captures(&source).ok_or_else(wrong)?;
+        let said = declared.get(1).or_else(|| declared.get(2)).map(|said| said.as_str());
         if !source.is_ascii() && said.is_some_and(|said| !said.eq_ignore_ascii_case("utf-8")) {
             return Err("needs PHP (XML that says another encoding)".into());
         }
-    }
-    let mut parser = Parser { rest: &source, order: 0, keeps_blanks };
+        &source[declared[0].len()..]
+    } else {
+        source.as_str()
+    };
+    let mut parser = Parser { rest, order: 0, keeps_blanks, says_space: false };
     parser.between()?;
     let root = parser.element(&vec![(XML_PREFIX.0.to_owned(), XML_PREFIX.1.to_owned())])?;
     parser.between()?;
@@ -201,6 +338,8 @@ struct Parser<'a> {
     /// The place of the next node in the document.
     order: i64,
     keeps_blanks: bool,
+    /// Whether an `xml:space` was read.
+    says_space: bool,
 }
 
 fn is_of_a_name(letter: char) -> bool {
@@ -221,7 +360,7 @@ fn entities(text: &str) -> Result<String> {
             name => {
                 let number = name.strip_prefix('#').ok_or_else(wrong)?;
                 let code = number.strip_prefix('x').map_or_else(|| number.parse().ok(), |hex| u32::from_str_radix(hex, 16).ok());
-                code.filter(|code| *code >= 32 || matches!(code, 9 | 10 | 13)).and_then(char::from_u32).ok_or_else(wrong)?
+                code.and_then(char::from_u32).filter(|letter| is_of_xml(*letter)).ok_or_else(wrong)?
             }
         });
         out.push_str(rest);
@@ -257,14 +396,29 @@ impl<'a> Parser<'a> {
         if starts_well && name.matches(':').count() <= 1 && !name.ends_with(':') { Ok(name) } else { Err(wrong()) }
     }
 
-    /// What may be around the root: comments, the declaration and instructions. A DOCTYPE isn't read.
+    /// The rest of a comment, after its `<!--`.
+    fn comment(&mut self) -> Result<()> {
+        let inside = self.until("-->")?;
+        if inside.contains("--") || inside.ends_with('-') { Err(wrong()) } else { Ok(()) }
+    }
+
+    /// The rest of an instruction, after its `<?`. The declaration is none.
+    fn instruction(&mut self) -> Result<()> {
+        let target = self.name()?;
+        if target.eq_ignore_ascii_case("xml") || !self.blanks() && !self.rest.starts_with("?>") {
+            return Err(wrong());
+        }
+        self.until("?>").map(|_| ())
+    }
+
+    /// What may be around the root: comments and instructions. A DOCTYPE isn't read.
     fn between(&mut self) -> Result<()> {
         loop {
             self.blanks();
             if self.eat("<!--") {
-                self.until("-->")?;
+                self.comment()?;
             } else if self.eat("<?") {
-                self.until("?>")?;
+                self.instruction()?;
             } else {
                 return Ok(());
             }
@@ -296,6 +450,7 @@ impl<'a> Parser<'a> {
             self.blanks();
             let quote = if self.eat("\"") { "\"" } else if self.eat("'") { "'" } else { return Err(wrong()) };
             let written = self.until(quote)?;
+            self.says_space |= name == "xml:space";
             if written.contains('<') || attributes.iter().any(|(known, _)| *known == name) {
                 return Err(wrong());
             }
@@ -339,6 +494,8 @@ impl<'a> Parser<'a> {
             listed.push((local, made));
         }
         let (mut inside, mut texts) = (Vec::new(), Vec::<(usize, String)>::new());
+        // How many of the texts are blanks that libxml may leave out, and whether there is more than texts and elements.
+        let (mut blanks, mut is_mixed) = (0, false);
         while !closed {
             if self.eat("</") {
                 if self.name()? != name {
@@ -351,11 +508,13 @@ impl<'a> Parser<'a> {
                 break;
             }
             if self.eat("<!--") {
-                self.until("-->")?;
+                self.comment()?;
+                is_mixed = true;
             } else if self.eat("<![CDATA[") {
                 texts.push((inside.len(), self.until("]]>")?.to_owned()));
             } else if self.eat("<?") {
-                self.until("?>")?;
+                self.instruction()?;
+                is_mixed = true;
             } else if self.rest.starts_with('<') {
                 inside.push(self.element(&scope)?);
             } else {
@@ -364,14 +523,19 @@ impl<'a> Parser<'a> {
                 if written.contains("]]>") {
                     return Err(wrong());
                 }
+                // A blank that is written as a reference stays.
+                blanks += usize::from(written.chars().all(|letter| matches!(letter, ' ' | '\t' | '\n' | '\r')));
                 texts.push((inside.len(), entities(written)?));
             }
         }
-        // libxml leaves out the blanks between the elements, and keeps them where there is other text.
-        let is_blank = |text: &str| text.chars().all(|letter| matches!(letter, ' ' | '\t' | '\n' | '\r'));
-        if !self.keeps_blanks && !inside.is_empty() && texts.iter().all(|(_, text)| is_blank(text)) {
+        // libxml leaves out the blanks between the elements. Beside anything else it depends on what came before each one.
+        if !self.keeps_blanks && blanks > 0 && (is_mixed || !inside.is_empty() || texts.len() > 1) {
+            if is_mixed || self.says_space || blanks < texts.len() {
+                return Err("needs PHP (the blanks that libxml leaves out beside other content)".into());
+            }
             texts.clear();
         }
+        let own: String = texts.iter().map(|(_, text)| text.as_str()).collect();
         let mut content = String::new();
         let mut texts = texts.into_iter().peekable();
         for at in 0..=inside.len() {
@@ -395,6 +559,7 @@ impl<'a> Parser<'a> {
                 ("textContent".into(), text(&content)),
                 ("attributes".into(), object(MAP, vec![("length".into(), Int(listed.len() as i64)), ("getIterator()".into(), Array(listed))])),
                 ("__children".into(), list_of(inside)),
+                ("__text".into(), text(&own)),
                 ("__scope".into(), list_of(scope.iter().map(|(prefix, space)| list![text(prefix), text(space)]))),
                 ("__at".into(), place),
             ],

@@ -13,6 +13,8 @@ pub struct Expected {
     expectations: Vec<Expectation>,
     /// Whether something called a double: one that nobody calls has no place in the application in Rust.
     called: bool,
+    /// The double of the log, which hears all that the application writes: a call that it lacks is one not made.
+    of_the_log: Option<u64>,
     /// The calls that each double got, for the ones that a spy is asked for afterwards.
     calls: Vec<(u64, String, Vec<Value>)>,
 }
@@ -39,6 +41,30 @@ fn expected<T>(read: impl FnOnce(&mut Expected) -> T) -> T {
 
 fn made(class: &Value, spy: bool, configure: Option<&Value>) -> Result<Value> {
     let double = object(DOUBLE, vec![("of".into(), class.clone()), ("ignores".into(), Bool(spy)), ("partial".into(), Bool(false)), ("taken".into(), Bool(false))]);
+    if let Some(configure) = configure {
+        invoke(configure, vec![double.clone()])?;
+    }
+    Ok(double)
+}
+
+/// The double that `Log::shouldReceive()` puts in the place of the logger. `logs` gives it each line of the application.
+pub fn of_the_log() -> Result<Value> {
+    let double = made(&text("Illuminate\\Log\\LogManager"), false, None)?;
+    set_property(&double, "taken", Bool(true));
+    expected(|expected| expected.of_the_log = Some(id(&double)));
+    Ok(double)
+}
+
+/// Whether the array of a double says what its methods answer, by their names.
+fn are_answers(items: &[(Value, Value)]) -> bool {
+    !items.is_empty() && items.iter().all(|(key, _)| matches!(key, Text(name) if !name.starts_with(b"__")))
+}
+
+/// A double whose methods answer this until the test says another thing of them.
+fn answering(class: &Value, spy: bool, answers: &Value, configure: Option<&Value>) -> Result<Value> {
+    let double = made(class, spy, None)?;
+    expect(&double, std::slice::from_ref(answers))?;
+    expected(|expected| expected.expectations.iter_mut().filter(|one| one.double == id(&double)).for_each(|one| one.by_default = true));
     if let Some(configure) = configure {
         invoke(configure, vec![double.clone()])?;
     }
@@ -158,7 +184,7 @@ fn asks(double: &Value) {
 
 /// Notes, for a case that failed, that a double of its own waits for a call that the application can't do.
 pub fn waits() {
-    if expected(|expected| !expected.called && expected.expectations.iter().any(|one| one.missed().is_some())) {
+    if expected(|expected| !expected.called && expected.expectations.iter().any(|one| expected.of_the_log != Some(one.double) && one.missed().is_some())) {
         skip("a double that expects a call, which the application in Rust doesn't call".to_owned());
     }
 }
@@ -215,6 +241,13 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("any" | "type" | "on" | "subset" | "pattern" | "capture" | "anyOf" | "notAnyOf" | "not" | "contains" | "hasKey" | "hasValue" | "ducktype" | "mustBe", _) => {
             object(MATCHER, vec![("kind".into(), text(name)), ("given".into(), super::answers::list_of(args.iter().cloned()))])
         }
+        // `mock(['total' => 3])`, `mock(X::class, ['total' => 3], fn)`: what its methods answer.
+        ("mock" | "spy", [Array(answers)]) if are_answers(answers) => answering(&Null, spy, &args[0], None)?,
+        ("mock" | "spy", [class @ Text(_), Array(answers)]) if are_answers(answers) => answering(class, spy, &args[1], None)?,
+        ("mock" | "spy", [class @ Text(_), Array(answers), configure @ Callback(_)]) if are_answers(answers) => answering(class, spy, &args[1], Some(configure))?,
+        // A list is for the constructor: only the methods that the test leaves to the class read what it gets.
+        ("mock" | "spy", [class @ Text(_), Array(_)]) if args[1].is_list() => made(class, spy, None)?,
+        ("mock" | "spy", [class @ Text(_), Array(_), configure @ Callback(_)]) if args[1].is_list() => made(class, spy, Some(configure))?,
         // One of an object that the test has: the application meets it only where a facade gets it.
         ("mock", [of @ (Object(_) | Array(_))]) => {
             let double = made(of, false, None)?;
@@ -301,6 +334,11 @@ pub fn bound(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>
             events::after_resolving(&string(class)?, function)?;
             Null
         }
+        // Pennant makes another one, without the drivers that it had.
+        #[cfg(rust_data)]
+        ("forgetInstance", [class @ Text(_)]) if string(class)?.trim_start_matches('\\') == "Laravel\\Pennant\\FeatureManager" => {
+            return packages::static_call_of("Feature", "forgetDrivers", &[]);
+        }
         // The place gets nothing, and puts back who the application has.
         ("forgetInstance", [class @ Text(_)]) => {
             let name = string(class)?;
@@ -359,15 +397,15 @@ pub fn is_a(value: &Value, class: &str) -> Option<bool> {
 }
 
 fn expect(double: &Value, names: &[Value]) -> Result<Value> {
-    let mut last = Null;
-    let mut add = |names: Vec<String>, answers: Vec<Value>| -> Result<()> {
-        if let Some(chain) = names.iter().find(|name| name.contains("->")) {
-            return Err(format!("needs PHP (shouldReceive('{chain}') of a double)").into());
+    let mut made = Vec::new();
+    let mut add = |name: String, answers: Vec<Value>| -> Result<()> {
+        if name.contains("->") {
+            return Err(format!("needs PHP (shouldReceive('{name}') of a double)").into());
         }
         let index = expected(|expected| {
             expected.expectations.push(Expectation {
                 double: id(double),
-                names,
+                names: vec![name],
                 asked: None,
                 answers,
                 throws: false,
@@ -378,28 +416,28 @@ fn expect(double: &Value, names: &[Value]) -> Result<Value> {
             });
             expected.expectations.len() - 1
         });
-        last = object(EXPECTATION, vec![("double".into(), double.clone()), ("index".into(), Int(index as i64))]);
+        made.push(Int(index as i64));
         Ok(())
     };
-    let mut plain = Vec::new();
     for name in names {
         match name {
             // ['name' => 'what it answers', 'other'].
             Array(items) => {
                 for (key, value) in items.iter() {
                     match key {
-                        Text(_) => add(vec![string(key)?], vec![value.clone()])?,
-                        _ => add(vec![string(value)?], Vec::new())?,
+                        Text(_) => add(string(key)?, vec![value.clone()])?,
+                        _ => add(string(value)?, Vec::new())?,
                     }
                 }
             }
-            name => plain.push(string(name)?),
+            name => add(string(name)?, Vec::new())?,
         }
     }
-    if !plain.is_empty() {
-        add(plain, Vec::new())?;
+    if made.is_empty() {
+        return Err("needs PHP (a double that expects no method)".into());
     }
-    if last == Null { Err("needs PHP (a double that expects no method)".into()) } else { Ok(last) }
+    // Each method has its own calls and answers, and what is said of them next is of all.
+    Ok(object(EXPECTATION, vec![("double".into(), double.clone()), ("indexes".into(), super::answers::list_of(made))]))
 }
 
 pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
@@ -416,8 +454,12 @@ fn of_double(target: &Value, properties: &[(String, Value)], name: &str, args: &
         ("shouldReceive" | "allows", [_, ..]) => expect(target, args)?,
         ("shouldNotReceive", [_, ..]) => {
             asks(target);
-            let expectation = expect(target, args)?;
-            change(&expectation, |expectation| expectation.limited(0))?
+            // What is said of it next is of the last one alone.
+            let mut last = Null;
+            for name in args {
+                last = change(&expect(target, std::slice::from_ref(name))?, |expectation| expectation.limited(0))?;
+            }
+            last
         }
         ("expects", [_, ..]) => {
             let expectation = expect(target, args)?;
@@ -508,17 +550,19 @@ fn takes(asked: Option<&Value>, args: &[Value]) -> Result<bool> {
     Ok(true)
 }
 
-fn change(target: &Value, edit: impl FnOnce(&mut Expectation)) -> Result<Value> {
+fn change(target: &Value, edit: impl Fn(&mut Expectation)) -> Result<Value> {
     let (_, properties) = plain_object(target).ok_or("an expectation")?;
-    let Int(index) = property(&properties, "index") else { return Err("an expectation".into()) };
-    expected(|expected| expected.expectations.get_mut(index as usize).map(edit)).ok_or("needs PHP (an expectation of a double after Mockery::close())")?;
+    for (_, index) in array_items(property(&properties, "indexes")) {
+        let Int(index) = index else { return Err("an expectation".into()) };
+        expected(|expected| expected.expectations.get_mut(index as usize).map(&edit)).ok_or("needs PHP (an expectation of a double after Mockery::close())")?;
+    }
     Ok(target.clone())
 }
 
 fn of_expectation(target: &Value, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {
     let answers = |values: Vec<Value>, throws: bool| {
         change(target, move |expectation| {
-            expectation.answers.extend(values);
+            expectation.answers.extend(values.iter().cloned());
             expectation.throws |= throws;
         })
     };
@@ -527,11 +571,11 @@ fn of_expectation(target: &Value, properties: &[(String, Value)], name: &str, ar
     match (name, args) {
         ("with", args) => {
             let asked = super::answers::list_of(args.iter().cloned());
-            change(target, move |expectation| expectation.asked = Some(asked))
+            change(target, move |expectation| expectation.asked = Some(asked.clone()))
         }
         ("withArgs", [asked @ (Array(_) | Callback(_))]) => {
             let asked = asked.clone();
-            change(target, move |expectation| expectation.asked = Some(asked))
+            change(target, move |expectation| expectation.asked = Some(asked.clone()))
         }
         ("withNoArgs", []) => change(target, |expectation| expectation.asked = Some(list![])),
         ("withAnyArgs", []) => change(target, |expectation| expectation.asked = None),
@@ -601,7 +645,7 @@ pub fn call(double: &Value, name: &str, args: &[Value]) -> Result<Value> {
 fn asked(double: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let (_, properties) = plain_object(double).filter(|(class, _)| class == DOUBLE).ok_or_else(|| format!("->{name}() of {}, which is no double", shown(double)))?;
     let known: Vec<(usize, Expectation)> = expected(|expected| {
-        expected.called = true;
+        expected.called |= expected.of_the_log != Some(id(double));
         expected.calls.push((id(double), name.to_owned(), args.to_vec()));
         expected.expectations.iter().cloned().enumerate().filter(|(_, one)| one.double == id(double) && one.names.iter().any(|known| known == name)).collect()
     });
@@ -653,26 +697,44 @@ fn asked(double: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
 
 /// Whether Mockery takes this argument for the one expected.
 pub fn fits(asked: &Value, arg: &Value) -> Result<bool> {
+    let equals = |one: &Value, other: &Value| super::loosely_equal(one, other).ok_or("needs PHP (comparing the arguments of a double)");
+    let is_a = |class: &Value| evaluated("$value instanceof $class", vec![arg.clone(), class.clone()]).map(|is| is.truthy());
     let Some((_, properties)) = plain_object(asked).filter(|(class, _)| class == MATCHER) else {
-        return Ok(asked == arg || loosely(arg, asked));
+        return Ok(match (asked, arg) {
+            _ if asked == arg => true,
+            (Object(_) | Callback(_), _) | (Null | Array(_), Object(_) | Callback(_)) => false,
+            (Text(_), Object(_)) if is_a(asked)? => true,
+            _ => equals(arg, asked)?,
+        });
     };
     let given = array_items(property(&properties, "given"));
     let one = || given.first().map(|(_, value)| value.clone()).ok_or("the argument of a matcher");
-    let among = |strictly: bool| given.iter().any(|(_, value)| value == arg || !strictly && loosely(arg, value));
+    let equal_to_one = |values: &[(Value, Value)], wanted: &Value| -> Result<bool> {
+        for (_, value) in values {
+            if value == wanted || equals(value, wanted)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
     let kind = string(&property(&properties, "kind"))?;
     Ok(match kind.as_str() {
         "any" => true,
         "on" => invoke(&one()?, vec![arg.clone()])? == Bool(true),
-        "anyOf" => among(true),
-        "notAnyOf" => !among(false),
+        "anyOf" => given.iter().any(|(_, value)| value == arg),
+        "notAnyOf" => !equal_to_one(&given, arg)?,
         "not" => one()? != *arg,
         "mustBe" => one()? == *arg,
         "hasKey" => matches!(arg, Array(_)) && arg.plain_entry(&one()?).is_some(),
         "hasValue" => array_items(arg.clone()).iter().any(|(_, value)| Ok(value) == one().as_ref()),
-        "subset" => array_items(one()?).iter().all(|(key, wanted)| arg.plain_entry(key).is_some_and(|value| value == wanted || loosely(value, wanted))),
+        "subset" if !matches!(arg, Array(_)) => false,
+        "subset" => {
+            let replaced = super::function("array_replace_recursive", vec![arg.clone(), one()?])?;
+            replaced == *arg || given.get(1).is_some_and(|(_, strict)| !strict.truthy()) && equals(&replaced, arg)?
+        }
         "contains" => {
             let values = array_items(arg.clone());
-            given.iter().all(|(_, wanted)| values.iter().any(|(_, value)| loosely(value, wanted)))
+            given.iter().try_fold(true, |all, (_, wanted)| Ok::<_, Box<dyn std::error::Error>>(all && equal_to_one(&values, wanted)?))?
         }
         "type" => {
             let wanted = string(&one()?)?;
@@ -683,8 +745,9 @@ pub fn fits(asked: &Value, arg: &Value) -> Result<bool> {
                 ("bool", arg) => matches!(arg, Bool(_)),
                 ("array", arg) => matches!(arg, Array(_)),
                 ("null", arg) => *arg == Null,
+                (kind @ ("numeric" | "scalar" | "callable" | "iterable" | "countable" | "object" | "resource"), arg) => super::function(&format!("is_{kind}"), vec![arg.clone()])?.truthy(),
                 (_, Null | Bool(_) | Int(_) | Float(_) | Text(_)) => false,
-                _ => evaluated("$value instanceof $class", vec![arg.clone(), text(&wanted)])?.truthy(),
+                _ => is_a(&text(&wanted))?,
             }
         }
         _ => return Err(format!("needs PHP (Mockery::{kind}())").into()),
@@ -704,8 +767,9 @@ pub fn verify() -> Result<()> {
         let others = || expected.expectations.iter().filter(|one| !one.by_default && one.double == default.double);
         default.by_default && default.names.iter().all(|name| others().any(|one| one.names.contains(name)))
     };
-    let Some(missed) = expected.expectations.iter().filter(|one| !replaced(one)).find_map(Expectation::missed) else { return Ok(()) };
-    if !expected.called {
+    let Some(missed) = expected.expectations.iter().filter(|one| !replaced(one)).find_map(|one| Some((one.double, one.missed()?))) else { return Ok(()) };
+    let (double, missed) = missed;
+    if !expected.called && expected.of_the_log != Some(double) {
         return Err(format!("needs PHP (a double that expects a call, which the application in Rust doesn't call); {missed}").into());
     }
     Err(Box::new(Failed(missed)))

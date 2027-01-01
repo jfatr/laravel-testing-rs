@@ -24,8 +24,9 @@ function doneApart(array $files, Closure $work): Closure
         try {
             foreach (array_keys($sizes) as $i=>$path) {
                 if ($i%$jobs!==$job) continue;
-                file_put_contents($result($path).'.new',serialize($work($path)));
-                rename($result($path).'.new',$result($path));
+                $whole = serialize($work($path));
+                // One that the disk has no room for is not published, and the other process translates that file.
+                if (@file_put_contents($result($path).'.new',$whole)===strlen($whole)) rename($result($path).'.new',$result($path));
             }
         } catch (Throwable) {
             // The process that writes the suite translates this file again, and says it.

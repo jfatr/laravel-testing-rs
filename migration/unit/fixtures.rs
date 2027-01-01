@@ -30,6 +30,27 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             static_call("TemporaryFiles", "nativeWrite", vec![text("unlink"), path.clone()])?
         }
+        // Its permissions, of a file of the test.
+        ("chmod", [path, Int(_)]) => native(&[path.clone(), args[1].clone()])?,
+        #[cfg(unix)]
+        ("fileperms", [path]) => {
+            use std::os::unix::fs::PermissionsExt;
+            let found = std::fs::metadata(string(path)?).map_err(|error| format!("fileperms({}): {error}", shown(path)))?;
+            Int(i64::from(found.permissions().mode()))
+        }
+        ("scandir", [path, rest @ ..]) if matches!(rest, [] | [Int(0 | 1)]) => {
+            let path = string(path)?;
+            let entries = std::fs::read_dir(&path).map_err(|_| format!("needs PHP (scandir() of {path}, which is no folder that can be read)"))?;
+            let mut names = entries.map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned())).collect::<Result<Vec<_>>>()?;
+            names.extend([".".to_owned(), "..".to_owned()]);
+            names.sort();
+            if rest == [Int(1)] {
+                names.reverse();
+            }
+            list_of(names.iter().map(|name| text(name)))
+        }
+        // The documents that the evaluator reads never load others.
+        ("libxml_set_external_entity_loader", [Null]) => Bool(true),
         // `str()` without a text: what calls the functions of Str.
         ("str", []) => object(STRINGS, Vec::new()),
         ("glob", [pattern]) => {
@@ -91,6 +112,10 @@ pub fn construct(class: &str, args: &[Value]) -> Option<Value> {
 }
 
 pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    // Those of the test itself have been refused: here none was given that these take back.
+    if let ("Str", "createUuidsNormally" | "createUlidsNormally" | "createRandomStringsNormally", []) = (short(class), name, args) {
+        return Ok(Some(Null));
+    }
     if !cfg!(not(php_application)) || short(class) != "Schema" {
         return Ok(None);
     }
@@ -106,7 +131,8 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
         }
         ("drop" | "dropIfExists", [table]) => {
             let table = string(table)?;
-            run(&format!("drop table {}{}", if name == "drop" { "" } else { "if exists " }, quoted(&table)?), "Schema::drop()")?;
+            let place = table.split('.').map(quoted).collect::<Result<Vec<_>>>()?.join(".");
+            run(&format!("drop table {}{place}", if name == "drop" { "" } else { "if exists " }), "Schema::drop()")?;
             super::data::forget_columns(&table);
         }
         _ => return Ok(None),

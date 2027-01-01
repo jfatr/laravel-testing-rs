@@ -30,7 +30,7 @@ final class ProjectFunctions
         $printer = new PhpParser\PrettyPrinter\Standard;
         $code = [];
         foreach ($paths as $path) {
-            $tree = (new NodeTraverser(new NameResolver))->traverse($parser->parse((string)file_get_contents($path)) ?? []);
+            $tree = (new NodeTraverser(new NameResolver,new SourcePlace(realpath($path) ?: $path,true)))->traverse($parser->parse((string)file_get_contents($path)) ?? []);
             foreach ((new NodeFinder)->find($tree,static fn($n)=>$n->getComments()!==[]) as $node) $node->setAttribute('comments',[]);
             $strict = false;
             foreach ($tree as $node) if ($node instanceof T\Declare_) foreach ($node->declares as $one)
@@ -49,7 +49,6 @@ final class ProjectFunctions
                             $out .= "defined($full) || define($full,".$printer->prettyPrintExpr($const->value).");\n";
                         }
                         elseif ($one instanceof T\Function_) {
-                            if (self::placed($one->stmts)) $one->stmts = self::refuses("$one->name()");
                             $full = var_export(ltrim("$space\\$one->name",'\\'),true);
                             $out .= "if (!\\function_exists($full)) {\n".$written($printer->prettyPrint([$one]))."\n}\n";
                         }
@@ -57,8 +56,8 @@ final class ProjectFunctions
                             $list = [];
                             $this->hookCode[array_key_last($this->hooks)] = $hooks;
                             foreach ($hooks as [$when,$hook]) {
-                                if (self::placed([$hook]) || $hook instanceof E\Closure && $hook->uses)
-                                    $hook = new E\Closure(['stmts'=>self::refuses("a hook of a folder that has $when()",$hook)]);
+                                if ($hook instanceof E\Closure && $hook->uses)
+                                    $hook = new E\Closure(['stmts'=>self::refuses($when)]);
                                 $list[] = "['$when',".$written($printer->prettyPrintExpr($hook)).']';
                             }
                             $out .= '\PestRustUnit\Registry::$folderHooks['.array_key_last($this->hooks).'] = ['.implode(",\n",$list)."];\n";
@@ -71,17 +70,10 @@ final class ProjectFunctions
         foreach ($code as $name=>$parts) $this->files[$name] = "<?php\ndeclare(strict_types=".(int)($name==='functions-strict.php').");\n".implode('',$parts);
     }
 
-    // The case has a copy of the code in a directory of its own.
-    private static function placed(array $stmts): bool
-    {
-        return (new NodeFinder)->findFirst($stmts,static fn($n)=>$n instanceof S\MagicConst\Dir || $n instanceof S\MagicConst\File)!==null;
-    }
-
-    private static function refuses(string $what, ?E $hook = null): array
+    private static function refuses(string $when): array
     {
         global $parser;
-        $why = $hook instanceof E\Closure && $hook->uses ? 'uses a variable of its file' : 'reads where its file is';
-        return $parser->parse('<?php throw new \LogicException('.var_export("$what $why, which a case in Rust does not have",true).');');
+        return $parser->parse('<?php throw new \LogicException('.var_export("a hook of a folder that has $when() uses a variable of its file, which a case in Rust does not have",true).');');
     }
 
     // uses(A::class)->beforeEach(function () {...})->afterEach(...)->in('Browser'), in the order of the file.

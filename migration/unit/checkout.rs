@@ -72,6 +72,54 @@ impl Guests {
     }
 }
 
+/// The search_path of a connection, which goes back with the transaction or the savepoint that it was set in.
+pub struct Paths {
+    /// The statement that sets it.
+    pub now: Vec<u8>,
+    /// What it was at the BEGIN, whose name is empty, and at each savepoint.
+    saved: Vec<(String, Vec<u8>)>,
+}
+
+impl Paths {
+    pub fn new(now: Vec<u8>) -> Self {
+        Self { now, saved: Vec::new() }
+    }
+
+    /// After the server ran a query of the connection, in a transaction that had failed before it or not.
+    pub fn ran(&mut self, sql: &str, mut failed: bool) {
+        let is_bound = |word: &str| ["BEGIN", "START", "SAVEPOINT", "RELEASE", "ROLLBACK", "ABORT", "COMMIT", "END"].iter().any(|known| word.eq_ignore_ascii_case(known));
+        // The body of a function may have these words too.
+        if !sql.split([' ', '\n', '\t', ';']).next().is_some_and(is_bound) {
+            return;
+        }
+        for statement in sql.split(';') {
+            let words: Vec<&str> = statement.split_whitespace().collect();
+            let (Some(first), Some(name)) = (words.first(), words.last()) else { continue };
+            let place = self.saved.iter().rposition(|(known, _)| known == name);
+            match first.to_ascii_uppercase().as_str() {
+                "BEGIN" | "START" if self.saved.is_empty() => self.saved.push((String::new(), self.now.clone())),
+                "SAVEPOINT" if !failed && !self.saved.is_empty() => self.saved.push(((*name).to_owned(), self.now.clone())),
+                "RELEASE" => self.saved.truncate(place.unwrap_or(self.saved.len())),
+                "ROLLBACK" if words.iter().any(|word| word.eq_ignore_ascii_case("to")) => {
+                    if let Some(at) = place {
+                        self.now = self.saved[at].1.clone();
+                        self.saved.truncate(at + 1);
+                        failed = false;
+                    }
+                }
+                end @ ("ROLLBACK" | "ABORT" | "COMMIT" | "END") => {
+                    let began = self.saved.drain(..).next();
+                    if let Some((_, path)) = began.filter(|_| failed || matches!(end, "ROLLBACK" | "ABORT")) {
+                        self.now = path;
+                    }
+                    failed = false;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn simple(sql: &str) -> Vec<u8> {
     let mut message = vec![b'Q'];
     message.extend((sql.len() as u32 + 5).to_be_bytes());

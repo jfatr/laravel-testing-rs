@@ -3,14 +3,21 @@ declare(strict_types=1);
 
 namespace PestRustUnit;
 
-// With a time limit, the process of a slot, or the one that its case has of its own, writes which case it
-// runs and since when. The pool reads it: a process that hangs cannot stop itself. Null: no case runs.
+// The process of a slot, or the one that its case has of its own, writes which case it runs and since when.
+// The pool reads it: a process that hangs cannot stop itself, nor say what it ran when a signal ends it.
+// Null: no case runs.
 function caseClock(?string $case): void
 {
     $file = getenv('UNIT_CASE_CLOCK');
     if (!$file) return;
+    $state = $case===null ? '' : $case.' '.getmypid().' '.hrtime(true);
+    // Without a time limit the pool reads it only once this process has ended.
+    if (!getenv('UNIT_CASE_TIMEOUT')) {
+        file_put_contents($file,$state);
+        return;
+    }
     // In one step, so that the pool never reads half of it.
-    file_put_contents("$file.new",$case===null ? '' : $case.' '.getmypid().' '.hrtime(true));
+    file_put_contents("$file.new",$state);
     rename("$file.new",$file);
 }
 

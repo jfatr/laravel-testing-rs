@@ -18,3 +18,40 @@ impl RenameAccount {
         Ok(())
     }
 }
+
+#[derive(Queueable)]
+pub struct TidyAccount {
+    pub id: i64,
+}
+
+#[job(unique_for = 60.seconds())]
+impl TidyAccount {
+    fn unique_id(&self) -> i64 {
+        self.id
+    }
+
+    async fn handle(self) {}
+}
+
+/// Who queues it in the application takes its lock, which the job doesn't declare.
+#[derive(Queueable)]
+pub struct CheckAccount {
+    pub id: i64,
+}
+
+#[job]
+impl CheckAccount {
+    async fn handle(self) {}
+}
+
+/// Another one whose lock is of who queues it, for which the tests have a helper that says its `uniqueId()`.
+#[derive(Queueable)]
+pub struct RefreshAccount {
+    pub id: i64,
+    pub reason: String,
+}
+
+#[job]
+impl RefreshAccount {
+    async fn handle(self) {}
+}

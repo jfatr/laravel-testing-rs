@@ -62,7 +62,7 @@ trait BrowserPageOperations
         }
         $path=$this->computedVisit($url,$input) ?? quoteRs(pathOf($url,$hook));
         // From the page of another host, a path is still one of the case's own server, as in Pest.
-        if ($this->hosts() || $this->served && $this->visits>1) return '{ let target=browser.address('.$path.'); let _ = '.
+        if ($this->hosts() || $this->served && ($this->visits>1 || str_starts_with($path,'&browser_string('))) return '{ let target=browser.address('.$path.'); let _ = '.
             $this->driver('tab.goto(&target, '.$settings.').await').'; }';
         if ($options===null) return 'page.visit('.$path.').await;';
         if ($this->frontend) return $this->frontendNavigation($path,$options);

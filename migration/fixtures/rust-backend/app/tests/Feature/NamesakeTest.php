@@ -121,6 +121,19 @@ it('leaves a text that is written as a date', function () {
         ->and($row->said)->toBe('at 2026');
 });
 
+it('groups the rows of a query', function () {
+    $four = Item::create(['name' => 'four', 'status' => 'good', 'score' => 2]);
+    $groups = Item::query()->selectRaw('status, count(*) as entries, sum(score) as points, sum(id::bigint) as keys')->whereNotNull('status')->groupBy('status')->orderBy('status');
+
+    // PostgreSQL adds its `bigint` up as a decimal number, which PHP has as text.
+    $keys = (string) ($this->two->id + $four->id);
+    expect($groups->get()->toArray())->toBe([
+        ['status' => 'bad', 'entries' => 1, 'points' => 1, 'keys' => (string) $this->one->id],
+        ['status' => 'good', 'entries' => 2, 'points' => 5, 'keys' => $keys],
+    ])
+        ->and(DB::table('items')->select('status')->groupBy('status', 'score')->orderBy('score')->whereNotNull('status')->get()->pluck('status')->all())->toBe(['bad', 'good', 'good']);
+});
+
 it('counts apart in two observers of one short name', function () {
     $first = Owner::create(['name' => 'x']);
     Item::create(['name' => 'y']);

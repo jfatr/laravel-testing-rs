@@ -172,6 +172,13 @@ trait Tables
         return $found ? self::TYPES[$found->udt_name] ?? null : null;
     }
 
+    // The current time for a date of such a table.
+    private function stampOf(array $m, string $table, string $column): string
+    {
+        $found = $this->located($m['model']->getConnection(), $table)['columns'][$column] ?? null;
+        return self::nowFor(['zone'=>config('app.timezone')==='UTC' || $found?->udt_name==='timestamptz']);
+    }
+
     // connections.rs: which connection each model goes to, and how to choose it. What stays beside a row asks it for that row's, in every app.
     private function connections(string $output): void
     {

@@ -99,3 +99,10 @@ it('takes a collection for an array', function () {
 
     expect($task->project->tasks->pluck('title'))->toEqual(['One']);
 });
+
+it('misses one of a list in JSON that is there', function () {
+    Workspace::factory()->create();
+    visit('/')->assertSee('Projects');
+
+    $this->assertDatabaseMissing('workspaces', ['settings->week[0]' => 1]);
+});

@@ -3,11 +3,16 @@ pub mod jobs;
 pub mod models;
 pub mod testing;
 
+use laravel::console::command;
+use laravel::db;
+use laravel::axum::body::Bytes;
+use laravel::axum::http::Uri;
+use laravel::cache;
 use laravel::event::{Event, listener};
 use laravel::foundation::ApplicationBuilder;
-use laravel::http::{StatusCode, client};
+use laravel::http::{HeaderMap, StatusCode, client};
 use laravel::mail::{self, Address, Mailable, Message};
-use laravel::model::{create, model};
+use laravel::model::{create, model, update};
 use laravel::notification;
 use laravel::notification::ReceivesMail;
 use laravel::prelude::*;
@@ -90,7 +95,7 @@ pub struct CountAccount {
     pub id: i64,
 }
 
-#[job]
+#[job(retry_for = 30.minutes())]
 impl CountAccount {
     async fn handle(self) {}
 }
@@ -124,6 +129,24 @@ pub struct Goodbye;
 impl Mailable for Goodbye {
     fn build(&self) -> laravel::Result<Message> {
         Ok(Message::new().subject("Goodbye").text("Bye"))
+    }
+}
+
+/// `SeatFreedMail`: another name than the class it comes from.
+pub struct Freed;
+
+impl Mailable for Freed {
+    fn build(&self) -> laravel::Result<Message> {
+        Ok(Message::new().subject("Seat").text("Free"))
+    }
+}
+
+/// Nothing says which class it comes from.
+pub struct Left;
+
+impl Mailable for Left {
+    fn build(&self) -> laravel::Result<Message> {
+        Ok(Message::new().subject("Seat").text("Left"))
     }
 }
 
@@ -182,6 +205,23 @@ async fn store(Valid(input): Valid<NewAccount>) -> laravel::Result<(StatusCode, 
     ))
 }
 
+#[laravel::input]
+#[validate(anyone)]
+pub struct NewName {
+    #[validate(required)]
+    name: String,
+}
+
+async fn rename(
+    Params(id): Params<i64>,
+    Valid(input): Valid<NewName>,
+) -> laravel::Result<Json<Value>> {
+    let mut user = User::find_or_fail(id).await?;
+    db::transaction(async |_| update!(user { name: input.name }).await).await?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
 async fn notify(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
     let user = User::find_or_fail(id).await?;
     notification::to(&user).send(AccountOpened).await?;
@@ -192,6 +232,14 @@ async fn notify(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
 async fn welcome(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
     let user = User::find_or_fail(id).await?;
     mail::to(&user.email).queue(Welcome).await?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// A mail with no type of its own, which says nothing of its class in PHP.
+async fn note(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
+    let user = User::find_or_fail(id).await?;
+    mail::queue(Message::new().to(user.email.as_str()).subject("Note").text("A note")).await?;
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -217,10 +265,35 @@ async fn count_all() -> laravel::Result<Json<Value>> {
     Ok(Json(json!({ "ok": true })))
 }
 
+/// Asks another connection, with one query.
+async fn archive() -> laravel::Result<Json<Value>> {
+    let count: Option<i64> = laravel::db::connection("archive")?.query("select count(*) from pg_database where datname = 'archived_accounts'").scalar().await?;
+
+    Ok(Json(json!({ "count": count })))
+}
+
+/// Stores one in a transaction, and then counts them.
+async fn invite() -> laravel::Result<Json<Value>> {
+    laravel::db::transaction(async |_| {
+        create!(User { name: "Ada", email: "ada@example.org", password: "secret" }).await?;
+        Ok(())
+    })
+    .await?;
+
+    Ok(Json(json!({ "count": User::query().count().await? })))
+}
+
 async fn sync(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
     queue::chain(queue::batch([SyncAccount { id }]))
         .then(ExportAccount { id })
         .await?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn warn(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
+    tracing::warn!(id, "The account is late.");
+    tracing::info!("Told.");
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -252,25 +325,119 @@ async fn close(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn ip(request: Request) -> laravel::Result<Json<Value>> {
+    Ok(Json(json!({ "ip": request.ip().to_string() })))
+}
+
+async fn bytes(body: laravel::axum::body::Bytes) -> laravel::Result<Json<Value>> {
+    let hex: String = body.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(Json(json!({ "length": body.len(), "hex": hex })))
+}
+
+async fn trace(request: Request) -> laravel::Result<Json<Value>> {
+    Ok(Json(json!({ "trace": request.header("X-Trace") })))
+}
+
+async fn said() -> laravel::Result<Json<Value>> {
+    let result = laravel::process::run(["echo", "real"]).await?;
+    Ok(Json(json!({ "said": result.output() })))
+}
+
+async fn free(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
+    let user = User::find_or_fail(id).await?;
+    mail::to(&user.email).send(Freed).await?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn leave(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
+    let user = User::find_or_fail(id).await?;
+    mail::to(&user.email).send(Left).await?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
 async fn rate() -> laravel::Result<Json<Value>> {
     Ok(Json(client::get("https://rates.test/today").await?.json()?))
 }
 
+#[command("accounts:rename")]
+async fn rename_account(id: i64, name: String) -> laravel::Result<()> {
+    let mut user = User::find_or_fail(id).await?;
+    update!(user { name }).await?;
+
+    Ok(())
+}
+
+/// Writes in the cache what the PHP has as a collection and as a case of an enum.
+async fn plates() -> laravel::Result<Json<Value>> {
+    let minute = laravel::time::SignedDuration::from_secs(60);
+    cache::put("plates", json!({ "one": "A1", "two": "B2" }), minute).await?;
+    cache::put("mood", "good", minute).await?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// The team that the request says.
+async fn team(headers: HeaderMap) -> Json<Value> {
+    let team = headers.get("x-team").and_then(|team| team.to_str().ok());
+    Json(json!({ "team": team }))
+}
+
+/// What a request asks for, as it came.
+async fn echo(uri: Uri, headers: HeaderMap, body: Bytes) -> Json<Value> {
+    let query = percent_decoded(uri.query().unwrap_or_default());
+    let header = headers.get("x-said").and_then(|value| value.to_str().ok());
+    Json(json!({ "query": query, "body": serde_json::from_slice::<Value>(&body).ok(), "header": header }))
+}
+
+/// As PHP's `rawurldecode()`.
+fn percent_decoded(text: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut rest = text.as_bytes();
+    while let [first, after @ ..] = rest {
+        let code = after.get(..2).filter(|_| *first == b'%').and_then(|code| std::str::from_utf8(code).ok());
+        match code.and_then(|code| u8::from_str_radix(code, 16).ok()) {
+            Some(byte) => (bytes.push(byte), rest = &after[2..]),
+            None => (bytes.push(*first), rest = after),
+        };
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 pub fn configure() -> ApplicationBuilder {
-    Application::configure().with_routing(|routing, _| {
+    let application = Application::configure().with_commands(|commands, _| {
+        commands.add::<rename_account>();
+    });
+    application.with_routing(|routing, _| {
         routing.api(|route: &mut Router| {
             route.get("/accounts", index);
             route.post("/accounts", store);
+            route.put("/accounts/{user}", rename);
             route.post("/accounts/{user}/notify", notify);
             route.post("/accounts/{user}/welcome", welcome);
+            route.post("/accounts/{user}/note", note);
             route.post("/accounts/sync", sync_all);
             route.post("/accounts/count", count_all);
+            route.post("/accounts/archive", archive);
+            route.post("/accounts/invite", invite);
             route.post("/accounts/{user}/sync", sync);
             route.post("/accounts/{user}/synced", synced);
+            route.post("/accounts/{user}/warn", warn);
             route.post("/accounts/{user}/audit", audit);
             route.post("/accounts/{user}/export", export);
             route.post("/accounts/{user}/close", close);
+            route.get("/said", said);
+            route.post("/accounts/{user}/free", free);
+            route.post("/accounts/{user}/leave", leave);
+            route.get("/echo", echo);
+            route.post("/echo", echo);
             route.get("/rate", rate);
+            route.get("/trace", trace);
+            route.get("/ip", ip);
+            route.post("/bytes", bytes);
+            route.get("/team", team);
+            route.post("/plates", plates);
         });
     })
 }

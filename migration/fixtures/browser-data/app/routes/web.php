@@ -35,6 +35,7 @@ Route::post('/tasks/{task}/done', function (Task $task) {
     return redirect()->route('projects.show', $task->project_id);
 })->name('tasks.done');
 
+Route::get('/clock', fn () => view('clock', ['micros' => now()->format('u')]));
 Route::get('/me', fn () => view('me'))->middleware('auth')->name('me');
 Route::get('/login', fn () => view('login'))->name('login');
 Route::post('/login', function (Request $request) {

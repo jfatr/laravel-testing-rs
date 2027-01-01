@@ -1,3 +1,4 @@
+use crate::process::Start;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -48,7 +49,7 @@ pub fn find_tools() -> Result<Tools> {
 }
 
 fn rustc(args: &[&str]) -> Option<String> {
-    let output = Command::new("rustc").args(args).output().ok()?;
+    let output = Command::new("rustc").args(args).answer().ok()?;
     output
         .status
         .success()
@@ -81,7 +82,7 @@ impl Tools {
             .arg(&list)
             .arg("-o")
             .arg(output)
-            .status()
+            .finish()
             .context("running llvm-profdata merge")?;
         let _ = std::fs::remove_file(&list);
         if !status.success() {
@@ -95,8 +96,7 @@ impl Tools {
         let output = Command::new(&self.profdata)
             .args(["show", "--covered", "--all-functions"])
             .arg(profile)
-            .stderr(Stdio::null())
-            .output()
+            .answer_with(Stdio::null())
             .context("running llvm-profdata show")?;
         if !output.status.success() {
             bail!("llvm-profdata show failed for {}", profile.display());
@@ -125,7 +125,7 @@ impl Tools {
             .arg(profile)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()
+            .launch()
             .context("running llvm-cov export")?;
         let export: Export = serde_json::from_reader(BufReader::with_capacity(
             1 << 20,

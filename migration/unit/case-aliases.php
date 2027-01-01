@@ -21,10 +21,14 @@ final class CaseAliases extends PhpParser\NodeVisitorAbstract
             if (!self::onlyReads([...$node->params,...($node->uses ?? []),...$others],$name,$stmt->getEndFilePos())) continue;
             $node->stmts = (new PhpParser\NodeTraverser(new class($name) extends PhpParser\NodeVisitorAbstract {
                 public function __construct(private string $name) {}
-                public function enterNode(Node $node) { return $node instanceof T\ClassLike ? PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN : null; }
+                public function enterNode(Node $node)
+                {
+                    // Before its variables have another name.
+                    if ($node instanceof E\Closure) $node->uses = array_values(array_filter($node->uses,fn($use)=>$use->var->name!==$this->name));
+                    return $node instanceof T\ClassLike ? PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN : null;
+                }
                 public function leaveNode(Node $node)
                 {
-                    if ($node instanceof E\Closure) $node->uses = array_values(array_filter($node->uses,fn($use)=>$use->var->name!==$this->name));
                     return $node instanceof E\Variable && $node->name===$this->name ? new E\Variable('this',$node->getAttributes()) : null;
                 }
             }))->traverse(array_values($others));

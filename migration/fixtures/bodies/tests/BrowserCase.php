@@ -34,6 +34,12 @@ abstract class BrowserCase extends TestCase
         return ++self::$counted > 0 ? priceWithCurrency(User::query()->count()) : '';
     }
 
+    /** @return list<string> */
+    protected function countedPlaces(): array
+    {
+        return ++self::$counted > 0 ? placesOfPest() : [];
+    }
+
     // It writes a private property, which only this class can see.
     protected function openOnce($page)
     {

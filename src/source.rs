@@ -935,7 +935,7 @@ fn factory_steps(function: &str, strict: bool) -> String {
             continue;
         }
         let class = function[copied..at]
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '\\'))
+            .rfind(|c: char| !(is_name(c) || c == '\\'))
             .map_or(copied, |before| copied + before + 1);
         let made = function[class..]
             .starts_with('\\')
@@ -993,16 +993,62 @@ fn rows_end(chain: &str) -> Option<usize> {
     }
 }
 
+/// The functions and methods, in lower case, that take their arguments by value: another one could change a
+/// variable that it gets by reference. The same as BY_VALUE of migration/runner/rust-data.php.
+const BY_VALUE: &[&str] = &[
+    "create",
+    "createone",
+    "createmany",
+    "for",
+    "has",
+    "hasattached",
+    "state",
+    "count",
+    "recycle",
+    "sequence",
+    "factory",
+    "make",
+    "raw",
+    "json_encode",
+    "implode",
+    "sprintf",
+    "str",
+    "strtolower",
+    "strtoupper",
+    "ucfirst",
+    "trim",
+    "substr",
+    "round",
+    "bcrypt",
+    "now",
+    "array",
+    "in_array",
+    "array_merge",
+    "array_keys",
+    "array_values",
+    "array_map",
+    "from",
+    "tryfrom",
+    "parse",
+    "lower",
+    "upper",
+    "slug",
+];
+
 /// The code of a step with the mark of an argument for each variable, and the variables. None for what has
-/// variables of its own, or changes one.
+/// variables of its own, or can change one.
 fn step_of(code: &str) -> Option<(String, Vec<String>)> {
     let mut step = String::with_capacity(code.len());
     let mut variables = Vec::new();
     let mut at = 0;
+    // Whether the function of each open parenthesis can change a variable that it gets, and what is before one.
+    let mut open = Vec::new();
+    let mut called = Some("");
     while at < code.len() {
         let rest = &code[at..];
         if let Some(length) = skip_php_literal(rest) {
             let text = &rest[..length];
+            called = None;
             if !text.starts_with('\'') && (!text.starts_with('"') || text.contains('$')) {
                 return None;
             }
@@ -1033,6 +1079,7 @@ fn step_of(code: &str) -> Option<(String, Vec<String>)> {
         if !word.is_empty() {
             step.push_str(word);
             at += word.len();
+            called = Some(word);
             continue;
         }
         // A variable without a value is one too for `??`, and not for an argument.
@@ -1044,22 +1091,38 @@ fn step_of(code: &str) -> Option<(String, Vec<String>)> {
         if let Some(sign) = signs.iter().find(|sign| rest.starts_with(**sign)) {
             step.push_str(sign);
             at += sign.len();
+            called = Some("");
             continue;
         }
         let next = rest.chars().next()?;
         match next {
             '$' => {
                 let name = identifier(&rest[1..]);
-                if name.is_empty() || name == "this" {
+                if name.is_empty() || name == "this" || open.last() == Some(&true) {
                     return None;
                 }
                 variables.push(format!("${name}"));
                 step.push('\u{1}');
                 at += 1 + name.len();
+                called = None;
                 continue;
             }
             '=' | '&' | '`' => return None,
-            _ => step.push(next),
+            '(' => open.push(match called {
+                // Parentheses alone are of the call around them.
+                Some("") => open.last() == Some(&true),
+                Some(name) => !BY_VALUE.contains(&name.to_ascii_lowercase().as_str()),
+                None => true,
+            }),
+            '[' | '{' => open.push(false),
+            ')' | ']' | '}' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        step.push(next);
+        if !next.is_whitespace() {
+            called = (!matches!(next, ')' | ']' | '}')).then_some("");
         }
         at += next.len_utf8();
     }
@@ -1338,17 +1401,15 @@ pub fn raising(code: &str) -> Result<String> {
     Ok(out)
 }
 
+/// A letter or a digit of a name of PHP, which takes any character that is not ASCII.
+const fn is_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()
+}
+
 fn identifier(code: &str) -> &str {
     let end = code
         .char_indices()
-        .find(|(i, c)| {
-            !(*c == '_'
-                || if *i == 0 {
-                    c.is_ascii_alphabetic()
-                } else {
-                    c.is_ascii_alphanumeric()
-                })
-        })
+        .find(|(i, c)| !is_name(*c) || *i == 0 && c.is_ascii_digit())
         .map_or(code.len(), |(i, _)| i);
     &code[..end]
 }
@@ -1390,8 +1451,9 @@ fn skip(code: &str, at: usize) -> Result<Option<usize>> {
     if bytes[0] == b'\'' {
         // A character literal; a lifetime has no closing quote right after one character.
         if bytes.get(1) == Some(&b'\\') {
+            let close = 2 + rest[2..].chars().next().map_or(0, char::len_utf8);
             return Ok(Some(
-                at + 3 + rest[3..].find('\'').context("Unclosed character")? + 1,
+                at + close + rest[close..].find('\'').context("Unclosed character")? + 1,
             ));
         }
         let length = rest[1..].chars().next().map_or(0, char::len_utf8);
@@ -1451,6 +1513,61 @@ fn arguments(code: &str) -> Result<Vec<&str>> {
         at += c.len_utf8();
     }
     bail!("Unclosed macro")
+}
+
+/// What a Rust file declares: its code without comments and without what its functions do. A body with an `impl` or a
+/// macro of its own stays, as those hold outside it too.
+pub fn declarations(code: &str) -> Result<String> {
+    let is_word = |letter: char| letter == '_' || letter.is_alphanumeric();
+    let mut out = String::new();
+    // Where the body of the function that was named starts, in `out`, once it is open; and how deep the code is.
+    let (mut named, mut body) = (false, None);
+    let (mut depth, mut at) = (0usize, 0);
+    while let Some(letter) = code[at..].chars().next() {
+        if let Some(end) = skip(code, at)? {
+            if !code[at..].starts_with("//") && !code[at..].starts_with("/*") {
+                out.push_str(&code[at..end]);
+            }
+            at = end;
+            continue;
+        }
+        if is_word(letter) {
+            let word = &code[at..];
+            let word = &word[..word.find(|c| !is_word(c)).unwrap_or(word.len())];
+            at += word.len();
+            out.push_str(word);
+            // `fn(u8)` is a type.
+            named |= body.is_none() && word == "fn" && code[at..].trim_start().starts_with(is_word);
+            continue;
+        }
+        at += letter.len_utf8();
+        out.push(letter);
+        match letter {
+            '{' if named && depth == 0 => {
+                (named, body) = (false, Some(out.len()));
+                depth = 1;
+            }
+            '(' | '[' | '{' if named || body.is_some() => depth += 1,
+            ')' | ']' | '}' if named || body.is_some() => {
+                depth = depth.checked_sub(1).context("Unbalanced code")?;
+                if let Some(from) = body.filter(|_| depth == 0) {
+                    let does = &out[from..];
+                    if !does
+                        .split(|c| !is_word(c))
+                        .any(|word| ["impl", "macro_rules"].contains(&word))
+                    {
+                        out.truncate(from);
+                        out.push('}');
+                    }
+                    body = None;
+                }
+            }
+            ';' if depth == 0 => named = false,
+            _ => {}
+        }
+    }
+    ensure!(body.is_none(), "Unclosed function");
+    Ok(out)
 }
 
 /// A `pub static` declaration and initializer of generated code.
@@ -1772,8 +1889,39 @@ mod tests {
             "return '\\App\\C::factory()->create()';",
             "return \\App\\C::factory()->create(['d' => $a ?? 'one']);",
             "return \\App\\C::factory()->create(func_get_args()[0]);",
+            "return \\App\\C::factory()->create(['d' => array_shift($a)]);",
+            "return \\App\\C::factory()->create(['d' => array_shift($a['x'])]);",
+            "return \\App\\C::factory()->create(['d' => array_shift(($a))]);",
+            "return \\App\\C::factory()->create(['d' => Arr::pull($a, 'x')]);",
+            "return \\App\\C::factory()->create(['d' => \\next_name($a)]);",
+            "return \\App\\C::factory()->create(['d' => $f($a)]);",
         ] {
             assert_eq!(factory_steps(alone, true), alone);
+        }
+        for (code, step) in [
+            (
+                "\\App\\C::factory()->create(['d' => strtolower($a), 'e' => \\next_name([$b])])",
+                "[$a, $b]",
+            ),
+            (
+                "\\App\\C::factory()->create([$contraseña])",
+                "[$contraseña]",
+            ),
+            (
+                "\\App\\Année::factory()->create()",
+                "App\\\\Année::factory()",
+            ),
+            (
+                "\\App\\Équipe::factory()->create()",
+                "App\\\\Équipe::factory()",
+            ),
+        ] {
+            let made = factory_steps(code, true);
+            assert!(made.starts_with("\\PestRustUnit\\rowsMade('"), "{made}");
+            assert!(
+                made.contains(step) && made.contains(&format!("fn () => {code})")),
+                "{made}"
+            );
         }
         assert!(
             factory_steps("return \\App\\C::factory()->state(fn () => ['d' => \\App\\D::factory()->create()])->create();", true)
@@ -1791,6 +1939,10 @@ mod tests {
         assert_eq!(
             resolve(r#"f("it's $a", 'q\'$a', $a)"#, &names),
             r#"f("it's $args[0]", 'q\'$a', $args[0])"#
+        );
+        assert_eq!(
+            resolve("f($año, $a)", &["a", "año"]),
+            "f($args[1], $args[0])"
         );
         assert_eq!(
             resolve("f(/* it's $a */ $a) // $a", &names),
@@ -1982,5 +2134,23 @@ check_exception(catching(move || -> Result<()> { g('?').or_raise(); Ok(()) }), t
                 && code[found[1].range.clone()].ends_with("b\"#;")
         );
         assert!(tables("pub static A: &str = \"\"").is_err());
+    }
+
+    #[test]
+    fn declarations_are_what_is_outside_the_functions() {
+        let of = |code: &str| super::declarations(code).unwrap();
+        let code = "/// A.\n#[model(table = \"fn a() {\")]\npub struct A<'a> { pub call: fn(u8) -> [u8; 2], b: &'a str }\nimpl A {\n    pub const fn b<T, U>(&self, c: [u8; { 1 }]) -> u8 where T: Into<U> { if x { '}' } else { \"{\" } } // c\n    fn d();\n    const E: u8 = 1;\n}\n";
+        let want = "\n#[model(table = \"fn a() {\")]\npub struct A<'a> { pub call: fn(u8) -> [u8; 2], b: &'a str }\nimpl A {\n    pub const fn b<T, U>(&self, c: [u8; { 1 }]) -> u8 where T: Into<U> {} \n    fn d();\n    const E: u8 = 1;\n}\n";
+        assert_eq!(of(code), want);
+        assert_eq!(of("fn a() { fn b() { 1 } 2 }"), "fn a() {}");
+        // This one holds outside its function.
+        let code = "fn a() { impl B for C { fn d() {} } }";
+        assert_eq!(of(code), code);
+        assert!(super::declarations("fn a() {").is_err());
+        // What is no Rust may have a character of several bytes there.
+        assert!(super::declarations("'\\\u{fffd}").is_err());
+        // A picture of the application, read as text, and one that ends there.
+        assert!(super::declarations("\u{1}'\\\u{fffd}\u{2}").is_err());
+        assert!(super::declarations("'\\").is_err());
     }
 }

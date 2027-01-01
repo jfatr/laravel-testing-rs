@@ -3,6 +3,7 @@
 //! PostgreSQL lends its socket to the data process. SQLite has no server socket, so Rust
 //! prepares the supported queries and PHP executes them on the PDO that owns the transaction.
 use super::{Suite, browser};
+use crate::process::Start;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -56,7 +57,7 @@ impl Data {
             .arg(folder.path().join("data.sock"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn()
+            .launch()
             .with_context(|| format!("Cannot start the {driver} data process"))?;
         let mut ready = String::new();
         let output = process.stdout.take().context("No output of the data")?;
@@ -122,7 +123,7 @@ pub(super) fn wrap(args: &[String]) -> Result<()> {
             suite.asset("runner/rust-data.php"),
         )
         .env("LARAVEL_TESTING_RS_DATA_ROOT", &suite.root)
-        .status()
+        .finish()
         .with_context(|| format!("Cannot start {program}"))?;
     println!("{}", data.report());
     drop(data);

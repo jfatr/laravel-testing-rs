@@ -3,6 +3,7 @@
 // share the machine use. It needs the Rust release it was built for, which rustup installs, and its
 // release archive is checked against the digest below. When anything of it is missing or fails, the
 // batches compile with the rustc on PATH.
+use crate::process::Start;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -75,7 +76,7 @@ impl Rustc {
         let backend = dir.join(backend());
         if !backend.is_file() {
             // Before a download that would be of no use without it.
-            let rustup = Command::new("rustup").arg("--version").output();
+            let rustup = Command::new("rustup").arg("--version").answer();
             ensure!(
                 rustup.is_ok_and(|out| out.status.success()),
                 "it needs rustup"
@@ -176,7 +177,7 @@ impl Rustc {
         let out = self
             .command()
             .arg("-vV")
-            .output()
+            .answer()
             .with_context(|| format!("Cannot run {}", self.program.display()))?;
         ensure!(
             out.status.success(),
@@ -200,13 +201,13 @@ impl Rustc {
             .arg(dir.path().join("check.rs"))
             .arg("-o")
             .arg(dir.path().join("check"))
-            .output()?;
+            .answer()?;
         ensure!(
             out.status.success(),
             "it cannot compile: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
-        let run = Command::new(dir.path().join("check")).output()?;
+        let run = Command::new(dir.path().join("check")).answer()?;
         ensure!(
             run.status.success() && run.stdout == b"42\n",
             "what it compiles does not run"
@@ -257,7 +258,7 @@ fn toolchain() -> Result<PathBuf> {
     let which = || {
         Command::new("rustup")
             .args(["which", "--toolchain", FORGE_TOOLCHAIN, "rustc"])
-            .output()
+            .answer()
     };
     let mut out = which().context("Cannot run rustup")?;
     if !out.status.success() {
@@ -270,7 +271,7 @@ fn toolchain() -> Result<PathBuf> {
                 "--profile",
                 "minimal",
             ])
-            .status()?;
+            .finish()?;
         ensure!(
             status.success(),
             "rustup could not install Rust {FORGE_TOOLCHAIN}"
@@ -304,7 +305,7 @@ fn install(dir: &Path, target: &str, sha256: &str) -> Result<()> {
         .args(["-fsSL", "--retry", "2", "-o"])
         .arg(&archive)
         .arg(&url)
-        .status()
+        .finish()
         .context("Cannot run curl")?;
     ensure!(status.success(), "cannot download {url}");
     let found = crate::suite::hex(&Sha256::digest(fs::read(&archive)?));
@@ -319,7 +320,7 @@ fn install(dir: &Path, target: &str, sha256: &str) -> Result<()> {
         .arg(&archive)
         .arg("-C")
         .arg(&unpacked)
-        .status()
+        .finish()
         .context("Cannot run tar")?;
     ensure!(status.success(), "cannot unpack the archive of Forge");
     ensure!(

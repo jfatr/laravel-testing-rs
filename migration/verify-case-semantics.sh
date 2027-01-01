@@ -46,6 +46,7 @@ final class Sample {
     public static function reject(): void {
         \PHPUnit\Framework\Assert::assertSame('accepted','rejected','the service declined');
     }
+    public static function refuse(): self { throw new \DomainException('refused'); }
     public static function items(): \ArrayObject { return new \ArrayObject; }
     public static function name(): string { return 'sample'; }
     public static function handler(): array { return [self::class,'name']; }
@@ -141,6 +142,12 @@ test('dynamic subset and numeric path',function() {
     $id = $row['alternatives'][0]['id'] ?? $row['main'][0]['id'] ?? null;
     expect($id)->toBe('chosen');
     expect($row['missing'][0]['id'] ?? null)->toBeNull();
+    $document = json_decode('{"data":null,"list":{"a":{"name":"one"}}}');
+    $rows = (array) $document->list;
+    expect($rows['a']->name ?? null)->toBe('one')->and($rows['b']->name ?? null)->toBeNull();
+    expect($rows['b']?->name ?? 'none')->toBe('none')->and($document->data?->name ?? 'none')->toBe('none');
+    expect($document->data->name ?? 'none')->toBe('none')->and($document->missing->name ?? 'none')->toBe('none');
+    expect($document->missing['c'] ?? 1)->toBe(1);
     expect($collection[0][1] ?? null)->toBe('i');
     $sample = new Sample();
     expect($sample)->toMatchArray(['name'=>'nested','count'=>3])->toBeObject();
@@ -211,6 +218,25 @@ grep -q '5 failed' "$dest/errors"
 grep -q "2 ignored" "$dest/errors"
 grep -q 'wrong exception type' "$dest/errors"
 grep -q 'wrong exception message' "$dest/errors"
+# The type of an arrow function is part of what toThrow() sees.
+cat > "$dest/typed.php" <<'PHP'
+<?php
+use App\Sample;
+test('expects the TypeError',function () { expect(fn (): int => strtoupper('x'))->toThrow(TypeError::class); });
+test('converts a weak type',function () { expect(fn (): int => strtoupper('5'))->not->toThrow(TypeError::class); });
+test('expects an exception of its callback',function () { expect(fn (): Sample => Sample::refuse())->toThrow(DomainException::class,'refused'); });
+test('expects that a function does not return',function () { expect(fn (): never => strtoupper('x'))->toThrow(TypeError::class); });
+test('fails for the TypeError',function () { expect(fn (): int => strtoupper('x'))->not->toThrow(TypeError::class); });
+PHP
+build typed
+if "$dest/typed/run" > "$dest/typed.log" 2>&1; then exit 1; fi
+grep -q '4 passed; 1 failed' "$dest/typed.log" || { cat "$dest/typed.log"; exit 1; }
+cat > "$dest/message.php" <<'PHP'
+<?php
+test('reads the message of a TypeError',function () { expect(fn (): int => strtoupper('x'))->toThrow(TypeError::class,'must be of type int'); });
+PHP
+php migration/unit.php "$dest/message.php" "$dest/message" > "$dest/message.log" 2>&1 || true
+grep -q 'message of a typed callback in toThrow()' "$dest/message/report.json" || { cat "$dest/message.log" "$dest/message/report.json"; exit 1; }
 # What Rust asserts is no exception that a test can expect or catch: PHP has these cases whole.
 cat > "$dest/php.php" <<'PHP'
 <?php

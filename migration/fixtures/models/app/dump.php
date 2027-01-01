@@ -16,12 +16,20 @@ foreach (['central','tenant'] as $name) {
         $found = array_map(static fn($row)=>array_map(static function (mixed $value): mixed {
             // What is encrypted is another text each time.
             if (is_string($value) && str_starts_with($value, 'eyJpdiI6')) $value = Illuminate\Support\Facades\Crypt::decryptString($value);
+            // A hash is another one each time too: what counts is the text that it comes from.
+            if (is_string($value) && str_starts_with($value, '$2y$') && password_verify('secret', $value)) return 'the hash of secret';
             // laravel-rust writes a date in SQLite as 2026-03-31T10:20:30+00:00: report.json says so.
-            if (is_string($value) && preg_match('/^(\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)\+00:00$/', $value, $at)) return "$at[1] $at[2]";
+            // And PHP writes the fraction of a model that has one, also when it is none.
+            if (is_string($value) && preg_match('/^(\d{4}-\d\d-\d\d)(?:T(\d\d:\d\d:\d\d)\+00:00| (\d\d:\d\d:\d\d)\.0+)$/', $value, $at)) return "$at[1] ".end($at);
             // The spaces and the order of the keys of a JSON are not its value.
-            $json = is_string($value) && preg_match('/^[\[{]/', $value) ? json_decode($value, true) : null;
-            if (is_array($json)) { $sort = static function (array &$one) use (&$sort): void { if (!array_is_list($one)) ksort($one); foreach ($one as &$inner) if (is_array($inner)) $sort($inner); }; $sort($json); }
-            return $json ?? $value;
+            $json = is_string($value) && preg_match('/^[\[{]/', $value) ? json_decode($value) : null;
+            $sort = static function (mixed $one) use (&$sort): mixed {
+                if (!is_object($one)) return is_array($one) ? array_map($sort, $one) : $one;
+                $all = array_map($sort, (array)$one);
+                ksort($all);
+                return (object)$all;
+            };
+            return $json===null ? $value : $sort($json);
         }, (array)$row), $connection->table("$table->s.$table->t")->get()->all());
         usort($found, static fn($a, $b)=>isset($a['id']) ? $a['id']<=>$b['id'] : strcmp(json_encode($a), json_encode($b)));
         $rows["$name $table->s.$table->t"] = $found;

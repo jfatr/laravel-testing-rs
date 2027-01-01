@@ -76,3 +76,7 @@ it('calls a method that calls a function of Pest.php', function () {
     $page->assertSee('Orders');
     expect($this->countedPrice())->toBe(App\Models\User::query()->count().' EUR');
 });
+it('runs a function of Pest.php that says where its file is', function () {
+    visit('/orders')->assertSee('Orders');
+    expect(array_unique($this->countedPlaces()))->toBe([base_path('tests')]);
+});

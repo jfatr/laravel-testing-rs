@@ -198,3 +198,33 @@ php migration/unit.php "$dest/products.php" "$dest/products"
 rustc --edition 2021 --test -Dwarnings "$dest/products/tests.rs" -o "$dest/products/run"
 UNIT_BOOTSTRAP="$dest/boot.php" "$dest/products/run" > "$dest/products/result"
 grep -q '4 passed; 0 failed' "$dest/products/result"
+
+# unit-build.php: what the translator asks for and isn't there is in the key of the batch.
+mkdir -p "$dest/keyed/tests/Feature"
+cat > "$dest/keyed/tests/Feature/AmountTest.php" <<'PHP'
+<?php
+test('amount',function(int $n) { expect($n)->toBeGreaterThan(0); })->with('amounts');
+test('seed',function(int $n) { expect($n)->toBeGreaterThan(0); })->with(range(1,max(1,(int)env('SPEC_SEEDS',1))));
+PHP
+amounts() { printf "<?php\ndataset('amounts',[%s]);\n" "$1" > "$dest/keyed/tests/$2"; }
+keyed() {
+    built=$(php migration/unit-build.php "$dest/keyed/cache" "$dest/keyed/tests/Feature/AmountTest.php")
+    cases=$("$built" | sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p')
+    test "$cases" = "$1"
+}
+amounts '1' Datasets.php
+keyed 2; first=$built
+amounts '1,2' Datasets.php
+keyed 3; test "$built" != "$first"
+amounts '1,2,3' Feature/Datasets.php
+keyed 4; nearer=$built
+mkdir "$dest/keyed/tests/Feature/Datasets"
+rm "$dest/keyed/tests/Feature/Datasets.php"
+amounts '1,2,3,4' Feature/Datasets/more.php
+keyed 5; test "$built" != "$nearer"
+rm -r "$dest/keyed/tests/Feature/Datasets"
+amounts '1' Datasets.php
+export SPEC_SEEDS=2
+keyed 3; test "$built" != "$first"
+unset SPEC_SEEDS
+keyed 2; test "$built" = "$first"

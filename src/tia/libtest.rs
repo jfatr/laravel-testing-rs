@@ -1,3 +1,4 @@
+use crate::process::Start;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -30,8 +31,7 @@ fn list_with(artifact: &Artifact, binary: &Path, extra: &[&str]) -> Option<Vec<S
         .args(["--list", "--format", "terse"])
         .args(extra)
         .env("LLVM_PROFILE_FILE", NULL_DEVICE)
-        .stderr(Stdio::null())
-        .output()
+        .answer_with(Stdio::null())
         .ok()?;
     if !output.status.success() {
         return None;
@@ -69,7 +69,7 @@ const LIBRARY_PATH_ENV: &str = if cfg!(target_os = "macos") {
 fn library_path(binary: &Path) -> std::ffi::OsString {
     static SYSROOT_LIBS: OnceLock<Vec<PathBuf>> = OnceLock::new();
     let sysroot_libs = SYSROOT_LIBS.get_or_init(|| {
-        let Ok(output) = Command::new("rustc").args(["--print", "sysroot"]).output() else {
+        let Ok(output) = Command::new("rustc").args(["--print", "sysroot"]).answer() else {
             return Vec::new();
         };
         let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
@@ -124,7 +124,7 @@ pub fn run_one(
         .stdin(Stdio::null());
     let started = Instant::now();
     let mut child = command
-        .spawn()
+        .launch()
         .with_context(|| format!("spawning {}", binary.display()))?;
     let status = loop {
         if let Some(status) = child.try_wait()? {

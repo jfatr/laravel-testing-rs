@@ -215,6 +215,23 @@ fn a_selection_without_active_cases_is_a_green_run() {
 }
 
 #[test]
+fn the_browser_tests_are_not_chosen_by_a_map_that_lacks_them() {
+    let dir = project();
+    map(dir.path(), 3);
+    for option in ["--tia", "--tia-record"] {
+        let (success, output) = suite(
+            dir.path(),
+            "browser",
+            "",
+            &["compare", option, "--tia-map", "map.json"],
+        );
+        assert!(!success, "{output}");
+        assert!(output.contains("suite browser has no --tia"), "{output}");
+        assert!(!output.contains("the change affects no test"), "{output}");
+    }
+}
+
+#[test]
 fn bisect_cannot_succeed_on_an_empty_tia_selection() {
     let dir = project();
     map(dir.path(), 4);

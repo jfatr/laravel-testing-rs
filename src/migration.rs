@@ -108,6 +108,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "runner/doctor.php",
     "runner/loose.php",
     "runner/reaches.php",
+    "runner/steady.php",
     "runner/order.php",
     "runner/memory.php",
     "runner/patched.php",
@@ -184,9 +185,16 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/wire.rs",
     "unit/checkout.rs",
     "unit/fixtures.rs",
+    "unit/caches.rs",
+    "unit/guzzle.rs",
+    "unit/support.rs",
     "unit/language.rs",
     "unit/spreadsheets.rs",
     "unit/word.rs",
+    "unit/images.rs",
+    "unit/workbooks.rs",
+    "unit/pdfs.rs",
+    "unit/validators.rs",
     "unit/xml.rs",
     "unit/openssl.rs",
     "unit/processes.rs",
@@ -289,6 +297,20 @@ mod tests {
     fn the_translator_key_is_the_digest_of_this_binary() {
         assert_eq!(super::translator(), super::translator_digest());
         assert!(std::ptr::eq(super::translator(), super::translator()));
+    }
+
+    #[test]
+    fn the_package_has_every_embedded_script() {
+        let manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
+        let mut included = globset::GlobSetBuilder::new();
+        for path in manifest["package"]["include"].as_array().unwrap() {
+            let path = path.as_str().unwrap().trim_start_matches('/');
+            included.add(globset::Glob::new(path).unwrap());
+        }
+        let included = included.build().unwrap();
+        for (name, _) in FILES {
+            assert!(included.is_match(format!("migration/{name}")), "{name}");
+        }
     }
 
     #[test]

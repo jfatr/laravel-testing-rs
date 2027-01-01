@@ -20,11 +20,12 @@ final class WholeTest
     public static string $failure = '';
 
     // Null when it passes, why it was skipped, or a list with why it failed. $row: the name of its row, or ''.
-    public static function run(string $test, string $row): string|array|null
+    // $count: the rows of its data set when it was translated.
+    public static function run(string $test, string $row, int $count): string|array|null
     {
         $file = Suite::currentTest();
         self::prepare();
-        $case = self::make($file,$test,$row);
+        $case = self::make($file,$test,$row,$count);
         if (isset(self::$alone[$file])) Suite::forgetCachedBoot();
         self::$failure = '';
         $level = ob_get_level();
@@ -84,20 +85,22 @@ final class WholeTest
         $ready = true;
     }
 
-    private static function make(string $file, string $test, string $row): TestCase
+    private static function make(string $file, string $test, string $row, int $count): TestCase
     {
         $path = Suite::root().'/'.$file;
         $class = Suite::loadContexts()[$file] ?? null;
         if ($class!==null && class_exists($class) && TestClass::has($class)) {
             $case = TestClass::make($class,$test.($row==='' ? '' : " with data set $row"));
             // Its rows are of its providers.
-            if ($row!=='') $case->setData($row[0]==='#' ? (int)substr($row,1) : substr($row,1,-1),PestRows::ofMethod($class,$case->name())[$row] ?? throw new \RuntimeException("No row $row"));
+            $given = PestRows::row(PestRows::ofMethod($class,$case->name()),$row,$count,$test,$file);
+            if ($row!=='') $case->setData($row[0]==='#' ? (int)substr($row,1) : substr($row,1,-1),$given);
             return $case;
         }
         $of = self::load($file) ?? throw new \RuntimeException("Pest has no tests in $file");
         $method = \Pest\TestSuite::getInstance()->tests->get($path)->methods[$test] ?? throw new \RuntimeException("Pest has no test \"$test\"");
         $case = new $of(\Pest\Support\Str::evaluable($test));
-        if ($row!=='') $case->setData($row,PestRows::of($path,$test)[$row] ?? throw new \RuntimeException("The data set of \"$test\" is not the one that was translated: run suite translate $file"));
+        $given = PestRows::row(PestRows::of($path,$test),$row,$count,$test,$file);
+        if ($row!=='') $case->setData($row,$given);
         // Pest 4 fills the object when it filters its tests, and Pest 3, when it makes it.
         if (method_exists($case,'__initializeTestCase')) $case->__initializeTestCase();
         return $case;

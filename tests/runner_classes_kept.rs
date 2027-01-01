@@ -3,9 +3,13 @@
 use std::{fs, path::Path, process::Command};
 
 fn php(code: &str, arguments: &[&Path]) -> String {
+    php_with("disable_functions=", code, arguments)
+}
+
+fn php_with(setting: &str, code: &str, arguments: &[&Path]) -> String {
     let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("migration/runner");
     let output = Command::new("php")
-        .args(["-d", "auto_prepend_file=", "-r", code])
+        .args(["-d", "auto_prepend_file=", "-d", setting, "-r", code])
         .arg(runner)
         .args(arguments)
         .output()
@@ -155,6 +159,7 @@ namespace Illuminate\Support {
     class Sleep
     {
         public static array $said = [];
+        public static array $slept = [];
         public function __construct(private int $time) {}
         public static function usleep(int $time): static { return new static($time); }
         public function __destruct() { self::$said[] = $this->time; (function () { usleep($this->time); })(); }
@@ -174,15 +179,21 @@ namespace Illuminate\Auth {
     }
 }
 namespace {
+    // In the place of PHP's, which this process does not have.
+    function usleep(int $time): void { Illuminate\Support\Sleep::$slept[] = $time; }
     require "$argv[1]/login-wait.php";
-    $waits = static function (Closure $does): string { $start = hrtime(true); $does(); return hrtime(true)-$start>90_000_000 ? 'waits ' : 'goes on '; };
+    $waits = static function (Closure $does): string {
+        $before = count(Illuminate\Support\Sleep::$slept);
+        $does();
+        return count(Illuminate\Support\Sleep::$slept)>$before ? 'waits ' : 'goes on ';
+    };
     $guard = new Illuminate\Auth\SessionGuard;
     echo $waits($guard->attempt(...)),$waits($guard->sleeps(...)),
         $waits(fn() => (new Illuminate\Support\Timebox)->call(function () {},100_000)),
         $waits(fn() => Illuminate\Support\Sleep::usleep(100_000)),implode(' ',Illuminate\Support\Sleep::$said);
 }"#;
     assert_eq!(
-        php(code, &[]),
+        php_with("disable_functions=usleep", code, &[]),
         "goes on waits waits waits 300000 100000 1 100000 100000"
     );
 }

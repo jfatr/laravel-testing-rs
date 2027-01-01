@@ -129,3 +129,15 @@ it('expects the exception of a sign-in', function () {
     $eva = $this->member('eva@example.test');
     expect(fn () => $this->sendSignIn($page, $eva))->toThrow(RuntimeException::class, 'the shop answered');
 });
+it('takes the test case by another name', function () {
+    $test = $this;
+    $count = 0;
+    $page = visit('/orders');
+    $add = function (string $name) use ($test, $page): bool {
+        $order = $test->order($name);
+        $page->navigate('/orders')->assertSee($order->name);
+
+        return $test instanceof PHPUnit\Framework\TestCase;
+    };
+    expect($add('Lamp'))->toBeTrue()->and($count)->toBe(0);
+});

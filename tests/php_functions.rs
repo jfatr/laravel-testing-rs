@@ -92,6 +92,10 @@ mod helpers {
                     vec![args[0].clone()],
                 )
             }),
+            // What a data class does with what it has, which only the project can say.
+            ("Limits->twice", |args| {
+                rust_backend::php("$times * 2\0times", vec![args[1].clone()])
+            }),
             ("Scale->reads", |args| {
                 rust_backend::php("$parcel->weight * 2\0parcel", vec![args[1].clone()])
             }),
@@ -106,8 +110,10 @@ mod factories {
         key: "id",
         route_key: None,
         key_type: "int",
+        replicated_without: &[("id", false), ("laravel_through_key", false)],
         created_at: None,
         updated_at: None,
+        deleted_at: None,
         defaults: &[],
         relations: &[],
         children: &[],
@@ -158,6 +164,13 @@ mod factories {
                 ("deleted", "App\\Observers\\TicketObserver@deleted"),
             ],
             php_casts: &[("price", "App\\Casts\\Coins:cents,eur")],
+            ..MODEL
+        },
+        // It keeps its dates by itself, and makes its code.
+        ModelInfo {
+            class: "App\\Models\\Voucher",
+            table: "vouchers",
+            replicated_without: &[("id", false), ("created_at", false), ("code", true)],
             ..MODEL
         },
     ];
@@ -234,6 +247,21 @@ mod factories {
             ..DataClass::NONE
         },
         DataClass {
+            name: "App\\Data\\Graded",
+            properties: &[
+                (
+                    "level",
+                    &["App\\Enums\\Grade"],
+                    false,
+                    false,
+                    None,
+                    ["", "", ""],
+                ),
+                ("name", &["string"], false, true, None, ["", "", ""]),
+            ],
+            ..DataClass::NONE
+        },
+        DataClass {
             name: "App\\Data\\Place",
             properties: &[(
                 "limits",
@@ -279,6 +307,18 @@ mod factories {
             ..DataClass::NONE
         },
         DataClass {
+            name: "App\\Data\\Systems",
+            properties: &[(
+                "kinds",
+                &["array", "!cast"],
+                false,
+                true,
+                Some("null"),
+                ["", "", ""],
+            )],
+            ..DataClass::NONE
+        },
+        DataClass {
             name: "App\\Data\\Strange",
             gap: "a pipeline() of its own",
             new: "a parameter that is no property",
@@ -286,10 +326,13 @@ mod factories {
         },
     ];
     pub static TOKEN_MODEL: &str = "";
+    pub static APPLICATION: &[&str] = &["App\\"];
     pub static ENUMS: &[(&str, &str, &str)] = &[
         ("App\\Enums\\Status", "Open", "\"open\""),
         ("App\\Enums\\Status", "Done", "\"done\""),
         ("App\\Enums\\Door", "Open", "\"open\""),
+        ("App\\Enums\\Grade", "Low", "1"),
+        ("App\\Enums\\Grade", "High", "2"),
     ];
     pub static ANCESTORS: &[(&str, &[&str])] = &[];
     pub static ENUM_METHODS: &[(&str, &str, &[(&str, &str)])] = &[
@@ -331,16 +374,22 @@ mod factories {
         ),
     ];
     pub static CONSTANTS: &[&str] = &[];
+    pub static CASTS_OF_NULL: &[&str] = &[];
+    pub static EAGER: &[(&str, &str)] = &[];
+    pub static CASE_CONSTANTS: &[(&str, &str, &str, &str)] = &[];
     pub static SEEDERS: &[(&str, &str)] = &[];
     pub static PHP_CONSTANTS: &[(&str, &str)] = &[
         ("App\\Services\\Rates->table", "\"rates\""),
         ("TEST_SIZE", "[1,2]"),
         ("the version of Carbon", "3"),
     ];
-    pub static PHP_SIGNATURES: &[(&str, &[(&str, &str)])] = &[(
-        "json_encode",
-        &[("value", ""), ("flags", "0"), ("depth", "512")],
-    )];
+    pub static PHP_SIGNATURES: &[(&str, &[(&str, &str)])] = &[
+        (
+            "json_encode",
+            &[("value", ""), ("flags", "0"), ("depth", "512")],
+        ),
+        ("?::groupBy", &[("groupBy", ""), ("preserveKeys", "false")]),
+    ];
     pub static EXCEPTIONS: &[(&str, &[&str], bool)] = &[];
     pub static COLLECTIONS: &[&str] = &[];
     pub static TEST_CLASSES: &[(&str, &str)] = &[
@@ -511,6 +560,7 @@ mod signatures {
 mod php_env {
     pub static APP_KEY: Option<&str> = None;
     pub static APP_CIPHER: Option<&str> = None;
+    pub static DEFINED: &[&str] = &["APP_LOCALE"];
 }
 pub static PHP_FUNCTIONS: &[&str] = &[
     "function room_10a0ea20(int $size) { return walls_10a0ea20() * $size; }",
@@ -753,6 +803,23 @@ impl Random {
 
 /// An expression and the kind of each of its variables, $a, $b and $c.
 const EXPRESSIONS: &[(&str, &str)] = &[
+    (
+        "(function ($a) { $i = 0; $c = [$a, 'b', 'c']; $c[$i++] .= 'x'; $c[$i++] ??= 'y'; $c[$i++] .= 'z'; return [$c, $i]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $i = 0; $c = [[$a, 2], [3, 4]]; $c[$i++][$i++] += 5; return [$c, $i]; })($a)",
+        "i",
+    ),
+    (
+        "(function ($a) { $i = 0; $c = [$a, 2]; $before = $c[$i++]++; $c[$i++]--; return [$c, $i, $before]; })($a)",
+        "i",
+    ),
+    (
+        "(function ($a) { $o = new class { public int $n = 1; public string $seen = ''; public function k(): string { $this->seen .= 'k'; return 'n'; } public function me(): static { $this->seen .= 'm'; return $this; } }; \
+         $o->{$o->k()} += $a; $o->me()->n += 2; $o->me()->{$o->k()} *= 3; $o->{$o->k()}++; return [$o->n, $o->seen]; })($a)",
+        "i",
+    ),
     ("strnatcmp($a, $b)", "nn"),
     ("strnatcasecmp($a, $b)", "ss"),
     ("strnatcmp($a . $b, $a . $c)", "inn"),
@@ -816,6 +883,14 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ),
     (
         "(function ($a) { $n = 0; do { $a .= $n; $n++; } while ($n < 3); do { $n++; } while (false); return [$a, $n]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $n = 0; do { if ($n === 0) { break; } $n = 9; } while (true); do { $n++; if ($n < 3) { continue; } $a .= $n; } while ($n < 4); return [$a, $n]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $seen = []; foreach ([1, 2, 3] as $n) { do { if ($n === 2) { continue 2; } if ($n === 3) { break 2; } $seen[] = $n; if (strlen($a) > 2) { break; } $seen[] = 'rest'; } while (false); $seen[] = 'after'; } return $seen; })($a)",
         "s",
     ),
     (
@@ -940,6 +1015,18 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ("dirname('/a/b/c/d.txt', 2) . $a", "s"),
     ("json_decode($a, true)", "j"),
     ("json_decode($a, true, 512, JSON_THROW_ON_ERROR)", "j"),
+    (
+        "array_map(fn ($depth) => [json_decode('[[1],{\"a\":[]}]', true, $depth), json_decode('[]', true, $depth), json_decode($a, true, $depth)], [1, 2, 3, 4])",
+        "j",
+    ),
+    (
+        "json_decode('[9223372036854775808,-9223372036854775809,9223372036854775807,1e3,12345678901234567890.5,' . $a . ']', true, 512, 2)",
+        "j",
+    ),
+    (
+        "(function ($a) { $at = fn ($levels) => str_repeat('[', $levels) . $a . str_repeat(']', $levels); return [is_null(json_decode($at(511), true)), is_null(json_decode($at(512), true)), json_validate($at(511)), json_validate($at(512))]; })($a)",
+        "j",
+    ),
     ("parse_url($a)", "u"),
     ("filter_var($a, FILTER_VALIDATE_IP)", "s"),
     (
@@ -1056,6 +1143,13 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ("ucwords($a, '-')", "b"),
     ("strrev($a)", "b"),
     ("nl2br($a)", "b"),
+    ("strip_tags($a)", "b"),
+    ("strip_tags('<b>'.$a.'</b>')", "b"),
+    // What it reads in more than one way, a piece for each letter of a small text.
+    (
+        "strip_tags(implode('', array_map(fn ($letter) => ['<', '>', '\"', \"'\", '<!--', '-->', '<?', '?>', '<?xml', '-', '(', ')', '\\\\', 'x', '<!doctype', ' ', '<b>', '!', \"\\0\", 'l'][ord($letter) % 20], str_split(md5($a)))))",
+        "b",
+    ),
     ("strcmp($a, $b) <=> 0", "bb"),
     ("strcasecmp($a, $b) <=> 0", "bb"),
     ("strncmp($a, $b, 2) <=> 0", "bb"),
@@ -1155,6 +1249,11 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ("preg_split($a, $b)", "pb"),
     ("preg_split($a, $b, 2)", "pb"),
     ("preg_split($a, $b, -1, PREG_SPLIT_NO_EMPTY)", "pb"),
+    ("preg_split($a, $b, -1, PREG_SPLIT_DELIM_CAPTURE)", "pb"),
+    (
+        "[preg_split('/(a)|(b)/', 'xby' . $a, -1, PREG_SPLIT_DELIM_CAPTURE), preg_split('/(a)|(b)/', 'xay' . $a, -1, PREG_SPLIT_DELIM_CAPTURE), preg_split('/(a)|b/', 'xby' . $a, -1, PREG_SPLIT_DELIM_CAPTURE)]",
+        "s",
+    ),
     (
         "preg_split($a, $b, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY)",
         "pb",
@@ -1217,6 +1316,20 @@ const EXPRESSIONS: &[(&str, &str)] = &[
     ),
     ("checkdate($a, 29, 2024)", "i"),
     ("date('N w o W a e D', $a)", "i"),
+    // Numbers that no float tells apart.
+    (
+        "[9007199254740993 > 9007199254740992, PHP_INT_MAX <= PHP_INT_MAX - 1, max(9007199254740992, 9007199254740993), min(9007199254740993, 9007199254740992), 9007199254740993 / 1, PHP_INT_MIN / -1, $a]",
+        "s",
+    ),
+    // What a class of the test is, and a method of its own with the name of one of an exception.
+    (
+        "(function ($a) { $o = new class($a) implements Countable { public function __construct(private string $code) {} public function getCode(): string { return strtoupper($this->code); } public function count(): int { return 1; } }; return [$o->getCode(), $o instanceof Countable, $o instanceof ArrayAccess, $o instanceof Traversable, $o instanceof Stringable, (new class {}) instanceof Countable]; })($a)",
+        "s",
+    ),
+    (
+        "(function ($a) { $o = new class($a) { public function __construct(private string $said) {} public function getMessage(): string { return $this->said . '!'; } public function __toString(): string { return $this->said; } }; return [$o->getMessage(), $o instanceof Stringable]; })($a)",
+        "s",
+    ),
     ("1 + 2 . $a", "s"),
     ("$a . 2 * 3 . 1", "s"),
     ("$a ?: 'none'", "x"),
@@ -1353,9 +1466,12 @@ const EXPRESSIONS: &[(&str, &str)] = &[
 const PHP: &str = r##"
 error_reporting(0);
 set_exception_handler(fn ($error) => fwrite(STDERR, "{$error->getMessage()} in $GLOBALS[php]\n"));
+// Laravel throws a warning.
+set_error_handler(function () { $GLOBALS['warned'] = true; return true; }, E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED);
 function read(string $s, int &$i): mixed {
     switch ($s[$i++]) {
         case 'N': return null;
+        case 'T': return new Exception;
         case 'b': return $s[$i++] === '1';
         case 'i': $n = strspn($s, '-0123456789', $i); $v = (int) substr($s, $i, $n); $i += $n; return $v;
         case 'd': $v = unpack('E', hex2bin(substr($s, $i, 16)))[1]; $i += 16; return $v;
@@ -1376,6 +1492,7 @@ while (($line = fgets(STDIN)) !== false) {
     $run[$code] ??= eval("return function (\$a = null, \$b = null, \$c = null) { return $php; };");
     $i = 0;
     $values = read($arguments, $i);
+    $warned = false;
     try {
         $php = $run[$code](...$values);
     } catch (Throwable $error) {
@@ -1383,9 +1500,9 @@ while (($line = fgets(STDIN)) !== false) {
     }
     $i = 0;
     $rust = read($rust, $i);
-    if (!$php instanceof Throwable && serialize($php) === serialize($rust)) continue;
+    if ($rust instanceof Throwable ? $php instanceof Throwable || $warned : !$php instanceof Throwable && serialize($php) === serialize($rust)) continue;
     echo strlen($arguments), "\t", $code, "\t", implode(', ', array_map($show, $values)), "\tPHP ",
-        $php instanceof Throwable ? 'throws '.$php::class : $show($php), "\tRust ", $show($rust), "\n";
+        $php instanceof Throwable ? 'throws '.$php::class : $show($php), "\tRust ", $rust instanceof Throwable ? 'throws' : $show($rust), "\n";
 }
 echo "done\n";
 "##;
@@ -1482,13 +1599,13 @@ fn a_class_of_the_tests_runs() {
         run(r"resolve(\App\Services\Scoring::class)->rank(3)")
             .unwrap_err()
             .to_string()
-            .contains("needs PHP")
+            .contains(r"the application in Rust lacks the method Scoring->rank():")
     );
     assert!(
         run(r"resolve(\App\Services\Ranking::class)")
             .unwrap_err()
             .to_string()
-            .contains("needs PHP")
+            .contains(r"the application in Rust lacks the class App\Services\Ranking:")
     );
     let weighed = r"(new class { use \App\Concerns\Scales; public function twice($a) { return $this->weigh($a) * 2; } })->twice(4)";
     assert_eq!(run(weighed).unwrap(), Int(8));
@@ -1519,17 +1636,32 @@ fn a_class_of_the_tests_runs() {
     );
     let service = run(&format!("{stock}->count()")).unwrap_err();
     assert!(
-        service.to_string().contains("needs PHP (Stock->count())"),
+        service
+            .to_string()
+            .ends_with("Stock: register it in the project's helpers (Stock->count())"),
         "{service}"
     );
     // A seeder runs those that it calls.
     let seeded = r"(function () { (new \Database\Seeders\AllSeeder)->run(); return \Database\Seeders\OneSeeder::$ran; })()";
     assert_eq!(run(seeded).unwrap(), Int(6));
+    // A parameter by its place is for one without a container, which gives them by their names.
+    let given = r"(function () { $ran = []; $last = \Database\Seeders\OneSeeder::$ran;
+        foreach ([new \Database\Seeders\AllSeeder, (new \Database\Seeders\AllSeeder)->setContainer(new \Tests\Support\Basket)] as $seeder) {
+            $seeder->callWith(\Database\Seeders\OneSeeder::class, [5]);
+            $ran[] = \Database\Seeders\OneSeeder::$ran - $last;
+            $last = \Database\Seeders\OneSeeder::$ran;
+        }
+        (new \Database\Seeders\OneSeeder)->__invoke(['by' => 7]);
+        return [...$ran, \Database\Seeders\OneSeeder::$ran - $last]; })()";
+    assert_eq!(run(given).unwrap(), list![Int(5), Int(1), Int(7)]);
     // What the class of the application or of a package does is PHP's.
     let other = run(r"new class extends \App\Mail\Welcome {}").unwrap_err();
     assert!(other.to_string().contains("needs PHP"), "{other}");
     // A step that the evaluator can't answer is no exception of PHP: catch doesn't take it.
-    assert!(run("(function () { try { unknown_function(); } catch (Throwable $e) { return 1; } return 2; })()").is_err());
+    let unknown = run(
+        "(function () { try { unknown_function(); } catch (Throwable $e) { return 1; } return 2; })()",
+    );
+    assert!(needs_php(&unknown.unwrap_err()));
 }
 
 /// The cases of a run share the classes that they read, each in a thread of its own. A `new class` inside of one has its
@@ -1575,7 +1707,9 @@ fn a_class_of_the_helpers_is_made() {
     let read = run(r"(new \App\Services\Scale)->reads(app(\App\Services\Parcel::class))");
     assert_eq!(read.unwrap(), Int(10));
     // Nothing answers for this one.
-    assert!(run(r"(new \App\Services\Crane)->lift()").is_err());
+    assert!(needs_php(
+        &run(r"(new \App\Services\Crane)->lift()").unwrap_err()
+    ));
 }
 
 /// What Laravel's helpers and Carbon answer, which `php -n` doesn't have.
@@ -1766,6 +1900,11 @@ fn laravel_values_answer_as_theirs() {
     assert_eq!(minutes.unwrap(), Float(1.5));
 }
 
+/// Whether the evaluator said that the step needs PHP: neither what PHP throws nor a failed assertion.
+fn needs_php(error: &Box<dyn std::error::Error>) -> bool {
+    !error.is::<ServiceException>() && !error.is::<rust_backend::Failed>()
+}
+
 /// What PHP 8.4 with the Laravel of php/vendor gave for each, written as JSON, and None where the evaluator has to say
 /// that it needs PHP: a wrong answer would pass or fail a test for nothing.
 #[test]
@@ -1776,7 +1915,7 @@ fn laravel_answers_as_recorded() {
             let given = rust_backend::php(&format!("json_encode({code})"), vec![]);
             let right = match (&given, expected) {
                 (Ok(given), Some(expected)) => *given == text(expected),
-                (Err(_), None) => true,
+                (Err(error), None) => needs_php(error),
                 _ => false,
             };
             (!right).then(|| format!("{code}: {expected:?}, not {given:?}"))
@@ -1972,6 +2111,10 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("['a' => 1]['b']", None),
     ("is_null(collect(['a' => 1])['b'])", None),
     (
+        "[null ?? ['a' => 1]['b'] ?? 5, null ?? ['a' => 1]['a'] ?? 5, ['a' => 1]['c'] ?? ['a' => 1]['b'] ?? null]",
+        Some("[5,1,null]"),
+    ),
+    (
         "[['a' => 1]['b'] ?? 5, isset(['a' => 1]['b']), empty(['a' => 1]['b'])]",
         Some(r#"[5,false,true]"#),
     ),
@@ -2087,7 +2230,6 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("(fn (int|string $a) => $a)('9')", Some(r#""9""#)),
     ("(fn (int $a = null) => $a)(null)", Some("null")),
     ("(fn (int $a) => $a)('9')", None),
-    ("(fn (int $a) => $a)(null)", None),
     ("(fn (string $a) => $a)(9)", None),
     ("(fn (string ...$a) => $a)(9)", None),
     ("(fn (array $a) => $a)('x')", None),
@@ -2191,10 +2333,53 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ),
     // Without a path, the whole array; a value that is there and null is no default.
     (
+        "\\Illuminate\\Support\\Arr::get(['a' => ['*' => 'literal', 'x' => 'other']], 'a.*')",
+        Some(r#""literal""#),
+    ),
+    (
+        "\\Illuminate\\Support\\Arr::get(['a' => ['x' => 'other']], 'a.*', 'd')",
+        Some(r#""d""#),
+    ),
+    (
         "\\Illuminate\\Support\\Arr::get(['a' => 1], null, 'd')",
         Some(r#"{"a":1}"#),
     ),
     ("data_get(['a' => 1], null, 'd')", Some(r#"{"a":1}"#)),
+    // The spaces of trim(), not those of Unicode.
+    (
+        "[blank(\"\\u{a0}\"), blank(\"\\u{3000}\"), filled(\"\\f\"), blank(\" \\0\\v\\n\"), blank(\"\\xff\")]",
+        Some("[false,false,true,true,false]"),
+    ),
+    (
+        "collect([['role' => 'a', 'team' => 1], ['role' => 'b', 'team' => 2], ['role' => 'a', 'team' => 2]])->groupBy(['role', 'team'], true)",
+        Some(
+            r#"{"a":{"1":[{"role":"a","team":1}],"2":{"2":{"role":"a","team":2}}},"b":{"2":{"1":{"role":"b","team":2}}}}"#,
+        ),
+    ),
+    (
+        "collect([['role' => 'a', 'team' => 1], ['role' => 'b', 'team' => 2], ['role' => 'a', 'team' => 2]])->groupBy(['role', fn ($row) => $row['team'] * 10])",
+        Some(
+            r#"{"a":{"10":[{"role":"a","team":1}],"20":[{"role":"a","team":2}]},"b":{"20":[{"role":"b","team":2}]}}"#,
+        ),
+    ),
+    (
+        "collect(['x' => ['in' => ['a', 'b']], 'y' => ['in' => ['b']]])->groupBy('in', preserveKeys: true)",
+        Some(r#"{"a":{"x":{"in":["a","b"]}},"b":{"x":{"in":["a","b"]},"y":{"in":["b"]}}}"#),
+    ),
+    // A search asks no more than it needs.
+    (
+        "(function () { $seen = []; $is = function ($n) use (&$seen) { $seen[] = $n; return $n === 2; }; $all = collect([1, 2, 3]); return [$all->first($is), $all->last($is), $all->contains($is), $all->doesntContain($is), $all->every($is), $all->firstOrFail($is), $all->search($is), $seen]; })()",
+        Some("[2,2,true,false,false,2,1,[1,2,3,2,1,2,1,2,1,1,2,1,2]]"),
+    ),
+    (
+        "[collect([1, 0])->first(fn ($n) => 1 / $n > 0), collect([null])->firstOrFail(fn ($n) => $n === null)]",
+        Some("[1,null]"),
+    ),
+    // An interface of Laravel may extend another one.
+    (
+        "(new class implements \\Illuminate\\Contracts\\Queue\\ShouldQueueAfterCommit {}) instanceof \\Illuminate\\Contracts\\Queue\\ShouldQueue",
+        None,
+    ),
     ("data_get('x', null, 'd')", Some(r#""x""#)),
     ("data_get(['a' => null], 'a', 'd')", Some("null")),
     ("data_get(['a' => ['b' => null]], 'a.b', 'd')", Some("null")),
@@ -2210,8 +2395,8 @@ const RECORDED: &[(&str, Option<&str>)] = &[
         Some("[]"),
     ),
     (
-        "\\Illuminate\\Support\\Arr::string(['a' => 1], null, 'd')",
-        None,
+        "(function () { try { \\Illuminate\\Support\\Arr::string(['a' => 1], null, 'd'); } catch (\\InvalidArgumentException $e) { return $e->getMessage(); } })()",
+        Some(r#""Array value for key [] must be a string, array found.""#),
     ),
     // data_fill() and data_set() of what is no array, or of null.
     (
@@ -2237,6 +2422,14 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     (
         "(function () { $a = [['b' => null], []]; data_fill($a, '*.b', 1); return $a; })()",
         Some(r#"[{"b":null},{"b":1}]"#),
+    ),
+    (
+        "(function () { $a = ['a' => ['b' => 1, 'c' => 2], 'd' => 3]; data_forget($a, 'a.b'); data_forget($a, 'd.e'); data_forget($a, 'x.y'); return $a; })()",
+        Some(r#"{"a":{"c":2},"d":3}"#),
+    ),
+    (
+        "(function () { $a = [['b' => 1, 'c' => 2], ['b' => 3], 4]; data_forget($a, '*.b'); data_forget($a, '*'); return $a; })()",
+        Some(r#"[{"c":2},[],4]"#),
     ),
     // max(), min() and avg() give a function the item alone, and filter() takes no path.
     ("collect([null, 1, 3])->max(fn ($v) => $v ?? 9)", Some("3")),
@@ -3279,14 +3472,14 @@ fn the_size_of_what_strcmp_gives_needs_php() {
         let kept = rust_backend::evaluated("strcmp('a', 'b')", vec![])?;
         let next = |code: &str| rust_backend::evaluated(code, vec![kept.clone()]);
         assert_eq!(next("$order < 0\0order")?, Bool(true));
-        assert!(next("$order + 1\0order").is_err());
+        assert!(needs_php(&next("$order + 1\0order").unwrap_err()));
         let says = |matcher: &str, want: i64| {
             rust_backend::language::matches_unsized(&kept, matcher, &Int(want))
         };
         assert_eq!(says("toBeLessThan", 0)?, Some(true));
         assert_eq!(says("toBeInt", 0)?, Some(true));
         assert_eq!(says("toBe", 0)?, Some(false));
-        assert!(says("toBe", -1).is_err());
+        assert!(needs_php(&says("toBe", -1).unwrap_err()));
         Ok(())
     });
 }
@@ -3322,7 +3515,9 @@ fn the_end_of_a_unit_keeps_its_microseconds() {
     let changed = "(function () { $d = DATE->setTime(23, 59, 59); $e = $d->endOfDay(); return $e->diffInDays($d); })()";
     let given = |date: &str| rust_backend::evaluated(&changed.replace("DATE", date), vec![]);
     assert_eq!(given(parsed).unwrap(), Float(0.0));
-    assert!(given(&format!("{parsed}->min({parsed})")).is_err());
+    assert!(needs_php(
+        &given(&format!("{parsed}->min({parsed})")).unwrap_err()
+    ));
 }
 
 /// What PHPUnit 13 says of `expect($a)->toEqualCanonicalizing($b)`; None where another version says something else.
@@ -3489,7 +3684,7 @@ fn an_increment_within_an_expression_needs_php() {
     ] {
         let step = format!("(function ($i) {{ $s = []; {code} }})($a)\0a");
         let result = rust_backend::php(&step, vec![Int(1)]);
-        assert!(result.is_err(), "{code}: {result:?}");
+        assert!(result.as_ref().is_err_and(needs_php), "{code}: {result:?}");
     }
     // One that the statement doesn't read again has one value.
     for (code, expected) in [
@@ -3540,11 +3735,13 @@ fn the_evaluator_gives_what_php_gives() {
         let mut answered = 0;
         for _ in 0..cases {
             let arguments: Vec<Value> = kinds.chars().map(|kind| random.value(kind)).collect();
-            // An error is the evaluator's "needs PHP".
-            let Ok(result) = rust_backend::php(&step, arguments.clone()) else {
-                continue;
+            let result = match rust_backend::php(&step, arguments.clone()) {
+                Ok(result) => Some(result),
+                Err(error) if needs_php(&error) => continue,
+                // PHP has to throw too.
+                Err(_) => None,
             };
-            answered += 1;
+            answered += usize::from(result.is_some());
             // One line for each case, also of a code that has several.
             let mut line = format!("{}\t", code.replace('\n', "\u{1}"));
             write_value(
@@ -3558,11 +3755,14 @@ fn the_evaluator_gives_what_php_gives() {
                 &mut line,
             );
             line.push('\t');
-            write_value(&result, &mut line);
+            match &result {
+                Some(result) => write_value(result, &mut line),
+                None => line.push('T'),
+            }
             writeln!(stdin, "{line}").unwrap();
         }
         // Without this, an evaluator that reads nothing would pass.
-        if answered * 50 < cases {
+        if answered as u64 * 50 < cases {
             unread.push(format!("{code} ({answered} of {cases})"));
         }
     }
@@ -3678,7 +3878,7 @@ fn the_evaluator_gives_what_was_recorded() {
             let (kind, given) = match given {
                 Ok(value) => (None, written_value(&value)),
                 // What PHP throws, where it does.
-                Err(error) if error.is::<ServiceException>() => {
+                Err(error) if !needs_php(&error) => {
                     let throws = expected.starts_with("throws ");
                     (
                         Some(if throws { "right" } else { "wrong" }),
@@ -3704,6 +3904,25 @@ fn dates_are_what_php_gives() {
         "2024-02-29 13:00:00",
         "2024-12-31 23:59:59",
         "2025-03-30 12:00:00",
+        "2026-01-31 00:00:00",
+        "2026-03-31 22:00:00",
+    ];
+    let changes = [
+        "+1 month +1 day",
+        "+1 day +1 month",
+        "-1 day +1 month",
+        "+1 month -1 month",
+        "+1 year 1 month",
+        "+1 week +1 month -2 hours",
+        "1 month 1 day ago",
+        "today +1 year 1 month",
+        "tomorrow +1 month",
+        "yesterday +1 month",
+        "tomorrow +2 hours",
+        "tomorrow +1 year",
+        "tomorrow 1 month ago",
+        "yesterday 1 month ago",
+        "tomorrow 2 hours ago",
     ];
     let moves = [
         ("addMonth", "+1 month"),
@@ -3734,6 +3953,18 @@ fn dates_are_what_php_gives() {
                 "$out[] = date('Y-m-d H:i:s',strtotime('{change}',strtotime('{date}')));"
             ));
         }
+        for change in changes {
+            rust.push(
+                rust_backend::php(
+                    &format!("$a->modify('{change}')->format('Y-m-d H:i:s')\0a"),
+                    vec![text(date)],
+                )
+                .unwrap(),
+            );
+            code.push_str(&format!(
+                "$out[] = date('Y-m-d H:i:s',strtotime('{change}',strtotime('{date}')));"
+            ));
+        }
         for format in formats {
             rust.push(
                 rust_backend::php(&format!("$a->format('{format}')\0a"), vec![text(date)]).unwrap(),
@@ -3742,7 +3973,8 @@ fn dates_are_what_php_gives() {
         }
     }
     // Not a guess: a letter without an answer needs PHP.
-    assert!(rust_backend::php("$a->format('S')\0a", vec![text(dates[0])]).is_err());
+    let letter = rust_backend::php("$a->format('S')\0a", vec![text(dates[0])]);
+    assert!(needs_php(&letter.unwrap_err()));
     let output = Command::new("php")
         .args(PHP_SETTINGS)
         .args(["-r", &format!("{code} echo implode(\"\\n\",$out);")])
@@ -3835,7 +4067,8 @@ fn a_collection_sorts_as_in_php() {
     ];
     for list in unknown {
         let code = format!("collect({list})->sort()");
-        assert!(rust_backend::php(&code, Vec::new()).is_err(), "{list}");
+        let sorted = rust_backend::php(&code, Vec::new());
+        assert!(sorted.as_ref().is_err_and(needs_php), "{list}: {sorted:?}");
     }
 }
 
@@ -3886,6 +4119,22 @@ fn a_relation_kept_in_a_variable_writes_as_the_whole_chain_does() {
             .contains(r"needs PHP (->posts() of App\Models\Author)"),
         "{read}"
     );
+}
+
+#[test]
+fn a_copy_of_a_model_leaves_out_what_laravel_does() {
+    let copy = |columns: &str| {
+        let code = format!(
+            "json_encode((new \\App\\Models\\Voucher)->forceFill([{columns}])->replicate()->getAttributes())"
+        );
+        rust_backend::php(&code, vec![]).map_err(|error| error.to_string())
+    };
+    assert_eq!(
+        copy("'id' => 1, 'created_at' => '2026-01-01 00:00:00', 'name' => 'A'"),
+        Ok(Value::from(r#"{"name":"A"}"#))
+    );
+    let error = copy("'id' => 1, 'code' => 'X'").unwrap_err();
+    assert!(error.contains("needs PHP"), "{error}");
 }
 
 #[test]
@@ -4208,6 +4457,10 @@ fn the_text_of_a_page_is_the_one_that_laravel_sees() {
         "&#039;",
         "&#x41;",
         "&nbsp;",
+        "&apos;",
+        "&hellip;",
+        "&bogus;",
+        "\n",
         "&",
         ";",
         ">",
@@ -4319,6 +4572,21 @@ fn a_date_with_its_zone_is_a_number_of_seconds() {
     let seconds = |date: &str| rust_backend::php("strtotime($value0)", vec![text(date)]).unwrap();
     assert_eq!(seconds("2026-01-15 00:00:00 UTC"), Int(1_768_435_200));
     assert_eq!(seconds("2026-01-15 00:00:00"), Int(1_768_435_200));
+    assert_eq!(seconds("2026-01-15 UTC"), Int(1_768_435_200));
+    // A relative time is from the clock of the machine, wherever the test has moved its own.
+    within_an_application("strtotime() of now", || {
+        let run = |code: &str| rust_backend::php(code, vec![]);
+        run("\\Carbon\\Carbon::setTestNow('2001-01-01 10:00:00')")?;
+        for (moment, ahead) in [("now", 0), ("now UTC", 0), ("+1 hour", 3600)] {
+            let apart = run(&format!("strtotime('{moment}') - (int) date('U')"))?;
+            assert!(
+                (ahead..ahead + 5).contains(&rust_backend::int_of(&apart)?),
+                "{moment}: {apart:?}"
+            );
+        }
+        assert!(run("strtotime('tomorrow UTC')").is_err());
+        Ok(())
+    });
 }
 
 #[test]
@@ -4557,7 +4825,8 @@ fn the_columns_of_the_cases_are_their_names_and_their_values() {
     );
     assert!(column(&format!("{cases}'label')")).is_err());
     // An enum that nothing says of has no list, and not an empty one.
-    assert!(column("array_column(\\App\\Enums\\Other::cases(), 'value')").is_err());
+    let unknown = column("array_column(\\App\\Enums\\Other::cases(), 'value')");
+    assert!(needs_php(&unknown.unwrap_err()));
 }
 
 #[test]
@@ -4595,7 +4864,9 @@ fn a_date_is_read_in_the_timezone_that_the_test_names() {
         text("2026-10-28 23:30:00")
     );
     // Its text has no place for the name of the timezone, which the next change of the clocks asks for.
-    assert!(php(&format!("{madrid}->addMonths(6)")).is_err());
+    assert!(needs_php(
+        &php(&format!("{madrid}->addMonths(6)")).unwrap_err()
+    ));
 }
 
 #[test]
@@ -4640,26 +4911,131 @@ fn a_callback_reads_what_a_request_of_the_http_client_sent() {
 
 #[test]
 fn a_number_of_an_address_has_no_type() {
-    let is = |php: &str, method: &str, url: &str, body: &str, kind: &str| {
+    let sent = |php: &str, method: &str, url: &str, body: &str, kind: &str| {
         let headers = array!["Content-Type" => kind];
         let request = array!["__http_request" => list![method, url, body, headers]];
-        rust_backend::php(php, vec![request]).unwrap().truthy()
+        rust_backend::php(&format!("{php}\0request"), vec![request])
     };
-    let address = |php: &str| is(php, "GET", "https://a.test?page=2&q=02", "", "");
-    assert!(address("$request['page'] === 2"));
-    assert!(address("2 === $request['page']"));
-    assert!(address("$request['page'] === '2'"));
-    assert!(!address("$request['page'] !== 2"));
-    assert!(!address("$request['page'] === 3"));
-    assert!(!address("$request['q'] === 2"));
-    let json = r#"{"page":"2"}"#;
-    assert!(!is(
+    let url = "https://a.test?page=2&q=02&on=1&off=0&n=z";
+    let address = |php: &str| sent(php, "GET", url, "", "");
+    let of_several = |body: &str| address(&format!("(function () use ($request) {{ {body} }})()"));
+    for (php, expected) in [
+        ("$request['page'] === 3", false),
+        ("$request['page'] === true", false),
+        ("$request['q'] === 2", false),
+        ("$request['q'] === '02'", true),
+        ("$request['n'] === 'x'", false),
+        ("$request['n'] === 'z'", true),
+        ("$request['page'] == 2", true),
+        ("in_array($request['n'], ['z'], true)", true),
+        ("is_int($request['n'])", false),
+        ("is_numeric($request['page'])", true),
+        ("match ($request['n']) { 'x' => false, 'z' => true }", true),
+    ] {
+        assert_eq!(address(php).unwrap(), Bool(expected), "{php}");
+    }
+    for (body, expected) in [
+        (
+            "$page = $request['page']; $page = 2; return $page === 2;",
+            true,
+        ),
+        ("$n = $request['n']; return $n === 'z';", true),
+        (
+            "$seen = false; foreach ($request->data() as $key => $value) { $seen = $seen || $key === 'n'; } return $seen;",
+            true,
+        ),
+    ] {
+        assert_eq!(of_several(body).unwrap(), Bool(expected), "{body}");
+    }
+    let lost = |error: Box<dyn std::error::Error>, php: &str| {
+        let told = error.to_string();
+        assert!(
+            needs_php(&error) && told.contains("lost its type"),
+            "{php}: {told}"
+        );
+    };
+    for php in [
         "$request['page'] === 2",
-        "POST",
-        "https://a.test",
-        json,
-        "application/json"
-    ));
+        "2 === $request['page']",
+        "$request['page'] === '2'",
+        "$request['page'] !== 2",
+        "$request['on'] === true",
+        "$request['off'] === false",
+        "$request['on'] === 1",
+        "($request['page'] ?? null) === 2",
+        "$request->data() === ['page' => 2, 'q' => '02', 'on' => 1, 'off' => 0, 'n' => 'z']",
+        "match ($request['page']) { 2 => true, default => false }",
+        "in_array($request['page'], [2], true)",
+        "in_array('2', $request->data(), true)",
+        "array_search($request['page'], ['2'], true)",
+        "is_int($request['page'])",
+        "is_numeric($request['on'])",
+        "gettype($request['page'])",
+    ] {
+        lost(address(php).unwrap_err(), php);
+    }
+    for body in [
+        "$page = $request['page']; return $page === 2;",
+        "$page = $request['page']; return (fn () => $page === 2)();",
+        "$data = $request->data(); return $data['page'] === 2;",
+        "$data = $request->data(); $data['q'] = 1; return $data['page'] === 2;",
+        "['page' => $p] = $request->data(); return $p === 2;",
+        "foreach ($request->data() as $value) { return $value === 2; }",
+    ] {
+        lost(of_several(body).unwrap_err(), body);
+    }
+    let json = r#"{"page":"2"}"#;
+    let typed = |php: &str| sent(php, "POST", "https://a.test", json, "application/json").unwrap();
+    assert_eq!(typed("$request['page'] === 2"), Bool(false));
+    assert_eq!(typed("$request['page'] === '2'"), Bool(true));
+}
+
+#[test]
+fn a_matcher_that_asks_for_the_type_of_a_value_of_an_address_needs_php() {
+    let run = |code: &str| {
+        let headers = array!["Content-Type" => ""];
+        let url = "https://a.test?page=2&on=1&n=z";
+        let request = array!["__http_request" => list!["GET", url, "", headers]];
+        rust_backend::php(
+            &format!("(function () use ($request) {{ {code} }})()\0request"),
+            vec![request],
+        )
+    };
+    for holds in [
+        "expect($request['page'])->toBeNumeric()->not->toBeNull()->not->toBe(3)->not->toBeTrue()->toBeTruthy();",
+        "expect($request['n'])->toBe('z')->toBeString()->toContain('z')->not->toBeNumeric()->not->toBeInt();",
+        "expect($request['page'])->not->toBeNull()->and(2)->toBe(2);",
+        "expect($request['page'])->not->toBeIn([3, 4]);",
+        "expect($request->data())->toHaveCount(3)->toHaveKey('page')->toHaveKey('page', 2)->toContain('z');",
+    ] {
+        run(holds).unwrap_or_else(|error| panic!("{holds}: {error}"));
+    }
+    for lost in [
+        "expect($request['page'])->toBe(2);",
+        "expect($request['page'])->not->toBe('2');",
+        "expect($request['page'])->toBeInt();",
+        "expect($request['page'])->toBeString();",
+        "expect($request['page'])->toBeIn([2]);",
+        "expect($request['page'])->toContain('2');",
+        // is_numeric(true) is false.
+        "expect($request['on'])->toBeNumeric();",
+        "expect($request['on'])->toBeTrue();",
+        "expect($request['page'])->toBeTruthy()->toBe(2);",
+        "expect(1)->toBe(1)->and($request['page'])->toBe(2);",
+        "expect($request->data())->toBe(['page' => 2, 'on' => 1, 'n' => 'z']);",
+        "expect($request->data())->toContain(2);",
+        "$page = $request['page']; expect($page)->toBe(2);",
+    ] {
+        let error = run(lost).unwrap_err();
+        let told = error.to_string();
+        assert!(
+            needs_php(&error) && told.contains("lost its type"),
+            "{lost}: {told}"
+        );
+    }
+    // Pest refuses a number here, so the two would not say the same.
+    let error = run("expect($request['page'])->not->toBeUuid();").unwrap_err();
+    assert!(needs_php(&error), "{error}");
 }
 
 #[test]
@@ -4824,41 +5200,65 @@ fn a_data_class_takes_and_gives_what_the_package_does() {
         .unwrap(),
         "true"
     );
+    // A method of the class itself is one of its helpers, and needs PHP without one.
+    let asked = |method: &str| {
+        evaluated_json(&format!(
+            "(new \\App\\Data\\Limits(1, 'a', most: 3))->{method}(4)"
+        ))
+    };
+    assert_eq!(asked("twice").unwrap(), "8");
+    assert!(asked("thrice").unwrap_err().contains("needs PHP"));
 }
 
 #[test]
 fn faker_gives_what_its_arguments_ask_for() {
-    for _ in 0..200 {
-        for (code, expected) in [
-            ("count(fake()->words(4))", "4"),
-            ("is_string(fake()->words(2, true))", "true"),
-            ("strlen(fake()->text(20)) <= 20", "true"),
-            (
-                "preg_match('/^[XYZ][0-9]{7}[A-J]$/', $this->faker->regexify('[XYZ][0-9]{7}[A-J]'))",
-                "1",
-            ),
-            (
-                "preg_match('/^(ab|c){2,3}\\d?$/', fake()->regexify('(ab|c){2,3}\\d?'))",
-                "1",
-            ),
-            (
-                "\\Faker\\Factory::create('es_ES')->randomFloat(2, 1, 3) <= 3",
-                "true",
-            ),
-            ("strlen((string) fake()->randomNumber(9, true))", "9"),
-            (
-                "in_array(fake()->randomElement(['a', 'b']), ['a', 'b'], true)",
-                "true",
-            ),
-            (
-                "count(array_unique(fake()->randomElements(['a', 'b', 'c'], 3)))",
-                "3",
-            ),
-            ("strlen(fake()->iban('ES'))", "24"),
-        ] {
-            assert_eq!(evaluated_json(code), Ok(expected.to_owned()), "{code}");
+    within_an_application("values of Faker", || {
+        for _ in 0..200 {
+            for (code, expected) in [
+                ("count(fake()->words(4))", "4"),
+                ("is_string(fake()->words(2, true))", "true"),
+                ("strlen(fake()->text(20)) <= 20", "true"),
+                (
+                    "preg_match('/^[XYZ][0-9]{7}[A-J]$/', $this->faker->regexify('[XYZ][0-9]{7}[A-J]'))",
+                    "1",
+                ),
+                (
+                    "preg_match('/^(ab|c){2,3}\\d?$/', fake()->regexify('(ab|c){2,3}\\d?'))",
+                    "1",
+                ),
+                (
+                    "\\Faker\\Factory::create('es_ES')->randomFloat(2, 1, 3) <= 3",
+                    "true",
+                ),
+                ("strlen((string) fake()->randomNumber(9, true))", "9"),
+                (
+                    "in_array(fake()->randomElement(['a', 'b']), ['a', 'b'], true)",
+                    "true",
+                ),
+                (
+                    "count(array_unique(fake()->randomElements(['a', 'b', 'c'], 3)))",
+                    "3",
+                ),
+                ("strlen(fake()->iban('ES'))", "24"),
+                ("preg_match('/^\\d\\d:\\d\\d$/', fake()->time('H:i'))", "1"),
+                (
+                    "preg_match('#^\\d\\d/\\d\\d/\\d{4}$#', fake()->date('d/m/Y'))",
+                    "1",
+                ),
+                (
+                    "preg_match('/^\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d$/', fake()->date() . ' ' . fake()->time())",
+                    "1",
+                ),
+            ] {
+                assert_eq!(evaluated_json(code), Ok(expected.to_owned()), "{code}");
+            }
         }
-    }
+        for code in ["fake()->date('jS')", "fake()->time('H:i', 'now')"] {
+            let why = evaluated_json(code).unwrap_err();
+            assert!(why.contains("needs PHP"), "{code}: {why}");
+        }
+        Ok(())
+    });
 }
 
 #[test]
@@ -5021,6 +5421,78 @@ fn a_double_answers_what_the_test_says_and_counts_its_calls() {
     )
     .unwrap();
     assert!(rust_backend::doubles::verify().is_err());
+    // Each of several methods has its own calls and answers.
+    let call = |name: &str| said(rust_backend::doubles::call(&double, name, &[]));
+    php(
+        "$mock->shouldReceive('open', 'shut')->twice()->andReturn(1, 2)\0mock",
+        vec![double.clone()],
+    )
+    .unwrap();
+    assert_eq!(
+        [call("open"), call("open"), call("shut"), call("shut")],
+        ["1", "2", "1", "2"]
+    );
+    rust_backend::doubles::verify().unwrap();
+    php(
+        "$mock->shouldReceive('open', 'shut')->once()\0mock",
+        vec![double.clone()],
+    )
+    .unwrap();
+    call("open");
+    let why = rust_backend::doubles::verify().unwrap_err().to_string();
+    assert!(why.contains("shut()"), "{why}");
+}
+
+/// The answers are those of Mockery 1.6.
+#[test]
+fn a_double_compares_its_arguments_as_mockery_does() {
+    for (asked, given, fits) in [
+        ("['a' => 1]", "['a' => '1']", true),
+        ("'1'", "1", true),
+        ("['a' => 1]", "['a' => 2]", false),
+        ("null", "(object) []", false),
+        ("[]", "(object) []", false),
+        ("(object) ['a' => 1]", "(object) ['a' => 1]", false),
+        ("'stdClass'", "(object) []", true),
+        ("\\Mockery::notAnyOf(1, 2)", "'2'", false),
+        ("\\Mockery::type('numeric')", "'5'", true),
+        ("\\Mockery::type('numeric')", "'x'", false),
+        ("\\Mockery::type('scalar')", "'x'", true),
+        ("\\Mockery::type('iterable')", "[1]", true),
+        ("\\Mockery::type('countable')", "[1]", true),
+        ("\\Mockery::type('object')", "(object) []", true),
+        ("\\Mockery::type('object')", "1", false),
+        ("\\Mockery::type('boolean')", "true", false),
+        (
+            "\\Mockery::subset(['u' => ['id' => 1]])",
+            "['u' => ['id' => 1, 'n' => 2], 'z' => 3]",
+            true,
+        ),
+        (
+            "\\Mockery::subset(['u' => ['id' => 1]])",
+            "['u' => ['id' => '1']]",
+            false,
+        ),
+        (
+            "\\Mockery::subset(['u' => ['id' => 1]], false)",
+            "['u' => ['id' => '1']]",
+            true,
+        ),
+        ("\\Mockery::subset(['a' => null])", "['a' => 0]", false),
+        ("\\Mockery::subset(['a' => null])", "[]", false),
+        ("\\Mockery::subset([])", "[1]", true),
+        ("\\Mockery::subset([])", "5", false),
+    ] {
+        let code = format!(
+            "(function () {{ $mock = \\Mockery::mock(); $mock->shouldReceive('send')->with({asked})->andReturn('taken'); return $mock->send({given}); }})()"
+        );
+        let answer = rust_backend::php(&code, vec![]);
+        assert_eq!(answer.is_ok(), fits, "{asked} {given}: {answer:?}");
+        if let Err(error) = answer {
+            let thrown = error.downcast_ref::<ServiceException>();
+            assert!(thrown.is_some(), "{asked} {given}: {error}");
+        }
+    }
 }
 
 #[test]
@@ -5057,7 +5529,11 @@ fn the_container_gives_the_services_that_have_a_helper() {
         "resolve(\\App\\Services\\Rates::class)->half(21)",
         "resolve(\\App\\Services\\Rate::class)",
     ] {
-        assert!(run(lacks).is_err(), "{lacks}");
+        let error = run(lacks).unwrap_err();
+        assert!(
+            error.contains("the application in Rust lacks the "),
+            "{lacks}: {error}"
+        );
     }
 }
 
@@ -5205,8 +5681,86 @@ fn reflection_reads_a_property_of_an_object_and_no_declaration() {
         "new \\ReflectionProperty('App\\Jobs\\Send', 'event')",
         "(new \\ReflectionClass($job))->getMethods()",
     ] {
-        assert!(run(asks).is_err(), "{asks}");
+        let error = run(asks).unwrap_err();
+        assert!(error.contains("needs PHP"), "{asks}: {error}");
     }
+}
+
+#[test]
+fn a_cast_of_a_data_class_is_of_php_when_it_has_a_value() {
+    let run = |code: &str| rust_backend::php(code, vec![]);
+    for given in ["[]", "['kinds' => null]"] {
+        let code = format!("\\App\\Data\\Systems::from({given})->toArray() === ['kinds' => null]");
+        assert_eq!(run(&code).unwrap(), Value::Bool(true), "{code}");
+    }
+    for code in [
+        "\\App\\Data\\Systems::from(['kinds' => ['a']])",
+        "(new \\App\\Data\\Systems(['a']))->toArray()",
+    ] {
+        let error = run(code).unwrap_err().to_string();
+        assert!(
+            error.contains("needs PHP (the data class Systems has a cast in kinds)"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        run("(new \\App\\Data\\Systems(['a']))->kinds === ['a']").unwrap(),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn a_null_for_a_parameter_that_takes_none_is_a_type_error() {
+    let run = |code: &str| rust_backend::php(code, vec![]);
+    let caught = "try { $asked(null); } catch (\\TypeError) { return 'thrown'; }";
+    assert_eq!(
+        run(&format!(
+            "(function () {{ $asked = function (string $key) {{ return $key; }}; {caught} }})()"
+        ))
+        .unwrap(),
+        Value::from("thrown")
+    );
+    assert_eq!(
+        run("(fn (?string $key) => $key)(null)").unwrap(),
+        Value::Null
+    );
+    let error = run("(fn (string $key) => $key)(3)")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("needs PHP"), "{error}");
+}
+
+#[test]
+fn carbon_says_whether_its_clock_is_stopped() {
+    within_an_application("a stopped clock", || {
+        let run = |code: &str| rust_backend::php(code, vec![]);
+        assert_eq!(run("Carbon::hasTestNow()")?, Value::Bool(false));
+        run("Carbon::setTestNow('2026-03-15 10:20:30')")?;
+        assert_eq!(run("Carbon::hasTestNow()")?, Value::Bool(true));
+        run("Carbon::setTestNow()")?;
+        assert_eq!(run("Carbon::hasTestNow()")?, Value::Bool(false));
+        Ok(())
+    });
+}
+
+#[test]
+fn rescue_gives_something_else_for_what_a_function_throws() {
+    let run = |code: &str| rust_backend::php(code, vec![]);
+    let caught = |rest: &str| {
+        run(&format!(
+            "rescue(fn () => throw new \\RuntimeException('no'){rest})"
+        ))
+    };
+    assert_eq!(run("rescue(fn () => 2, 3)").unwrap(), Value::Int(2));
+    assert_eq!(caught(", null, false").unwrap(), Value::Null);
+    assert_eq!(caught(", 3, false").unwrap(), Value::Int(3));
+    assert_eq!(
+        caught(", fn ($thrown) => $thrown->getMessage(), fn ($thrown) => $thrown === null")
+            .unwrap(),
+        text("no")
+    );
+    // The application writes a report, or not, and only it knows.
+    assert!(caught("").unwrap_err().to_string().contains("needs PHP"));
 }
 
 #[test]
@@ -5236,8 +5790,39 @@ fn what_is_missing_before_a_double_question_mark_is_null() {
         run("(fn () => $job)()->event ?? 'none'", vec![job]).unwrap(),
         text("sent")
     );
-    // Without `??`, a property of null is an error.
-    assert!(run("$claim->id", vec![Value::Null]).is_err());
+    // Without `??`, a property of null is what Laravel throws, and a method of it what PHP throws.
+    for (code, class, message) in [
+        (
+            "$claim->id",
+            "ErrorException",
+            "Attempt to read property \"id\" on null",
+        ),
+        (
+            "$claim->copy()->addDays(2)",
+            "Error",
+            "Call to a member function copy() on null",
+        ),
+        (
+            "$claim->id = 2",
+            "Error",
+            "Attempt to assign property \"id\" on null",
+        ),
+    ] {
+        let caught = format!(
+            "(function ($claim) {{ try {{ {code}; }} catch (\\Throwable $thrown) {{ return [$thrown::class, $thrown->getMessage()]; }} }})($claim)"
+        );
+        assert_eq!(
+            run(&caught, vec![Value::Null]).unwrap(),
+            list![text(class), text(message)],
+            "{code}"
+        );
+        assert!(
+            !run(code, vec![Value::Null])
+                .unwrap_err()
+                .contains("needs PHP"),
+            "{code}"
+        );
+    }
 }
 
 #[test]
@@ -5314,9 +5899,11 @@ fn a_date_of_a_fixed_offset_moves() {
     ] {
         assert_eq!(php(&code).unwrap(), text(moved), "{code}");
     }
-    assert!(php(&format!("{date}->addMonth()")).is_err());
+    assert!(needs_php(&php(&format!("{date}->addMonth()")).unwrap_err()));
     php("Carbon::parse('2026-10-24 12:00', 'Europe/Madrid')").unwrap();
-    assert!(php(&format!("{date}->subHours(30)")).is_err());
+    assert!(needs_php(
+        &php(&format!("{date}->subHours(30)")).unwrap_err()
+    ));
 }
 
 #[test]
@@ -5326,6 +5913,27 @@ fn a_null_that_keys_a_plucked_value_is_the_empty_key() {
         php("collect([['a' => 1, 'b' => null], ['a' => 2, 'b' => 'x']])->pluck('a', 'b')->all()"),
         php("['' => 1, 'x' => 2]")
     );
+}
+
+/// The application in Rust has the same words for any connection that a fake fails.
+#[test]
+fn an_error_has_the_reason_of_the_connection_that_failed() {
+    let says = |reason: &str| {
+        text("Rates: the connection failed (faked).").check("toContain", &text(reason))
+    };
+    let fails = |reason: &str| {
+        let reason = Some(reason.as_bytes().to_vec());
+        connection_failures().lock().unwrap().push(reason);
+    };
+    assert!(!says("no route").unwrap());
+    fails("no route");
+    fails("no route");
+    assert!(says("Rates: no route.").unwrap());
+    assert!(!says("too slow").unwrap());
+    fails("too slow");
+    assert!(says("Rates").unwrap());
+    let why = says("too slow").unwrap_err().to_string();
+    assert!(why.contains("needs PHP"), "{why}");
 }
 
 /// A case within an application that has nothing of its own, as the fakes of the framework need one.
@@ -5677,7 +6285,8 @@ fn an_ordered_uuid_begins_with_its_time() {
     };
     let before = now();
     let uuid = rust_backend::ordered_uuid();
-    assert!((before..=now()).contains(&ticks(&uuid)));
+    // The tests beside this one make others, each with a later tick than the last, so the clock can be behind.
+    assert!((before..=now() + 10_000).contains(&ticks(&uuid)));
     assert_eq!((uuid.len(), uuid.as_bytes()[14]), (36, b'4'));
 }
 
@@ -5967,6 +6576,26 @@ fn a_file_that_a_test_opens_reads_and_writes_as_in_php() {
     assert!(rust_backend::php("fgets($a)\0a", vec![stream]).is_err());
     assert!(rust_backend::language::open_file(&path, "x").is_err());
     assert!(rust_backend::language::open_file(&folder.join("none"), "r").is_err());
+
+    // Two streams of one file: after one writes, what the other had read is old, whatever the time of the file says.
+    let two = |modes: [&str; 2], body: &str| {
+        std::fs::write(&path, "one\ntwo").unwrap();
+        let streams = modes.map(|mode| rust_backend::language::open_file(&path, mode).unwrap());
+        rust_backend::php(&format!("({body})($a, $b)\0a\0b"), streams.to_vec())
+    };
+    let read = "function ($a, $b) { fwrite($a, 'ONE'); return fgets($b); }";
+    assert!(two(["r+", "r"], read).is_err());
+    let written = "function ($a, $b) { fwrite($a, 'ONE'); fwrite($b, 'x'); return fgets($b); }";
+    assert!(two(["r+", "r+"], written).is_err());
+    let apart = "function ($a, $b) { return [fwrite($a, 'ONE'), fwrite($b, 'two')]; }";
+    assert_eq!(two(["w", "w"], apart).unwrap(), list![3, 3]);
+    let own = "function ($a, $b) { fgets($b); fwrite($a, 'ONE'); rewind($a); return fgets($a); }";
+    assert_eq!(two(["r+", "r"], own).unwrap(), text("ONE\n"));
+
+    // A case leaves none to the next one.
+    rust_backend::language::forget_streams();
+    let first = rust_backend::language::open_file(&path, "r").unwrap();
+    assert_eq!(rust_backend::plain_object(&first).unwrap().1[0].1, Int(0));
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -6216,6 +6845,11 @@ fn a_document_of_xml_is_read_as_php_reads_it() {
             r#"$part = $x->query('//a:part')->item(1); return json_encode([$x->query('t:id', $part)->item(0)->textContent, $x->query('.//t:sum', $part)->length, $x->evaluate('string(@none)', $part)]);"#,
             r#"["8",1,""]"#,
         ),
+        // Without a node, a path begins at the root element.
+        (
+            r#"return json_encode([$x->query('t:row')->length, $x->query('a:list')->length, $x->query('.')->item(0)->nodeName, $x->evaluate('string(t:row/@name)')]);"#,
+            r#"[2,0,"a:list","c1"]"#,
+        ),
     ] {
         assert_eq!(read(true, code), expected, "{code}");
         assert_eq!(read(false, code), expected, "{code}");
@@ -6229,10 +6863,68 @@ fn a_document_of_xml_is_read_as_php_reads_it() {
         read(false, content),
         r#"["text bold tail712.5083<raw>","text bold tail"]"#
     );
+    // The blanks that libxml leaves out.
+    let without_blanks = |source: &str| {
+        let code = "(function (string $xml) { $d = new \\DOMDocument; $d->preserveWhiteSpace = false; $d->loadXML($xml); return $d->documentElement->textContent; })($xml)";
+        rust_backend::php(code, vec![Value::from(source)]).map_err(|error| error.to_string())
+    };
+    for (source, expected) in [
+        ("<a> <b/> </a>", ""),
+        ("<a> </a>", " "),
+        ("<a>&#32;<b/></a>", " "),
+        ("<a> &#32; <b/></a>", "   "),
+        ("<a>x<b/></a>", "x"),
+    ] {
+        assert_eq!(
+            without_blanks(source),
+            Ok(Value::from(expected)),
+            "{source}"
+        );
+    }
+    for source in [
+        "<a> <b/>text</a>",
+        "<a>\n <!--c-->\n</a>",
+        "<a xml:space=\"preserve\"> <b/> </a>",
+        "<a><b/> <![CDATA[ ]]></a>",
+    ] {
+        let error = without_blanks(source).unwrap_err();
+        assert!(error.contains("needs PHP"), "{source}: {error}");
+    }
     // What isn't read, or isn't XML, is left to PHP.
-    for source in ["<a><b></a>", "<!DOCTYPE a><a/>", "<a b=1/>", "<x:a/>"] {
-        let code =
-            "(function (string $xml) { $d = new \\DOMDocument; return $d->loadXML($xml); })($xml)";
+    let code =
+        "(function (string $xml) { $d = new \\DOMDocument; return $d->loadXML($xml); })($xml)";
+    for source in [
+        "<?xml version = \"1.0\" encoding = 'utf-8' ?><a/>",
+        "<?xml version='1.1' standalone='yes'?>\n<a/>",
+        "<?xml version=\"1.\"?><a/>",
+        "<!----><a><!-- a - b --></a>",
+        "<?xml-s x?><a><?foo\tbar?><?foo?></a>",
+    ] {
+        let read = rust_backend::php(code, vec![Value::from(source)]).unwrap();
+        assert_eq!(read, Value::from(true), "{source}");
+    }
+    for source in [
+        "<a><b></a>",
+        "<!DOCTYPE a><a/>",
+        "<a b=1/>",
+        "<x:a/>",
+        "<?xml foo?><a/>",
+        "<?xml?><a/>",
+        "<?xml encoding=\"utf-8\" version=\"1.0\"?><a/>",
+        "<?xml version=\"2.0\"?><a/>",
+        "<?xml version=\"1.0\" standalone=\"yes\" encoding=\"utf-8\"?><a/>",
+        "<?xml version=\"1.0\"encoding=\"utf-8\"?><a/>",
+        "<?xml version=\"1.0\" encoding=\"\"?><a/>",
+        " <?xml version=\"1.0\"?><a/>",
+        "<a><?xml version=\"1.0\"?></a>",
+        "<?XML x?><a/>",
+        "<? foo?><a/>",
+        "<?foo=bar?><a/>",
+        "<a><!-- x ---></a>",
+        "<!-- a -- b --><a/>",
+        "<a>\u{fffe}</a>",
+        "<a>&#xFFFE;</a>",
+    ] {
         let error = rust_backend::php(code, vec![Value::from(source)]).unwrap_err();
         assert!(error.to_string().contains("needs PHP"), "{source}: {error}");
     }
@@ -6273,6 +6965,81 @@ fn a_spreadsheet_has_the_rows_that_openspout_reads() {
             "$sum = ''; foreach ($reader->getSheetIterator() as $sheet) { $sum = ''; foreach ($sheet->getRowIterator() as $row) { $sum = md5($sum.json_encode($row->toArray())); } } return $sum;"
         ),
         "4a5f5a69dfbcc16f76d5b4615a78cf2e"
+    );
+}
+
+/// The answers beside each step are those of the packages, which `steps/run.sh` writes again.
+#[test]
+fn spreadsheets_are_written_and_read_as_their_packages_do() {
+    let steps = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/spreadsheets/steps");
+    let book = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/spreadsheets/book.xlsx");
+    let dir = std::env::temp_dir().join(format!("steps_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The last ones read what the first ones wrote.
+    for step in ["cells", "saved", "fast", "csv", "formulas", "spout"] {
+        let code = std::fs::read_to_string(format!("{steps}/{step}.php")).unwrap();
+        let code = format!(
+            "(function (string $dir, string $book) {{ {} }})($dir, $book)\0dir\0book",
+            code.trim_start_matches("<?php")
+        );
+        let made = rust_backend::php(
+            &code,
+            vec![Value::from(dir.to_str().unwrap()), Value::from(book)],
+        );
+        let answer = std::fs::read_to_string(format!("{steps}/{step}.json")).unwrap();
+        assert_eq!(
+            made.unwrap_or_else(|error| panic!("{step}: {error}")),
+            Value::from(answer.trim_end()),
+            "{step}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The answer beside the steps is that of the package, which `tests/packages.sh` writes again.
+fn answers_as_its_package(of: &str) {
+    let steps = format!("{}/tests/{of}/steps", env!("CARGO_MANIFEST_DIR"));
+    let code = std::fs::read_to_string(format!("{steps}.php")).unwrap();
+    let code = format!("(function () {{ {} }})()", code.trim_start_matches("<?php"));
+    let made = rust_backend::php(&code, vec![]).unwrap();
+    let answer = std::fs::read_to_string(format!("{steps}.json")).unwrap();
+    assert_eq!(made, Value::from(answer.trim_end()));
+}
+
+#[test]
+fn a_pdf_is_the_one_that_fpdf_writes() {
+    answers_as_its_package("pdfs");
+}
+
+#[test]
+fn a_json_schema_takes_what_opis_takes() {
+    answers_as_its_package("schemas");
+}
+
+#[test]
+fn a_seed_gives_the_random_numbers_of_php() {
+    let code = "(function () {
+        mt_srand(20260906);
+        $all = [mt_rand(), rand(1, 6), mt_rand(0, 6), mt_rand(0, 7), mt_rand(-5, 1000000), mt_rand(0, PHP_INT_MAX), mt_rand(1, 1 << 40), mt_rand(5, 5)];
+        $list = range(1, 12);
+        shuffle($list);
+        $all[] = implode(',', $list);
+        $named = ['a' => 1, 'b' => 2, 'c' => 3];
+        $all[] = array_rand($named);
+        for ($turn = 0; $turn < 700; $turn++) {
+            $last = mt_rand(0, 99);
+        }
+        $all[] = $last;
+        mt_srand(3);
+        $all[] = mt_rand();
+
+        return json_encode($all);
+    })()";
+    assert_eq!(
+        rust_backend::php(code, vec![]).unwrap(),
+        Value::from(
+            r#"[1645087191,3,1,3,650438,5314731394149148704,399856493609,5,"6,11,9,5,1,8,2,4,3,12,10,7","c",73,1182829493]"#
+        )
     );
 }
 
@@ -6345,6 +7112,193 @@ fn a_document_of_word_is_the_one_that_phpword_writes() {
     }
 }
 
+/// What Laravel 13 wrote for the same calls.
+#[test]
+fn a_type_of_a_json_schema_is_written_as_laravel_writes_it() {
+    let written = rust_backend::php(
+        r#"json_encode((function () {
+                $schema = new \Illuminate\JsonSchema\JsonSchemaTypeFactory;
+                $written = fn ($type) => $type->toArray();
+
+                return array_map($written, [
+                    $schema->string()->description('The plate')->min(4)->max(8)->pattern('^[A-Z]+$')->required(),
+                    $schema->integer()->nullable()->min(0)->default(3)->enum([1, 2, 3]),
+                    $schema->number()->multipleOf(0.5)->nullable()->nullable(false),
+                    $schema->array()->items($schema->string()->format('uuid'))->unique()->max(5)->title('Ids'),
+                    $schema->object(['id' => $schema->integer()->required(), 'on' => $schema->boolean()])->withoutAdditionalProperties(),
+                    $schema->object(),
+                ]);
+            })(), JSON_UNESCAPED_SLASHES)"#,
+        vec![],
+    );
+    assert_eq!(
+        written.unwrap(),
+        text(
+            r#"[{"description":"The plate","minLength":4,"maxLength":8,"pattern":"^[A-Z]+$","type":"string"},{"default":3,"enum":[1,2,3],"minimum":0,"type":["integer","null"]},{"multipleOf":0.5,"type":"number"},{"title":"Ids","maxItems":5,"items":{"format":"uuid","type":"string"},"uniqueItems":true,"type":"array"},{"additionalProperties":false,"properties":{"id":{"type":"integer"},"on":{"type":"boolean"}},"type":"object","required":["id"]},{"type":"object"}]"#
+        )
+    );
+}
+
+/// The checksums are those of the pictures that ImageMagick 7.1 drew. One with noise is another one each time.
+#[test]
+fn a_picture_of_imagick_is_the_one_that_imagemagick_writes() {
+    let drawn = |noise: &str, args: &str| {
+        let code = format!(
+            r#"(function (int $width, int $height, string $format, ?int $quality, bool $progressive, string $colour, bool $new) {{
+                $image = new \Imagick;
+                $new ? $image->newImage($width, $height, $colour) : $image->newPseudoImage($width, $height, "xc:$colour");
+                {noise}
+                $image->setImageFormat($format);
+                if ($quality) {{
+                    $image->setImageCompressionQuality($quality);
+                }}
+                if ($progressive) {{
+                    $image->setInterlaceScheme(\Imagick::INTERLACE_PLANE);
+                }}
+                $blob = $image->getImageBlob();
+                $same = $blob === $image->getImagesBlob();
+                $image->clear();
+
+                return $same ? [md5($blob), strlen($blob)] : null;
+            }})({args})"#
+        );
+        rust_backend::php(&code, vec![])
+    };
+    for (args, sum) in [
+        (
+            "90, 70, 'jpeg', 85, false, 'gray', false",
+            "aeb1bbd83d0fccff9137e209bf6ed56a",
+        ),
+        (
+            "90, 70, 'jpeg', 40, false, 'gray90', false",
+            "7a5df2367ff7a0354416ce190350c2ef",
+        ),
+        (
+            "90, 70, 'jpeg', 100, false, 'white', false",
+            "ffd92579195729ae7353f643a5f252f2",
+        ),
+        (
+            "90, 70, 'jpeg', null, false, 'black', true",
+            "201757eb4d757485868c599189f3e25d",
+        ),
+        (
+            "90, 70, 'jpeg', null, false, 'gray', true",
+            "b35c06af9b1b6e9da24e3389d02bcb4e",
+        ),
+        (
+            "9000, 5000, 'jpeg', 85, false, 'gray', false",
+            "34417731ccf84ee7dc2b9c6e70ef9b9f",
+        ),
+        (
+            "16, 8, 'jpeg', 85, true, 'gray', false",
+            "d8fd4c9f5c84c5df6d0413a57d811628",
+        ),
+        (
+            "8, 8, 'jpeg', 85, true, 'gray', false",
+            "3e860a6213ed7b680fc1ac1253c6585e",
+        ),
+        (
+            "100, 60, 'jpeg', 60, true, 'gray90', false",
+            "89da51b689d84111e6909f25ebe0c5ff",
+        ),
+        (
+            "3000, 2000, 'jpeg', 85, true, 'gray', false",
+            "b95397a903624ddb5a83f433daebc028",
+        ),
+        (
+            "3000, 2000, 'jpeg', 100, true, 'white', false",
+            "a8b70ba59b9b3faf2c9afcefe608347b",
+        ),
+        (
+            "300, 200, 'tiff', 85, false, 'gray', false",
+            "12cec5a9f1d202ff318609c9059d4427",
+        ),
+        (
+            "3, 2, 'tiff', 100, false, 'gray90', false",
+            "6a478eacdbe63a0df08fae4f52c4017b",
+        ),
+        (
+            "30, 20, 'tiff', 85, false, 'white', false",
+            "4a87a5599abc8de7138f77aecb043786",
+        ),
+        (
+            "100, 100, 'tiff', 85, false, 'transparent', false",
+            "dba6cf5bbe4c72e01f8564ff2681b1df",
+        ),
+    ] {
+        let drawn = drawn("", args).unwrap();
+        assert_eq!(drawn.get(&Value::from(0)).unwrap(), text(sum), "{args}");
+    }
+    // The size of those of ImageMagick: 25,041 and 151,039.
+    for (noise, args, sizes) in [
+        (
+            "UNIFORM",
+            "600, 400, 'jpeg', 95, false, 'gray', false",
+            23_000..27_000,
+        ),
+        (
+            "RANDOM",
+            "600, 400, 'jpeg', 85, false, 'gray', false",
+            148_000..154_000,
+        ),
+    ] {
+        let noise = format!("$image->addNoiseImage(\\Imagick::NOISE_{noise});");
+        let drawn = drawn(&noise, args).unwrap().get(&Value::from(1)).unwrap();
+        assert!(
+            matches!(drawn, Value::Int(size) if sizes.contains(&size)),
+            "{args}: {drawn:?}"
+        );
+    }
+    assert!(drawn("", "20, 20, 'heic', 85, false, 'gray', false").is_err());
+    assert!(drawn("", "20, 20, 'jpeg', 85, false, 'red', false").is_err());
+    assert!(drawn("", "3000, 2000, 'tiff', 85, false, 'gray', false").is_err());
+}
+
+/// The checksum is that of the text that PHPWord wrote for the same calls.
+#[test]
+fn a_document_of_word_has_its_title_and_its_pictures() {
+    let folder = std::env::temp_dir().join(format!("pictures_{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let made = rust_backend::php(
+        &format!(
+            "{}\0folder",
+            r##"(function (string $folder) {
+            $image = new \Imagick;
+            $image->newPseudoImage(300, 200, 'xc:gray');
+            $image->setImageFormat('jpeg');
+            file_put_contents("{$folder}/cover.jpg", $image->getImagesBlob());
+            $word = new \PhpOffice\PhpWord\PhpWord;
+            $word->getDocInfo()->setTitle('ab<c');
+            $section = $word->addSection();
+            $section->addText('P: ${name}');
+            $section->addImage("{$folder}/cover.jpg", ['width' => 200]);
+            $section->addImage("{$folder}/cover.jpg", ['width' => 200]);
+            $section->addImage("{$folder}/cover.jpg");
+            $section->addImage("{$folder}/cover.jpg", ['width' => 120, 'height' => 50]);
+            $section->addHeader()->addText('H');
+            \PhpOffice\PhpWord\IOFactory::createWriter($word, 'Word2007')->save("{$folder}/t.docx");
+            $zip = new \ZipArchive;
+            $zip->open("{$folder}/t.docx");
+            $document = md5($zip->getFromName('word/document.xml'));
+            preg_match_all('#Id="(\w+)"[^>]*Target="(media/[^"]+|header1.xml)"#', $zip->getFromName('word/_rels/document.xml.rels'), $parts);
+            preg_match('#<dc:title>.*</dc:title>#', $zip->getFromName('docProps/core.xml'), $title);
+            $same = $zip->getFromName('word/media/section_image1.jpg') === $image->getImagesBlob();
+            $zip->addFromString('word/document.xml', 'new');
+
+            return json_encode([$document, $parts[1], $parts[2], $title[0], $same, $zip->getFromName('word/document.xml'), $zip->getFromName('none')], JSON_UNESCAPED_SLASHES);
+        })($folder)"##
+        ),
+        vec![Value::from(folder.to_str().unwrap())],
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+    assert_eq!(
+        made.unwrap(),
+        text(
+            r#"["b330ce1e5416ce264f16210a140bc945",["rId7","rId8"],["media/section_image1.jpg","header1.xml"],"<dc:title>ab&lt;c</dc:title>",true,"new",false]"#
+        )
+    );
+}
+
 /// Each row is what `MessageSelector::choose()` of Laravel 13 answered for that line, number and language.
 #[test]
 fn a_number_takes_its_form_of_a_line() {
@@ -6415,6 +7369,38 @@ fn a_data_class_makes_itself_of_an_array_in_its_own_way() {
         let made = evaluated_json(&format!("\\App\\Data\\Told::from({given})->toArray()"));
         assert_eq!(made.as_deref(), Ok(want), "{given}");
     }
+    // The package gives it an array of a column, and reads a text that the test gives in another way.
+    let why = evaluated_json(r#"\App\Data\Told::from('{"words_of":"late"}')"#).unwrap_err();
+    assert!(why.contains("needs PHP"), "{why}");
+    let column =
+        rust_backend::laravel_data::read("App\\Data\\Told", &text(r#"{"words_of":"late"}"#));
+    let given = rust_backend::php("\\App\\Data\\Told::from(['words_of' => 'late'])", vec![]);
+    let parts = |made: &Value| rust_backend::plain_object(made).unwrap();
+    assert_eq!(parts(&column.unwrap().unwrap()), parts(&given.unwrap()));
+}
+
+/// The cast of the package gives the value to the enum, where PHP makes a number of a text. `new` makes no case at all.
+#[test]
+fn a_data_class_finds_a_case_by_a_value_of_another_type() {
+    for given in ["1", "'1'", "1.0", "true"] {
+        let made = evaluated_json(&format!(
+            "\\App\\Data\\Graded::from(['level' => {given}])->toArray()"
+        ));
+        assert_eq!(made.as_deref(), Ok(r#"{"level":1,"name":null}"#), "{given}");
+    }
+    for refused in [
+        "\\App\\Data\\Graded::from(['level' => '3'])",
+        "\\App\\Data\\Graded::from(['level' => 'x'])",
+        "new \\App\\Data\\Graded('1', 'a')",
+    ] {
+        let why = evaluated_json(refused).unwrap_err();
+        assert!(!why.contains("needs PHP"), "{refused}: {why}");
+    }
+    let twice = "(function () { try { return new \\App\\Data\\Graded(1, level: 2); } catch (\\Error $error) { return $error->getMessage(); } })()";
+    assert_eq!(
+        evaluated_json(twice).as_deref(),
+        Ok(r#""Named parameter $level overwrites previous argument""#)
+    );
 }
 
 /// A column whose cast is the package's list of data objects.
@@ -6518,6 +7504,11 @@ fn a_test_makes_its_keys_and_certificates() {
              return [$details['bits'], $details['type'], openssl_x509_parse('none'), openssl_pkey_get_private('none'), openssl_pkey_get_details($key)['bits']];",
             "[256,3,false,false,2048]",
         ),
+        (
+            "openssl_sign('x', $signature, $key, OPENSSL_ALGO_SHA256); $public = openssl_pkey_get_public($pem);
+             return [openssl_verify('x', $signature, $pem, OPENSSL_ALGO_SHA256), openssl_verify('x', $signature, $signed, OPENSSL_ALGO_SHA256), openssl_verify('x', $signature, $public, OPENSSL_ALGO_SHA256), openssl_verify('x', $signature, $key, OPENSSL_ALGO_SHA256)];",
+            "[1,1,1,false]",
+        ),
         // The way in which a translated step calls them.
         (
             "[$ok, $signature] = \\PestRustUnit\\FixtureCertificates::run('openssl_sign', ['x', $key, OPENSSL_ALGO_SHA256]);
@@ -6545,6 +7536,88 @@ fn a_test_makes_its_keys_and_certificates() {
         };
         assert_eq!(given, want, "{code}");
     }
+}
+
+/// A serial number of 128 bits or more is in hexadecimal.
+#[test]
+fn a_certificate_has_its_serial_number_as_php_writes_it() {
+    for (certificate, serial) in [
+        (
+            "MIIBPzCB56ADAgECAgkBAAAAAAAAAAAwCgYIKoZIzj0EAwIwDDEKMAgGA1UEAwwBeDAeFw0yNzAxMDEwMTIzNThaFw0zNjEyMjkwMTIzNThaMAwxCjAIBgNVBAMMAXgwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATSYbbZpRzE8MJuHc3RTztTQRu53TzXH1+L2bVpbcfiab/p4yyvtTbQVEQ49v7tZzC57MjCH5sVF4m9LOOzcSElozIwMDAdBgNVHQ4EFgQU8FiB6w5o3A/yFs3qHzJXBJfcP+MwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiAAou3nFy1+TapklXs0IVJBUQ1M7enFueCIE1EXz/G1FAIgDq4fSb697AasHveZYRWITfnGuMNz82wLx81AiVD0+i8=",
+            "18446744073709551616",
+        ),
+        (
+            "MIIBSDCB7qADAgECAhB/////////////////////MAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAXgwHhcNMjcwMTAxMDEyMzU4WhcNMzYxMjI5MDEyMzU4WjAMMQowCAYDVQQDDAF4MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE0mG22aUcxPDCbh3N0U87U0Ebud081x9fi9m1aW3H4mm/6eMsr7U20FREOPb+7WcwuezIwh+bFReJvSzjs3EhJaMyMDAwHQYDVR0OBBYEFPBYgesOaNwP8hbN6h8yVwSX3D/jMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAJwunD8R5vwApPMbOS3+jHmVg8RwoypdW0YHI4pI3P/4AiEApVdOjIGo8MrEn5xpyuIO7SG8Fnuq3M904P5hsU+Xi6c=",
+            "170141183460469231731687303715884105727",
+        ),
+        (
+            "MIIBSTCB76ADAgECAhEAgAAAAAAAAAAAAAAAAAAAADAKBggqhkjOPQQDAjAMMQowCAYDVQQDDAF4MB4XDTI3MDEwMTAxMjM1OFoXDTM2MTIyOTAxMjM1OFowDDEKMAgGA1UEAwwBeDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABNJhttmlHMTwwm4dzdFPO1NBG7ndPNcfX4vZtWltx+Jpv+njLK+1NtBURDj2/u1nMLnsyMIfmxUXib0s47NxISWjMjAwMB0GA1UdDgQWBBTwWIHrDmjcD/IWzeofMlcEl9w/4zAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCG2nUXaKWCKvs2G6ZeFWeWO1tNC2SikSjjkWfFu0umTgIhAKppXfRHy6Y9W1SgCO/GTfVwvQNLmLxMeCrSHh/dOW2R",
+            "0x80000000000000000000000000000000",
+        ),
+    ] {
+        let pem =
+            format!("-----BEGIN CERTIFICATE-----\n{certificate}\n-----END CERTIFICATE-----\n");
+        let given = rust_backend::php(
+            "openssl_x509_parse($pem)['serialNumber']",
+            vec![Value::from(pem.as_str())],
+        );
+        assert_eq!(given.unwrap(), Value::from(serial));
+    }
+}
+
+/// The signature of a file, which PHP takes as its own: it verifies, and is as long as the one that PHP makes.
+#[test]
+fn a_test_signs_a_file() {
+    let folder = std::env::temp_dir().join(format!("laravel-test-cms-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("content"), "one\ntwo\r\n\0\u{e9}").unwrap();
+    let at = text(&folder.to_string_lossy());
+    let code = r#"(function () use ($at) {
+        $key = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+        $signed = openssl_csr_sign(openssl_csr_new(['commonName' => 'A'], $key), null, $key, 365, ['digest_alg' => 'sha256'], 7);
+        openssl_pkey_export($key, $private);
+        file_put_contents("$at/key", $private);
+        $more = openssl_csr_sign(openssl_csr_new(['commonName' => 'B'], $key), null, $key, 365, ['digest_alg' => 'sha256'], 8);
+        openssl_x509_export_to_file($more, "$at/more");
+        $detached = OPENSSL_CMS_DETACHED | OPENSSL_CMS_BINARY;
+        return [
+            openssl_x509_export_to_file($signed, "$at/cert"),
+            openssl_cms_sign("$at/content", "$at/alone", $signed, $key, [], $detached, OPENSSL_ENCODING_DER),
+            openssl_cms_sign("$at/content", "$at/others", $signed, $key, [], $detached, OPENSSL_ENCODING_DER, "$at/more"),
+            openssl_cms_sign("$at/content", "$at/whole", $signed, $key, null, OPENSSL_CMS_BINARY, OPENSSL_ENCODING_PEM),
+            openssl_cms_sign("$at/none", "$at/refused", $signed, $key, [], $detached, OPENSSL_ENCODING_DER),
+            openssl_cms_sign("$at/content", "$at/refused", $signed, $key, [], $detached, OPENSSL_ENCODING_DER, "$at/none"),
+        ];
+    })()"#;
+    assert_eq!(
+        rust_backend::php(&format!("{code}\0at"), vec![at]).unwrap(),
+        list![true, true, true, true, false, false]
+    );
+    let php = std::process::Command::new("php")
+        .args(["-d", "display_errors=0", "-r", r#"
+            $at = $argv[1];
+            [$cert, $key] = [file_get_contents("$at/cert"), file_get_contents("$at/key")];
+            $detached = OPENSSL_CMS_DETACHED | OPENSSL_CMS_BINARY;
+            $size = function (int $flags, int $encoding, ?string $others = null) use ($at, $cert, $key) {
+                openssl_cms_sign("$at/content", "$at/php", $cert, $key, [], $flags, $encoding, $others);
+                return strlen(file_get_contents("$at/php"));
+            };
+            $valid = fn (string $of) => openssl_cms_verify("$at/content", $detached | OPENSSL_CMS_NOVERIFY, null, [], null, null, null, "$at/$of", OPENSSL_ENCODING_DER);
+            echo json_encode([
+                $valid('alone'), $valid('others'),
+                // The ciphers that a signature lists are those of each OpenSSL: its size says nothing by itself.
+                filesize("$at/others") - filesize("$at/alone") === $size($detached, OPENSSL_ENCODING_DER, "$at/more") - $size($detached, OPENSSL_ENCODING_DER),
+                openssl_cms_verify("$at/whole", OPENSSL_CMS_BINARY | OPENSSL_CMS_NOVERIFY, null, [], null, "$at/back", null, null, OPENSSL_ENCODING_PEM),
+                file_get_contents("$at/back") === file_get_contents("$at/content"),
+            ]);"#, "--"])
+        .arg(&folder)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(
+        String::from_utf8(php.stdout).unwrap(),
+        "[true,true,true,true,true]"
+    );
 }
 
 /// A search by the name of one row finds others too when two rows have the same one. Faker gives two
@@ -6631,4 +7704,387 @@ fn a_new_key_is_the_uuid_that_the_model_makes() {
             .all(|key| key.as_bytes()[14] == b'4')
     );
     assert_eq!(made("int"), None);
+}
+
+#[test]
+fn the_name_of_a_column_is_kept_once() {
+    let [first, again] = [(); 2].map(|()| rust_backend::kept("title".to_owned()));
+    assert!(std::ptr::eq(first, again));
+}
+
+/// What a response asserts in setUp() doesn't make up for a body without assertions.
+#[test]
+fn the_body_of_a_test_has_checks_of_its_own() {
+    let checks = Checks::default();
+    asserted();
+    let setup = body_starts(&checks);
+    assert_eq!(setup, 1);
+    assert_eq!(
+        finish_checks("a_case", &checks, setup).map_err(|error| error.to_string()),
+        Err("test body executed no checks".to_owned())
+    );
+    asserted();
+    finish_checks("a_case", &checks, setup).unwrap();
+    assert_eq!(checks.get(), 2);
+}
+
+#[test]
+fn unique_values_of_faker_end_where_its_own_do() {
+    let php = |code: &str| rust_backend::php(code, vec![]);
+    let needs_php = |code: &str| {
+        let why = php(code).unwrap_err().to_string();
+        assert!(why.contains("needs PHP"), "{code}: {why}");
+    };
+    for _ in 0..200 {
+        for (code, pattern) in [
+            ("numerify('%')", "[1-9]"),
+            ("lexify('%')", "%"),
+            ("numerify()", "\\d{3}"),
+            ("lexify()", "[a-z]{4}"),
+            ("bothify()", "\\d\\d [a-z]{2}"),
+        ] {
+            let matched = php(&format!("preg_match('/^{pattern}$/', fake()->{code})"));
+            assert_eq!(matched.unwrap(), Int(1), "{code}");
+        }
+    }
+    // Each is another value, or this fails.
+    let differ = |code: &str, count: usize| {
+        let mut made = Vec::new();
+        for _ in 0..count {
+            let value = php(code).unwrap();
+            assert!(!made.contains(&value), "{code}: {value:?}");
+            made.push(value);
+        }
+        made
+    };
+    let ends = |call: &str| {
+        let code = format!(
+            "(function () {{ try {{ return {call}; }} catch (\\OverflowException $e) {{ return $e->getMessage(); }} }})()"
+        );
+        assert_eq!(
+            php(&code).unwrap(),
+            text("Maximum retries of 10000 reached without finding a unique value"),
+            "{call}"
+        );
+    };
+    for (code, count) in [
+        ("fake()->unique()->numerify('%')", 9),
+        ("fake()->unique()->numerify('%#')", 90),
+        ("fake()->unique()->randomElement(['a', 'b'])", 2),
+    ] {
+        differ(code, count);
+        ends(code);
+    }
+    let both = differ("fake()->unique()->randomElement([1, '1'])", 2);
+    assert!(both.contains(&Int(1)) && both.contains(&text("1")));
+    for (code, count) in [
+        ("fake()->unique()->regexify('[AB]?')", 3),
+        ("fake()->unique()->word()", 180),
+        ("fake()->unique()->sentence(1)", 180),
+    ] {
+        differ(code, count);
+        needs_php(code);
+    }
+    let short = "fake()->unique()->text(5)";
+    while php(short).is_ok() {}
+    needs_php(short);
+    differ("fake()->unique()->name()", 400);
+}
+
+/// A class of the application waits for the project to register it. One of a package or of PHP itself needs PHP.
+#[test]
+fn a_class_that_nobody_registered_needs_no_php() {
+    use rust_backend::Refusal;
+    let said = |code: &str| {
+        rust_backend::php(code, vec![])
+            .map(|_| ())
+            .unwrap_err()
+            .to_string()
+    };
+    let lacks = r"the application in Rust lacks the class App\Services\Ledger: register it in the project's helpers";
+    for (code, asked) in [
+        (r"resolve(\App\Services\Ledger::class)", "resolve(Ledger)"),
+        (r"app(\App\Services\Ledger::class)", "resolve(Ledger)"),
+        (
+            r"app(\App\Services\Ledger::class, ['year' => 2026])",
+            "resolve(Ledger, [...])",
+        ),
+        (r"new \App\Services\Ledger(1)", "new Ledger"),
+        (r"\App\Services\Ledger::open()", "Ledger::open()"),
+        // No exception of PHP, which a catch of the test would take.
+        (
+            r"(function () { try { new \App\Services\Ledger(1); } catch (Throwable $e) { return 1; } })()",
+            "new Ledger",
+        ),
+    ] {
+        let said = said(code);
+        assert_eq!(said, format!("{lacks} ({asked})"), "{code}");
+        assert_eq!(rust_backend::refusal_of(&said), Some(Refusal::Class));
+        assert_eq!(rust_backend::skipped_php(&said), "");
+    }
+    for code in [
+        r"resolve(\Vendor\Billing\Ledger::class)",
+        r"new \Vendor\Billing\Ledger(1)",
+        r"\Vendor\Billing\Ledger::open()",
+        r"new \SplObjectStorage",
+    ] {
+        let said = said(code);
+        assert_eq!(
+            rust_backend::refusal_of(&said),
+            Some(Refusal::Php),
+            "{said}"
+        );
+    }
+    assert_eq!(
+        rust_backend::refusal_of(&format!("needs PHP (it stops at {lacks} (new Ledger))")),
+        Some(Refusal::Php)
+    );
+}
+
+/// Each as laravel/mcp has it: `Response`, `ResponseFactory` and `Server/Content/Text`.
+#[test]
+fn a_tool_of_mcp_answers_a_response() {
+    let run = |code: &str| rust_backend::php(code, vec![]);
+    let response = r"\Laravel\Mcp\Response";
+    for (code, wanted) in [
+        ("(string) R::text('Hi.')->content()", text("Hi.")),
+        ("R::text('Hi.')->isError()", Bool(false)),
+        ("R::error('No.')->isError()", Bool(true)),
+        ("'<'.R::error('No.')->content().'>'", text("<No.>")),
+        (
+            "(string) R::json(['a' => '/é', 'b' => [1]])->content()",
+            text("{\"a\":\"/é\",\"b\":[1]}"),
+        ),
+        (
+            "json_decode((string) R::json(['a' => 1])->content(), true)['a']",
+            Int(1),
+        ),
+        (
+            "R::structured(['a' => 1])->getStructuredContent()['a']",
+            Int(1),
+        ),
+        (
+            "(string) R::structured(['a' => 1])->responses()->first()->content()",
+            text("{\"a\":1}"),
+        ),
+        ("R::text('Hi.') instanceof R", Bool(true)),
+        (
+            r"(new \Laravel\Mcp\Request(['task' => ['id' => 7]]))->get('task.id')",
+            Int(7),
+        ),
+        (
+            r"(new \Laravel\Mcp\Request(['id' => 7]))->get('other', 'none')",
+            text("none"),
+        ),
+    ] {
+        let code = code.replace("R::", &format!("{response}::"));
+        let code = code.replace("instanceof R", &format!("instanceof {response}"));
+        assert_eq!(run(&code).unwrap(), wanted, "{code}");
+    }
+    for code in ["R::image('x')", "R::text('Hi.')->role()"] {
+        let error = run(&code.replace("R::", &format!("{response}::"))).unwrap_err();
+        assert!(error.to_string().contains("needs PHP"), "{error}");
+    }
+}
+
+#[test]
+fn a_closure_has_its_static_variables() {
+    // What PHP gives for each.
+    for (code, php) in [
+        (
+            r#"$f = function () { static $n = 0; return ++$n; }; return [$f(), $f(), $f()];"#,
+            r#"[1,2,3]"#,
+        ),
+        (
+            r#"$make = function () { return function () { static $n = 0; return ++$n; }; }; $a = $make(); $b = $make(); return [$a(), $a(), $b()];"#,
+            r#"[1,2,1]"#,
+        ),
+        (
+            r#"$f = function () { static $n = 5; return ++$n; }; $f(); $g = $f->bindTo(new ArrayObject()); return [$g(), $g(), $f()];"#,
+            r#"[7,8,7]"#,
+        ),
+        (
+            r#"$f = function () { static $n; $n ??= 3; $n++; return $n; }; return [$f(), $f()];"#,
+            r#"[4,5]"#,
+        ),
+        (
+            r#"$f = function () { foreach ([1, 2] as $x) { static $seen = []; $seen[] = $x; } return $seen; }; $f(); return $f();"#,
+            r#"[1,2,1,2]"#,
+        ),
+        (
+            r#"$f = function () { static $n = 0; $n++; $g = function () { static $n = 10; return ++$n; }; return [$n, $g(), $g()]; }; $f(); return $f();"#,
+            r#"[2,11,12]"#,
+        ),
+        (
+            r#"$f = function () { static $n = 0; $n++; return fn () => $n; }; $a = $f(); $b = $f(); return [$a(), $b()];"#,
+            r#"[1,2]"#,
+        ),
+        (
+            r#"$n = 50; $f = function () use ($n) { static $m = 1; $m += $n; return $m; }; return [$f(), $f(), $n];"#,
+            r#"[51,101,50]"#,
+        ),
+        (
+            r#"$f = function (int $i) use (&$f) { static $n = 0; $n++; return $i > 0 ? $f($i - 1) : $n; }; return [$f(2), $f(0)];"#,
+            r#"[3,4]"#,
+        ),
+        (
+            r#"$o = new ArrayObject([3, 1]); $up = false; return $o->{$up ? "getFlags" : "count"}();"#,
+            r#"2"#,
+        ),
+        (
+            r#"$o = (object) ["a" => 1, "b" => 2]; return $o->{true ? "b" : "a"};"#,
+            r#"2"#,
+        ),
+    ] {
+        let given = rust_backend::php(
+            &format!("json_encode((function () {{ {code} }})())"),
+            vec![],
+        );
+        let given = given.map_err(|error| error.to_string());
+        assert_eq!(given, Ok(text(php)), "{code}");
+    }
+    let given = rust_backend::php("(function () { global $n; return $n; })()", vec![]);
+    assert!(given.is_err_and(|error| error.to_string().contains("needs PHP (global $n")));
+}
+
+#[test]
+fn simplexml_reads_as_in_php() {
+    let xml = r#"<?xml version="1.0"?><f:a xmlns:f="urn:f" v="1" f:w="2"><Head n="7">x<b>y</b>z</Head><L q="1"><D>uno</D></L><L q="2"><D>dos</D><D>tres</D></L><f:P>p</f:P><E/><N> 12.50 </N><C><![CDATA[a&b]]></C><!-- c --></f:a>"#;
+    let asked = |code: &str| {
+        let code = format!(
+            "json_encode((function (string $xml) {{ $x = simplexml_load_string($xml); return {code}; }})($xml))"
+        );
+        rust_backend::php(&format!("{code}\0xml"), vec![text(xml)])
+            .map_err(|error| error.to_string())
+    };
+    // What PHP gives for each.
+    for (code, php) in [
+        (r#"(string) $x->Head"#, r#""xz""#),
+        (r#"(string) $x->L->D"#, r#""uno""#),
+        (r#"(string) $x->L[1]->D[1]"#, r#""tres""#),
+        (
+            r#"[count($x), count($x->L), count($x->L[1]), count($x->L[1]->D), $x->L->count()]"#,
+            r#"[6,2,2,2,2]"#,
+        ),
+        (
+            r#"[isset($x->L), isset($x->Nope), isset($x->L[1]), isset($x->L[5]), isset($x->L->D), isset($x->L->Nope), isset($x['v']), isset($x['w'])]"#,
+            r#"[true,false,true,false,true,false,true,false]"#,
+        ),
+        (
+            r#"[$x->L[5], $x['nope'], $x->Nope ?? 'none', $x->Nope->Sub ?? 'none', $x->L->Nope ?? 'none']"#,
+            r#"[null,null,"none","none","none"]"#,
+        ),
+        (
+            r#"[(string) $x['v'], (string) $x->L[1]['q'], (string) $x->L['q']]"#,
+            r#"["1","2","1"]"#,
+        ),
+        (
+            r#"[(float) $x->N, (int) $x->N, (string) $x->N]"#,
+            r#"[12.5,12," 12.50 "]"#,
+        ),
+        (r#"(string) $x->C"#, r#""a&b""#),
+        (r#"[$x->getName(), $x->L->getName()]"#, r#"["a","L"]"#),
+        (
+            r#"[$x->E == '', $x->Head == 'xz', $x->L[0]->D.'!', (bool) $x->E]"#,
+            r#"[true,true,"uno!",true]"#,
+        ),
+        (
+            r#"array_map(fn ($l) => (string) $l->D, iterator_to_array($x->L, false))"#,
+            r#"["uno","dos"]"#,
+        ),
+        (
+            r#"array_map(fn ($l) => count($l), iterator_to_array($x->L))"#,
+            r#"{"L":2}"#,
+        ),
+        (
+            r#"(function () use ($x) { $r = []; foreach ($x->L as $k => $l) { $r[] = [$k, (string) $l['q'], count($l)]; } return $r; })()"#,
+            r#"[["L","1",1],["L","2",2]]"#,
+        ),
+        (
+            r#"(function () use ($x) { $r = []; foreach ($x as $k => $l) { $r[] = $k; } foreach ($x->L[1]->D as $l) { $r[] = (string) $l; } foreach ($x->L as $l) { foreach ($l as $d) { $r[] = (string) $d; } } return $r; })()"#,
+            r#"["Head","L","L","E","N","C","dos","tres","uno","dos","tres"]"#,
+        ),
+        (
+            r#"array_map(fn ($n) => (string) $n, $x->xpath("//D"))"#,
+            r#"["uno","dos","tres"]"#,
+        ),
+        (r#"(string) $x->xpath("L[2]/D")[0]"#, r#""dos""#),
+        (r#"(string) ($x->xpath("//Z")[0] ?? "")"#, r#""""#),
+        (
+            r#"[(string) $x->xpath("f:P")[0], (string) $x->L[1]->xpath("D")[1], (string) $x->xpath("//L/@q")[1]]"#,
+            r#"["p","tres","2"]"#,
+        ),
+        (
+            r#"[$x->registerXPathNamespace('g', 'urn:f'), (string) $x->xpath('//g:P')[0]]"#,
+            r#"[true,"p"]"#,
+        ),
+        (
+            r#"(string) (new SimpleXMLElement('<a><b>1</b></a>'))->b"#,
+            r#""1""#,
+        ),
+        (r#"$x instanceof SimpleXMLElement"#, r#"true"#),
+    ] {
+        assert_eq!(asked(code), Ok(text(php)), "{code}");
+    }
+    for code in [
+        r#"$x->Nope"#,
+        r#"empty($x->E)"#,
+        r#"json_encode($x->L)"#,
+        r#"(array) $x->L"#,
+        r#"$x->L == $x->L"#,
+        r#"$x->children("f", true)"#,
+        r#"$x->asXML()"#,
+    ] {
+        assert!(asked(code).is_err(), "{code}: {:?}", asked(code));
+    }
+}
+
+#[test]
+fn a_fault_of_soap_is_an_exception_with_its_own_properties() {
+    // What PHP gives for each.
+    for (code, php) in [
+        (
+            r#"(function () { $e = new SoapFault('HTTP 502', 'Bad'); return json_encode([$e->getMessage(), $e->getCode(), $e->faultcode, $e->faultstring, $e->faultactor, $e->detail, $e->getPrevious()]); })()"#,
+            r#"["Bad",0,"HTTP 502","Bad",null,null,null]"#,
+        ),
+        (
+            r#"(function () { try { throw new SoapFault('WSDL', 'x'); } catch (Exception $e) { return json_encode([$e instanceof SoapFault, $e instanceof Throwable, $e instanceof RuntimeException, $e::class]); } })()"#,
+            r#"[true,true,false,"SoapFault"]"#,
+        ),
+    ] {
+        let found = rust_backend::php(code, Vec::new()).map_err(|error| error.to_string());
+        assert_eq!(found, Ok(text(php)), "{code}");
+    }
+}
+
+#[test]
+fn a_date_goes_to_the_second_of_a_timestamp() {
+    let found = rust_backend::php(
+        r#"(function () { $date = \Carbon\Carbon::parse('2026-03-04 05:06:07.5'); $other = $date->setTimestamp(1700000000); return json_encode([$date->getTimestamp(), $other->format('Y-m-d H:i:s.u'), $date->format('Y-m-d H:i:s.u')]); })()"#,
+        Vec::new(),
+    );
+    assert_eq!(
+        found.map_err(|error| error.to_string()),
+        Ok(text(
+            r#"[1700000000,"2023-11-14 22:13:20.000000","2023-11-14 22:13:20.000000"]"#
+        ))
+    );
+}
+
+/// The variable that a call writes belongs to the function, so the value given from outside is that of the other one.
+#[test]
+fn what_a_call_writes_in_a_function_is_not_taken_from_outside() {
+    for body in [
+        "preg_match('#(a)#', 'a', $found);",
+        "$count = preg_match_all('#(a)#', 'a', $found);",
+        "if (preg_match('#(a)#', 'a', $found)) { $letter = $found[1]; }",
+        "parse_str('a=1', $found);",
+        "str_replace('a', 'b', 'a', $found);",
+    ] {
+        let code = format!(
+            "(function (string $given) {{ {body} return [$given, $found !== null]; }})($given)"
+        );
+        let read = rust_backend::php(&code, vec![Value::from("x")]).unwrap();
+        assert_eq!(read, list![text("x"), Bool(true)], "{body}");
+    }
 }

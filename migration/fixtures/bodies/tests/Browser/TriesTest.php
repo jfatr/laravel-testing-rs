@@ -53,3 +53,8 @@ it('goes on with the next one from a catch', function () {
     expect($this->firstOf($page, 'Lamp', 'Chair'))->toBeNull();
     $page->assertTitle('....');
 });
+it('expects what a method throws in the place of a check', function () {
+    $page = visit('/orders');
+    expect(fn () => $this->mustBeAt($page, '/nowhere'))->toThrow(LogicException::class, 'the order is not at [/nowhere]');
+    $page->assertSee('Orders');
+});

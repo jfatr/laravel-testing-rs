@@ -1,3 +1,4 @@
+use crate::process::Start;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -222,7 +223,7 @@ pub fn run(workspace: &Workspace, options: &Options) -> Result<i32> {
                 println!("{}", shell_line(&command));
                 return Ok(0);
             }
-            Ok(command.status()?.code().unwrap_or(1))
+            Ok(command.finish()?.code().unwrap_or(1))
         }
         Runner::Cargo => run_with_libtest(workspace, options, &selection, artifacts.as_deref()),
     }
@@ -246,7 +247,7 @@ fn run_with_libtest(
             println!("{}", shell_line(&command));
             return Ok(0);
         }
-        return Ok(command.status()?.code().unwrap_or(1));
+        return Ok(command.finish()?.code().unwrap_or(1));
     }
     let fresh;
     let artifacts = if let Some(built) = built {
@@ -286,7 +287,7 @@ fn run_with_libtest(
                 continue;
             }
             eprintln!("tia: running {id}");
-            if !command.status()?.success() {
+            if !command.finish()?.success() {
                 code = 101;
             }
         }
@@ -297,7 +298,7 @@ fn run_with_libtest(
 fn nextest_available() -> bool {
     Command::new("cargo")
         .args(["nextest", "--version"])
-        .output()
+        .answer()
         .is_ok_and(|output| output.status.success())
 }
 

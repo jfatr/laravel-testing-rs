@@ -25,7 +25,7 @@ skeleton() (
     composer remove --dev phpunit/phpunit --no-interaction --quiet
     composer config allow-plugins.pestphp/pest-plugin true
     composer require laravel/octane:^2 staudenmeir/eloquent-json-relations franzose/closure-table spatie/laravel-translatable --no-interaction --quiet
-    composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 -W --no-interaction --quiet
+    composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 laravel-json-api/testing -W --no-interaction --quiet
 )
 skeleton &
 skeleton=$!
@@ -75,7 +75,7 @@ done
 rm app/tests/Feature/SqliteRowsTest.php
 
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=127 rows=131
+cases=325 rows=333
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
@@ -90,9 +90,16 @@ apart 'goes through the create() of the factory'
 if rust --config apart.toml > apart.log 2>&1; then cat apart.log; exit 1; fi
 grep -q 'matches no case' apart.log || { cat apart.log; exit 1; }
 apart 'it goes through the create() of the factory'
-suite pipeline --config apart.toml --output apart-out | grep "$cases passed, 0 skipped, 0 failed of $cases cases"
+# A case that skips itself is none of those that passed, on both.
+cp skips/SkippedTest.php app/tests/Feature/
+suite translate
+suite contexts
+suite pipeline --config apart.toml --output apart-out | grep "$cases passed, 1 skipped, 0 failed of $((cases+1)) cases"
 rust --config apart.toml | tee apart.log
-grep -q "test result: ok. $((cases-1)) passed; 0 failed; 0 ignored" apart.log
+grep -q "test result: ok. $((cases-1)) passed; 1 skipped; 0 failed; 0 ignored" apart.log
+grep -q "^Rust backend: $((cases-1)) passed, 1 skipped, 0 failed of $cases cases" apart.log
+grep -q '^- tests/Feature/SkippedTest.php: it waits for a service that is not here: no service here$' apart.log
+rm app/tests/Feature/SkippedTest.php
 grep -q '^- 1 of tests/Feature/FactoryTest.php ("it goes through the create() of the factory"): its events are of PHP' apart.log
 rm app/tests/Feature/FactoryTest.php
 
@@ -104,21 +111,27 @@ cp data/UserFactory.php app/database/factories/
 cp data/{Team,Badge}Factory.php app/database/factories/
 cp data/{Team,Badge}.php app/app/Models/
 cp data/2026*.php app/database/migrations/
+cp data/Elsewhere.php app/tests/
 cp app/config/app.php app.php
 cp app/config/database.php database.php
 sed "s|'timezone' => 'UTC'|'timezone' => 'Europe/Madrid'|" app.php > app/config/app.php
 sed "s|'sslmode' =>|'timezone' => 'Europe/Madrid', 'sslmode' =>|" database.php > app/config/database.php
 grep -q Madrid app/config/app.php && grep -q Madrid app/config/database.php
+# The column of a shared table that says whose row it is, which no test names.
+echo "<?php return ['models' => ['tenant' => App\\Models\\Team::class, 'tenant_key_column' => 'team_of_the_row'], 'bootstrappers' => []];" > app/config/tenancy.php
 { echo 'rust_data = true'; cat laravel-testing.toml; } > data.toml
 suite translate
 suite contexts
 env -u CARGO_BUILD_BUILD_DIR LARAVEL_TESTING_RS_DATA_CHECK=1 "$bin" laravel-test suite test --config data.toml --output data-out | tee data.log
 grep -q "$rows passed, 0 skipped, 0 failed of $rows cases" data.log
-grep -qE '^Factories: [1-9][0-9]* in Rust, 6 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 0 in PHP' data.log
+# The questions are those of a model with a global scope, of another connection, with a prefix and without its row. One
+# factory gives a column whose mutator has no Rust form there.
+grep -qE '^Factories: [1-9][0-9]* in Rust, 9 in PHP\. Questions about the rows: [1-9][0-9]* in Rust, 6 in PHP' data.log
 if grep -q 'Differs' data.log; then exit 1; fi
-rm app/tests/Feature/RowsTest.php
+grep -rq --include='*.rs' '"tenancy.models.tenant_key_column", .*team_of_the_row' .laravel-test
+rm app/tests/Feature/RowsTest.php app/config/tenancy.php
 mv factory.php app/database/factories/UserFactory.php
-rm app/database/migrations/2026* app/database/factories/{Team,Badge}Factory.php app/app/Models/{Team,Badge}.php
+rm app/database/migrations/2026* app/database/factories/{Team,Badge}Factory.php app/app/Models/{Team,Badge}.php app/tests/Elsewhere.php
 mv app.php database.php app/config/
 
 # Cases that expect of a fake what the application didn't do fail on both. Those that ask what
@@ -127,7 +140,7 @@ cp fakes/*.php app/tests/Feature/
 suite translate
 suite contexts
 if suite pipeline --output fakes-out tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php > php-fakes.log 2>&1; then cat php-fakes.log; exit 1; fi
-grep -q '35 passed, 0 skipped, 23 failed of 58 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
+grep -q '86 passed, 0 skipped, 30 failed of 116 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
 
 # An application in Rust that keeps the language it answers in elsewhere leaves APP_LOCALE as it was: nobody chose that one.
 cp language/LanguageTest.php app/tests/Feature/
@@ -147,25 +160,78 @@ export PGHOST=127.0.0.1 PGPORT=$port PGUSER=suite
 # In one run, which compiles the four files once.
 if rust tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
 found() { [[ $(grep -cE "$2" fails.log) == "$1" ]] || { cat fails.log; echo "Expected $1 of: $2"; exit 1; }; }
-found 1 'test result: FAILED\. 0 passed; 59 failed; 0 ignored'
+found 1 'test result: FAILED\. 0 passed; 117 failed; 0 ignored'
 found 1 "^it .*: the PostgreSQL server closed the case's connection"
-found 23 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
+found 25 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
+# What the page answered takes lines of its own between the name of the case and this.
+found 1 '\[last request: GET /api/rate -> 500: .+\]$'
+found 1 '^it .*: Method critical\(\) should be called exactly 1 times but called 0 times'
+found 1 "^it .*: the application in Rust lacks the class App.Support.Counter: register it in the project's helpers \(resolve\(Counter\)\)"
+found 1 "^it .*: the application in Rust lacks the method Till->total\(\): register it in the project's helpers"
+found 1 '^Of 117 that failed, [0-9]+ need PHP, 2 lack a class of the application in Rust and [0-9]+ fail for another reason'
+found 1 '^it fails in what it leaves for the end: .*It ends badly'
 found 4 '^it .*: needs PHP \(.* with a callback'
 found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
 found 2 "^it .*: needs PHP \(.* doesn't tell the PHP class of"
 found 2 '^it .*: needs PHP \(.*Bus::fake\(\).* after the application dispatched'
-found 4 "^it .*: needs PHP \(.*(which have one short name|their names don't tell)"
+found 3 '^it .*: needs PHP \((Check|Tidy)Account is unique'
+found 6 "^it .*: needs PHP \(.*(which have one short name|their names don't tell)"
 found 1 '^it runs a command .*: the application in Rust has no command `inspire`, which'
-found 2 '^it .*: needs PHP \(.* reads a binding of a query'
+found 3 '^it .*: needs PHP \(.* reads a binding of a query'
+found 3 '^it .*: needs PHP \(->(cursor|lazy)\(\) that is kept'
+found 1 '^it .*: needs PHP \(->increment\(\) of Draft, whose listener changes the model'
+found 3 '^it .*: needs PHP \(->.* of a relation that has a row attached twice'
 found 1 '^it .*: needs PHP \(->timestamps = true of Visit, whose dates are off'
 found 4 '^it .*: needs PHP \(the rule ".*" of a validator'
 found 1 '^it .*: needs PHP \(has\(\) of the relation newestReading of Dial'
 found 1 '^it .*: needs PHP \(the relation pastReading of Meter'
 found 1 '^it .*: needs PHP \(the title of SaidLetter, which reads its texts'
+found 1 '^it .*: needs PHP \(.*a query after ->each\(\), which leaves'
+found 1 '^it .*: needs PHP \(->groupBy\(\) of a query inside another'
+found 2 '^it .*: needs PHP \(.*whether two queries, or two requests, are equal'
+found 1 '^it .*: needs PHP \(a loose comparison\): .*clone'
+found 1 '^it .*: needs PHP \(.*what the test keeps in Context'
+found 1 '^it .*: needs PHP \(.*after the application ran'
+found 1 '^it .*: needs PHP \(.*a clone of \$this->jsonApi\(\)'
 found 1 '^it .*: needs PHP \(.*seal\(\)'
 found 1 '^it .*: needs PHP \(.*->named\(\) of a double that expects none'
 found 1 '^it .*: needs PHP \(the message of the rule boolean has more than its field'
 found 1 '^it .*: needs PHP \(a message of a validator for one field'
+found 1 '^it .*: needs PHP \(Chapter runs PHP on created: App\\Observers\\ChapterObserver@created, which stops at .*; then it failed: '
+found 1 '^it .*: needs PHP \(the listener that the test gives to User::creating\(\) changes the model'
+found 1 '^it .*: needs PHP \(app\(\)->afterResolving\(\) of RenameRequest: the application in Rust locked and wrote nothing'
+found 1 '^it .*: needs PHP \(expectsDatabaseQueryCount\(\) of a case that makes queries of its own'
+found 1 '^it .*: needs PHP \(->expectsQuestion\(\) of the command accounts:greet'
+found 1 '^it .*: needs PHP \(->getOriginal\(\) of email, which has an accessor'
+found 2 '^it .*: .*needs a text that is not empty'
+found 1 '^it asks a relation .*: needs PHP \(->ownVisits\(\)'
+found 2 '^it .*: needs PHP \(.*Ticket->notes has the cast Labels'
+found 2 '^it .*: needs PHP \(whether Parcel has its relation owner loaded'
+found 2 '^it reads a collection .*: needs PHP \(an array or a collection that the application wrote in the cache'
+found 1 '^it reads a case .*: needs PHP \(a text, a date or a case of an enum that the application wrote in the cache'
+found 1 '^it keeps a date: .*needs PHP \(Cache::put\(\) of'
+found 1 '^it reads what the constructor .*: needs PHP \(->seat of SeatTaken is not set'
+found 4 '^it .*: needs PHP \(the relation .* of Gauge has conditions or an order'
+found 1 '^it .*: needs PHP \(the default of the relation computedReading of Gauge'
+found 1 '^it runs a method that begins as a relation: '
+found 1 '^it .*: needs PHP \(Notification::assertNotSentTo\(\): several rows of users have the mail address'
+found 1 '^it .*: needs PHP \(->save\(\) of Keepsake, which is its own'
+found 1 '^it .*: needs PHP \(->forceDelete\(\) of Keeper, which has a delete\(\) of its own'
+found 1 '^it .*: needs PHP \(Log::critical\(\) of the application, which'
+found 1 '^it .*: needs PHP \(Queue::push\(\) with Bus::fake\(\)'
+found 1 '^it .*: needs PHP \(the type that PHP reads in the content of card\.txt'
+
+# What a case leaves of its lost connection is not of the next one, and one that skips itself is told from one that passed.
+mv app/tests/Feature/ClosedConnectionTest.php .
+cp lost/NextCasesTest.php app/tests/Feature/
+suite translate
+if rust --workers 1 tests/Feature/NextCasesTest.php > next.log 2>&1; then cat next.log; exit 1; fi
+grep -q 'test result: FAILED\. 1 passed; 1 skipped; 1 failed; 0 ignored' next.log || { cat next.log; exit 1; }
+grep -q '^Tests that were skipped: 1$' next.log || { cat next.log; exit 1; }
+grep -q '^- tests/Feature/NextCasesTest.php: it skips itself: offline$' next.log || { cat next.log; exit 1; }
+rm app/tests/Feature/NextCasesTest.php
+mv ClosedConnectionTest.php app/tests/Feature/
+suite translate
 
 # A schema that doesn't load: the error says which statement fails, once, and never has the schema.
 awk '{ print } /^crate = / { print "schema = \"broken.sql\"" }' laravel-testing.toml > broken.toml

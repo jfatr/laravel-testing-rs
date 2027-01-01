@@ -142,14 +142,17 @@ fn browser_json(value: &Value) -> Result<serde_json::Value> {
     Ok(match value {
         Null => Json::Null,
         Bool(value) => Json::from(*value),
-        Int(value) => Json::from(*value),
-        Float(value) => Json::from(*value),
+        Int(value) if value.unsigned_abs() <= 1 << 53 => Json::from(*value),
+        Float(value) if value.is_finite() => Json::from(*value),
+        Int(_) | Float(_) => return Err("needs PHP (a script of the page with this number)".into()),
         Text(bytes) => Json::from(std::str::from_utf8(bytes)?),
         Array(items) => {
-            let is_list = items
-                .iter()
-                .enumerate()
-                .all(|(at, (key, _))| matches!(key, Int(key) if *key == at as i64));
+            // The plugin writes an empty array as an object.
+            let is_list = !items.is_empty()
+                && items
+                    .iter()
+                    .enumerate()
+                    .all(|(at, (key, _))| matches!(key, Int(key) if *key == at as i64));
             if is_list {
                 let values = items.iter().map(|(_, value)| browser_json(value));
                 Json::Array(values.collect::<Result<_>>()?)
@@ -165,7 +168,7 @@ fn browser_json(value: &Value) -> Result<serde_json::Value> {
                 Json::Object(object)
             }
         }
-        _ => return Err("a script of the page cannot take this value".into()),
+        _ => return Err("needs PHP (a script of the page with this value)".into()),
     })
 }
 
@@ -310,25 +313,30 @@ async fn browser_check_document(
     of_all: bool,
 ) -> Result<()> {
     let tab = page.playwright().clone();
-    let (logged, failed) = laravel_browser::run(async move {
+    let (logged, failed, unknown) = laravel_browser::run(async move {
         let observed = tab.evaluate::<(), Option<(Vec<String>, Vec<String>, bool)>>(
             "(() => { const said = window.__pestBrowser; const texts = list => (list ?? []).map(entry => String(entry.message)); return said ? [texts(said.consoleLogs), texts(said.jsErrors), said.began === true] : null; })()",
             None,
         ).await?;
         let (mut logged, mut failed, began) = observed.unwrap_or((vec![], vec![], true));
+        let mut unknown = false;
         // What the first document said before the script that writes it down, only the browser knows.
         if began || of_all {
             let (log, error) = TestApp::first_document_signals(&tab).await?;
-            if log && logged.is_empty() { logged.push("a log that only the browser has".into()); }
-            if error && failed.is_empty() { failed.push("an error that only the browser has".into()); }
+            if log == Some(true) && logged.is_empty() { logged.push("a log that only the browser has".into()); }
+            if error == Some(true) && failed.is_empty() { failed.push("an error that only the browser has".into()); }
+            unknown = logs && logged.is_empty() && log.is_none() || errors && failed.is_empty() && error.is_none();
         }
-        Ok::<_, laravel_browser::playwright_rs::Error>((logged, failed))
+        Ok::<_, laravel_browser::playwright_rs::Error>((logged, failed, unknown))
     }).await?;
     if logs && !logged.is_empty() {
         return Err(format!("unexpected console.log in current document: {}", logged.join(", ")).into());
     }
     if errors && !failed.is_empty() {
         return Err(format!("unexpected JavaScript error in current document: {}", failed.join(", ")).into());
+    }
+    if unknown {
+        return Err("needs PHP (the browser keeps the last 200 messages of its console, and the page wrote more)".into());
     }
     Ok(())
 }
@@ -344,6 +352,8 @@ async fn browser_init_script(page: &laravel_browser::Page, script: String) -> Re
 fn browser_failed(outcome: std::thread::Result<Result<()>>, message: Option<String>) -> Result<()> {
     let said = match outcome {
         Ok(Ok(())) => return Err("expected a check of the page to fail".into()),
+        // What Rust cannot know is no failure of the page.
+        Ok(Err(error)) if error.to_string().starts_with("needs PHP (") => return Err(error),
         Ok(Err(error)) => error.to_string(),
         Err(panic) => match panic.downcast::<String>() {
             Ok(text) => *text,

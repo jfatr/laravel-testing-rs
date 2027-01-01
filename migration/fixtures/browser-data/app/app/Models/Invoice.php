@@ -8,7 +8,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
-/** Its number comes from a service once the row exists: that has no form in Rust. */
+/** Its number comes from a service once the row exists. The port does not hear that, on purpose: its case must say so. */
 #[ObservedBy(InvoiceObserver::class)]
 class Invoice extends Model
 {

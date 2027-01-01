@@ -306,11 +306,10 @@ impl Visit {
             }
         }
         let page = self.page()?;
-        self.can_be_quiet(ready)?;
-        say(
-            "page.goto",
-            page.goto_until(url.as_str(), ready, limit).await,
-        )
+        let reached = page.goto_until(url.as_str(), ready, limit).await;
+        say("page.goto", reached)?;
+        // The frames are those of the page that it reached.
+        self.can_be_quiet(ready)
     }
 
     /// A frame of another process may still ask for something, and this engine doesn't see it.

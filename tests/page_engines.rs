@@ -333,6 +333,14 @@ fn both_hosts_answer_alike() {
     let (mut holds, mut fails) = (BTreeSet::new(), BTreeSet::new());
     for (at, [node, direct]) in &results {
         let name = CASES[*at].name;
+        // Two lists without headers are alike too.
+        if CASES[*at].calls.contains("\"/headers\"")
+            && !node
+                .iter()
+                .any(|one| one.answer.to_lowercase().contains("user-agent:"))
+        {
+            wrong.push(format!("{name}: the page with the headers has none"));
+        }
         for (one, other) in node.iter().zip(direct) {
             let (expected, told) = (one.told(), other.told());
             if is_printing {
@@ -555,7 +563,10 @@ fn a_browser_that_stops_is_not_lent_again() {
     let chrome = directory.path().join("chrome");
     std::fs::write(
         &chrome,
-        format!("#!/bin/sh\nexec '{}' '{mark}' \"$@\"\n", real.display()),
+        format!(
+            "#!/bin/sh\nexec '{}' '{mark}' \"$@\"\n",
+            real.display().to_string().replace('\'', "'\\''")
+        ),
     )
     .unwrap();
     let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);

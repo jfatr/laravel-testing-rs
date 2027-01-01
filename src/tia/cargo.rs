@@ -1,3 +1,4 @@
+use crate::process::Start;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -119,8 +120,7 @@ pub fn workspace(dir: &Path, cargo_args: &[String]) -> Result<Workspace> {
         .current_dir(dir)
         .args(["metadata", "--format-version=1"])
         .args(feature_args(cargo_args))
-        .stderr(Stdio::inherit())
-        .output()
+        .answer_with(Stdio::inherit())
         .context("running cargo metadata")?;
     if !output.status.success() {
         bail!("cargo metadata failed");
@@ -252,7 +252,7 @@ pub fn build_tests(
             }
         }
     }
-    let mut child = command.spawn().context("running cargo test --no-run")?;
+    let mut child = command.launch().context("running cargo test --no-run")?;
     let stdout = child.stdout.take().unwrap();
     let mut artifacts = Vec::new();
     for line in BufReader::new(stdout).lines() {
@@ -421,7 +421,7 @@ pub fn wrap_rustc(args: &[String]) -> Result<i32> {
     if is_crate && !is_build_script && !is_proc_macro {
         command.args(["-C", "instrument-coverage"]);
     }
-    Ok(command.status()?.code().unwrap_or(1))
+    Ok(command.finish()?.code().unwrap_or(1))
 }
 
 #[cfg(test)]

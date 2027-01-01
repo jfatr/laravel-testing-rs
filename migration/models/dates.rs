@@ -3,7 +3,7 @@
 //! of a model therefore holds the stored text: `now_as_stored` writes one, and `moment_of` reads one.
 use laravel::model::Faker;
 use laravel::time::civil::{Date, Time};
-use laravel::time::tz::TimeZone;
+use laravel::time::tz::{AmbiguousOffset, TimeZone};
 use laravel::time::{Dates, Timestamp, ToSpan, ZonedDateTime};
 
 const APP_TIMEZONE: &str = "APP_TIMEZONE_NAME";
@@ -41,9 +41,14 @@ pub fn now_as_stored() -> Timestamp {
     stored(&now())
 }
 
-/// The moment that a stored date names.
+/// The moment that a stored date names. Of an hour that the clocks repeat PHP takes the second one only where
+/// its offset is also the one at that time in UTC.
 pub fn moment_of(stored: Timestamp) -> Option<Timestamp> {
-    zone().to_ambiguous_timestamp(TimeZone::UTC.to_datetime(stored)).later().ok()
+    let time = zone().to_ambiguous_timestamp(TimeZone::UTC.to_datetime(stored));
+    match time.offset() {
+        AmbiguousOffset::Fold { after, .. } if zone().to_offset(stored) == after => time.later().ok(),
+        _ => time.compatible().ok(),
+    }
 }
 
 /// A date for a column that has a timezone.
@@ -59,6 +64,11 @@ pub fn now_as_instant() -> Timestamp {
 /// A day as Eloquent stores it in a column with a time.
 pub fn midnight(day: Date) -> Timestamp {
     TimeZone::UTC.to_timestamp(day.to_datetime(Time::midnight())).expect("a date within range")
+}
+
+/// A date with a time as Eloquent shows it under a cast to `date`.
+pub fn day(at: Timestamp) -> Timestamp {
+    midnight(TimeZone::UTC.to_datetime(at).date())
 }
 
 pub fn start_of_day(at: ZonedDateTime) -> ZonedDateTime {
@@ -98,5 +108,5 @@ pub fn read(text: &str) -> Timestamp {
 
 /// `Carbon::parse()` of a date without its timezone.
 pub fn parse(text: &str) -> ZonedDateTime {
-    zone().to_ambiguous_zoned_datetime(TimeZone::UTC.to_datetime(read(text))).compatible().expect("a date within range")
+    moment_of(read(text)).expect("a date within range").to_zoned_datetime(zone())
 }

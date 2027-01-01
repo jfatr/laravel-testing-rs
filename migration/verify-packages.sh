@@ -284,4 +284,5 @@ PHP
 translate Less
 if "$dest/Less/run" --test-threads=2 2>&1 | cat > "$dest/log"; then cat "$dest/log"; exit 1; fi
 grep -q '0 passed; 23 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
-for method in 'Box::fill' 'Box::each'; do count=$([ "$method" = 'Box::fill' ] && echo 7 || echo 2); test "$(grep -c "reference parameter of .*$method" "$dest/log")" -ge "$count" || { echo "missing: $method"; cat "$dest/log"; exit 1; }; done
+# The other cases that fill a variable get its new value, as in PHP, so their last check fails.
+for method in 'Box::fill' 'Box::each'; do count=$([ "$method" = 'Box::fill' ] && echo 3 || echo 2); test "$(grep -c "reference parameter of .*$method" "$dest/log")" -ge "$count" || { echo "missing: $method"; cat "$dest/log"; exit 1; }; done

@@ -1,7 +1,7 @@
 // The tables of the PHP application's test database: the migration of the crates that `suite rust` and
 // `suite browser` write, which add SCHEMA, the text of schema.sql.
 
-use laravel::db::{AssertSqlSafe, DatabaseError, Transaction};
+use laravel::db::{AssertSqlSafe, DatabaseError, Driver, Transaction};
 use std::sync::{Mutex, PoisonError};
 
 /// Why the tables couldn't be made, in this run. The cases that come after don't try again.
@@ -11,11 +11,17 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     if let Some(cause) = CAUSES.lock().unwrap_or_else(PoisonError::into_inner).first() {
         return Err(failure(told(cause)));
     }
-    let mut attempt = tx.begin().await?;
-    let Err(error) = run(&mut attempt, SCHEMA).await else {
-        return attempt.commit().await;
+    let (error, undone) = if matches!(tx.driver(), Driver::MySql | Driver::MariaDb) {
+        // Each CREATE TABLE commits there, and takes away the savepoint that an attempt would go back to.
+        let Err(error) = run(tx, SCHEMA).await else { return Ok(()) };
+        (error, false)
+    } else {
+        let mut attempt = tx.begin().await?;
+        let Err(error) = run(&mut attempt, SCHEMA).await else {
+            return attempt.commit().await;
+        };
+        (error, attempt.rollback().await.is_ok())
     };
-    let undone = attempt.rollback().await.is_ok();
     let cause = message(&error);
     let (cause, place) = if cause == "out of shared memory" {
         // One statement at a time would take as many locks again.

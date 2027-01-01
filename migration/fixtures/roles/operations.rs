@@ -357,7 +357,23 @@ async fn session(tab: &Tab, context: &BrowserContext, notes: &mut Notes, url: &s
     tab.reload(None).await?;
     let early: Option<String> = tab.evaluate("window.first", None::<&()>).await?;
     notes.add("early", early);
-    context.set_storage_state(state).await
+    let places = |cookies: Vec<Cookie>| {
+        let mut all: Vec<_> = cookies
+            .into_iter()
+            .map(|c| (c.name, c.value, c.domain))
+            .collect();
+        all.sort();
+        all
+    };
+    let before = places(state.cookies.clone());
+    context.set_storage_state(state).await?;
+    let after = places(context.cookies(None).await?);
+    let theme = tab.local_storage().get_item("theme").await?;
+    notes.add("cookies again", &after);
+    notes.add("theme again", &theme);
+    assert_eq!(after, before, "the cookies that came back");
+    assert_eq!(theme.as_deref(), Some("it's \"dark\""), "the storage that came back");
+    Ok(())
 }
 
 async fn requests(tab: &Tab, context: &BrowserContext, notes: &mut Notes, url: &str) -> Answer {

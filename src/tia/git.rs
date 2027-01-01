@@ -1,3 +1,4 @@
+use crate::process::Start;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -50,7 +51,7 @@ pub fn git(repo: &Path, args: &[&str]) -> Result<String> {
         .arg("-C")
         .arg(repo)
         .args(args)
-        .output()
+        .answer()
         .with_context(|| format!("running git {}", args.join(" ")))?;
     if !output.status.success() {
         bail!(

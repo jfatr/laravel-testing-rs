@@ -16,6 +16,13 @@ function must($condition,$node,$message){
 function called($e,$names){
     return $e instanceof E\FuncCall && $e->name instanceof Name && $e->name->isUnqualified() && in_array((string)$e->name,$names,true);
 }
+// expects('posts') of laravel-json-api names the type of the answer. It is not an expectation of a mock.
+function expectsJsonApi($e): bool {
+    if ((string)$e->name!=='expects') return false;
+    for ($from=$e->var; $from instanceof E\MethodCall; $from=$from->var)
+        if ($from->name instanceof PhpParser\Node\Identifier && (string)$from->name==='jsonApi') return true;
+    return false;
+}
 function argsOf($expr,$n){
     must(count($expr->args)===$n,$expr,"argument count");
     $args=[];
@@ -47,6 +54,20 @@ function saveNew(string $path, string $contents): void
         if (fwrite($stream, $contents) !== strlen($contents)) throw new RuntimeException("Cannot write $path");
     } finally {
         fclose($stream);
+    }
+}
+
+// Writes where its file is in the place of __DIR__ and __FILE__, for code that is copied to another one.
+final class SourcePlace extends NodeVisitorAbstract
+{
+    public function __construct(private string $file, private bool $classes) {}
+
+    public function enterNode(Node $node)
+    {
+        if (!$this->classes && $node instanceof Node\Stmt\ClassLike) return PhpParser\NodeVisitor::DONT_TRAVERSE_CHILDREN;
+        if ($node instanceof S\MagicConst\Dir) return new S\String_(dirname($this->file),['sourceDirectory'=>true]+$node->getAttributes());
+        if ($node instanceof S\MagicConst\File) return new S\String_($this->file,$node->getAttributes());
+        return null;
     }
 }
 

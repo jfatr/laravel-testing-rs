@@ -1,0 +1,1 @@
+[[{"id":"1","text":"a \"b\";\nc","column_3":"x"},{"id":"2","text":"ñ","column_3":""},{"id":"3","text":null,"column_3":null}],[{"1":"2","a \"b\";\nc":"ñ","x":""},{"1":"3","a \"b\";\nc":null,"x":null}]]

@@ -348,6 +348,9 @@ SOURCE);
 check(!$conditions['review'] && $conditions['cases'][0]['assertions']===11 &&
     str_contains($generated,'if let Some(attribute)') && str_contains($generated,'TestApp::locator_count(&group).await?'),
     'count potential checks, including a conditional attribute check and a complete radio group');
+[$nullable,$generated]=translatePest('<?php test("asks for a computed value of the query",function(){ $page=visit("/"); $expected=$page->script("() => null"); $page->assertQueryStringHas("tag",$expected); });');
+check(!$nullable['review'] && str_contains($generated,'None => format!("() => {} !== null"') && str_contains($generated,'Some(value) => format!("() => {} === {}"'),
+    'a computed null asks only whether the query has the name');
 
 [$absence,$generated]=translatePest(<<<'SOURCE'
 <?php
@@ -867,6 +870,9 @@ check(str_starts_with(BrowserCompiler::engineSummary($chosen['cases']),"Browser 
 putenv('LARAVEL_TEST_BROWSER_SERVER=case');
 [$served,$code]=translatePest("<?php it('opens',fn () => visit('/demo')->assertSee('Hello'));");
 check($served['cases'][0]['engine']==='direct' && str_contains($code,'browser.serve_from('),'a case with its own server is for the direct engine');
+// After a page of another host, a URL of the application is of that host; the one of a first visit gives its path.
+[,$code]=translatePest("<?php it('hosts',function () { \$page = visit(route('a'))->withHost('acme.localhost'); \$page->navigate(route('b'))->assertSee('Hello'); });");
+check(str_contains($code,'browser.address_on(') && str_contains($code,'let target=browser.address(&browser_string('),'a URL of the host that the case visited');
 // The page of a case that gives it to code of the project is in PHP. Its engine depends on all that it can reach.
 $project=sys_get_temp_dir().'/page-direct-'.getmypid();
 mkdir("$project/tests/Browser",0700,true);
@@ -895,6 +901,11 @@ $driven=array_map(static fn($row)=>($row['page'] ?? 'rust').' '.($row['engine_re
 check($driven===['plain'=>'php direct','helpers'=>'php withinFrame','text'=>'php the selector li:near(','`group` → option'=>'php a click with position'] &&
     substr_count($code,'laravel_testing::direct::pages::run_case("plain", super::case_0)')===1 && substr_count($code,'pages::run_case(')===1 &&
     substr_count($code,'laravel_testing::direct::pages::socket(&dir.0)')===1,'a page of PHP has an engine too: '.json_encode($driven));
+$from=getcwd();
+chdir($project);
+[$near]=translatePest($pages,filename:'tests/Browser/ShopTest.php');
+chdir($from);
+check(array_column($near['cases'],'engine_reason','source')===array_column($held['cases'],'engine_reason','source'),'the project of a file is the same by its relative path');
 check(BrowserCompiler::engineSummary($held['cases'])==="Browser engines: 1 tests on the direct engine, 3 on Playwright\n".
     "  1 on Playwright: withinFrame\n  1 on Playwright: the selector li:near(\n  1 on Playwright: a click with position\n",'the summary counts the pages of PHP');
 // A hook of the file is of every test.
@@ -1038,6 +1049,7 @@ foreach ([
     ['page.playwright().locator(concat!("p", ":near(b)")).click(None).await.unwrap();','the selector p:near(b)'],
     ['page.click(concat!("li:nth-child(", 2, ") ", concat!("p", ":near(b)"))).await;','the selector li:nth-child(2) p:near(b)'],
     ['page.click(&("p:near(b)".to_string())).await;','the selector p:near(b)'],
+    ['let c = page.playwright().context().unwrap(); c.clear_cookies(ClearCookiesOptions::default().name_regex("^cart_", "")).await.unwrap();','ClearCookiesOptions::name_regex',$use."ClearCookiesOptions;\n"],
     ['let make = Some((async || { page.playwright().locator("a") })); let loc = make.unwrap()().await; loc.bounding_box().await.unwrap();','bounding_box'],
     ['let make = Some(|| page.playwright().locator("a")); make.unwrap()().bounding_box().await.unwrap();','bounding_box'],
     ['apply(&|| page.playwright().locator("a")).bounding_box().await.unwrap();','bounding_box',"fn apply<T>(make: &dyn Fn() -> T) -> T { make() }\n"],
@@ -1060,6 +1072,19 @@ foreach ([
     check($gap!==null && str_contains($gap,"the role adapter uses ") && str_contains($gap,$reason),"an adapter with $reason: ".json_encode($gap));
 }
 check($adapter('page.click("#a").await;')===null,'an adapter that fits');
+// A module of another file keeps its visibility, whose `crate` is not the path of anything.
+$folder=sys_get_temp_dir().'/adapter-'.getmypid();
+mkdir($folder,0700);
+file_put_contents("$folder/other.rs","pub(crate) fn two() -> u32 { 2 }\n");
+file_put_contents("$folder/roles.rs","#[path = \"other.rs\"]\npub(crate) mod other;\npub async fn sign_in(app: &crate::TestApp, page: &laravel_browser::Page, helper: &str, email: Option<&str>, modules: &[&str]) -> Result<(), String> { other::two(); Ok(()) }\n");
+$from=getcwd();
+chdir($folder);
+$one=RoleAdapter::at("$folder/roles.rs");
+chdir($from);
+check($one->gap===null && preg_match('/pub\s*\(\s*crate\s*\)\s*mod other\s*\{/',$one->source)===1 && preg_match('/pub\s*\(\s*crate\s*\)\s*fn two/',$one->source)===1 &&
+    !str_contains($one->source,' as crate'),'a visibility of the crate stays: '.$one->gap.$one->source);
+array_map(unlink(...),glob("$folder/*"));
+rmdir($folder);
 check($adapter('apply(&|at| page.playwright().locator(at)).click(None).await.unwrap(); let n = twice(|n| n + 1);',"fn apply<T>(make: &dyn Fn(&str) -> T) -> T { make(\"a\") }\nfn twice(add: impl Fn(u32) -> u32) -> u32 { add(add(1)) }\n")===null,'an adapter with helpers that take closures');
 check($adapter('let row = 1; page.click(&format!("#row-{row} >> text=\"{}\"", "a")).await; page.click(FORM).await; page.click(helper).await;',"const FORM: &str = \"form\";\n")===null,'an adapter with selectors that fit');
 foreach ([
@@ -1128,7 +1153,67 @@ foreach ([
     '$page = visit($this->portalUrl("/orders/".Order::query()->value("id"))); $page->assertSee("a");',
     '$look = function ($page) { $page->assertVisible("#a"); }; $page = visit("/"); $look($page);',
     'Order::query()->exists() || $this->order("Lamp"); visit("/orders")->assertSee("Lamp");',
+    // Its parent has a method of that name, which it calls.
+    '$this->seesTitle(visit("/orders"))->assertPathIs("/orders");',
 ] as $code) check(($got=$body($code))[0]===null && str_contains($got[1],'browser.visit'),"Rust whole: $code: ".$got[0]);
+// toThrow() reads the class of the exception: the try of the method stays, with Playwright's page in it.
+foreach ([
+    '$user = $this->member("a@example.test"); expect(fn () => $this->sendSignIn($page, $user))->toThrow(RuntimeException::class, "the shop answered");'=>['PHPUnit\\\\Framework\\\\ExpectationFailedException','nobody signed in: '],
+    'expect(fn () => $this->mustBeAt($page, "/a"))->toThrow(LogicException::class);'=>['RuntimeException','the order is not at ['],
+] as $code=>[$caught,$text]) {
+    [$report,$rust]=translatePest("<?php\nuses(Tests\\Concerns\\TriesPages::class);\nit('one', function () {\n\$page = visit('/');\n$code\n});\n",filename:"$bodies/tests/Browser/TriesTest.php");
+    $reason=$report['cases'][0]['page_reason'] ?? $report['cases'][0]['reason'] ?? null;
+    check($reason===null && str_contains($rust,'error.classes.check("toContain",&text("'.$caught.'"))?') && str_contains($rust,"text(\"$text\")"),"the exception of a method in a try: $code: $reason");
+}
+// The page opens at the first look of the run that has one, after what PHP does until then: `w` is a write of the test, `v`
+// where it opens, and `if` before them says that only some runs get there.
+$is='Order::query()->exists()'; $write='Order::query()->create([]);'; $see='$page->assertSee("a");';
+foreach ([
+    "if ($is) { $see }"=>'if v',
+    "if ($is) { $see } $write $see"=>'if vwv',
+    "if ($is) { $see } else { $write $see }"=>'if vwv',
+    "if ($is) { $see } if ($is) { $see }"=>'if vv',
+    "\$t = $is && \$page->script('1'); expect(\$t)->toBeTrue();"=>'if v',
+    "\$t = $is || \$page->script('1'); expect(\$t)->toBeTrue();"=>'if v',
+    "if ($is) { $write } elseif (\$page->text('h1') === 'x') { $write } else { $see } $see"=>'if wvwvv',
+    "\$t = $is ? \$page->text('h1') : 'x'; expect(\$t)->toBe('x');"=>'if v',
+    "\$t = Order::query()->value('a') ?? \$page->text('h1'); expect(\$t)->toBe('x');"=>'if v',
+    "\$t = match ($is) { true => 'x', default => \$page->text('h1') }; expect(\$t)->toBe('x');"=>'if v',
+    "foreach (Order::query()->get() as \$order) { $see } $see"=>'if vv',
+    // Every run looks at it.
+    "$write $see"=>'wv',
+    "if (\$page->text('h1') === 'x') { $write } $see"=>'vw',
+] as $code=>$expected) {
+    [$reason,$rust]=$body("\$page = visit('/record'); $code");
+    preg_match('/_setup_checks = .*?without_checks/s',$rust,$test);
+    preg_match_all('/app\.call\(\d+, vec!\[Array|browser\.visit\(/',$test[0] ?? '',$steps);
+    $order=(str_contains($test[0] ?? '','if _open_') ? 'if ' : '').implode('',array_map(static fn($step)=>$step[0]==='a' ? 'w' : 'v',$steps[0]));
+    check($reason===null && $order===$expected,"when the page opens: $code: $reason $order, not $expected");
+}
+// The openings of one page are one tab, also inside of a loop.
+$engine=getenv('LARAVEL_TEST_BROWSER_ENGINE');
+putenv('LARAVEL_TEST_BROWSER_ENGINE=direct');
+foreach ([
+    "\$page = visit('/record'); if ($is) { $see } $see"=>null,
+    "\$page = visit('/record'); foreach (Order::query()->get() as \$order) { $see } $see"=>null,
+    "foreach (Order::query()->get() as \$order) { \$page = visit('/record'); if ($is) { $see } }"=>'a second tab',
+    "\$page = visit('/record'); if ($is) { $see } \$other = visit('/orders'); \$other->assertSee('a');"=>'a second tab',
+] as $code=>$expected) {
+    [$reason,$rust,$cases]=$body($code);
+    check($reason===null && str_contains($rust,'if _open_') && ($cases[0]['engine_reason'] ?? null)===$expected,"the tabs of $code: $reason ".($cases[0]['engine_reason'] ?? 'direct').", not $expected");
+}
+putenv('LARAVEL_TEST_BROWSER_ENGINE'.($engine===false ? '' : "=$engine"));
+[,$rust]=$body("\$page = visit('/orders/'.Order::query()->value('id')); \$t = $is && \$page->script('1'); expect(\$t)->toBeTrue();");
+check(preg_match('/let _address_(\d+) = \(.*\)\.to_owned\(\);.*&& \(\{\s*if _open_\1\.is_none\(\) \{\s*let page = browser\.visit\w*\(&_address_\1\)/s',$rust)===1,'the right side of && opens the address of visit()');
+$late=static fn(string ...$rows): string=>implode("\n",(new ReflectionMethod(BrowserCompiler::class,'lateVisits'))->invoke(null,
+    ['let page = browser.visit("/").await;','let _pest_desktop = browser.pest_desktop(&page).await?;',...$rows],[],1));
+// The first of two tests that share a page leaves it open, also when nothing of it looked.
+check(substr_count($late('if (_result_1).truthy() {','browser_click(&page, "a").await?;','}','retained.set(page.playwright().clone())?;'),'if _open_0.is_none() {')===2,'the page that the next test takes');
+// An arm without a block, and a condition in one row, have no place for the page.
+foreach ([['let _x = match _result_1 {','Null => text(&page.url()),','found => found };'],['let _x = Bool((_result_1).truthy() && (text(&page.url())).truthy());']] as $rows) {
+    try { $written=$late(...$rows); } catch (DomainException) { $written=null; }
+    check($written===null,"a page without a place to open: $written");
+}
 foreach ([
     ['$page = visit("/"); $this->countDown($page, 1); $page->assertSee("a");','recursive'],
     ['$page = visit("/"); if ($this->order("a")->exists) { $page = visit("/orders"); } $page->assertSee("a");','a page that opens inside of a branch'],
@@ -1145,6 +1230,9 @@ check(str_contains($body('visit($this->portalUrl())->assertSee("a");')[1],"Proje
 // A host with a port is the project's own frontend: its methods go in as any other.
 $own=$body('$page = visit($this->frontendUrl("/a")); $this->signInThroughFrontend($page); $page->assertSee("a");');
 check($own[0]===null && str_contains($own[1],"Project::address(") && !str_contains($own[1],'browser_roles') && !str_contains($own[1],'visit_frontend('),'a frontend of the project: '.$own[0]);
+putenv('LARAVEL_TEST_PROJECT_NAMES');
+[,$folders]=translatePest((string)file_get_contents("$bodies/tests/Browser/FoldersTest.php"),filename:"$bodies/tests/Browser/FoldersTest.php");
+check(str_contains($folders,'mod pest_pages_') && substr_count($folders,'dir.0.join("project.php")')===substr_count($folders,'dir.0.join("bindings.php"),'),'the hooks of a folder have their runtime without hosts');
 putenv('LARAVEL_TEST_BROWSER_SERVER');
 check(pageSummary($rows)===null,'only a server for each case holds pages in PHP');
 putenv('LARAVEL_TEST_BROWSER_HELPERS');

@@ -3,10 +3,12 @@ mod impact;
 mod migration;
 mod parts;
 mod plan;
+mod process;
 mod source;
 mod startup;
 mod suite;
 mod tia;
+use crate::process::Start;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use serde_json::{Value, json};
@@ -104,7 +106,7 @@ fn main() -> Result<()> {
             .arg(root.path().join("mobile.mjs"))
             .arg(mode)
             .args(&args[2..])
-            .status()
+            .finish()
             .context("The mobile translator needs Node 22 or later")?;
         root.close()?;
         std::process::exit(status.code().unwrap_or(1));
@@ -131,7 +133,7 @@ fn main() -> Result<()> {
         let status = php
             .arg(root.path().join(format!("{script}.php")))
             .args(&args[2..])
-            .status()?;
+            .finish()?;
         root.close()?;
         std::process::exit(status.code().unwrap_or(1));
     }
@@ -220,8 +222,7 @@ fn main() -> Result<()> {
             } else {
                 vec![]
             })
-            .stderr(std::process::Stdio::inherit())
-            .output()?;
+            .answer_with(std::process::Stdio::inherit())?;
         ensure!(output.status.success(), "build failed");
         let exe = String::from_utf8(output.stdout)?
             .lines()
@@ -236,10 +237,10 @@ fn main() -> Result<()> {
             .context("missing suite binary")?;
         (exe, start.elapsed().as_secs_f64())
     };
-    let listing = Command::new(&exe).arg("--list").output()?;
+    let listing = Command::new(&exe).arg("--list").answer()?;
     ensure!(listing.status.success(), "test listing failed");
     let names = String::from_utf8(listing.stdout)?;
-    let listing = Command::new(&exe).args(["--list", "--ignored"]).output()?;
+    let listing = Command::new(&exe).args(["--list", "--ignored"]).answer()?;
     ensure!(
         listing.status.success(),
         "listing of the ignored tests failed"
@@ -393,7 +394,7 @@ fn main() -> Result<()> {
                 pool.attach(&mut cmd);
             }
             let startup_s = t.elapsed().as_secs_f64();
-            let result = cmd.output()?;
+            let result = cmd.answer()?;
             if let Some(pool) = pool.as_mut() {
                 pool.check()?;
             }
@@ -430,7 +431,7 @@ fn main() -> Result<()> {
                     .arg(&junit)
                     .arg(a.pest.as_ref().unwrap())
                     .args(&selected)
-                    .status()?;
+                    .finish()?;
                 ok &= check.success();
                 ok.then_some(selected.len())
             } else {

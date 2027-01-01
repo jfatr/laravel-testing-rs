@@ -20,4 +20,15 @@ class MemberFactory extends Factory
     {
         return ['name' => 'Ada', 'email' => fake()->unique()->safeEmail(), 'password' => 'secret-'.self::TITLES[array_rand(self::TITLES)]];
     }
+
+    /** @return array<string, string> the columns of somebody, for a row or for a request */
+    public static function somebody(string $name, string $title = 'Mx', ?string $of = null): array
+    {
+        return ['name' => self::titled($name, $title), 'email' => strtolower($name).'@'.($of ?? 'example').'.com'];
+    }
+
+    private static function titled(string $name, string $title): string
+    {
+        return in_array($title, self::TITLES, true) ? "{$title} {$name}" : $name;
+    }
 }

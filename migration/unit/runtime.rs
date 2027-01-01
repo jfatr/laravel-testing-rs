@@ -18,18 +18,37 @@ pub enum Value {
 }
 pub use Value::*;
 
+pub type ConnectionFailures = std::sync::Arc<std::sync::Mutex<Vec<Option<Vec<u8>>>>>;
+
 thread_local! {
-    /// What the test's Http::fake() said when it failed the connection of the application in Rust.
-    pub static CONNECTION_FAILURE: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    /// The connections of the application in Rust that the test's Http::fake() failed in this case, each with what it
+    /// said of it. The application may ask on any thread.
+    pub static CONNECTION_FAILURES: std::cell::RefCell<ConnectionFailures> = std::cell::RefCell::default();
+}
+
+pub fn connection_failures() -> ConnectionFailures {
+    CONNECTION_FAILURES.with_borrow(Clone::clone)
 }
 
 /// The text of an error of the application in Rust with the reason that the test gave to the failed connection, in the
 /// place of the one that laravel-rust's fake has for all of them.
-fn connection_failure(text: &[u8]) -> Option<Vec<u8>> {
+fn connection_failure(text: &[u8]) -> Result<Option<Vec<u8>>> {
     const FAKED: &[u8] = b"the connection failed (faked)";
-    let at = text.windows(FAKED.len()).position(|part| part == FAKED)?;
-    let reason = CONNECTION_FAILURE.with_borrow(Clone::clone)?;
-    Some([&text[..at], &reason, &text[at + FAKED.len()..]].concat())
+    let Some(at) = text.windows(FAKED.len()).position(|part| part == FAKED) else {
+        return Ok(None);
+    };
+    let failures = connection_failures();
+    let failures = failures
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if failures
+        .iter()
+        .any(|reason| Some(reason) != failures.first())
+    {
+        return Err("needs PHP (which of the failed connections an error is of)".into());
+    }
+    let reason = failures.first().and_then(|reason| reason.as_ref());
+    Ok(reason.map(|reason| [&text[..at], reason.as_slice(), &text[at + FAKED.len()..]].concat()))
 }
 
 pub fn text(s: &str) -> Value {
@@ -708,7 +727,7 @@ impl Value {
             ("toContain", Array(a), _) => a.iter().any(|(_, v)| v == want),
             ("toContain", Text(s), Text(t)) => {
                 let holds = |s: &[u8]| s.windows(t.len()).any(|w| w == t);
-                t.is_empty() || holds(s) || connection_failure(s).is_some_and(|s| holds(&s))
+                t.is_empty() || holds(s) || connection_failure(s)?.is_some_and(|s| holds(&s))
             }
             // PHPUnit throws, so `not` fails as well.
             ("toStartWith" | "toEndWith", Text(_), Text(t)) if t.is_empty() => {
@@ -1523,6 +1542,10 @@ pub fn checked_exception(
             says(&expected)
         );
     }
+    // One that nobody made as an object is not null for the test: it has its class and what it says.
+    #[cfg(rust_backend)]
+    return Ok(crate::rust_backend::language::caught(&error));
+    #[cfg(not(rust_backend))]
     Ok(error.exception)
 }
 
@@ -1825,7 +1848,6 @@ impl RecordChecks for Checks {
         self.set(self.get() + count);
     }
     fn report(&self) {
-        self.record(ASSERTED.get());
         report_checks(CASE.get(), self);
     }
     fn finish(&self, setup: usize) -> Result<()> {
@@ -1846,8 +1868,15 @@ thread_local! {
     // The assertions that test responses and the database count themselves.
     pub static ASSERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+// What the test checked before its body, such as in setUp(). From here ASSERTED has only what the body does.
+#[allow(dead_code)]
+pub fn body_starts(checks: &Checks) -> usize {
+    checks.record(ASSERTED.take());
+    checks.get()
+}
 #[allow(dead_code)]
 pub fn report_checks(case: &str, checks: &Checks) {
+    checks.record(ASSERTED.take());
     if std::env::var_os("UNIT_REPORT_CHECKS").is_some() {
         eprintln!("{case}: {} checks", checks.get());
     }

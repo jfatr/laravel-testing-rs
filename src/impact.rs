@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::process::Start;
 use crate::tia;
 
 #[derive(Debug, PartialEq)]
@@ -1733,8 +1734,10 @@ fn ignored<'a>(root: &Path, paths: impl Iterator<Item = &'a String>) -> Vec<Stri
             .current_dir(root)
             .args(["check-ignore", "-z", "--stdin"])
             .stdin(input)
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
-            .output()?;
+            .launch()?
+            .wait_with_output()?;
         Ok(output.stdout)
     };
     String::from_utf8_lossy(&run().unwrap_or_default())

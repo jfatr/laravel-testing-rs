@@ -39,7 +39,7 @@ trait Queries
         $query = array_shift($params)?->var->name ?? throw new NoRust('no query');
         [$scope, $list, $owned, $defaults] = $this->parameters($params, $method->stmts ?? []);
         [$this->wheres, $this->leaves] = [[[0,false]],'return query; '];
-        $body = $this->apart(fn()=>$this->steps($m, $method->stmts ?? [], $query, $scope), $m['class']);
+        $body = $this->apart(fn()=>$this->steps($m, $method->stmts ?? [], $query, $scope), $m['class'], (string)$method->name);
         $doc = "    /// Takes the query and gives it back: `$rust($m[name]::query()".str_repeat(', ...', $list ? 1 : 0).")`.\n".($defaults ? '    /// PHP\'s defaults: `'.str_replace("\n", ' ', implode('`, `', $defaults))."`.\n" : '');
         return "$doc    pub fn ".self::ident($rust).'('.implode(', ', ['query: Builder<Self>',...$list]).") -> Builder<Self> {\n$owned        let mut query = query;\n        {$body}query\n    }\n";
     }
@@ -102,6 +102,7 @@ trait Queries
         $flush = function () use (&$group, &$rust, $m, $scope): void {
             if ($group===null) return;
             $asks = $this->asking($m, $group, $scope);
+            if ($this->led) throw new NoRust('it begins with an or');
             $this->where_($this->ored);
             $rust .= 'query = query.filter('.implode(' & ', $asks).'); ';
             $group = null;
@@ -114,18 +115,18 @@ trait Queries
                 if ($name==='withTrashed' && !$this->trashing($name, $call->args, false)) throw new NoRust('it calls withTrashed(false)');
                 continue;
             }
-            if (str_starts_with($name, 'orWhere') && $group===null && (end($this->wheres)[0] ?? 0)) throw new NoRust('an or after another statement');
             if (preg_match('/^(or)?where/i', $name) && !in_array($name, ['whereHas','whereDoesntHave'], true) || $name==='onlyTrashed') { $group = new E\MethodCall($group ?? new E\Variable('query'), $call->name, $call->args); continue; }
             $flush();
-            $column = fn(?E $on)=>$m['fields'][($found=$on ? $this->constant($on) : 'created_at') && is_string($found) ? substr($found, (int)strrpos('.'.$found, '.')) : ''] ?? throw new NoRust('it orders by an expression');
-            $by = fn(array $field, bool $down)=>"query = query.order_by({$m['name']}::".self::ident($field['field']).($down ? '.desc()' : '.asc()').'); ';
+            if (($by=$this->ordering($m, $name, $call->args))!==null) { $rust .= "query = query$by; "; continue; }
             switch ($name) {
-                case 'orderBy': $rust .= $by($column($args[0] ?? null), isset($args[1]) && strtolower((string)$this->constant($args[1]))==='desc'); break;
-                case 'orderByDesc': case 'latest': $rust .= $by($column($args[0] ?? null), true); break;
-                case 'oldest': $rust .= $by($column($args[0] ?? null), false); break;
                 case 'limit': case 'take':
                     [$type, $value] = $this->typed($args[0], $scope);
-                    $rust .= 'query = query.limit('.($type==='const' && is_int($value) ? $value : ($type==='int' ? "u64::try_from($value).unwrap_or(0)" : throw new NoRust('a limit'))).'); ';
+                    // One below zero is none: what there was stays.
+                    $rust .= match (true) {
+                        $type==='const' && is_int($value)=>$value<0 ? '' : "query = query.limit($value); ",
+                        $type==='int'=>"query = match u64::try_from($value) { Ok(many) => query.limit(many), Err(_) => query }; ",
+                        default=>throw new NoRust('a limit'),
+                    };
                     break;
                 case 'when': case 'unless':
                     $does = $args[1] ?? throw new NoRust("it calls $name()");
@@ -158,6 +159,20 @@ trait Queries
         }
         $flush();
         return $rust;
+    }
+
+    // An orderBy(), orderByDesc(), latest() or oldest(), or null for another call.
+    private function ordering(array $m, string $name, array $args): ?string
+    {
+        if (!in_array($name, ['orderBy','orderByDesc','latest','oldest'], true)) return null;
+        foreach ($args as $arg) if (!$arg instanceof Node\Arg || $arg->unpack || $arg->name) throw new NoRust('an unpacked or named argument');
+        $column = isset($args[0]) ? $this->constant($args[0]->value) : null;
+        if ($name==='latest' || $name==='oldest') $column ??= $m['model']->getCreatedAtColumn() ?? 'created_at';
+        $field = $m['fields'][is_string($column) ? self::bare($m, $column) : ''] ?? throw new NoRust('it orders by another table or an expression');
+        $way = $name==='orderBy' && isset($args[1]) ? $this->constant($args[1]->value) : ($name==='orderByDesc' || $name==='latest' ? 'desc' : 'asc');
+        $way = $way instanceof SortDirection ? ['Ascending'=>'asc','Descending'=>'desc'][$way->name] : (is_string($way) ? strtolower($way) : '');
+        if (!in_array($way, ['asc','desc'], true)) throw new NoRust('it orders in a direction that is not constant');
+        return ".order_by({$m['name']}::".self::ident($field['field']).".$way())";
     }
 
     // The statements of a closure whose query has another name.
@@ -197,6 +212,7 @@ trait Queries
             $body = $closure instanceof E\ArrowFunction ? $closure->expr : (count($closure->stmts)===1 && ($closure->stmts[0] instanceof T\Expression || $closure->stmts[0] instanceof T\Return_) ? $closure->stmts[0]->expr : throw new NoRust('a closure of several statements'));
             [$chain] = $this->named_([new T\Expression($body)], $closure->params[0]->var->name, 'query');
             array_push($filters, ...$this->asking($related, $chain->expr, $scope));
+            if ($this->led) throw new NoRust('it begins with an or');
         }
         if ($other['nullable']) $filters[] = $related['name'].'::'.self::ident($other['field']).'.is_not_null()';
         $column = $m['name'].'::'.self::ident($own['field']);

@@ -2,7 +2,7 @@
 // connection of the test; laravel-tenancy-rs opens one for each tenant, whose own transaction would not see the rows
 // that the test wrote and never commits. Each connection keeps its search_path and its prepared statements, and the
 // transaction of the first one, which is the test's, is that of all. Compiled inside relay.rs.
-use super::checkout::{Answer, Checkout, Guests};
+use super::checkout::{Answer, Checkout, Guests, Paths};
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -238,13 +238,13 @@ async fn serve(mut stream: TcpStream, target: String, lines: Lines) -> std::io::
             }
         }
     };
-    let done = relay(&mut client, id, &line, first_path(&startup)).await;
+    let done = relay(&mut client, id, &line, Paths::new(first_path(&startup))).await;
     drop(client);
     leave(&lines, &key, &line, id).await?;
     done
 }
 
-async fn relay(client: &mut Framed, id: u64, line: &Arc<Turns<Line>>, mut path: Vec<u8>) -> std::io::Result<()> {
+async fn relay(client: &mut Framed, id: u64, line: &Arc<Turns<Line>>, mut path: Paths) -> std::io::Result<()> {
     // The turn that a connection keeps while its unnamed statement waits for its values.
     let mut kept = None;
     loop {
@@ -269,15 +269,17 @@ async fn relay(client: &mut Framed, id: u64, line: &Arc<Turns<Line>>, mut path: 
         let turn: Vec<Vec<u8>> = turn.into_iter().map(|message| wire::allowed(process, message)).collect();
         let sql = turn.iter().find_map(|message| sql_of(message)).unwrap_or_default();
         let bound = bounds(&sql);
+        let failed = using.failed;
         // The transaction is of the connection that began it: the others are inside it, each with a savepoint.
         if let (Some(bound), Some(owner), [only]) = (bound, using.owner, turn.as_slice()) {
             if owner != id && only[0] == b'Q' {
                 let answer = inside(&mut using, id, bound).await?;
+                path.ran(&sql, failed);
                 client.stream.write_all(&answer).await?;
                 continue;
             }
         }
-        let outcome = asked(client, id, &mut using, turn, &mut path, &sql).await;
+        let outcome = asked(client, id, &mut using, turn, &mut path.now, &sql).await;
         let waits = match outcome {
             Ok(waits) => waits,
             Err(error) => {
@@ -287,6 +289,7 @@ async fn relay(client: &mut Framed, id: u64, line: &Arc<Turns<Line>>, mut path: 
                 return Err(error);
             }
         };
+        path.ran(&sql, failed);
         match bound {
             Some("BEGIN") => using.owner = Some(id),
             Some(_) if using.owner == Some(id) => {

@@ -48,3 +48,32 @@ it('logs what each query was given', function () {
 
     expect((int) $read['bindings'][0])->toBe($user->id);
 });
+
+it('hears and counts the queries of another connection, and logs those of its own', function () {
+    config(['database.connections.archive' => config('database.connections.pgsql')]);
+    $heard = [];
+    DB::listen(function ($query) use (&$heard) {
+        $heard[] = [$query->connectionName, str_contains($query->sql, 'archived_accounts')];
+    });
+    DB::enableQueryLog();
+    $this->expectsDatabaseQueryCount(1);
+
+    $this->postJson('/api/accounts/archive')->assertOk()->assertJsonPath('count', 0);
+
+    expect($heard)->toBe([['archive', true]])
+        ->and(DB::getQueryLog())->toBe([]);
+});
+
+it('undoes a transaction whose last query a listener refuses', function () {
+    $this->postJson('/api/accounts/invite')->assertOk()->assertJsonPath('count', 1);
+    User::query()->delete();
+    DB::listen(function ($query) {
+        if (str_starts_with($query->sql, 'insert into "users"')) {
+            throw new RuntimeException('refused');
+        }
+    });
+
+    $this->postJson('/api/accounts/invite')->assertStatus(500);
+
+    expect(User::query()->count())->toBe(0);
+});

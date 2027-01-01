@@ -538,10 +538,13 @@ pub fn request(args: &[Value]) -> Result<Value> {
     }
     let uri = string(&given(0))?;
     let method = if given(1) == Null { "GET".to_owned() } else { string(&given(1))?.to_ascii_uppercase() };
-    let (scheme, rest) = uri.split_once("://").map_or(("http", None), |(scheme, rest)| (scheme, Some(rest)));
+    let (scheme, rest) = uri.split_once("://").map_or((None, None), |(scheme, rest)| (Some(scheme.to_ascii_lowercase()), Some(rest)));
     let (host, address) = match rest {
-        Some(rest) => rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len())),
-        None => ("localhost", uri.as_str()),
+        Some(rest) => {
+            let (host, address) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+            (Some(host), address)
+        }
+        None => (None, uri.as_str()),
     };
     let address = address.split('#').next().unwrap_or_default();
     let (path, asked) = address.split_once('?').unwrap_or((address, ""));
@@ -553,27 +556,32 @@ pub fn request(args: &[Value]) -> Result<Value> {
         if reads { query.put(name, value)? } else { sent.put(name, value)? }
     }
     let mut headers = list![];
-    let (mut address, mut port) = (text("127.0.0.1"), Null);
+    let (mut address, mut is_secure) = (text("127.0.0.1"), false);
     for (name, value) in array_items(given(5)) {
         let name = string(&name)?;
         match name.strip_prefix("HTTP_").or_else(|| name.starts_with("CONTENT_").then_some(&*name)) {
             Some(header) => headers.put(text(&header.replace('_', "-").to_ascii_lowercase()), value)?,
             None if name == "REMOTE_ADDR" => address = value,
-            None if name == "SERVER_PORT" => port = value,
-            None => {}
+            None if name == "HTTPS" => is_secure = value.truthy() && !string(&value)?.eq_ignore_ascii_case("off"),
+            // Symfony reads the one of the host.
+            None if name == "SERVER_PORT" => {}
+            None => return Err(format!("needs PHP (the variable {name} of the server, in Request::create())").into()),
         }
     }
     if !reads && method != "GET" && headers.plain_entry(&text("content-type")).is_none() {
         headers.put(text("content-type"), text("application/x-www-form-urlencoded"))?;
     }
     let path = path.trim_matches('/');
-    let host = if port == Null { host.to_owned() } else { format!("{host}:{}", string(&port)?) };
+    // That of the address comes before HTTP_HOST.
+    if let Some(host) = host.or_else(|| headers.plain_entry(&text("host")).is_none().then_some("localhost")) {
+        headers.put(text("host"), text(host))?;
+    }
+    let scheme = scheme.unwrap_or_else(|| if is_secure { "https" } else { "http" }.to_owned());
     Ok(object(HANDLED, vec![
         ("method".into(), text(&method)),
         ("path".into(), text(if path.is_empty() { "/" } else { path })),
         ("query".into(), query),
-        ("host".into(), text(&host)),
-        ("scheme".into(), text(scheme)),
+        ("scheme".into(), text(&scheme)),
         ("sent".into(), sent),
         ("content".into(), if given(6) == Null { text("") } else { given(6) }),
         ("server headers".into(), headers),
@@ -586,6 +594,16 @@ pub fn request(args: &[Value]) -> Result<Value> {
 
 const HEADERS: &str = "Symfony\\Component\\HttpFoundation\\HeaderBag";
 const ATTRIBUTES: &str = "Symfony\\Component\\HttpFoundation\\ParameterBag";
+
+/// `getHttpHost()` of a request that the test made: what its header says now, without the port of its scheme.
+pub fn http_host(properties: &[(String, Value)]) -> Result<String> {
+    let host = property(properties, "server headers").plain_entry(&text("host")).map(string).transpose()?.unwrap_or_default().trim().to_ascii_lowercase();
+    if host.is_empty() || host.contains(|letter: char| !letter.is_ascii_alphanumeric() && !matches!(letter, '.' | '-' | '_' | ':')) {
+        return Err(format!("needs PHP (a request whose host is \"{host}\")").into());
+    }
+    let usual = if *property(properties, "scheme") == text("https") { ":443" } else { ":80" };
+    Ok(host.strip_suffix(usual).unwrap_or(&host).to_owned())
+}
 
 /// What `Request::create()` puts for those that the test doesn't give.
 const OF_SYMFONY: [(&str, &str); 4] = [
@@ -612,11 +630,7 @@ fn header_method(bag: &[(String, Value)], name: &str, args: &[Value]) -> Result<
     let Some((_, properties)) = plain_object(request) else { return Ok(None) };
     let given = property(&properties, "server headers").clone();
     let key = || Ok::<_, Box<dyn std::error::Error>>(text(&string(&args[0])?.to_ascii_lowercase().replace('_', "-")));
-    let of_symfony = |key: &Value| match OF_SYMFONY.iter().find(|(name, _)| text(name) == *key) {
-        Some((_, value)) => Some(text(value)),
-        None if *key == text("host") => Some(property(&properties, "host").clone()),
-        None => None,
-    };
+    let of_symfony = |key: &Value| OF_SYMFONY.iter().find(|(name, _)| text(name) == *key).map(|(_, value)| text(value));
     let found = |key: &Value| given.plain_entry(key).cloned().or_else(|| of_symfony(key));
     Ok(Some(match (name, args) {
         ("get", [_, rest @ ..]) if rest.len() <= 1 => found(&key()?).unwrap_or_else(|| rest.first().cloned().unwrap_or(Null)),
@@ -627,13 +641,14 @@ fn header_method(bag: &[(String, Value)], name: &str, args: &[Value]) -> Result<
             set_property(request, "server headers", headers);
             Null
         }
-        ("remove", [_]) if of_symfony(&key()?).is_none() => {
+        // Without its host, PHP answers that of the server.
+        ("remove", [_]) if of_symfony(&key()?).is_none() && key()? != text("host") => {
             let gone = key()?;
             set_property(request, "server headers", Array(array_items(given).into_iter().filter(|(name, _)| *name != gone).collect()));
             Null
         }
         ("all", []) => {
-            let mut all = array!["host" => list![property(&properties, "host").clone()]];
+            let mut all = array!["host" => list![given.plain_entry(&text("host")).cloned().unwrap_or(Null)]];
             for (name, value) in OF_SYMFONY {
                 all.put(text(name), list![text(value)])?;
             }
@@ -701,14 +716,15 @@ pub fn request_method(target: &Value, properties: &[(String, Value)], name: &str
     let input = || -> Result<Value> {
         // The body comes before the query.
         let mut all = property(properties, "query").clone();
-        if !matches!(property(properties, "method"), Text(method) if matches!(method.as_slice(), b"GET" | b"HEAD")) {
+        if is_json(properties) || !matches!(property(properties, "method"), Text(method) if matches!(method.as_slice(), b"GET" | b"HEAD")) {
             for (key, value) in array_items(body_of(properties)?) {
                 all.put(key, value)?;
             }
         }
         Ok(all)
     };
-    let or_default = |found: Value, rest: &[Value]| if found == Null { rest.first().cloned().unwrap_or(Null) } else { found };
+    // The default is for what is missing: a null that is there stays.
+    let or_default = |found: Option<Value>, rest: &[Value]| found.unwrap_or_else(|| rest.first().cloned().unwrap_or(Null));
     Ok(Some(match (name, args) {
         ("setUserResolver", [resolver @ Callback(_)]) => {
             set_property(target, "resolver", resolver.clone());
@@ -727,7 +743,7 @@ pub fn request_method(target: &Value, properties: &[(String, Value)], name: &str
                 ([], _) => route,
                 ([name, other @ ..], found) => {
                     let parameters = found.map_or(Null, |(_, route)| property(&route, "parameters").clone());
-                    or_default(parameters.plain_entry(name).cloned().unwrap_or(Null), other)
+                    or_default(parameters.plain_entry(name).cloned(), other)
                 }
             }
         }
@@ -744,14 +760,14 @@ pub fn request_method(target: &Value, properties: &[(String, Value)], name: &str
         ("ip", []) => property(properties, "ip").clone(),
         ("isJson", []) => Bool(is_json(properties)),
         ("all" | "input", []) => input()?,
-        ("input", [key, rest @ ..]) if rest.len() <= 1 => or_default(descend(&input()?, &string(key)?), rest),
+        ("input", [key, rest @ ..]) if rest.len() <= 1 => or_default(found_at(&input()?, &string(key)?), rest),
         ("json", []) => body_of(properties)?,
         ("fullUrl" | "getUri", []) if array_items(property(properties, "query").clone()).is_empty() => return request_method(target, properties, "url", &[]),
         ("url", []) => {
             let path = string(property(properties, "path"))?;
-            text(format!("{}://{}/{}", string(property(properties, "scheme"))?, string(property(properties, "host"))?, path.trim_matches('/')).trim_end_matches('/'))
+            text(format!("{}://{}/{}", string(property(properties, "scheme"))?, http_host(properties)?, path.trim_matches('/')).trim_end_matches('/'))
         }
-        ("has" | "filled" | "string" | "str" | "integer" | "get", _) if *property(properties, "method") != text("GET") => {
+        ("has" | "filled" | "string" | "str" | "integer" | "get", _) if *property(properties, "method") != text("GET") || is_json(properties) => {
             return Err(format!("needs PHP (->{name}() of a request with a body)").into());
         }
         _ => return Ok(None),

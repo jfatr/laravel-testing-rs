@@ -76,6 +76,11 @@ pub fn initialize(tenant: &Value) -> Result<()> {
         if !known.schemas {
             return Err(format!("needs PHP (tenancy()->initialize(): the database {schema} of a tenant)").into());
         }
+        // PostgreSQL takes a path with a schema that isn't there, and the tables of the central application would answer.
+        if super::data::json_rows("SELECT to_json(1)::text FROM pg_namespace WHERE nspname = $1", vec![text(&schema)])?.is_empty() {
+            let classes = language::parents_of("Stancl\\Tenancy\\Database\\Exceptions\\TenantDatabaseDoesNotExistException");
+            return Err(Box::new(ServiceException { binding: None, code: None, classes, message: text(&format!("Database {schema} does not exist.")), exception: Null }));
+        }
         let path: Vec<&str> = std::iter::once(schema.as_str()).chain(known.central.iter().copied()).collect();
         schemas(&path)?;
     }
@@ -110,8 +115,8 @@ pub fn end() -> Result<()> {
 }
 
 /// The column of a shared table that says whose row it is.
-fn tenant_column() -> Result<Value> {
-    read_config("tenancy.models.tenant_key_column", Some(&text("tenant_id")))
+fn tenant_column() -> Value {
+    super::set_config("tenancy.models.tenant_key_column").unwrap_or_else(|| text(known().map_or("tenant_id", |known| known.column)))
 }
 
 /// Before a new row of a table that the tenants share, which the package gives to the tenant that there is.
@@ -119,7 +124,7 @@ pub fn fills(class: &str, given: &[(Value, Value)]) -> Result<()> {
     if tenant() == Null || !known().is_some_and(|known| known.shared) {
         return Ok(());
     }
-    let own = tenant_column()?;
+    let own = tenant_column();
     if given.iter().any(|(column, value)| *column == own && *value != Null) {
         return Ok(());
     }
@@ -250,7 +255,7 @@ fn manager(name: &str, args: &[Value]) -> Result<Value> {
         }
         ("find", [id]) => find(id)?,
         ("query", []) => static_call(known().ok_or("the application has no tenants")?.model, "query", Vec::new())?,
-        ("tenantKeyColumn", []) => tenant_column()?,
+        ("tenantKeyColumn", []) => tenant_column(),
         _ => return Err(format!("needs PHP (tenancy()->{name}())").into()),
     })
 }

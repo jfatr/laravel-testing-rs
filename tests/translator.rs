@@ -464,6 +464,29 @@ it('has another builder', function () {
 }
 
 #[test]
+fn the_type_that_a_json_api_request_expects_is_not_a_mock() {
+    let dir = application(
+        r#"<?php
+beforeEach(function () {
+    $this->assertShown = function (string $id) {
+        $this->jsonApi()->expects('tags')->get('/tags/'.$id)->assertFetchedOne(['type' => 'tags', 'id' => $id]);
+    };
+});
+it('shows', function () {
+    ($this->assertShown)('1');
+});
+"#,
+    );
+    let files = translate(&dir.path().canonicalize().unwrap(), None);
+    let code = &files
+        .iter()
+        .find(|(path, _)| path.ends_with("HomeTest.rs"))
+        .unwrap()
+        .1;
+    assert!(!code.contains("toBeGreaterThan"), "{code}");
+}
+
+#[test]
 fn factories_and_models_are_rust() {
     let dir = application(
         r#"<?php
@@ -958,6 +981,32 @@ it('no keys', function () { expect(['one' => 1])->toHaveKeys([]); });
     ] {
         assert!(of(name).contains(reason), "{found:?}");
     }
+    // The value goes with the call, by its name.
+    let dir = application(
+        r#"<?php
+use App\Job;
+it('container', function () { $job = new Job; app()->call($job->handle(...)); expect($job->done)->toBeTrue(); });
+it('container with a value', function () { $job = new Job; app()->call($job->handle(...), ['by' => 2]); expect($job->done)->toBeTrue(); });
+"#,
+    );
+    write(
+        &dir.path().join("app/Job.php"),
+        "<?php namespace App; class Job { public bool $done = false; public function handle(int $by = 1): void { $this->done = true; } }",
+    );
+    let files = translate(dir.path(), None);
+    let (_, code) = files
+        .iter()
+        .find(|(path, _)| path.ends_with("HomeTest.rs"))
+        .unwrap();
+    let (alone, with) = code.split_once("fn it_container_with_a_value").unwrap();
+    assert!(
+        alone.contains(r#"(job.callable("handle")).now()"#) && !alone.contains("\"by\""),
+        "{alone}"
+    );
+    assert!(
+        with.contains(r#"(job.callable("handle"), json!({ "by": 2 })).now()"#),
+        "{with}"
+    );
 }
 
 #[test]
@@ -1639,6 +1688,26 @@ class DuplicateRows {
 }
 try { PestRustUnit\PestRows::ofMethod(DuplicateRows::class,'testRows'); exit(4); }
 catch (RuntimeException $error) { if (!str_contains($error->getMessage(),'duplicate row')) exit(5); }
+class SharedRows {
+    /** @dataProvider rows */
+    public function testRows() {}
+    public static function rows() { static $run = 0; $run++; $one = new stdClass; foreach (['a','b','c'] as $name) yield $name=>[$run,$one]; }
+}
+$first = PestRustUnit\PestRows::ofMethod(SharedRows::class,'testRows');
+$rows = PestRustUnit\PestRows::ofMethod(SharedRows::class,'testRows');
+if (array_column($rows,0)!==[1,1,1] || reset($first)[1]!==end($rows)[1]) exit(7);
+$label = array_key_last($rows);
+if (PestRustUnit\PestRows::row($rows,$label,3,'rows','MixedTest.php')!==$rows[$label] || PestRustUnit\PestRows::row([],'',0,'rows','MixedTest.php')!==[]) exit(8);
+// A row more, a row with another name, and rows where there were none.
+foreach ([[$rows,$label,2],[$rows,'"d"',3],[$rows,'',0]] as [$has,$asked,$count]) {
+    try { PestRustUnit\PestRows::row($has,$asked,$count,'rows','MixedTest.php'); exit(9); }
+    catch (RuntimeException $error) { if (!str_contains($error->getMessage(),'run suite translate MixedTest.php')) exit(10); }
+}
+$row = ['cases'=>[], 'inactive'=>[]];
+$file = tempnam(sys_get_temp_dir(),'whole');
+runWhole($row,[['rows',[['"a"',0],['"b"',1]],false],['alone',null,false]],'MixedTest.php',$file);
+if (substr_count(file_get_contents($file),'WholeTest::run($test, $row, 2)')!==2 || substr_count(file_get_contents($file),'WholeTest::run($test, $row, 0)')!==1) exit(11);
+unlink($file);
 $row = ['cases'=>[], 'inactive'=>[]];
 runWhole($row,[['browser only',null,true]],'MixedTest.php','unused');
 if ($row['browser']!==['browser only'] || $row['cases']) exit(3);

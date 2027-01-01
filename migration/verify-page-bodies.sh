@@ -2,6 +2,7 @@
 # Browser tests that give their page to code of the project: methods, sign-ins, origins, closures. The same files run
 # in Pest and in Rust, on Playwright and on the direct engine. What has to pass passes and what has to fail fails in
 # all of them, and the manifest says which ones are Rust whole.
+# Pest Browser has to be 5.3 or later, which remembers the errors of the documents before.
 # With names, such as `verify-page-bodies.sh vendor/autoload.php Methods Origins`, only those files run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -41,6 +42,8 @@ return \$GLOBALS['case'] = (new ExampleCase('scenario'))->start();
 PHP
 ln -s "$(command -v node)" "$dest/driver/node"
 ln -s "$PWD/baseline/node_modules/playwright-core" "$dest/driver/package"
+# The results are read from Pest's own text.
+export PAO_DISABLE=1
 export APP_ENV=testing PLAYWRIGHT_DRIVER_PATH="$dest/driver" PLAYWRIGHT_SKIP_DRIVER_DOWNLOAD=1 CARGO_INCREMENTAL=0
 
 pest() {
@@ -60,6 +63,8 @@ for i in "${!jobs[@]}"; do wait "${jobs[$i]}" || { cat "$dest/${topics[$i]}.log"
 [[ $status = 0 ]] || exit 1
 echo "Pest agrees"
 
+# As `suite` does: the version of the plugin in this project says what a page remembers.
+export LARAVEL_TEST_PARSER_AUTOLOAD="$autoload"
 export LARAVEL_TEST_BROWSER_SERVER=case LARAVEL_TEST_BROWSER_HELPERS="$dest/tests/Pest.php" LARAVEL_TEST_PROJECT_NAMES="$dest/names.json"
 export LARAVEL_TEST_BROWSER_ROLES="$dest/roles.rs" LARAVEL_TEST_ROLE_MODELS=before UNIT_BOOTSTRAP="$dest/boot.php" NODE_PATH="$PWD/baseline/node_modules"
 # One program for each engine, whose files share their runtime. The first topic is also a program of its own, which has

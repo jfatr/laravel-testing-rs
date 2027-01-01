@@ -13,10 +13,16 @@ pub struct Memory {
     previous: HashMap<(u64, &'static str), Value>,
     /// setRelation(): the relations that the model has without a query.
     relations: HashMap<u64, Vec<(String, Value)>>,
+    /// Those of them that were read as a list: setRelation() leaves the array that it gets.
+    collections: HashSet<(u64, String)>,
     /// The relations that were read or loaded, for relationLoaded().
     loaded: HashSet<(u64, String)>,
+    /// The models that no query gave, such as those of `new` and create(): nothing of `$with` is loaded in them.
+    made: HashSet<u64>,
     /// The properties that the class declares, once they change.
     properties: HashMap<(u64, String), Value>,
+    /// The models that forceDelete() deletes now, for isForceDeleting().
+    forcing: HashSet<u64>,
     /// `Task::creating(fn)` of the test: class, event and function.
     heard: Vec<(String, String, Value)>,
     /// The models whose reads by the application the listeners of the test hear.
@@ -134,7 +140,11 @@ fn run(info: &ModelInfo, event: &str, place: &'static str, value: &Value) -> Res
                 let listener = php(source, Vec::new())?;
                 return after_commit(object(LATER, vec![("function".into(), listener), ("observer".into(), observer), ("model".into(), value.clone()), ("place".into(), text(place)), ("event".into(), text(event))])).map(|()| Null);
             }
-            _ => observer_method(class, method, &observer, std::slice::from_ref(value)),
+            _ => {
+                #[cfg(rust_data)]
+                let _ = data::objects::handed();
+                observer_method(class, method, &observer, std::slice::from_ref(value))
+            }
         }
     } else {
         let source = crate::factories::LISTENERS.iter().find(|(class, at, _)| *class == info.class && *at == place);
@@ -198,6 +208,9 @@ fn cause(error: &str) -> String {
     while let Some(inner) = said.split_once("needs PHP (").map(|(_, inner)| inner) {
         said = inner;
     }
+    if let Some((_, asked)) = said.split_once(REGISTER) {
+        said = asked;
+    }
     // Up to the parenthesis that closes the reason: those of a call in it have their own.
     let mut open = 0;
     let end = said.char_indices().find(|(_, letter)| {
@@ -207,9 +220,15 @@ fn cause(error: &str) -> String {
     said[..end.map_or(said.len(), |(at, _)| at)].chars().take(200).collect()
 }
 
-/// Runs PHP of the application whose dates and cases are none of the step's.
+/// Runs PHP of the application whose dates and cases are none of the step's, but for the case that it is given.
 fn listen(class: &str, source: &str, args: Vec<Value>) -> Result<Value> {
+    #[cfg(rust_data)]
+    let handed = data::objects::handed();
     let work = || {
+        #[cfg(rust_data)]
+        if let Some((class, value)) = handed {
+            data::objects::case(&class, &value);
+        }
         let function = php(source, Vec::new())?;
         invoke(&function, args)
     };
@@ -220,7 +239,7 @@ fn listen(class: &str, source: &str, args: Vec<Value>) -> Result<Value> {
     let done = work();
     // A step that runs again starts with a memory of its own.
     memory(|memory| memory.running = memory.running.saturating_sub(1));
-    done.map_err(|error| if thrown(&error) || error.to_string().contains("needs PHP") { error } else { format!("needs PHP ({}: {error})", short(class)).into() })
+    done.map_err(|error| if thrown(&error) || is_refusal(&error.to_string()) { error } else { format!("needs PHP ({}: {error})", short(class)).into() })
 }
 
 /// Runs what the application reads of its own classes, as a listener does: `UploadDisk::bucket()` in what a request
@@ -385,14 +404,26 @@ pub fn put(columns: &mut Vec<(String, Value)>, column: &str, value: Value) {
     }
 }
 
-/// The cast of each column that is not stored already with that value, which is stored from then on.
-pub fn cast(info: &ModelInfo, row: &mut [(String, Value)], stored: &mut Vec<(String, Value)>) -> Result<()> {
-    for index in 0..row.len() {
-        let (before, rest) = row.split_at_mut(index);
-        let (column, value) = &mut rest[0];
-        if !stored.iter().any(|(name, before)| name == column && before == value) {
-            *value = cast_set(info, column, std::mem::replace(value, Null), before)?;
+/// The cast of each column that is not stored already with that value, which is stored from then on. The mutator of a
+/// column may write others.
+pub fn cast(info: &ModelInfo, row: &mut Vec<(String, Value)>, stored: &mut Vec<(String, Value)>) -> Result<()> {
+    for (column, value) in std::mem::take(row) {
+        if stored.iter().any(|(name, before)| *name == column && *before == value) {
+            put(row, &column, value);
+            continue;
         }
+        #[cfg(rust_data)]
+        if let Some(columns) = data::mutated(info, None, &column, &value, row)? {
+            // Nobody gave the value that the class begins with, which PHP leaves as it is. A given one may be the same.
+            let begins = info.defaults.iter().any(|(name, json)| *name == column && parse_json(json.as_bytes()).as_ref() == Some(&value));
+            if begins && (columns.iter().any(|(name, _)| *name != column) || columns.iter().any(|(_, changed)| *changed != value)) {
+                return Err(format!("needs PHP (the mutator of ->{column} of {}, for the value that it has before any is given)", short(info.class)).into());
+            }
+            columns.into_iter().for_each(|(column, value)| put(row, &column, value));
+            continue;
+        }
+        let value = cast_set(info, &column, value, row)?;
+        put(row, &column, value);
     }
     *stored = row.to_vec();
     Ok(())
@@ -590,6 +621,11 @@ pub fn retrieved(values: Vec<Value>) -> Result<Vec<Value>> {
 /// application tell: see `reads()` and `writes()`.
 pub fn unheard() -> Result<()> {
     super::doubles::unbound()?;
+    STATE.with_borrow_mut(|state| {
+        state.ran = true;
+        // Each request and each job of laravel-rust begins with an empty context.
+        if state.context.iter().all(Vec::is_empty) { Ok(()) } else { Err("needs PHP (what the test keeps in Context, which the application in Rust doesn't see)") }
+    })?;
     if memory(|memory| memory.kept) {
         skip("Event::fake(): the listeners of the application in Rust hear its events".into());
     }
@@ -880,7 +916,7 @@ fn on_case(home: &super::asks::Home, work: impl FnOnce() -> Result<()> + Send + 
 
 /// `app()->afterResolving(StoreRequest::class, fn)`: Laravel resolves a form request once it is valid, and the
 /// application in Rust makes none. What it does then is what no validation does: it locks or writes in a transaction. The function runs
-/// right before that, so what it leaves is there after the validation as in PHP.
+/// right before that, in each request whose route has the class, so what it leaves is there after the validation as in PHP.
 #[cfg(all(rust_data, not(php_application)))]
 pub fn after_resolving(class: &str, function: &Value) -> Result<()> {
     if !class.ends_with("Request") {
@@ -889,13 +925,20 @@ pub fn after_resolving(class: &str, function: &Value) -> Result<()> {
     if looks_at_its_model(function) {
         return Err(format!("needs PHP (app()->afterResolving() that reads the {})", short(class)).into());
     }
-    let (function, home, ran) = (function.clone(), super::asks::Home::here(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
-    STATE.with_borrow_mut(|state| state.after_resolving.push((short(class).to_owned(), ran.clone())));
+    let class = class.trim_start_matches('\\').to_owned();
+    if !crate::app_facts::PATHS.iter().any(|(_, _, forms)| forms.contains(&class.as_str())) {
+        return Err(format!("needs PHP (app()->afterResolving() of {}, which no route has)", short(&class)).into());
+    }
+    let (function, home) = (function.clone(), super::asks::Home::here());
+    let (serving, place) = STATE.with_borrow_mut(|state| {
+        state.after_resolving.push(class.clone());
+        (state.serving.clone(), state.after_resolving.len() - 1)
+    });
     let connection = laravel::db::default_connection().map_err(|error| error.to_string())?;
     // What comes before may write too, as whoever signs in does, but outside of the transaction of the action.
     let open = super::facades::transaction_counter();
     connection.before_executing(move |query| {
-        if steps::own_query(query.location) || open() == 0 || !locks_or_writes(&query.sql) || ran.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if steps::own_query(query.location) || open() == 0 || !locks_or_writes(&query.sql) || !Served::takes(&serving, &class, place) {
             return Ok(());
         }
         let function = function.clone();
@@ -910,11 +953,64 @@ fn locks_or_writes(sql: &str) -> bool {
     ["insert ", "update ", "delete "].iter().any(|word| sql.starts_with(word)) || sql.contains("pg_advisory") || sql.contains(" for update") || sql.contains(" for no key update")
 }
 
-/// The case ended: each function of `afterResolving()` had to run.
-#[cfg(rust_data)]
-pub fn all_resolved() -> Result<()> {
-    let waits = STATE.with_borrow(|state| state.after_resolving.iter().find(|(_, ran)| !ran.load(std::sync::atomic::Ordering::SeqCst)).map(|(class, _)| class.clone()));
-    waits.map_or(Ok(()), |class| Err(format!("needs PHP (app()->afterResolving() of {class}: the application in Rust locked and wrote nothing)").into()))
+/// The request that the application answers now, for the functions of `afterResolving()`.
+#[cfg(all(rust_data, not(php_application)))]
+pub type Serving = std::sync::Arc<std::sync::Mutex<Option<Served>>>;
+
+/// The form requests of its route, and which functions ran, by their place among those of the case.
+#[cfg(all(rust_data, not(php_application)))]
+pub struct Served {
+    forms: &'static [&'static str],
+    ran: Vec<usize>,
+}
+
+/// Until it is dropped, the application answers a request: then it goes on with the one before, if that one's function
+/// made this one.
+#[cfg(all(rust_data, not(php_application)))]
+pub struct InServing(Serving, Option<Served>);
+
+#[cfg(all(rust_data, not(php_application)))]
+impl Served {
+    pub fn begin(method: &str, uri: &str) -> Result<InServing> {
+        let (serving, is_asked) = STATE.with_borrow(|state| (state.serving.clone(), !state.after_resolving.is_empty()));
+        let forms = if is_asked {
+            super::routes::forms(method, uri).ok_or_else(|| format!("needs PHP (app()->afterResolving(), for {method} {}, whose route can't be told)", super::routes::path_of(uri)))?
+        } else {
+            &[]
+        };
+        let before = locked(&serving).replace(Self { forms, ran: Vec::new() });
+        Ok(InServing(serving, before))
+    }
+
+    /// Whether a function has to run now: once for each request of its class.
+    fn takes(serving: &Serving, class: &str, place: usize) -> bool {
+        let mut served = locked(serving);
+        let Some(served) = served.as_mut().filter(|served| served.forms.contains(&class) && !served.ran.contains(&place)) else { return false };
+        served.ran.push(place);
+        true
+    }
+}
+
+#[cfg(all(rust_data, not(php_application)))]
+impl InServing {
+    /// The answer came: each function of a class of the route had to run. That one didn't may be for a form that wasn't
+    /// valid, which the status doesn't tell.
+    pub fn end(self) -> Result<()> {
+        let served = locked(&self.0);
+        let Some(served) = served.as_ref() else { return Ok(()) };
+        let waits = STATE.with_borrow(|state| {
+            let mut asked = state.after_resolving.iter().enumerate();
+            asked.find(|(place, class)| served.forms.contains(&class.as_str()) && !served.ran.contains(place)).map(|(_, class)| class.clone())
+        });
+        waits.map_or(Ok(()), |class| Err(format!("needs PHP (app()->afterResolving() of {}: the application in Rust locked and wrote nothing)", short(&class)).into()))
+    }
+}
+
+#[cfg(all(rust_data, not(php_application)))]
+impl Drop for InServing {
+    fn drop(&mut self) {
+        *locked(&self.0) = self.1.take();
+    }
 }
 
 /// A query that writes one model, as laravel-rust makes it.
@@ -1019,9 +1115,11 @@ fn about_to_write(info: &ModelInfo, wrote: &Wrote, note: &Write) -> Result<()> {
                     }
                     replace(row, found);
                     for function in listeners(info, before).into_iter().chain(throws) {
+                        let was = model(row);
                         if invoke(&function, vec![row.clone()])? == Bool(false) {
                             return Err(format!("{}: it stops the write without an error", untold(info.class, first)).into());
                         }
+                        unkept(info, first, was, row)?;
                     }
                     return Ok(());
                 }
@@ -1040,9 +1138,11 @@ fn about_to_write(info: &ModelInfo, wrote: &Wrote, note: &Write) -> Result<()> {
     }
     let now = if *wrote == Wrote::Insert { plain } else { listeners(info, before) };
     for function in now.into_iter().chain(throws) {
+        let was = model(&value).filter(|_| *wrote != Wrote::Delete);
         if invoke(&function, vec![value.clone()])? == Bool(false) {
             return Err(format!("{}: it stops the write without an error", untold(info.class, first)).into());
         }
+        unkept(info, first, was, &value)?;
     }
     if *wrote != Wrote::Insert {
         return Ok(());
@@ -1059,6 +1159,18 @@ fn about_to_write(info: &ModelInfo, wrote: &Wrote, note: &Write) -> Result<()> {
         invoke(&function, vec![row.clone()])?;
     }
     Err(format!("{}, which threw only the first time: {}", untold(info.class, first), late.why).into())
+}
+
+/// The listener of an event ran after the application had written or read the row: what it changed of the model, Laravel
+/// would have gone on with.
+#[cfg(all(rust_data, not(php_application)))]
+fn unkept(info: &ModelInfo, event: &str, before: Option<Model>, row: &Value) -> Result<()> {
+    let (Some(before), Some(now)) = (before, model(row)) else { return Ok(()) };
+    let lost = before.attributes.iter().any(|(name, _)| !now.attributes.iter().any(|(known, _)| known == name));
+    if lost || !dirty(&Model { original: before.attributes, ..now })?.is_empty() {
+        return Err(format!("needs PHP (the listener that the test gives to {}::{event}() changes the model, which the application in Rust doesn't see)", short(info.class)).into());
+    }
+    Ok(())
 }
 
 /// The rows in the order of their keys, which is the same each time that the case runs.
@@ -1147,12 +1259,14 @@ fn inserted(info: &ModelInfo, had: &[Value], place: usize) -> Result<()> {
         for function in listeners(info, before).into_iter().filter(looks_at_its_model) {
             let made = model(&row).ok_or("expected a model")?;
             let left = catching(|| invoke(&function, vec![row.clone()]));
+            let kept = unkept(info, before[before.len() - 1], Some(made.clone()), &row);
             if let Err(error) = &left {
                 LATE.set(Some(Late { class: info.class, place, row: Model { exists: false, original: Vec::new(), ..made }, is_before: true, why: error.to_string() }));
             }
-            if !matches!(left, Ok(ref answer) if *answer != Bool(false)) {
+            if kept.is_err() || !matches!(left, Ok(ref answer) if *answer != Bool(false)) {
                 without(&["deleting", "deleted"], || php(&format!("\\{}::query()->withoutGlobalScopes()->whereKey($key)->toBase()->delete()", info.class), vec![key(&row)?]))?;
                 left?;
+                kept?;
                 return Err(untold(info.class, before[before.len() - 1]).into());
             }
         }
@@ -1189,9 +1303,11 @@ fn tell(read: &Read) {
                         }
                         let model = super::remember(Model { class: class.clone(), original: row.clone(), attributes: row, exists: true });
                         OF_A_ROW.set(Some(model.clone()));
-                        let told = invoke(function, vec![model]);
+                        let was = super::model(&model);
+                        let told = invoke(function, vec![model.clone()]);
                         OF_A_ROW.set(None);
                         told?;
+                        unkept(info, "retrieved", was, &model)?;
                     }
                     return Ok(());
                 }
@@ -1203,14 +1319,18 @@ fn tell(read: &Read) {
             // Each time that the query gave the row, in its order.
             let Some(keys) = keys else {
                 for row in rows {
+                    let was = model(&row);
                     fire(info, "retrieved", &row, false)?;
+                    unkept(info, "retrieved", was, &row)?;
                 }
                 return Ok(());
             };
             for wanted in keys {
                 for row in &rows {
                     if string(&key(row)?)? == wanted {
+                        let was = model(row);
                         fire(info, "retrieved", row, false)?;
+                        unkept(info, "retrieved", was, row)?;
                     }
                 }
             }
@@ -1429,6 +1549,23 @@ fn has(changes: &[(String, Value)], args: &[Value]) -> Result<bool> {
     Ok(changes.iter().any(|(column, _)| wanted.contains(column)))
 }
 
+/// While forceDelete() deletes the model: after its event `forceDeleting` and before `forceDeleted`, as in PHP.
+pub struct Forcing(u64);
+
+impl Forcing {
+    pub fn of(value: &Value) -> Self {
+        let id = id_of(value);
+        memory(|memory| memory.forcing.insert(id));
+        Self(id)
+    }
+}
+
+impl Drop for Forcing {
+    fn drop(&mut self) {
+        memory(|memory| memory.forcing.remove(&self.0));
+    }
+}
+
 fn original(info: &ModelInfo, found: &Model, column: &str) -> Result<Option<Value>> {
     #[cfg(rust_data)]
     if data::has_accessor(info, column) {
@@ -1443,6 +1580,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
     let id = id_of(target);
     let changes = || memory(|memory| memory.changes.get(&id).cloned()).unwrap_or_default();
     Ok(Some(match (name, args) {
+        ("isForceDeleting", []) if info.scopes.iter().any(|scope| scope.ends_with("\\SoftDeletingScope")) => Bool(memory(|memory| memory.forcing.contains(&id))),
         ("isDirty", args) => Bool(has(&dirty(&found)?, args)?),
         ("isClean", args) => Bool(!has(&dirty(&found)?, args)?),
         ("getDirty", []) => columns(&dirty(&found)?),
@@ -1450,7 +1588,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         ("getChanges", []) => columns(&changes().0),
         ("getPrevious", []) => columns(&changes().1),
         ("getOriginal", [] | [Null]) => {
-            Array(found.original.iter().map(|(column, value)| Ok((text(column), cast_get(info, column, value.clone(), &found.original)?))).collect::<Result<_>>()?)
+            Array(found.original.iter().map(|(column, _)| Ok((text(column), original(info, &found, column)?.unwrap_or(Null)))).collect::<Result<_>>()?)
         }
         ("getOriginal", [column, rest @ ..]) if rest.len() <= 1 => {
             let column = string(column)?;
@@ -1460,6 +1598,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             value
         }
         ("previousInTree", [column]) => previous(target, &found, &string(column)?),
+        ("getAttributes", []) => columns(&found.attributes),
         ("getRawOriginal", [] | [Null]) => columns(&found.original),
         ("getRawOriginal", [column, rest @ ..]) if rest.len() <= 1 => {
             let column = string(column)?;
@@ -1494,7 +1633,7 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             target.clone()
         }
         ("setRelation", [relation, value]) => {
-            relate(target, &string(relation)?, value.clone());
+            relate(target, &string(relation)?, value.clone(), false);
             target.clone()
         }
         ("unsetRelation", [relation]) => {
@@ -1512,19 +1651,31 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
             let relation = string(relation)?;
             // The row that relates it comes with it, as a relation that is loaded.
             let has_pivot = STATE.with_borrow(|state| state.pivots.iter().any(|(model, accessor, _)| model == target && *accessor == relation));
-            Bool(has_pivot || memory(|memory| memory.loaded.contains(&(id, relation))))
+            let loaded = has_pivot || memory(|memory| memory.loaded.contains(&(id, relation.clone())));
+            if !loaded && is_eager(info, target, &relation) {
+                return Err(unknown_eager(info, &relation));
+            }
+            Bool(loaded)
         }
         ("replicate", rest) if rest.len() <= 1 => {
             let mut left: Vec<String> = match rest.first() {
                 Some(Array(names)) => names.iter().map(|(_, name)| string(name)).collect::<Result<_>>()?,
                 _ => Vec::new(),
             };
-            left.extend([Some(info.key), info.created_at, info.updated_at].into_iter().flatten().map(str::to_owned));
+            if let Some((made, _)) = info.replicated_without.iter().find(|(column, made)| *made && found.attributes.iter().any(|(known, _)| known == column)) {
+                return Err(format!("needs PHP (->replicate() of {}, which makes its {made} by itself)", short(info.class)).into());
+            }
+            left.extend(info.replicated_without.iter().map(|(column, _)| (*column).to_owned()));
             let attributes = found.attributes.iter().filter(|(column, _)| !left.contains(column)).cloned().collect();
             let copy = remember(Model { class: found.class, attributes, exists: false, original: Vec::new() });
             let relations = memory(|memory| memory.relations.get(&id).cloned());
+            memory(|memory| {
+                if !memory.made.contains(&id) {
+                    memory.made.remove(&id_of(&copy));
+                }
+            });
             for (relation, value) in relations.unwrap_or_default() {
-                method(&copy, "setRelation", &[text(&relation), value])?;
+                relate(&copy, &relation, value, is_collection(target, &relation));
             }
             fire(info, "replicating", &copy, true)?;
             copy
@@ -1553,6 +1704,21 @@ pub fn load(target: &Value, relation: &str) {
     memory(|memory| memory.loaded.insert((id_of(target), relation.to_owned())));
 }
 
+/// Notes a model that no query gave.
+pub fn made(target: &Value) {
+    memory(|memory| memory.made.insert(id_of(target)));
+}
+
+/// Whether the query that gave the model may have loaded this relation, as its `$with` names it.
+pub fn is_eager(info: &ModelInfo, target: &Value, relation: &str) -> bool {
+    crate::factories::EAGER.contains(&(info.class, relation)) && !memory(|memory| memory.made.contains(&id_of(target)))
+}
+
+/// What only PHP knows: a query may load it or not, and the evaluator doesn't note which one gave the model.
+pub fn unknown_eager(info: &ModelInfo, relation: &str) -> Box<dyn std::error::Error> {
+    format!("needs PHP (whether {} has its relation {relation} loaded, which its $with names)", short(info.class)).into()
+}
+
 /// The relations that were read or loaded.
 pub fn relations(target: &Value) -> Vec<String> {
     let id = id_of(target);
@@ -1562,12 +1728,21 @@ pub fn relations(target: &Value) -> Vec<String> {
 }
 
 /// A relation with this value, without a query.
-pub fn relate(target: &Value, relation: &str, value: Value) {
+pub fn relate(target: &Value, relation: &str, value: Value, is_collection: bool) {
     let id = id_of(target);
     memory(|memory| {
+        if is_collection {
+            memory.collections.insert((id, relation.to_owned()));
+        } else {
+            memory.collections.remove(&(id, relation.to_owned()));
+        }
         put(memory.relations.entry(id).or_default(), relation, value);
         memory.loaded.insert((id, relation.to_owned()));
     });
+}
+
+pub fn is_collection(target: &Value, relation: &str) -> bool {
+    memory(|memory| memory.collections.contains(&(id_of(target), relation.to_owned())))
 }
 
 /// A relation that setRelation() gave.

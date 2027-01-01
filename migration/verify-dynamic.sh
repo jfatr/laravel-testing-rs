@@ -128,10 +128,10 @@ compile_suite locals
 grep -q 'case_0: 4 checks' "$dest/log"
 grep -q 'case_1: 1 checks' "$dest/log"
 sed 's/for ($i=0; $i<$limit; $i++) {/for ($i=0; $i<$limit; $i++) { $limit = 2;/' "$dest/locals.php" > "$dest/mutating.php"
-status=0
-php migration/unit.php "$dest/mutating.php" "$dest/mutating" || status=$?
-test "$status" = 2
-grep -q 'unknown variable' "$dest/mutating/report.json"
+# PHP runs a loop that changes its own limit: two turns, and the check after it.
+compile_suite mutating
+"$dest/mutating/run" --nocapture 2> "$dest/log"
+grep -q 'case_0: 3 checks' "$dest/log"
 cat > "$dest/throws.php" <<'PHP'
 <?php
 use App\Batch;
@@ -257,6 +257,7 @@ namespace Tests\Support;
 final class ExampleCompiler {
     public function __construct(public int $value) {}
 }
+namespace Outside;
 final class OtherCompiler {}
 PHP
 export UNIT_BOOTSTRAP="$dest/constructor-context.php"
@@ -272,7 +273,7 @@ PHP
 compile_suite constructor
 "$dest/constructor/run" --nocapture 2> "$dest/log" || { head -c500 "$dest/log"; exit 1; }
 grep -q 'case_0: 1 checks' "$dest/log"
-sed 's/= ExampleCompiler::class/= \\Tests\\Support\\OtherCompiler::class/' "$dest/constructor.php" > "$dest/unlisted.php"
+sed 's/= ExampleCompiler::class/= \\Outside\\OtherCompiler::class/' "$dest/constructor.php" > "$dest/unlisted.php"
 compile_suite unlisted
 if "$dest/unlisted/run" > "$dest/log" 2>&1; then exit 1; fi
 grep -q 'Unlisted constructor' "$dest/log"

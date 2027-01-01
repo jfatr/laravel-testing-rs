@@ -1,3 +1,4 @@
+use crate::process::Start;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
@@ -28,8 +29,7 @@ fn command(suite: &str, lab: bool) -> Command {
 
 pub fn prepare(suite: &str, lab: bool) -> Result<Value> {
     let out = command(suite, lab)
-        .stderr(std::process::Stdio::inherit())
-        .output()
+        .answer_with(std::process::Stdio::inherit())
         .context("starting the tia selection")?;
     ensure!(out.status.success(), "the tia selection failed");
     let plan: Value = serde_json::from_slice(&out.stdout).context("invalid TIA JSON plan")?;

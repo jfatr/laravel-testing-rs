@@ -189,11 +189,17 @@ foreach ([
     'owners'=>['kind'=>'string','pet_id'=>'bigInteger','second_id'=>'bigInteger','shape'=>'string','label'=>'string?'],
     'slips'=>['name'=>'string','secret'=>'string?'],
     'probes'=>['name'=>'string?','code'=>'string?','copy'=>'string?','label'=>'string?','price_text'=>'string?','size'=>'bigInteger?','total'=>'double?','rate'=>'double','active'=>'boolean?'],
+    'dated'=>['name'=>'string','due_on'=>'timestamp?','seen_on'=>'timestamp?','due_copy'=>'timestamp?','seen_copy'=>'timestamp?','published_at'=>'timestamp?','created_at'=>'timestamp?'],
+    'clocks'=>['name'=>'string','text'=>'string','parsed_at'=>'timestamp?','utc_at'=>'timestamp?','utc_clock'=>'string?'],
+    'ticks'=>['name'=>'string','starts_at'=>'timestamp?','seen_at'=>'timestamp?'],
+    'shapes'=>['name'=>'string?','state'=>'string?','label'=>'string?','shape'=>'json?','nested'=>'json?'],
     'thirds'=>['name'=>'string?','code'=>'string?','copy'=>'string?','uid'=>'string?','size'=>'bigInteger?','deleted_at'=>'timestamp?'],
 ] as $name=>$columns) $central->create($name, static function (Blueprint $table) use ($columns): void {
     $table->id();
     foreach ($columns as $column=>$type) $table->addColumn(rtrim($type, '?'), $column, $type==='string' || $type==='string?' ? ['length'=>255] : [])->nullable(str_ends_with($type, '?'))->default($column==='rate' ? 0 : null);
 });
+$central->create('pairings', static function (Blueprint $table): void { $table->unsignedBigInteger('third_id'); $table->unsignedBigInteger('trail_id'); $table->unique(['third_id','trail_id']); });
+$central->create('tag_tick', static function (Blueprint $table): void { $table->unsignedBigInteger('tick_id'); $table->unsignedBigInteger('tag_id'); $table->timestamps(); });
 // Those that are on both connections: a row goes where the one that asks for it is.
 $strays = static function (Illuminate\Database\Schema\Builder $schema): void {
     $schema->create('plots', static function (Blueprint $table): void { $table->id(); $table->unsignedBigInteger('site_id')->nullable(); $table->string('name'); $table->softDeletes(); });

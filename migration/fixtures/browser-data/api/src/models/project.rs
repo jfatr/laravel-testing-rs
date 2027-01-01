@@ -57,7 +57,7 @@ impl Hooks for Project {
                     .get(Project::name)
                     .cloned()
                     .unwrap_or_default()
-                    .to_uppercase()
+                    .to_ascii_uppercase()
             );
             draft.set(Project::reference, value);
         }
@@ -71,7 +71,7 @@ impl Hooks for Project {
     }
 
     async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
-        self.reference = format!("PRJ-{}", self.name.to_string().to_uppercase());
+        self.reference = format!("PRJ-{}", self.name.to_string().to_ascii_uppercase());
         if !changes.has(Project::updated_at) {
             self.updated_at = Some(crate::dates::now_as_stored());
         }

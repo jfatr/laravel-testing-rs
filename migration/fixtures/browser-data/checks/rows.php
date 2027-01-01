@@ -5,7 +5,7 @@ declare(strict_types=1);
 //   php rows.php dump APP_ROOT OUT.json      the database that the environment names
 //   php rows.php compare PHP_DIR RUST_DIR    column by column, but for random values and times
 const TABLES = ['users', 'workspaces', 'projects', 'tasks', 'tags', 'project_tag', 'invoices'];
-// What the factories take from Faker, and the hash of a password, which has a salt.
+// What the factories take from Faker, unless a test gives the value: that one is the same on both sides.
 const RANDOM = ['users.name', 'users.email', 'workspaces.name', 'projects.name', 'tasks.title', 'tags.name'];
 
 function rows(PDO $pdo, string $key): array
@@ -13,7 +13,8 @@ function rows(PDO $pdo, string $key): array
     $rows = [];
     foreach (TABLES as $table) {
         // As they were written: two UUIDs of one millisecond may be in any order.
-        $order = $table === 'project_tag' ? 'project_id, tag_id' : ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite' ? 'rowid' : 'id');
+        // MySQL doesn't say how they were written.
+        $order = $table === 'project_tag' ? 'project_id, tag_id' : ['sqlite' => 'rowid', 'pgsql' => 'ctid'][$pdo->getAttribute(PDO::ATTR_DRIVER_NAME)] ?? 'id';
         foreach ($pdo->query("select * from $table order by $order")->fetchAll(PDO::FETCH_ASSOC) as $row) {
             foreach ($row as $column => $value) {
                 $value = is_bool($value) ? (int) $value : $value;
@@ -44,11 +45,15 @@ if ($argv[1] !== 'compare') {
 
 $wrong = [];
 $equal = $other = 0;
-$case = static fn (string $file): string => basename($file, '.json');
+// A test of Rust has its name in small letters.
+$case = static fn (string $file): string => strtolower(basename($file, '.json'));
 [$one, $two] = array_map(static fn (string $folder): array => array_column(array_map(static fn ($file) => [$case($file), json_decode(file_get_contents($file), true)], glob("$folder/*.json")), 1, 0), array_slice($argv, 2, 2));
 if (! $two || array_diff_key($two, $one)) {
-    exit("cases without rows of both\n");
+    fwrite(STDERR, "cases without rows of both\n");
+    exit(1);
 }
+$tests = implode('', array_map(file_get_contents(...), glob(dirname(__DIR__).'/app/tests/Browser/*.php')));
+$given = static fn (string $text): bool => strlen($text) > 2 && (str_contains($tests, "'$text'") || str_contains($tests, "\"$text\""));
 foreach ($two as $name => $rust) {
     $php = $one[$name];
     // Each key as its table and its place: the UUIDs grow with the time, and a sequence with the cases before.
@@ -77,7 +82,7 @@ foreach ($two as $name => $rust) {
                 $time = static fn ($text): bool => is_string($text) && preg_match('/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/', $text) && abs(strtotime($text) - time()) < 86400;
                 $fine = match (true) {
                     $value === null || $got === null => false,
-                    in_array("$table.$column", RANDOM, true) => $got !== '',
+                    in_array("$table.$column", RANDOM, true) => $got !== '' && ! $given($value),
                     // The observer makes it from the name.
                     $column === 'reference' => $got === 'PRJ-'.strtoupper($made['name']) && $value === 'PRJ-'.strtoupper($row['name']),
                     in_array($column, ['created_at', 'updated_at', 'deleted_at', 'email_verified_at'], true) => $time($value) && $time($got),

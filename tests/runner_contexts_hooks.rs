@@ -30,8 +30,9 @@ fn the_methods_of_the_traits_come_before_those_of_the_test_case() {
         &order,
         "<?php
 require 'vendor/autoload.php';
-$methods = (new ReflectionClass((require $argv[1])['tests/Feature/HomeTest.php']))->getMethods();
-echo implode(' ', array_values(array_unique(array_map(static fn($method) => str_starts_with($method->class, 'Tests\\\\') ? 'case' : 'own', $methods))));
+$groups = [];
+foreach ((new ReflectionClass((require $argv[1])['tests/Feature/HomeTest.php']))->getMethods() as $method) $groups[$method->class][] = $method->name;
+echo implode(' ', array_intersect(array_merge(...array_values($groups)), ['laravelTestingRsTest', 'mark', 'inherited']));
 ",
     );
     let output = Command::new("php")
@@ -41,5 +42,8 @@ echo implode(' ', array_values(array_unique(array_map(static fn($method) => str_
         .arg(project.map())
         .output()
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "own case");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "laravelTestingRsTest mark inherited"
+    );
 }

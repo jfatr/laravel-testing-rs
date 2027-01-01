@@ -1,17 +1,21 @@
 // `cargo laravel-test suite`: build and run a translated suite against the
 // application, with the runner that this binary carries. Applications keep only
 // their configuration (laravel-testing.toml) and a hook file.
+use crate::process::Start;
 use crate::{codegen, impact, migration, source, tia};
 
 mod bisect;
 mod browser;
+mod check;
 mod data;
 mod doctor;
 mod jobs;
 mod order;
 mod phpunit;
+mod programs;
 mod rust;
 mod shard;
+mod skips;
 use anyhow::{Context, Result, bail, ensure};
 use phpunit::Phpunit;
 use serde::{Deserialize, Serialize};
@@ -28,7 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const USAGE: &str = "Usage: cargo laravel-test suite init|doctor|test|translate|contexts|impact|build|run|pipeline|bisect|rust|browser|data [TEST_FILE_OR_FOLDER]... \
-[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--case NAME] [--timeout SECONDS] [--failed] [--retries N] [--shuffle] [--seed N] [--order FILE] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE]";
+[--config laravel-testing.toml] [--output DIR] [--workers N] [--jobs N] [--cache DIR] [--timings FILE] [--report FILE] [--case NAME] [--timeout SECONDS] [--failed] [--retries N] [--shuffle] [--seed N] [--order FILE] [--shard PART/PARTS] [--tia] [--tia-map FILE] [--tia-granularity function|file] [--tia-record] [--changed FILE] [--check] [--assume HELPER]";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -327,6 +331,10 @@ struct Options {
     order: Option<PathBuf>,
     /// The only cases of some files that --failed runs.
     cases: Cases,
+    /// `rust` reads the steps of the cases and says which ones it can run, instead of running them.
+    check: bool,
+    /// The helpers that --check counts as if the project had them.
+    assumed: Vec<String>,
     /// The case that `bisect` looks into.
     victim: Option<String>,
 }
@@ -368,6 +376,7 @@ fn options(args: &[String]) -> Result<Options> {
             continue;
         }
         let switch = match flag.as_str() {
+            "--check" => Some(&mut o.check),
             "--failed" => Some(&mut o.failed),
             "--shuffle" => Some(&mut o.shuffle),
             "--tia" => Some(&mut o.tia),
@@ -399,6 +408,7 @@ fn options(args: &[String]) -> Result<Options> {
             "--order" => o.order = Some(value.into()),
             "--shard" => o.shard = Some(shard::parse(value)?),
             "--only" => o.only.push(value.clone()),
+            "--assume" => o.assumed.push(value.clone()),
             "--changed" => o.changed = Some(value.into()),
             "--tia-map" => o.tia_map = Some(value.into()),
             "--tia-granularity" => o.tia_granularity = Some(value.clone()),
@@ -408,6 +418,14 @@ fn options(args: &[String]) -> Result<Options> {
     ensure!(
         !o.failed || o.phase == "test",
         "--failed goes with `suite test`, which keeps the cases that failed"
+    );
+    ensure!(
+        !o.check || o.phase == "rust",
+        "--check goes with `suite rust`"
+    );
+    ensure!(
+        o.assumed.is_empty() || o.check,
+        "--assume goes with `suite rust --check`"
     );
     // A map that records some cases of a file would forget what its other cases run.
     ensure!(
@@ -647,7 +665,8 @@ impl Suite {
                 .unwrap_or(relative);
             ensure!(
                 name == "tests"
-                    || self.root.join(&name).exists()
+                    || !name.split('/').any(|part| part == "..")
+                        && self.root.join(&name).exists()
                         && (name.starts_with("tests/") || self.is_elsewhere(&name)),
                 "{given} is not a test file or folder of {}",
                 self.root.display()
@@ -751,8 +770,8 @@ impl Suite {
     }
 
     // The test files to ask Pest for before a run of `files`: the ones that changed since their
-    // answer. Some(empty): all. None: nothing.
-    fn to_ask(&self, files: &[String]) -> Result<Option<Vec<String>>> {
+    // answer. Some(empty): all. None: nothing. `read`: also for a change in the other files that PHP read.
+    fn to_ask(&self, files: &[String], read: bool) -> Result<Option<Vec<String>>> {
         if files.is_empty() {
             return Ok(None);
         }
@@ -772,6 +791,11 @@ impl Suite {
         if gives.iter().any(|path| old(path))
             || (!ask.is_empty() && !gives.is_empty())
             || answers.sources.iter().any(moved)
+            // One that is gone gives no new answer: the tests that use it fail by themselves.
+            || read
+                && answers.read.iter().any(|(file, sha256)| {
+                    self.root.join(file).is_file() && !same(&self.root, file, sha256)
+                })
         {
             return Ok(Some(Vec::new()));
         }
@@ -1076,8 +1100,7 @@ impl Suite {
             let out = Command::new("git")
                 .current_dir(dir)
                 .args(args)
-                .stderr(Stdio::null())
-                .output()
+                .answer_with(Stdio::null())
                 .context("Cannot start git")?;
             ensure!(out.status.success(), "git {} failed", args.join(" "));
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -1241,8 +1264,7 @@ impl Suite {
             .env("PULSE_ENABLED", "false")
             .args(["-d", "memory_limit=2G", "artisan", "route:list", "--json"])
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
+            .answer_with(Stdio::null())
             .ok()?;
         if !out.status.success() {
             return None;
@@ -1253,7 +1275,7 @@ impl Suite {
 
     // The laravel_tia extension for the PHP the suite runs, built once per PHP build and kept in the cache.
     fn tia_extension(&self, cache: &Path) -> Result<PathBuf> {
-        let php = Command::new("php").args(["-r", "echo PHP_VERSION, '-', PHP_ZTS, PHP_DEBUG, '-', PHP_OS_FAMILY, '-', php_uname('m');"]).output()?;
+        let php = Command::new("php").args(["-r", "echo PHP_VERSION, '-', PHP_ZTS, PHP_DEBUG, '-', PHP_OS_FAMILY, '-', php_uname('m');"]).answer()?;
         ensure!(php.status.success(), "Cannot run php");
         let mut hash = Sha256::new();
         hash.update(&php.stdout);
@@ -1308,7 +1330,7 @@ impl Suite {
         }
         let started = Instant::now();
         ensure!(
-            command.status().context("Cannot start cargo")?.success(),
+            command.finish().context("Cannot start cargo")?.success(),
             "Cannot build the laravel_tia extension (it needs php-config and libclang)"
         );
         // PHP only warns about an extension it cannot load, and the run would record nothing.
@@ -1339,7 +1361,7 @@ impl Suite {
 fn php_config() -> Result<Option<PathBuf>> {
     let php = Command::new("php")
         .args(["-r", "echo realpath(PHP_BINARY);"])
-        .output()?;
+        .answer()?;
     let binary = PathBuf::from(String::from_utf8_lossy(&php.stdout).into_owned());
     // php8.4 goes with php-config8.4.
     let suffix = binary
@@ -1355,7 +1377,7 @@ fn php_config() -> Result<Option<PathBuf>> {
 /// that does not run.
 fn same_php(php_config: &Path) -> Result<()> {
     let version = |command: &mut Command| {
-        let output = command.output().ok().filter(|out| out.status.success())?;
+        let output = command.answer().ok().filter(|out| out.status.success())?;
         // PHP can print a warning of its configuration first.
         let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
         text.lines().last().map(String::from)
@@ -1403,7 +1425,7 @@ fn loads(extension: &Path) -> Result<bool> {
             "-r",
             "echo function_exists('laravel_tia_take') ? 'loaded' : '';",
         ])
-        .output()?;
+        .answer()?;
     Ok(php.status.success() && String::from_utf8_lossy(&php.stdout).ends_with("loaded"))
 }
 
@@ -1437,8 +1459,13 @@ pub(crate) fn digest(path: &Path) -> Result<String> {
 }
 
 // The digest of a source as the translation records it (usedSources in migration/unit/sources.php):
-// of a file, or of all the PHP files of a folder, whose name ends in a slash. None: it is gone.
+// of a file, of all the PHP files of a folder, whose name ends in a slash, or of a variable of the
+// process (`env:NAME`). None: it is not there.
 fn source_digest(root: &Path, name: &str) -> Option<String> {
+    if let Some(variable) = name.strip_prefix("env:") {
+        let value = std::env::var_os(variable)?;
+        return Some(hex(&Sha256::digest(value.as_encoded_bytes())));
+    }
     let path = root.join(name);
     if !name.ends_with('/') {
         return digest(&path).ok();
@@ -1686,7 +1713,7 @@ impl Build<'_> {
                     let check = Command::new("php")
                         .arg("-l")
                         .arg(dest.join(file))
-                        .output()?;
+                        .answer()?;
                     if !check.status.success() {
                         if let Some(entry) = &entry {
                             let _ = fs::remove_file(entry.join("stamp"));
@@ -1786,7 +1813,7 @@ impl Build<'_> {
         for batch in group {
             let listing = Command::new(batch.dest.join("run"))
                 .arg("--list")
-                .output()?;
+                .answer()?;
             ensure!(
                 listing.status.success(),
                 "Cannot list the cases of {}",
@@ -1852,8 +1879,11 @@ impl Build<'_> {
             .arg(source)
             .arg("-o")
             .arg(binary)
+            .stdin(Stdio::null())
             .stdout(Stdio::inherit())
-            .output()?;
+            .stderr(Stdio::piped())
+            .launch()?
+            .wait_with_output()?;
         std::io::stderr().write_all(&done.stderr)?;
         if !done.status.success() {
             let files = rejected(source, &String::from_utf8_lossy(&done.stderr));
@@ -2257,7 +2287,11 @@ fn crate_name(batch: &str) -> String {
     )
 }
 
-// Remove the entries no run has used for two weeks, and those of the cache by batch name. Then,
+fn is_digest(name: &str, length: usize) -> bool {
+    name.len() == length && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// Remove the entries no run has used for two weeks. What has no name of ours stays: the user chose the folder. Then,
 // while the cache is larger than its limit, the entries used least recently, except the ones
 // this run used (since `run_started`). The laravel_tia builds go after two weeks unused.
 fn prune_cache(cache: &Path, run_started: std::time::SystemTime, max: u64) {
@@ -2277,6 +2311,9 @@ fn prune_cache(cache: &Path, run_started: std::time::SystemTime, max: u64) {
         // The laravel_tia extension's builds, one per PHP build; tia_extension marks the one it uses.
         if name == "tia" {
             for build in fs::read_dir(&path).into_iter().flatten().flatten() {
+                if !is_digest(&build.file_name().to_string_lossy(), 16) {
+                    continue;
+                }
                 if build.path().is_dir()
                     && stale(used(&build.path().join("used")).or_else(|| used(&build.path())))
                 {
@@ -2288,19 +2325,19 @@ fn prune_cache(cache: &Path, run_started: std::time::SystemTime, max: u64) {
             }
             continue;
         }
-        let keyed = name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        let keyed = is_digest(&name, 32);
         let stamp = used(&path.join("stamp"));
         // A run that is still writing its entry has no stamp yet.
-        let writing = keyed && stamp.is_none();
-        if !path.is_dir() || writing {
+        let writing = stamp.is_none();
+        if !path.is_dir() || !keyed || writing {
             // What a run that was killed had not put in its entry.
-            if name.starts_with(".stage-") && stale(used(&path)) {
+            if name.starts_with(".stage-") && path.is_file() && stale(used(&path)) {
                 freed += size(&path);
                 let _ = fs::remove_file(&path);
             }
             continue;
         }
-        if !keyed || stale(stamp) {
+        if stale(stamp) {
             freed += size(&path);
             let _ = fs::remove_dir_all(&path);
         } else {
@@ -2990,6 +3027,15 @@ impl Readable {
                     return Some(format!("TIMEOUT after {seconds} s  {file}: {name}"));
                 }
             }
+            ["CRASHED", rust, signal] => {
+                let when = match (*rust, self.case(rust)) {
+                    (_, Some((file, name))) => format!("in  {file}: {name}"),
+                    ("between", _) => "between two tests".into(),
+                    ("ending", _) => "after its last test".into(),
+                    _ => format!("in  {rust}"),
+                };
+                return Some(format!("CRASHED with {signal}: PHP stopped {when}"));
+            }
             ["AT", ..] => {
                 if let (Some(place), Some((file, _))) = (failed_at(line), self.case(&self.failed)) {
                     return Some(shown_place(&place, file, self.folders.get(self.batch)?));
@@ -3527,6 +3573,11 @@ fn execute(
     if cfg!(target_os = "macos") && std::env::var_os("PGGSSENCMODE").is_none() {
         command.env("PGGSSENCMODE", "disable");
     }
+    // The allocator of macOS keeps the large blocks that a program frees, such as the pixels of an
+    // image: a worker then holds gigabytes until it ends.
+    if cfg!(target_os = "macos") && std::env::var_os("MallocLargeCache").is_none() {
+        command.env("MallocLargeCache", "0");
+    }
     command
         .envs(&config.env)
         .env("APP_ENV", "testing")
@@ -3621,7 +3672,7 @@ fn execute(
         });
         let status = wait_for_build
             .is_none_or(|wait| wait.recv().is_ok())
-            .then(|| command.status().context("Cannot start php"));
+            .then(|| command.finish().context("Cannot start php"));
         finished.store(true, Ordering::SeqCst);
         let followed = follower.map_or(Ok(()), |follower| {
             follower.thread().unpark();
@@ -3743,7 +3794,7 @@ fn run(suite: &Suite, o: &Options, output: &Path, pipeline: bool) -> Result<Ende
         let commit = Command::new("git")
             .current_dir(&suite.root)
             .args(["rev-parse", "HEAD"])
-            .output()
+            .answer()
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
             .unwrap_or_default();
         if map.commit != commit && !map.tests.is_empty() {
@@ -3874,6 +3925,9 @@ struct Answers {
     /// The test files that declare a trait of some test. Nothing else loads it, so the map has a copy.
     #[serde(default)]
     sources: BTreeMap<String, Source>,
+    /// The other files of the project that PHP read to answer, with their sha256: one can change any answer.
+    #[serde(default)]
+    read: BTreeMap<String, String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -3952,6 +4006,10 @@ impl Answers {
     fn add(&mut self, new: Answers, root: &Path) {
         self.files.extend(new.files);
         self.sources.extend(new.sources);
+        // The other answers are still of the file as it was for them.
+        for (file, sha256) in new.read {
+            self.read.entry(file).or_insert(sha256);
+        }
         self.files.retain(|path, _| root.join(path).is_file());
         let files = &self.files;
         self.sources
@@ -3974,9 +4032,10 @@ impl Answers {
             Ok(rows.join(","))
         }
         Ok(format!(
-            "{{\"files\": {{{}\n}},\n\"sources\": {{{}\n}}}}\n",
+            "{{\"files\": {{{}\n}},\n\"sources\": {{{}\n}},\n\"read\": {{{}\n}}}}\n",
             lines(&self.files)?,
-            lines(&self.sources)?
+            lines(&self.sources)?,
+            lines(&self.read)?
         ))
     }
 
@@ -4084,7 +4143,7 @@ fn ask(suite: &Suite, files: &[String]) -> Result<(Answers, bool)> {
         .arg(suite.asset("runner/contexts.php"))
         .args([&output, &all, &list])
         .stdin(Stdio::null())
-        .status()?;
+        .finish()?;
     if !status.success() {
         ensure!(!files.is_empty(), "Pest cannot load the test files");
         // Such as one that uses a trait of another test file, which only loading that one declares.
@@ -4185,13 +4244,26 @@ fn write_changed(files: &[(PathBuf, Vec<u8>)]) -> Result<Vec<PathBuf>> {
     Ok(changed.iter().map(|(path, _)| path.clone()).collect())
 }
 
+// The answers for a run of these test files. When only a file that the tests read asks for all of them, a test that
+// cannot be loaded does not stop the others: the run has the answers of before, and the next one asks again.
+fn ask_before(suite: &Suite, files: &[String], asked: &[String]) -> Result<(Answers, bool)> {
+    ask(suite, asked).or_else(|error| {
+        let rest = suite.to_ask(files, false)?;
+        if !asked.is_empty() || rest.as_ref().is_some_and(Vec::is_empty) {
+            return Err(error);
+        }
+        println!("Keeping the earlier answers of Pest: {error:#}");
+        rest.map_or(Ok((Answers::default(), false)), |rest| ask(suite, &rest))
+    })
+}
+
 // Before a run of these test files: translate the ones that changed and ask Pest for the class of
 // each one meanwhile, which takes less time.
 fn prepare(suite: &Suite, jobs: usize, files: &[String]) -> Result<()> {
     let stale = suite.stale(files)?;
-    let to_ask = suite.to_ask(files)?;
+    let to_ask = suite.to_ask(files, true)?;
     std::thread::scope(|scope| -> Result<()> {
-        let answers = to_ask.map(|files| scope.spawn(move || ask(suite, &files)));
+        let answers = to_ask.map(|asked| scope.spawn(move || ask_before(suite, files, &asked)));
         if !stale.is_empty() {
             translate(suite, jobs, &stale)?;
         }
@@ -4331,7 +4403,7 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
         .arg("memory_limit=4G")
         .arg(script)
         .arg(&options)
-        .status()?;
+        .finish()?;
     ensure!(
         status.success(),
         "The translation failed; the previous files are unchanged"
@@ -4364,7 +4436,7 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
                 "max_width=120,use_small_heuristics=Max",
             ])
             .args(chunk.iter().map(|(file, _)| file))
-            .spawn();
+            .launch();
         match child {
             Ok(child) => formats.push(child),
             Err(error) => {
@@ -4604,6 +4676,11 @@ pub fn main(args: &[String]) -> Result<()> {
         !o.tia_record || o.tia_map.is_some(),
         "--tia-record needs --tia-map FILE"
     );
+    // The map has the tests of `suite test`, and the code in PHP that they ran.
+    ensure!(
+        o.phase != "browser" || !o.tia && !o.tia_record,
+        "suite browser has no --tia: give the test files or folders to run"
+    );
     // Whether --tia chose the files of o.only.
     let mut chosen = false;
     if (o.tia || o.phase == "impact") && o.phase != "contexts" {
@@ -4689,6 +4766,15 @@ pub fn main(args: &[String]) -> Result<()> {
             return translate(&suite, o.jobs.unwrap_or_else(workers), &o.only);
         }
         "rust" => {
+            if o.check {
+                return rust::check(
+                    &suite,
+                    &o.only,
+                    &o.assumed,
+                    o.report.as_deref(),
+                    o.jobs.unwrap_or_else(workers),
+                );
+            }
             ensure!(
                 rust::run(&suite, &o.only, o.workers, o.jobs.unwrap_or_else(workers))?,
                 "Tests failed against the application in Rust"
@@ -4817,6 +4903,46 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::Path;
+
+    /// The suite of an application with these files.
+    pub(super) fn suite_of(dir: &Path, files: &[(&str, &str)]) -> Suite {
+        let own = [
+            (
+                "laravel-testing.toml",
+                "root = \"app\"\ndatabase = \"app_testing\"\n",
+            ),
+            ("app/bootstrap/app.php", "<?php\n"),
+        ];
+        for (name, text) in own.iter().chain(files) {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        Suite::load(&dir.join("laravel-testing.toml")).unwrap()
+    }
+
+    #[test]
+    fn a_path_that_leaves_the_tests_is_no_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let suite = suite_of(
+            dir.path(),
+            &[
+                ("app/tests/ATest.php", "<?php\n"),
+                ("src/ExampleTest.php", "<?php\n"),
+            ],
+        );
+        let select = |path: &str| suite.select(&[path.to_owned()]);
+        assert_eq!(select("tests/ATest").unwrap(), ["tests/ATest.php"]);
+        for outside in [
+            "tests/../../src/ExampleTest.php",
+            "tests/../tests/ATest.php",
+        ] {
+            let error = select(outside).unwrap_err().to_string();
+            assert!(error.contains("is not a test file or folder of"), "{error}");
+        }
+    }
 
     #[test]
     fn only_llvm_omits_runtime_bitcode() {
@@ -5558,6 +5684,14 @@ mod tests {
         let new = cache.join("tia/fedcba9876543210");
         std::fs::create_dir_all(&new).unwrap();
         std::fs::write(new.join("used"), b"").unwrap();
+        // What the folder had before it was given as the cache.
+        let others = ["app", ".git", "vendor", "tia/src"].map(|name| {
+            entry(name, 1000, 20 * 24 * 3600);
+            let used = std::fs::File::create(cache.join(name).join("used")).unwrap();
+            used.set_modified(SystemTime::now() - Duration::from_secs(20 * 24 * 3600))
+                .unwrap();
+            cache.join(name).join("run")
+        });
         prune_cache(cache, SystemTime::now() - Duration::from_secs(60), 2500);
         let left = |c: char| cache.join(key(c)).exists();
         assert_eq!(
@@ -5570,6 +5704,7 @@ mod tests {
         assert_eq!(['c', 'd', 'f'].map(left), [true, true, true]);
         prune_cache(cache, SystemTime::now() - Duration::from_secs(60), 1);
         assert_eq!(['c', 'd'].map(left), [false, true]);
+        assert!(others.iter().all(|file| file.exists()));
     }
 
     // Two runs share the cache of a machine: the pruning of one can remove the entry that the

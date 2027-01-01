@@ -71,6 +71,39 @@ fn a_test_whose_trait_is_gone_does_not_stop_the_others() {
 }
 
 #[test]
+fn a_test_whose_trait_is_gone_does_not_stop_the_others_after_an_edit_of_a_trait() {
+    let project = mapped(&[
+        ("OldTrait.php", OLD),
+        ("NewTrait.php", NEW),
+        ("Feature/HomeTest.php", HOME),
+        (
+            "Feature/OtherTest.php",
+            &HOME.replace("OldTrait", "NewTrait"),
+        ),
+    ]);
+    project.delete("OldTrait.php");
+    project.test(
+        "NewTrait.php",
+        &NEW.replace("{}", "{ public int $one = 1; }"),
+    );
+    let other = ["test", "tests/Feature/OtherTest.php"];
+    assert_eq!(project.runs(&other), ["ask []"]);
+    project.test("Feature/NewTest.php", OTHER);
+    assert_eq!(
+        project.runs(&["test", "tests/Feature/NewTest.php"]),
+        ["ask []", r#"ask ["tests/Feature/NewTest.php"]"#, "write"]
+    );
+    assert_eq!(
+        project.loaded(),
+        "HomeTest:gone NewTest: OtherTest:Tests\\NewTrait"
+    );
+    // The answers of the others are still of the trait as it was, until all can be loaded.
+    project.test("OldTrait.php", OLD);
+    assert_eq!(project.runs(&other), ["ask []"]);
+    assert!(project.runs(&other).is_empty());
+}
+
+#[test]
 fn a_trait_that_leaves_its_test_file_leaves_the_map() {
     let project = mapped(&[
         ("NewTrait.php", NEW),

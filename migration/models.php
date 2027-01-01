@@ -109,7 +109,9 @@ final class Failed extends RuntimeException
 
 function quote(string $text): string
 {
-    return '"'.addcslashes($text, "\"\\\n\r\t").'"';
+    $text = addcslashes($text, "\"\\\n\r\t");
+    // Rust compiles no text with the marks that change the direction of a line.
+    return '"'.(preg_replace_callback('/[\x{202A}-\x{202E}\x{2066}-\x{2069}]/u', static fn(array $mark)=>sprintf('\u{%x}', mb_ord($mark[0], 'UTF-8')), $text) ?? $text).'"';
 }
 
 require __DIR__.'/models/tables.php';
@@ -436,6 +438,29 @@ final class ModelWriter
         }
     }
 
+    // The class that has a static property, where `self` is $self.
+    private static function holder(E\StaticPropertyFetch $on, ?string $self): ?string
+    {
+        if (!$on->class instanceof Node\Name || !$on->name instanceof Node\VarLikeIdentifier) return null;
+        $class = in_array((string)$on->class, ['static','self'], true) ? $self : (string)$on->class;
+        return $class!==null && property_exists($class, (string)$on->name) ? $class : null;
+    }
+
+    // What a static property has before anything sets it, in a list. Null when that is no plain value, or when the file
+    // has something else than $set that sets it.
+    private function first(E\StaticPropertyFetch $on, ?string $self, ?E\AssignOp\Coalesce $set = null): ?array
+    {
+        if (!$class=self::holder($on, $self)) return null;
+        $property = new ReflectionProperty($class, (string)$on->name);
+        $printer = new PhpParser\PrettyPrinter\Standard;
+        $sets = static fn(Node $node)=>($node instanceof E\Assign || $node instanceof E\AssignRef || $node instanceof E\AssignOp || $node instanceof E\PostInc || $node instanceof E\PreInc || $node instanceof E\PostDec || $node instanceof E\PreDec) &&
+            $node->var instanceof E\StaticPropertyFetch && $node->var->name instanceof Node\VarLikeIdentifier && (string)$node->var->name===(string)$on->name;
+        foreach ($set ? array_unique([(string)(new ReflectionClass($class))->getFileName(),(string)$property->getDeclaringClass()->getFileName()]) : [] as $file)
+            foreach ((new NodeFinder)->find($this->tree($file), $sets) as $one) if ($printer->prettyPrintExpr($one)!==$printer->prettyPrintExpr($set)) return null;
+        $first = $property->getDefaultValue();
+        return is_scalar($first) || $first===null ? [$first] : null;
+    }
+
     // What the factory hashes is a password hash, whatever its cast says.
     private function hashed(string $class): void
     {
@@ -443,7 +468,7 @@ final class ModelWriter
         $body = $this->making($class)['definition']->stmts ?? [];
         $array = end($body) instanceof T\Return_ ? end($body)->expr : null;
         foreach ($array instanceof E\Array_ ? $array->items : [] as $item) {
-            $value = $item?->value instanceof E\AssignOp\Coalesce ? $item->value->expr : $item?->value;
+            $value = $item?->value instanceof E\AssignOp\Coalesce && $item->value->var instanceof E\StaticPropertyFetch && $this->first($item->value->var, $this->makers[$class] ?? null, $item->value)===[null] ? $item->value->expr : $item?->value;
             $hash = $value instanceof E\StaticCall && $value->class instanceof Node\Name && class_basename((string)$value->class)==='Hash' && $value->name instanceof Node\Identifier && (string)$value->name==='make' || $value instanceof E\FuncCall && $value->name instanceof Node\Name && class_basename((string)$value->name)==='bcrypt';
             if ($hash && $item->key && is_string($name=$this->quietly($item->key)[0] ?? null) && ($m['fields'][$name]['type'] ?? '')==='String') $m['fields'][$name] = ['type'=>'PasswordHash','hidden'=>true]+$m['fields'][$name];
         }
@@ -502,6 +527,7 @@ final class ModelWriter
                 $m['relations'][] = $this->relation($class, $name, $relation);
                 $this->done('relations');
                 $this->good($class, 'relation', $name, self::ident(end($m['relations'])['field']));
+                if (self::defaulted($relation)) $this->skip($class, 'difference', $name, 'without the default that PHP gives when there is none');
             } catch (Throwable $e) {
                 $this->skip($class, 'relation', $name, self::why($e));
             }
@@ -589,12 +615,17 @@ final class ModelWriter
         return ($m['on'] ?? DB::getDefaultConnection())===($other['on'] ?? DB::getDefaultConnection());
     }
 
+    // A column without the name of its table. That of another table keeps it, and is no column of this one.
+    private static function bare(array $m, string $column): string
+    {
+        return str_starts_with($column, $m['table'].'.') ? substr($column, strlen($m['table'])+1) : $column;
+    }
+
     private function orders(array $related, array $orders): string
     {
         $rust = '';
         foreach ($orders as $by) {
-            $name = (string)($by['column'] ?? '');
-            $column = $related['fields'][substr($name, (int)strrpos('.'.$name, '.'))] ?? throw new NoRust('it orders by an expression');
+            $column = $related['fields'][is_string($by['column'] ?? null) ? self::bare($related, $by['column']) : ''] ?? throw new NoRust('it orders by another table or an expression');
             $rust .= "\n            .order_by({$related['name']}::".self::ident($column['field']).($by['direction']==='desc' ? '.desc())' : '.asc())');
         }
         return $rust;
@@ -687,7 +718,7 @@ final class ModelWriter
         // A morph map of numbers may be kept in a column of numbers.
         $number = in_array($type['type'], ['i16','i32','i64'], true);
         if ($type['type']!=='String' && !$number) throw new NoRust("its type is a {$type['type']}");
-        $find = ['Uuid'=>'by_uuid','i64'=>'by_id'][$id['type']] ?? throw new NoRust("its key is a {$id['type']}");
+        $find = $this->morphBy($relation, $id['type']) ?? throw new NoRust("its key is a {$id['type']}");
         $macros = array_column((new ReflectionProperty(R\MorphTo::class, 'macroBuffer'))->getValue($relation), 'method');
         $trashed = array_intersect($macros, ['withTrashed','withoutGlobalScopes']) || $relation->getQuery()->removedScopes();
         if (array_diff($macros, ['withTrashed','withoutGlobalScopes','when']) || $relation->getQuery()->getQuery()->wheres) throw new NoRust('it filters its parent');
@@ -781,8 +812,7 @@ final class ModelWriter
             return '('.implode(' | ', array_map(static fn($one)=>count($any)>1 && str_contains($one, ' & ') ? "($one)" : $one, $any)).')';
         }
         $name = is_string($where['column'] ?? null) ? $where['column'] : throw new NoRust("it filters with {$where['type']}");
-        $name = str_starts_with($name, $model['table'].'.') ? substr($name, strlen($model['table'])+1) : $name;
-        return $this->condition($model, $where['type'], $name, $where['operator'] ?? '=', $where['value'] ?? $where['values'] ?? null);
+        return $this->condition($model, $where['type'], self::bare($model, $name), $where['operator'] ?? '=', $where['value'] ?? $where['values'] ?? null);
     }
 
     private function condition(array $model, string $type, string $column, string $operator, mixed $value, ?Closure $write = null): string
@@ -922,7 +952,7 @@ final class ModelWriter
             if (!$get instanceof E\Closure && !$get instanceof E\ArrowFunction) throw new NoRust('its getter is no closure');
             if ($get->params) $scope[$get->params[0]->var->name] = $field ? ['column:'.($field['nullable'] ? '?' : '').$field['type'], 'self.'.self::ident($field['field']).'.clone()'] : ['const',null];
             $read = fn()=>$get instanceof E\ArrowFunction ? $this->typed($get->expr, $scope) : $this->block($get->stmts, $scope, $name);
-            try { [$type, $value] = $read(); } catch (NoRust) { $this->needs = []; [$type, $value] = $this->apart($read, $m['class']); }
+            try { [$type, $value] = $read(); } catch (NoRust) { $this->needs = []; [$type, $value] = $this->apart($read, $m['class'], $column); }
             $says = $get->returnType instanceof Node\NullableType ? $get->returnType->type : $get->returnType;
             [$kind, $value] = $this->returned($type, $value, (string)($says instanceof Node\Identifier ? $says : '')==='string');
             $rust = $column;
@@ -949,7 +979,7 @@ final class ModelWriter
         [$this->uses, $this->needs] = [[], []];
         if ($set) try {
             if (!$set instanceof E\ArrowFunction && !$set instanceof E\Closure) throw new NoRust('its setter is no closure');
-            $m['setters'][$column] = $this->apart(fn()=>$this->stores($m, $column, $set), $m['class']); $m['sets'][$column] = $set;
+            $m['setters'][$column] = $this->apart(fn()=>$this->stores($m, $column, $set), $m['class'], $column); $m['sets'][$column] = $set;
             $this->good($m['class'], 'setter', $column);
             $this->done('setters');
         } catch (Throwable $e) {
@@ -977,6 +1007,14 @@ final class ModelWriter
         $cast = explode(':', (string)(is_string($cast=$m['model']->getCasts()[$name] ?? '') ? $cast : ''))[0];
         if (class_exists($cast) && !str_starts_with($cast, 'Illuminate\\') && !is_a($cast, 'Spatie\\LaravelData\\Contracts\\BaseData', true) && (is_a($cast, Illuminate\Contracts\Database\Eloquent\CastsAttributes::class, true) || is_a($cast, Illuminate\Contracts\Database\Eloquent\Castable::class, true))) throw new NoRust("it reads $name, whose cast gives another thing than the row stores");
         return null;
+    }
+
+    // What PHP's object shows of a date with a time under a cast to `date`: its midnight.
+    private function showsDay(array $m, array $field, string $rust, bool $maybe): string
+    {
+        if ($field['type']!=='Timestamp' || !in_array($m['model']->getCasts()[$field['column']] ?? null, ['date','immutable_date'], true)) return $rust;
+        if ($field['zone'] && config('app.timezone')!=='UTC') throw new NoRust("it reads {$field['column']}, whose day depends on the timezone");
+        return $maybe ? "$rust.map(crate::dates::day)" : "crate::dates::day($rust)";
     }
 
     // The attributes that every model computes. One that reads another waits for it, whichever comes first.
@@ -1018,7 +1056,7 @@ final class ModelWriter
     {
         $column = Str::snake(substr($name, 3, -9));
         [$this->async, $this->eager, $this->siblings, $this->bound, $this->needs] = [false, false, null, null, []];
-        $m['setters'][$column] = $this->apart(fn()=>$this->stores($m, $column, $method), $m['class']); $m['sets'][$column] = $method;
+        $m['setters'][$column] = $this->apart(fn()=>$this->stores($m, $column, $method), $m['class'], $column); $m['sets'][$column] = $method;
         $this->good($m['class'], 'setter', $column);
         $this->done('setters');
     }
@@ -1206,8 +1244,10 @@ final class ModelWriter
     private function fills(array $m, array $statements, string $model): string
     {
         $column = static fn(E $x)=>$x instanceof E\PropertyFetch && $x->var instanceof E\Variable && $x->var->name===$model && $x->name instanceof Node\Identifier ? (string)$x->name : null;
-        $missing = function (string $name) use ($m): string {
+        $missing = function (string $name, bool $null) use ($m): string {
             $field = $m['fields'][$name] ?? throw new NoRust("$name is no column");
+            // PHP also turns down what is there and is empty.
+            if (!$null && !in_array($field['type'], ['Uuid','Timestamp','Date'], true)) throw new NoRust("whether a {$field['type']} is empty");
             return "draft.get({$m['name']}::".self::ident($field['field']).').'.($field['nullable'] ? 'is_none_or(Option::is_none)' : 'is_none()');
         };
         $rust = '';
@@ -1220,7 +1260,7 @@ final class ModelWriter
                     ($test instanceof E\BinaryOp\Identical || $test instanceof E\BinaryOp\Equal) && $test->right instanceof E\ConstFetch && strtolower((string)$test->right->name)==='null'=>$column($test->left),
                     default=>null,
                 } ?? throw new NoRust('a condition');
-                $rust .= '        if '.$missing($name)." {\n".preg_replace('/^/m', '    ', rtrim($this->fills($m, $statement->stmts, $model)))."\n        }\n";
+                $rust .= '        if '.$missing($name, $test instanceof E\BinaryOp)." {\n".preg_replace('/^/m', '    ', rtrim($this->fills($m, $statement->stmts, $model)))."\n        }\n";
                 continue;
             }
             $set = $statement instanceof T\Expression ? $statement->expr : null;
@@ -1240,7 +1280,7 @@ final class ModelWriter
     {
         $field = $m['fields'][$column] ?? throw new NoRust("$column is no column");
         if ($type==='const' && !is_scalar($value) && $value!==null && !$value instanceof BackedEnum) throw new NoRust('a default of several values');
-        if ($type==='const' && $field['type']==='Json<Value>') $value = is_string($value) ? json_decode($value, true) : $value;
+        if ($type==='const' && $field['type']==='Json<Value>') $value = is_string($value) ? json_decode($value) : $value;
         $rust = $this->exact($field, $type, $value);
         $target = $m['name'].'::'.self::ident($field['field']);
         return $unless===null ? "        draft.set($target, $rust);\n" : "        if draft.get($target).$unless {\n            draft.set($target, $rust);\n        }\n";
@@ -1270,12 +1310,14 @@ final class ModelWriter
             $types[$param->var->name] = null;
         }
         $conditions = $this->conditions($m, $body[0]->expr, $query, $types);
+        if ($this->led) throw new NoRust('it begins with an or');
         $list = [];
         foreach ($types as $name=>$type) $list[] = self::ident(Str::snake($name)).': '.($type ?? throw new NoRust("the parameter $name fits no column"));
         return '    pub fn '.self::ident($rust).'('.implode(', ', $list).") -> Condition {\n        ".implode("\n            & ", $conditions)."\n    }\n";
     }
 
     private bool $ored = false;      // whether the last conditions() had an `or` between its own wheres
+    private bool $led = false;       // and whether it left out the one that it begins with
 
     // ->where(...)->whereNull(...) on the query, in order. SQL gives `and` more weight than `or`: a or b and c is a or (b and c).
     private bool $lifted = false;   // whether what conditions() wrote asks for the deleted, at any depth: Eloquent takes the scope off the whole query
@@ -1306,7 +1348,7 @@ final class ModelWriter
             // where(['a'=>1, 'b'=>2]), whereBetween('a', [1, 2]) and whereKey(1).
             $many = null; $any = false;
             if ($name==='where' && count($args)===1 && $args[0] instanceof E\Array_ && !array_filter($args[0]->items, static fn($item)=>!$item?->key)) $many = array_map(static fn($item)=>[new Node\Identifier('where'),[$item->key,$item->value]], $args[0]->items) and $any = $or;
-            if ($name==='whereBetween' && ($args[1] ?? null) instanceof E\Array_ && count($args[1]->items)===2) $many = [[new Node\Identifier('where'),[$args[0],new S\String_('>='),$args[1]->items[0]->value]],[new Node\Identifier('where'),[$args[0],new S\String_('<='),$args[1]->items[1]->value]]];
+            if ($name==='whereBetween' && count($args)===2 && ($args[1] ?? null) instanceof E\Array_ && count($args[1]->items)===2) $many = [[new Node\Identifier('where'),[$args[0],new S\String_('>='),$args[1]->items[0]->value]],[new Node\Identifier('where'),[$args[0],new S\String_('<='),$args[1]->items[1]->value]]];
             if ($name==='whereKey' && count($args)===1) $many = [[new Node\Identifier('where'),[new S\String_($m['key']),$args[0]]]];
             if ($name==='whereNot' && count($args)===2) $many = [[new Node\Identifier('where'),[$args[0],new S\String_('!='),$args[1]]]];
             if ($name==='onlyTrashed' && $m['soft'] && $this->lifted = true) $many = [[new Node\Identifier('whereNotNull'),[new S\String_($m['soft'])]]];
@@ -1318,13 +1360,15 @@ final class ModelWriter
                 continue;
             }
             $kind = ['where'=>'Basic','whereNull'=>'Null','whereNotNull'=>'NotNull','whereIn'=>'In','whereNotIn'=>'NotIn'][$name] ?? throw new NoRust("it calls $name()");
+            if (count($args)>(['Basic'=>3,'Null'=>1,'NotNull'=>1][$kind] ?? 2)) throw new NoRust("it calls $name() with a boolean or a not");
             // $query->getModel()->qualifyColumn('a') and $query->qualifyColumn('a') are 'a'.
             if (($args[0] ?? null) instanceof E\MethodCall && $args[0]->name instanceof Node\Identifier && (string)$args[0]->name==='qualifyColumn' && count($args[0]->args)===1) $args[0] = $args[0]->args[0]->value;
             $column = $this->constant($args[0] ?? throw new NoRust('no column'));
             if (!is_string($column)) throw new NoRust('a where of several columns');
-            $column = str_starts_with($column, $m['table'].'.') ? substr($column, strlen($m['table'])+1) : $column;
+            $column = self::bare($m, $column);
             $operator = count($args)===3 ? $this->constant($args[1]) : '=';
-            $field = $m['fields'][$column] ?? throw new NoRust("it filters by $column, which is no column of {$m['table']}");
+            // What a query binds has the format of the database, and not that of the model.
+            $field = ['fine'=>false]+($m['fields'][$column] ?? throw new NoRust("it filters by $column, which is no column of {$m['table']}"));
             $write = function (E $value) use ($field, &$types): string {
                 if ($value instanceof E\Variable && is_string($value->name) && array_key_exists($value->name, $types)) {
                     if ($field['type']==='Json<Value>') throw new NoRust('it compares JSON');
@@ -1333,7 +1377,7 @@ final class ModelWriter
                     $types[$value->name] = $type;
                     return self::ident(Str::snake($value->name));
                 }
-                if ($value instanceof E\FuncCall && $value->name instanceof Node\Name && class_basename((string)$value->name)==='now' && !$value->args && $field['type']==='Timestamp') return 'laravel::now()';
+                if ($value instanceof E\FuncCall && $value->name instanceof Node\Name && class_basename((string)$value->name)==='now' && !$value->args && $field['type']==='Timestamp') return self::nowFor($field);
                 if ($this->bound!==null && !$this->quietly($value)) return $this->fit(['nullable'=>false]+$field, ...$this->typed($value, $this->bound));
                 return $this->literal($field, $this->constant($value));
             };
@@ -1353,6 +1397,7 @@ final class ModelWriter
             } else $condition = $this->condition($m, $kind, $column, '=', null);
             $add($condition);
         }
+        $this->led = str_starts_with((string)$calls[0]->name, 'orWhere');
         $this->ored = count($groups)>1;
         return $this->ored ? ['('.implode(' | ', array_map(static fn($all)=>count($all)>1 ? '('.implode(' & ', $all).')' : $all[0], $groups)).')'] : $groups[0];
     }
@@ -2298,7 +2343,10 @@ final class ModelWriter
     {
         if (($x instanceof E\PropertyFetch || $x instanceof E\NullsafePropertyFetch) && $x->name instanceof Node\Identifier && !($x->var instanceof E\Variable && !isset($scope[$x->var->name]))) {
             // $account->latestAddress: the first row of that relation.
-            if ($x->var instanceof E\Variable && str_starts_with($scope[$x->var->name][0], 'model:') && in_array((string)$x->name, array_column($this->models[substr($scope[$x->var->name][0], 6)]['relations'], 'name'), true)) return $this->asked(new E\MethodCall(new E\MethodCall($x->var, $x->name), 'first'), $scope);
+            if ($x->var instanceof E\Variable && str_starts_with($scope[$x->var->name][0], 'model:') && in_array((string)$x->name, array_column($this->models[substr($scope[$x->var->name][0], 6)]['relations'], 'name'), true)) {
+                if (($relation=$this->built(substr($scope[$x->var->name][0], 6))[(string)$x->name]) instanceof R\Relation && self::defaulted($relation)) throw new NoRust("it reads {$x->name}, which gives a default when there is none");
+                return $this->asked(new E\MethodCall(new E\MethodCall($x->var, $x->name), 'first'), $scope);
+            }
             if ($x->var instanceof E\Variable && $x instanceof E\PropertyFetch) return null;
             [$type, $value] = $this->typed($x->var, $scope);
             if ((string)$x->name==='value' && in_array(ltrim(substr($type, 7), '?'), $this->enums, true) && str_starts_with($type, 'column:')) return [$type, $value];
@@ -2306,9 +2354,9 @@ final class ModelWriter
             if (!str_starts_with(ltrim($type, '?'), 'model:')) return null;
             if ($shown=$this->shown($this->models[substr(ltrim($type, '?'), 6)], (string)$x->name, $maybe ? null : $value)) return $shown;
             $field = $this->models[substr(ltrim($type, '?'), 6)]['fields'][(string)$x->name] ?? throw new NoRust("{$x->name} is no column");
-            $column = self::ident($field['field']);
-            if (!$maybe) return ['column:'.($field['nullable'] ? '?' : '').$field['type'], "$value.$column".(str_ends_with($value, '.await?') ? '' : '.clone()')];
-            return ['column:?'.$field['type'], "$value.".($field['nullable'] ? 'and_then' : 'map')."(|row| row.$column)"];
+            $column = self::ident($field['field']); $of = $this->models[substr(ltrim($type, '?'), 6)];
+            if (!$maybe) return ['column:'.($field['nullable'] ? '?' : '').$field['type'], $this->showsDay($of, $field, "$value.$column".(str_ends_with($value, '.await?') ? '' : '.clone()'), $field['nullable'])];
+            return ['column:?'.$field['type'], $this->showsDay($of, $field, "$value.".($field['nullable'] ? 'and_then' : 'map')."(|row| row.$column)", true)];
         }
         $calls = $extra = []; $relation = $parent = null;
         for ($at=$x;$at instanceof E\MethodCall && $at->name instanceof Node\Identifier;$at=$at->var) array_unshift($calls, $at);
@@ -2410,22 +2458,20 @@ final class ModelWriter
             if ($name==='onlyTrashed') $trashed = true;
             // laravel-rust has no row locks.
             if ($this->label && in_array($name, ['sharedLock','lockForUpdate'], true)) { $this->unlocked = true; continue; }
-            if (in_array($name, ['oldest','latest','orderBy'], true)) {
-                $by = $m['fields'][$call->args ? $this->constant($call->args[0]->value) : 'created_at'] ?? throw new NoRust('it orders by an expression');
-                $order .= ".order_by({$m['name']}::".self::ident($by['field']).($name==='latest' ? '.desc())' : '.asc())');
-                continue;
-            }
+            if (($by=$this->ordering($m, $name, $call->args))!==null) { $order .= $by; continue; }
             $chain = new E\MethodCall($chain, $name==='whereKey' ? 'where' : $call->name, $name==='whereKey' ? [new Node\Arg(new S\String_($m['key'])),...$call->args] : $call->args);
         }
+        // It deletes without the scope of the soft deletes.
+        if ($end==='forceDelete') $trashed = true;
         [$bound, $lifted] = [$this->bound, $this->lifted]; $this->bound = $scope; $this->lifted = false; $types = [];
-        try { if (!$chain instanceof E\Variable) { $asks = $this->conditions($m, $chain, 'query', $types); if ($this->ored && ($where || $extra || isset($base))) throw new NoRust('an or beside what the relation asks for'); $filters = [...$filters,...$asks]; } $trashed = $trashed || $this->lifted; } finally { [$this->bound, $this->lifted] = [$bound, $lifted]; }
+        try { if (!$chain instanceof E\Variable) { $asks = $this->conditions($m, $chain, 'query', $types); if (($this->ored || $this->led) && ($where || $extra || isset($base))) throw new NoRust('an or beside what the relation asks for'); $filters = [...$filters,...$asks]; } $trashed = $trashed || $this->lifted; } finally { [$this->bound, $this->lifted] = [$bound, $lifted]; }
         if ($m['soft'] && $trashed && isset($base) && !$all) throw new NoRust('it asks for deleted rows through a relation that leaves them out');
         if ($m['soft'] && !$trashed && ($all || !isset($base))) $filters[] = $m['name'].'::'.self::ident($m['fields'][$m['soft']]['field']).'.is_null()';
         $query = ($base ?? $near).($filters ? '.filter('.implode(' & ', $filters).')' : '').$order;
         if ($end==='value') {
             $field = $m['fields'][$this->constant($last->args[0]->value)] ?? throw new NoRust('no such column');
             $this->shown($m, $field['column'], null);
-            return ['column:?'.$field['type'], "$query.first().await?.".($field['nullable'] ? 'and_then' : 'map').'(|row| row.'.self::ident($field['field']).')'];
+            return ['column:?'.$field['type'], $this->showsDay($m, $field, "$query.first().await?.".($field['nullable'] ? 'and_then' : 'map').'(|row| row.'.self::ident($field['field']).')', true)];
         }
         return match ($end) {
             'first'=>['?model:'.$class, "$query.first().await?"], 'firstOrFail','sole'=>['model:'.$class, "$query.first_or_fail().await?"],
@@ -2457,7 +2503,7 @@ final class ModelWriter
                 if ($how==='fill' && !$this->fillable($m, $name)) continue;
                 $field = $m['fields'][$name] ?? throw new NoRust("$name is no column");
                 unset($sets[$name]);
-                if ($how==='query') { $sets[$name] = $this->fit($field, ...$this->typed($item->value, $scope)); continue; }
+                if ($how==='query') { $sets[$name] = $this->fit(['fine'=>false]+$field, ...$this->typed($item->value, $scope)); continue; }
                 [$typed, $others] = $this->taken($m, $name, $item->value, $scope);
                 $sets[$name] = $this->fit($field, ...$typed);
                 $this->seen($field, $name, $item->value);
@@ -2706,11 +2752,10 @@ final class ModelWriter
         // The environment of the tests, whatever the one that writes the models.
         if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && class_basename((string)$x->name)==='config' && count($x->args)===1 && $this->quietly($x->args[0]->value)===['app.env']) return ['const','testing'];
         if ($x instanceof E\StaticCall && $x->class instanceof Node\Name && class_basename((string)$x->class)==='Schema' && $x->name instanceof Node\Identifier && in_array((string)$x->name, ['hasTable','hasColumn'], true)) return ['const',Illuminate\Support\Facades\Schema::{(string)$x->name}(...array_map(fn($arg)=>$this->constant($arg->value), $x->args))];
-        if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && class_basename((string)$x->name)==='config' && $x->args && is_string($key=$this->quietly($x->args[0]->value)[0] ?? null) && !preg_match('/key|secret|password|token|salt|credential/i', $key) && (is_scalar($set=config($key)) || $set===null && isset($x->args[1]))) return $set===null ? $this->typed($x->args[1]->value, $scope) : ['const',$set];
+        if ($x instanceof E\FuncCall && $x->name instanceof Node\Name && class_basename((string)$x->name)==='config' && $x->args && is_string($key=$this->quietly($x->args[0]->value)[0] ?? null) && !preg_match('/key|secret|password|token|salt|credential/i', $key) && (is_scalar($set=config($key)) || $set===null && (config()->has($key) || isset($x->args[1])))) return $set===null && !config()->has($key) ? $this->typed($x->args[1]->value, $scope) : ['const',$set];
         // static::$frozen ?: ..., of a property that nothing has set.
         if (($x instanceof E\Ternary && !$x->if || $x instanceof E\BinaryOp\Coalesce) && ($on=$x instanceof E\Ternary ? $x->cond : $x->left) instanceof E\StaticPropertyFetch && $on->class instanceof Node\Name && $on->name instanceof Node\VarLikeIdentifier) {
-            $class = in_array((string)$on->class, ['static','self'], true) ? $this->self : (string)$on->class;
-            if (property_exists($class, (string)$on->name) && ((new ReflectionProperty($class, (string)$on->name))->getDefaultValue())===null) return $this->typed($x instanceof E\Ternary ? $x->else : $x->right, $scope);
+            if ($this->first($on, $this->self)===[null]) return $this->typed($x instanceof E\Ternary ? $x->else : $x->right, $scope);
         }
         if ($x instanceof E\Clone_) return $this->typed($x->expr, $scope);
         // A comparison is a value too.
@@ -2758,7 +2803,7 @@ final class ModelWriter
             if (!array_filter($arms, static fn($one)=>$one[0]!=='const' || !is_array($one[1]) || !array_is_list($one[1]) || array_filter($one[1], static fn($item)=>!is_string($item)))) {
                 $type = 'picks'; $written = array_map(static fn($one)=>'&['.implode(', ', array_map(quote(...), $one[1])).'][..]', $arms);
             } else [$type, $written] = $this->same($arms);
-            $on = $type!=='' && str_ends_with($value, '.clone()') && !$enum ? substr($value, 0, -8).'.as_str()' : ($asked==='str' && preg_match('/\.to_(?:string|lowercase|uppercase|owned)\(\)$/', $value) ? $value.'.as_str()' : $value);
+            $on = $type!=='' && str_ends_with($value, '.clone()') && !$enum ? substr($value, 0, -8).'.as_str()' : ($asked==='str' && preg_match('/\.to_(?:string|(?:ascii_)?(?:lowercase|uppercase)|owned)\(\)$|^crate::fake::cut\(/', $value) ? $value.'.as_str()' : $value);
             return [$type, "match $on { ".implode(', ', array_map(static fn($case, $value)=>"$case => $value", array_keys($written), $written)).' }'];
         }
         // What a method of an enum says of each case.
@@ -2812,11 +2857,14 @@ final class ModelWriter
         }
         if ($this->async && ($found=$this->asked($x, $scope))) return $found;
         if ($x instanceof E\AssignOp\Coalesce) {
+            if ($x->var instanceof E\StaticPropertyFetch) {
+                $first = $this->first($x->var, $this->self, $x) ?? throw new NoRust('it reads a static property that something else sets');
+                if ($first!==[null]) return ['const',$first[0]];
+            }
             $found = $this->typed($x->expr, $scope);
             // static::$password ??= Hash::make('password'): the rows that PHP makes have the same hash.
-            if ($found[0]==='password' && getenv('LARAVEL_TEST_MODELS_EVENTS')==='php' && $x->var instanceof E\StaticPropertyFetch && $x->var->class instanceof Node\Name && $x->var->name instanceof Node\VarLikeIdentifier) {
-                $class = in_array((string)$x->var->class, ['static','self'], true) ? $this->self : (string)$x->var->class;
-                if (property_exists($class, (string)$x->var->name)) return ['password',"crate::backend::password($found[1], ".quote("$class::{$x->var->name}").')'];
+            if ($found[0]==='password' && getenv('LARAVEL_TEST_MODELS_EVENTS')==='php' && $x->var instanceof E\StaticPropertyFetch && ($class=self::holder($x->var, $this->self))) {
+                return ['password',"crate::backend::password($found[1], ".quote("$class::{$x->var->name}").')'];
             }
             return $found;
         }
@@ -2857,7 +2905,7 @@ final class ModelWriter
             if ($right[0]==='const') return [$type, $type==='str' ? "{$left[1]}.unwrap_or_else(|| ".$text($x->right).')' : (in_array($type, ['int','bool'], true) && is_scalar($right[1]) ? "{$left[1]}.unwrap_or(".var_export($right[1], true).')' : $no())];
             return $right[0]===$type ? [$type, "{$left[1]}.unwrap_or_else(|| {$right[1]})"] : $no();
         }
-        if ($x instanceof E\Cast\Int_) { $found = $this->typed($x->expr, $scope); return in_array($found[0], ['int','column:i64','column:i32'], true) || str_starts_with($found[0], 'found:') ? ($found[0]==='column:i32' ? ['int',"i64::from({$found[1]})"] : ($found[0]==='column:i64' ? ['int',$found[1]] : $found)) : ($found[0]==='str' ? ['int',"{$found[1]}.parse::<i64>().unwrap_or(0)"] : ($found[0]==='float' ? ['int',"({$found[1]}) as i64"] : $no())); }
+        if ($x instanceof E\Cast\Int_) { $found = $this->typed($x->expr, $scope); return in_array($found[0], ['int','column:i64','column:i32'], true) || str_starts_with($found[0], 'found:') ? ($found[0]==='column:i32' ? ['int',"i64::from({$found[1]})"] : ($found[0]==='column:i64' ? ['int',$found[1]] : $found)) : ($found[0]==='str' ? ['int',"crate::fake::whole(&{$found[1]})"] : ($found[0]==='float' ? ['int',"({$found[1]}) as i64"] : $no())); }
         if ($x instanceof E\Cast\Bool_ && ($found=$this->typed($x->expr, $scope)) && in_array($found[0], ['bool','column:bool','int','column:i64'], true)) return ['bool',str_contains($found[0], 'bool') ? $found[1] : "({$found[1]}) != 0"];
         if ($x instanceof E\PropertyFetch && $x->var instanceof E\Variable && $x->name instanceof Node\Identifier && isset($scope[$x->var->name])) {
             [$type, $rust] = $scope[$x->var->name];
@@ -2870,7 +2918,7 @@ final class ModelWriter
             if (str_starts_with($type, 'model:')) {
                 if ($shown=$this->shown($this->models[substr($type, 6)], (string)$x->name, preg_replace('/\.clone\(\)$/', '', $rust))) return $shown;
                 $field = $this->models[substr($type, 6)]['fields'][(string)$x->name] ?? $no();
-                return ['column:'.($field['nullable'] ? '?' : '').$field['type'], "$rust.".self::ident($field['field']).'.clone()'];
+                return ['column:'.($field['nullable'] ? '?' : '').$field['type'], $this->showsDay($this->models[substr($type, 6)], $field, "$rust.".self::ident($field['field']).'.clone()', $field['nullable'])];
             }
         }
         if ($x instanceof E\NullsafePropertyFetch && $x->var instanceof E\Variable && (string)$x->name==='value' && str_starts_with($scope[$x->var->name][0] ?? '', '?enum:')) return $scope[$x->var->name];
@@ -2969,10 +3017,9 @@ final class ModelWriter
                 case 'array_rand': return ($list=$this->constant($args[0])) && is_array($list) && count($args)===1 && array_is_list($list) ? ['int','fake.number::<i64>(0..='.(count($list)-1).')'] : $no();
                 case 'strpos': case 'strrpos': return count($args)===2 && is_string($find=$this->quietly($args[1])[0] ?? null) ? ['?place', $text($args[0]).'.'.($name==='strpos' ? 'find' : 'rfind').'('.quote($find).').and_then(|at| i64::try_from(at).ok())'] : $no();
                 case 'substr':
-                    // Positions that strpos() gave, and what follows them.
-                    $at = array_map(function (E $arg) use ($scope, $no): string { [$type, $value] = $this->typed($arg, $scope); return $type==='const' && is_int($value) && $value>=0 ? (string)$value : ($type==='int' ? "usize::try_from($value).unwrap_or(0)" : ($type==='?place' ? "$value.and_then(|at| usize::try_from(at).ok()).unwrap_or(0)" : $no())); }, array_slice($args, 1));
-                    if (count($at)===2 && $at[0]!=='0') $no();
-                    return ['str', $text($args[0]).'.get('.(count($at)===2 ? "..{$at[1]}" : "{$at[0]}..").').unwrap_or_default().to_string()'];
+                    // What strpos() gives is false where there is none, and false is 0.
+                    $at = array_map(function (E $arg) use ($scope, $no): string { [$type, $value] = $this->typed($arg, $scope); return $type==='const' && is_int($value) ? (string)$value : ($type==='int' ? $value : ($type==='?place' ? "$value.unwrap_or(0)" : $no())); }, array_slice($args, 1));
+                    return ['str','crate::fake::cut(&'.$text($args[0]).', '.($at[0] ?? $no()).', '.(isset($at[1]) ? "Some({$at[1]})" : 'None').')'];
                 case 'in_array':
                     $list = $this->constant($args[1]);
                     if (!is_array($list) || !$list || array_filter($list, static fn($one)=>!is_string($one))) $no();
@@ -3011,12 +3058,23 @@ final class ModelWriter
                     return ['str','crate::fake::grouped('.$this->real(...$this->typed($args[0], $scope)).', '.(int)$places.', '.quote((string)$point).', '.quote((string)$between).')'];
                 case 'uniqid': return $args ? $no('uniqid() with a prefix') : ['str','crate::fake::hex(fake, 13)'];
                 case 'sprintf':
-                    // %s, %d and numbers with zeros before them.
-                    $format = $this->constant($args[0]); $values = [];
+                    // %s, %d and numbers with zeros before them, each with its argument. PHP ignores those that are left.
+                    $format = $this->constant($args[0]); $values = []; $left = array_slice($args, 1);
                     if (preg_match('/^([^%]*)%0(\d+)([xX])([^%]*)$/', $format, $hex) && isset($args[1])) return ['str','format!('.quote(strtr($hex[1], ['{'=>'{{','}'=>'}}']).'{:0'.$hex[2].$hex[3].'}'.strtr($hex[4], ['{'=>'{{','}'=>'}}'])).', '.(($number=$this->typed($args[1], $scope))[0]==='int' ? $number[1] : $no()).')'];
-                    if (preg_match('/%(?!s|d|0\d+d|%)/', $format)) $no();
-                    foreach (array_slice($args, 1) as $arg) { [$type, $value] = $this->typed($arg, $scope); $values[] = $type==='const' ? (is_int($value) ? "{$value}_i64" : quote((string)$value)) : (in_array($type, ['int','column:i64','column:i32'], true) ? $value : $text($arg)); }
-                    return ['str','format!('.implode(', ', [quote(preg_replace(['/\{/','/\}/','/%0(\d+)d/','/%[sd]/','/%%/'], ['{{','}}','{:0$1}','{}','%'], $format)),...$values]).')'];
+                    $number = fn(E $arg, array $one)=>match (true) {
+                        $one[0]==='const'=>$one[1]===null || is_scalar($one[1]) ? (int)$one[1].'_i64' : $no(),
+                        in_array($one[0], ['column:?i64','column:?i32','column:?i16'], true)=>"{$one[1]}.map(i64::from).unwrap_or(0)",
+                        in_array($one[0], ['str','column:String','column:?String'], true)=>'crate::fake::whole(&'.$text($arg).')',
+                        default=>self::integer($one) ?? $no(),
+                    };
+                    $format = preg_replace_callback('/%(?:%|s|(?:0(\d+))?d)?|[{}]/', function (array $at) use (&$left, &$values, $number, $text, $scope, $no): string {
+                        if ($at[0]==='%%' || $at[0]==='{' || $at[0]==='}') return $at[0]==='%%' ? '%' : $at[0].$at[0];
+                        $arg = $at[0]==='%' ? $no() : array_shift($left) ?? $no();
+                        $one = $this->typed($arg, $scope);
+                        $values[] = str_ends_with($at[0], 'd') ? $number($arg, $one) : ($one[0]==='const' && ($one[1]===null || is_scalar($one[1])) ? quote((string)$one[1]) : $text($arg));
+                        return isset($at[1]) ? "{:0$at[1]}" : '{}';
+                    }, $format);
+                    return ['str','format!('.implode(', ', [quote($format),...$values]).')'];
                 case 'md5': case 'sha1': return ['str',$this->digest($name, $text($args[0]))];
                 case 'basename': return ['str','std::path::Path::new(&'.$text($args[0]).').file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()'];
                 case 'trim': case 'ltrim': case 'rtrim':
@@ -3033,8 +3091,10 @@ final class ModelWriter
                     $gone = '';
                     for ($code=0x20;$code<0x250;$code++) if (preg_replace($patterns, '', mb_chr($code))==='') $gone .= mb_chr($code);
                     return ['str','crate::fake::without(&'.$text($args[2]).', '.quote($gone).')'];
-                case 'strtoupper': case 'mb_strtoupper': return ['str', $text($args[0]).'.to_uppercase()'];
-                case 'strtolower': case 'mb_strtolower': return ['str', $text($args[0]).'.to_lowercase()'];
+                case 'strtoupper': return ['str', $text($args[0]).'.to_ascii_uppercase()'];
+                case 'strtolower': return ['str', $text($args[0]).'.to_ascii_lowercase()'];
+                case 'mb_strtoupper': return ['str', $text($args[0]).'.to_uppercase()'];
+                case 'mb_strtolower': return ['str', $text($args[0]).'.to_lowercase()'];
                 case 'hash': return ['str',$this->digest((string)$this->constant($args[0]), $text($args[1]))];
                 case 'str_pad':
                     if (count($args)<4 || !$args[3] instanceof E\ConstFetch || strtoupper((string)$args[3]->name)!=='STR_PAD_LEFT' && !str_ends_with(strtoupper((string)$args[3]->name), 'STR_PAD_LEFT') || strlen($fill=(string)$this->constant($args[2]))!==1) $no();
@@ -3128,7 +3188,7 @@ final class ModelWriter
             'endOfMonth'=>['zoned',"$value.last_of_month().and_then(|day| day.end_of_day()).expect(\"a month\")"], 'endOfDay'=>['zoned',"$value.end_of_day().expect(\"a day\")"],
             'startOfWeek'=>['zoned',"crate::dates::start_of_week($value)"], 'endOfWeek'=>['zoned',"crate::dates::start_of_week($value).plus(laravel::time::ToSpan::days(6)).end_of_day().expect(\"a day\")"],
             'toIso8601String'=>['str',"$value.strftime(\"%Y-%m-%dT%H:%M:%S%:z\").to_string()"],
-            'copy','clone','toImmutable','utc'=>['zoned',$value], 'toDateString'=>['date',"$value.date()"],
+            'copy','clone','toImmutable'=>['zoned',$value], 'utc'=>['zoned',"$value.with_time_zone(laravel::time::tz::TimeZone::UTC)"], 'toDateString'=>['date',"$value.date()"],
             'format'=>match ($format = $args[0][0]==='const' ? $args[0][1] : null) {
                 'Y-m-d'=>['date',"$value.date()"], 'Y-m'=>['str',"$value.strftime(\"%Y-%m\").to_string()"], 'Y-m-d H:i:s'=>['zoned',$value], 'H:i','H:i:s'=>['str',"$value.strftime(\"".['H:i'=>'%H:%M','H:i:s'=>'%H:%M:%S'][$format]."\").to_string()"], 'Y'=>['str',"$value.year().to_string()"], default=>$no(),
             },
@@ -3725,7 +3785,8 @@ final class ModelWriter
             }
             return $values;
         };
-        $all = $values($x->args[1]->value ?? null); $stamp = $pivot->withTimestamps ? array_fill_keys([$pivot->createdAt(),$pivot->updatedAt()], 'laravel::now()') : [];
+        $all = $values($x->args[1]->value ?? null); $stamp = [];
+        if ($pivot->withTimestamps) foreach ([$pivot->createdAt(),$pivot->updatedAt()] as $column) $stamp[$column] = $this->stampOf($m, $pivot->getTable(), $column);
         $keys = [];
         foreach ($items as $item) {
             if ($given instanceof E\Array_ && (!$item || $item->unpack)) throw new NoRust('an unpacked array');
@@ -3966,7 +4027,7 @@ final class ModelWriter
         if ($m['soft'] && !$trashed) $where[] = $m['name'].'::'.self::ident($m['fields'][$m['soft']]['field']).'.is_null()';
         $field = $m['fields'][$this->constant($x->args[0]->value)] ?? throw new NoRust('no such column');
         $this->shown($m, $field['column'], null);
-        return ["found:{$field['type']}", "crate::fake::found({$m['name']}::query()".($where ? '.filter('.implode(' & ', $where).')' : '').", |row| row.".self::ident($field['field']).".clone(), \"no {$m['name']} for the factory: has the database been seeded?\")"];
+        return ["found:{$field['type']}", "crate::fake::found({$m['name']}::query()".($where ? '.filter('.implode(' & ', $where).')' : '').', |row| '.$this->showsDay($m, $field, 'row.'.self::ident($field['field']).'.clone()', $field['nullable']).", \"no {$m['name']} for the factory: has the database been seeded?\")"];
     }
 
     // A call to Faker as [type, Rust].
@@ -4184,16 +4245,16 @@ final class ModelWriter
 
     // --- Writing ------------------------------------------------------------
 
-    // Writes a file of its own. One without its first line is somebody's: it stays.
+    // Writes a file of its own. One without its first line is somebody's: it stays. An empty one is a write that was cut short.
     private function put(string $path, string $rust): void
     {
-        if (is_file($path) && !str_starts_with((string)file_get_contents($path), self::MARK)) {
+        if (is_file($path) && ($old=(string)file_get_contents($path))!=='' && !str_starts_with($old, self::MARK)) {
             $this->skip($path, 'kept', basename($path), 'written by hand');
             $this->kept[] = $path;
             return;
         }
-        $rust = preg_replace(['/\.clone\(\)(?=(?:\.clone\(\))*\.(?:clone|to_string|trim|to_lowercase|to_uppercase|is_some|is_none|as_deref|as_ref|get|find|rfind)\()/','/\.to_string\(\)(?=\.to_string\(\))/'], '', $rust);
-        if (file_put_contents($path, self::MARK."\n".$rust)===false) throw new RuntimeException("cannot write $path");
+        $rust = preg_replace(['/\.clone\(\)(?=(?:\.clone\(\))*\.(?:clone|to_string|trim|to_(?:ascii_)?(?:lowercase|uppercase)|is_some|is_none|as_deref|as_ref|get|find|rfind)\()/','/\.to_string\(\)(?=\.to_string\(\))/'], '', $rust);
+        if (file_put_contents("$path.new", self::MARK."\n".$rust)===false || !rename("$path.new", $path)) throw new RuntimeException("cannot write $path");
         $this->written[] = $path;
     }
 
@@ -4315,6 +4376,22 @@ final class ModelWriter
         return $this->morphs = $morphs;
     }
 
+    // The column by which a polymorphic key of that type finds a model, if any.
+    private function morphColumn(array $m, string $type): ?string
+    {
+        $key = $m['fields'][$m['key']]['type'];
+        if ($key===$type || $type==='i64' && in_array($key, ['i32','i16'], true)) return $m['key'];
+        return $type==='Uuid' && ($m['fields']['uuid']['type'] ?? '')==='Uuid' ? 'uuid' : null;
+    }
+
+    // The function of Morphable that finds the parent of a relation by a key of that type, or null. Each model has one column for it.
+    private function morphBy(R\MorphTo $relation, string $type): ?string
+    {
+        $owner = $relation->getOwnerKeyName();
+        if ($owner!==null) foreach ($this->morphs() as $class) if (isset($this->models[$class]) && !in_array($this->morphColumn($this->models[$class], $type), [null,$owner], true)) throw new NoRust("its parent goes by $owner");
+        return ['Uuid'=>'by_uuid','i64'=>'by_id'][$type] ?? null;
+    }
+
     private function morphable(): string
     {
         $aliases = [];
@@ -4327,7 +4404,7 @@ final class ModelWriter
                 $m = $this->models[$class];
                 $key = $m['fields'][$m['key']]['type'];
                 $small = $type==='i64' && in_array($key, ['i32','i16'], true);
-                $column = $key===$type || $small ? $m['key'] : ($type==='Uuid' && ($m['fields']['uuid']['type'] ?? '')==='Uuid' ? 'uuid' : null);
+                $column = $this->morphColumn($m, $type);
                 if ($column===null) continue;
                 $query = $m['on']===null ? "crate::connections::beside({$m['name']}::query(), on)" : "{$m['name']}::query()";
                 $arms .= '            '.implode(' | ', array_map(quote(...), $names))." => {\n".($small ? "                let Ok(id) = $key::try_from(id) else { return Ok(None) };\n" : '')."                let query = $query.filter({$m['name']}::".self::ident($m['fields'][$column]['field']).".eq(id));\n"

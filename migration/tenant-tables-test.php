@@ -20,6 +20,11 @@ foreach ([
         'select "id" from "files" inner join (select max("id") as "top", "of" from "files") as "latest" on "latest"."top" = "files"."id"',
     'select "red"."users"."id" from "red"."users" inner join (select max("red"."users"."id") as "id_aggregate" from "red"."users") as "newest" on "newest"."id_aggregate" = "red"."users"."id" where "public"."plans"."id" = ?'=>
         'select "users"."id" from "users" inner join (select max("users"."id") as "id_aggregate" from "users") as "newest" on "newest"."id_aggregate" = "users"."id" where "public"."plans"."id" = ?',
+    // A text is no name, whatever it has.
+    'select "t"."docs"."id" from "t"."docs" where "code" = \'"external"."reference" it\'\'s from "docs"\' and "t"."docs"."x" = \'1\''=>
+        'select "docs"."id" from "docs" where "code" = \'"external"."reference" it\'\'s from "docs"\' and "docs"."x" = \'1\'',
+    'select "t"."docs"."id" from "t"."docs" where "x" = E\'a\\\'"t"."q"\' and "t"."docs"."y" = 2'=>
+        'select "docs"."id" from "docs" where "x" = E\'a\\\'"t"."q"\' and "docs"."y" = 2',
 ] as $sql=>$expected) {
     if (($got = TenantTables::sql($sql)) !== ($expected ?? $sql)) throw new RuntimeException("$sql gave $got");
 }

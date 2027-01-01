@@ -1046,7 +1046,7 @@ pub const CASES: &[Case] = &[
         calls: r####"
 ["script",["[innerWidth, innerHeight, screen.width, screen.height, devicePixelRatio, navigator.maxTouchPoints, 'ontouchstart' in window, matchMedia('(pointer: coarse)').matches, matchMedia('(hover: none)').matches, matchMedia('(prefers-color-scheme: dark)').matches, matchMedia('(prefers-reduced-motion: reduce)').matches, screen.orientation.type, navigator.language, navigator.languages, Intl.DateTimeFormat().resolvedOptions().timeZone, new Date(0).getHours(), (1.5).toLocaleString(), navigator.userAgent, navigator.webdriver, document.hasFocus()]"]]
 ["navigate",["/headers"]]
-["script",["document.querySelector('pre').textContent.split('\\r\\n').filter(l => !/^host|^referer/i.test(l)).sort()"]]
+["script",["(all => { if (!all.some(l => /^user-agent:/i.test(l))) throw new Error('no headers'); return all.filter(l => !/^host|^referer/i.test(l)).sort() })(document.querySelector('pre').textContent.split(/\\r?\\n/))"]]
 "####,
     },
     Case {
@@ -1083,7 +1083,7 @@ pub const CASES: &[Case] = &[
         calls: r####"
 ["script",["[innerWidth, innerHeight, screen.width, screen.height, devicePixelRatio, navigator.maxTouchPoints, 'ontouchstart' in window, matchMedia('(pointer: coarse)').matches, matchMedia('(hover: none)').matches, matchMedia('(prefers-color-scheme: dark)').matches, matchMedia('(prefers-reduced-motion: reduce)').matches, screen.orientation.type, navigator.language, navigator.languages, Intl.DateTimeFormat().resolvedOptions().timeZone, new Date(0).getHours(), (1.5).toLocaleString(), navigator.userAgent, navigator.webdriver, document.hasFocus()]"]]
 ["navigate",["/headers"]]
-["script",["document.querySelector('pre').textContent.split('\\r\\n').filter(l => !/^host|^referer/i.test(l)).sort()"]]
+["script",["(all => { if (!all.some(l => /^user-agent:/i.test(l))) throw new Error('no headers'); return all.filter(l => !/^host|^referer/i.test(l)).sort() })(document.querySelector('pre').textContent.split(/\\r?\\n/))"]]
 "####,
     },
     Case {
@@ -1094,7 +1094,7 @@ pub const CASES: &[Case] = &[
 ["script",["[innerWidth, innerHeight, screen.width, screen.height, devicePixelRatio, navigator.maxTouchPoints, 'ontouchstart' in window, matchMedia('(pointer: coarse)').matches, matchMedia('(hover: none)').matches, matchMedia('(prefers-color-scheme: dark)').matches, matchMedia('(prefers-reduced-motion: reduce)').matches, screen.orientation.type, navigator.language, navigator.languages, Intl.DateTimeFormat().resolvedOptions().timeZone, new Date(0).getHours(), (1.5).toLocaleString(), navigator.userAgent, navigator.webdriver, document.hasFocus()]"]]
 ["script",["navigator.userAgentData ? [navigator.userAgentData.mobile, navigator.userAgentData.platform, navigator.userAgentData.brands] : null"]]
 ["navigate",["/headers"]]
-["script",["document.querySelector('pre').textContent.split('\\r\\n').filter(l => !/^host|^referer/i.test(l)).sort()"]]
+["script",["(all => { if (!all.some(l => /^user-agent:/i.test(l))) throw new Error('no headers'); return all.filter(l => !/^host|^referer/i.test(l)).sort() })(document.querySelector('pre').textContent.split(/\\r?\\n/))"]]
 "####,
     },
     Case {
@@ -1216,6 +1216,15 @@ pub const CASES: &[Case] = &[
 ["waitForEvent",["networkidle"]]
 ["waitForEvent",["networkidle"]]
 ["script",["frames[0].document.querySelector('h1').textContent"]]
+"####,
+    },
+    Case {
+        name: "a quiet network after a page with a frame of another site",
+        options: r####"{}"####,
+        page: r####"<script>const far=document.createElement('iframe'); far.src=location.href.replace('127.0.0.1','localhost').replace(location.pathname,'/other'); document.body.append(far)</script>"####,
+        calls: r####"
+["navigate",["/other",{"waitUntil":"networkidle"}]]
+["assertSee",["Other"]]
 "####,
     },
     Case {

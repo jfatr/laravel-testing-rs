@@ -368,6 +368,32 @@ fn an_edited_test_does_not_make_tia_run_everything() {
 }
 
 #[test]
+fn a_file_that_the_tests_read_as_they_load_refreshes_the_answers() {
+    let groups = |name: &str| {
+        format!("<?php\nnamespace Tests;\nfinal class Groups {{ const SLOW = '{name}'; }}\n")
+    };
+    let project = Project::new(&[
+        ("Groups.php", &groups("load")),
+        (
+            "Feature/ATest.php",
+            "<?php\nit('works')->group(Tests\\Groups::SLOW);\n",
+        ),
+        ("Feature/BTest.php", PLAIN),
+    ]);
+    project.runs(&["test"]);
+    let excluded = || {
+        let list = project.base.join("translated/feature-excluded.json");
+        serde_json::from_slice::<Value>(&std::fs::read(list).unwrap()).unwrap()
+    };
+    assert_eq!(excluded(), json!({"tests/Feature/ATest.php": ["it works"]}));
+    assert!(project.runs(&["test"]).is_empty());
+    project.test("Groups.php", &groups("other"));
+    assert!(project.runs(&["test"]).contains(&ALL.to_string()));
+    assert_eq!(excluded(), json!({}));
+    assert!(project.runs(&["test"]).is_empty());
+}
+
+#[test]
 fn shared_pest_inputs_refresh_answers() {
     let project = project();
     for file in [

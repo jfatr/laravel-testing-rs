@@ -115,7 +115,12 @@ pub mod browser_data {
             Ok(Err(error)) => error.to_string(),
             Err(panic) => panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned())).unwrap_or_else(|| "panicked".to_owned()),
         };
-        (if message.contains("needs PHP") { "needs_php" } else { "failed" }, message)
+        let status = match rust_backend::refusal_of(&message) {
+            Some(rust_backend::Refusal::Php) => "needs_php",
+            Some(rust_backend::Refusal::Class) => "lacks_class",
+            None => "failed",
+        };
+        (status, message)
     }
 
     /// Runs a case and writes its result. The command reads the results from the file, and one that isn't
@@ -199,7 +204,7 @@ pub mod browser_data {
                     }
                 })
                 .with_middleware(move |middleware, _| {
-                    middleware.prepend(rust_backend::front::Front { signed, stale, handled, locale, routes });
+                    middleware.prepend(rust_backend::front::Front { signed, stale, handled, locale, routes, open: Default::default() });
                 })
                 .with_events(move |events, _| {
                     for model in rust_backend::data::MODELS {
@@ -354,7 +359,7 @@ pub mod browser_data {
         pub fn served(name: &'static str, uses: &'static [&'static str], case: Case) -> std::thread::Result<Result<()>> {
             // The models of this binary are those of the application as it was when it was built.
             static FRESH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-            if let Some(changed) = FRESH.get_or_init(|| crate::inputs::changed(std::path::Path::new(settings::ROOT), std::path::Path::new(settings::INPUTS))) {
+            if let Some(changed) = FRESH.get_or_init(|| crate::inputs::changed(std::path::Path::new(settings::ROOT), &crate::inputs::More { paths: settings::PATHS, databases: settings::DATABASES }, std::path::Path::new(settings::INPUTS))) {
                 return Ok(Err(format!("the application in PHP changed after its models were written in Rust ({changed}): run `cargo laravel-test suite browser` again").into()));
             }
             let lane = match Lane::take() {
@@ -368,7 +373,13 @@ pub mod browser_data {
             DATABASE.set(url.clone());
             let application = |_: &[(String, Value)]| {
                 crate::application()
-                    .with_config(|config, _| rust_backend::configure(config, &[], crate::CONFIGURE))
+                    .with_config(|config, _| {
+                        rust_backend::configure(config, &[], crate::CONFIGURE);
+                        #[cfg(php_application)]
+                        for connection in config.database.connections.values_mut() {
+                            *connection = rust_backend::as_php(connection.clone());
+                        }
+                    })
                     .with_envs([("DATABASE_URL", url.as_str()), ("DB_MAX_CONNECTIONS", "2")])
                     .create()
             };
@@ -418,7 +429,9 @@ pub mod browser_data {
 
         pub fn acting_as(user: &Value, model: &rust_backend::data::TypedModel) -> Result<()> {
             let key = rust_backend::json_text(&rust_backend::key(user)?)?;
-            tell("user", serde_json::json!([model.class, serde_json::from_str::<serde_json::Value>(&key)?]))
+            // The page signs out of this actingAs(), and not of the next one.
+            let turn = STATE.with_borrow(|(_, state)| state["user"][2].as_u64()).unwrap_or(0) + 1;
+            tell("user", serde_json::json!([model.class, serde_json::from_str::<serde_json::Value>(&key)?, turn]))
         }
 
         /// `config([...])`: each request of the page starts with these values.
@@ -470,8 +483,8 @@ pub mod browser_data {
                 self
             }
 
-            pub fn body(mut self, body: String) -> Self {
-                self.body = body.into_bytes();
+            pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
+                self.body = body.into();
                 self
             }
 
@@ -710,7 +723,12 @@ pub mod browser_data {
                 Some(at) => app.travel_to(at),
                 None => app.travel_back(),
             };
-            tell("now", at.map_or(serde_json::Value::Null, |at| serde_json::json!(at.as_second())))
+            // A text: Carbon reads each digit of it, and a float of JSON has not enough.
+            let text = |at: laravel::time::Timestamp| {
+                let micros = at.as_microsecond();
+                format!("{}{}.{:06}", if micros < 0 { "-" } else { "" }, micros.unsigned_abs() / 1_000_000, micros.unsigned_abs() % 1_000_000)
+            };
+            tell("now", at.map_or(serde_json::Value::Null, |at| serde_json::json!(text(at))))
         }
 
         impl Lane {
@@ -838,6 +856,10 @@ pub mod browser_data {
                 rows.iter().map(|row| (0..row.len()).map(|index| row.try_get(index)).collect()).collect()
             }
 
+            /// The shape of each copy of this process when it was made. MySQL writes what it copied in other words than
+            /// those of the template.
+            static MADE: Mutex<std::collections::BTreeMap<String, Shape>> = Mutex::new(std::collections::BTreeMap::new());
+
             pub fn create(name: &str) -> Result<()> {
                 match settings::DRIVER {
                     "sqlite" => {
@@ -858,9 +880,15 @@ pub mod browser_data {
                         for table in tables(&connection, template).await? {
                             let created = texts(&connection, format!("SHOW CREATE TABLE `{template}`.`{table}`")).await?;
                             statements.push(created[0][1].clone().unwrap_or_default());
-                            statements.push(format!("INSERT INTO `{name}`.`{table}` SELECT * FROM `{template}`.`{table}`"));
+                            statements.push(fill(&connection, name, &table).await?);
                         }
-                        all(&connection, &statements).await
+                        // After the rows, which a trigger would change.
+                        let (objects, triggers) = objects()?;
+                        statements.extend([objects, triggers].into_iter().filter(|sql| !sql.is_empty()));
+                        all(&connection, &statements).await?;
+                        let shape = shape(&connection, name).await?;
+                        locked(&MADE).insert(name.to_owned(), shape);
+                        Ok(())
                     }),
                 }
             }
@@ -878,33 +906,88 @@ pub mod browser_data {
                 if matches!(same, Ok(true)) { Ok(()) } else { create(name) }
             }
 
+            /// The routines and the views of the application, and its triggers, as browser-schema.php writes them.
+            fn objects() -> laravel::Result<(String, String)> {
+                let schema = std::fs::read_to_string(settings::SCHEMA)?;
+                let (rest, triggers) = schema.rsplit_once("\n-- laravel_test triggers\n").unwrap_or((&schema, ""));
+                let (_, objects) = rest.rsplit_once("\n-- laravel_test objects\n").unwrap_or_default();
+                Ok((objects.to_owned(), triggers.to_owned()))
+            }
+
+            /// The tables, the routines, the views and the triggers of a database, and the number that the next row of
+            /// each table would get.
+            #[derive(Clone)]
+            struct Shape {
+                all: Vec<String>,
+                next: std::collections::BTreeMap<String, String>,
+            }
+
+            async fn shape(connection: &laravel::db::Connection, database: &str) -> laravel::Result<Shape> {
+                let of = |columns: &str, place: &str| format!("SELECT CAST(CONCAT_WS('|', {columns}) AS CHAR) AS shape FROM information_schema.{place} = '{database}'");
+                let others = [
+                    of("'trigger', trigger_name, event_manipulation, event_object_table, action_order, action_timing, action_statement, sql_mode, definer", "triggers WHERE trigger_schema"),
+                    of("'view', table_name, view_definition, check_option, security_type, definer", "views WHERE table_schema"),
+                    of("routine_type, routine_name, routine_definition, dtd_identifier, is_deterministic, sql_data_access, security_type, sql_mode, definer", "routines WHERE routine_schema"),
+                    of("'parameter', routine_type, specific_name, ordinal_position, parameter_mode, parameter_name, dtd_identifier", "parameters WHERE specific_schema"),
+                ];
+                let others = texts(connection, format!("{} ORDER BY shape", others.join(" UNION ALL "))).await?;
+                let mut all: Vec<String> = others.into_iter().filter_map(|mut row| row.remove(0)).collect();
+                let mut next = std::collections::BTreeMap::new();
+                for table in tables(connection, database).await? {
+                    let created = texts(connection, format!("SHOW CREATE TABLE `{database}`.`{table}`")).await?;
+                    let (created, id) = without_next_id(created[0][1].as_deref().unwrap_or_default());
+                    all.push(created);
+                    next.insert(table, id);
+                }
+                Ok(Shape { all, next })
+            }
+
             async fn tables(connection: &laravel::db::Connection, database: &str) -> laravel::Result<Vec<String>> {
                 let found = texts(connection, format!("SELECT CAST(table_name AS CHAR) FROM information_schema.tables WHERE table_schema = '{database}' AND table_type = 'BASE TABLE' ORDER BY table_name")).await?;
                 Ok(found.into_iter().filter_map(|mut row| row.remove(0)).collect())
             }
 
+            /// What copies the template's rows. MySQL refuses a value for a generated column.
+            async fn fill(connection: &laravel::db::Connection, name: &str, table: &str) -> laravel::Result<String> {
+                let template = settings::TEMPLATE;
+                let columns = texts(connection, format!("SELECT CAST(column_name AS CHAR) FROM information_schema.columns WHERE table_schema = '{template}' AND table_name = '{table}' AND COALESCE(generation_expression, '') = '' ORDER BY ordinal_position")).await?;
+                let columns = columns.into_iter().filter_map(|mut row| row.remove(0)).map(|column| format!("`{}`", column.replace('`', "``"))).collect::<Vec<_>>().join(", ");
+                Ok(format!("INSERT INTO `{name}`.`{table}` ({columns}) SELECT {columns} FROM `{template}`.`{table}`"))
+            }
+
+            fn without_next_id(created: &str) -> (String, String) {
+                let (columns, options) = created.split_at(created.find("\n)").unwrap_or(created.len()));
+                let Some((before, after)) = options.split_once(" AUTO_INCREMENT=") else { return (created.to_owned(), "1".to_owned()) };
+                let rest = after.trim_start_matches(|digit: char| digit.is_ascii_digit());
+                (format!("{columns}{before}{rest}"), after[..after.len() - rest.len()].to_owned())
+            }
+
             /// MySQL copies no database: the tables that have rows are emptied, and those of the
-            /// template's rows are filled again when they differ. False when the tables are others.
+            /// template's rows are filled again when they differ. False when the case left another shape.
             async fn restore(connection: &laravel::db::Connection, name: &str) -> laravel::Result<bool> {
+                let now = shape(connection, name).await?;
+                let Some(made) = locked(&MADE).get(name).cloned().filter(|made| made.all == now.all) else { return Ok(false) };
                 let template = settings::TEMPLATE;
                 let known = tables(connection, template).await?;
-                if known != tables(connection, name).await? {
-                    return Ok(false);
+                let mut statements = vec!["SET FOREIGN_KEY_CHECKS=0".to_owned()];
+                let (_, triggers) = objects()?;
+                if !triggers.is_empty() {
+                    // They are not for these rows.
+                    let names = texts(connection, format!("SELECT CAST(trigger_name AS CHAR) FROM information_schema.triggers WHERE trigger_schema = '{name}'")).await?;
+                    statements.extend(names.into_iter().filter_map(|mut row| row.remove(0)).map(|trigger| format!("DROP TRIGGER `{}`", trigger.replace('`', "``"))));
                 }
-                let definition = "SELECT CAST(count(*) AS CHAR), CAST(COALESCE(SUM(CRC32(CONCAT_WS('|', table_name, column_name, column_type, is_nullable, COALESCE(column_default, ''), extra))), 0) AS CHAR) FROM information_schema.columns WHERE table_schema = ";
-                if texts(connection, format!("{definition}'{template}'")).await? != texts(connection, format!("{definition}'{name}'")).await? {
-                    return Ok(false);
-                }
-                all(connection, &["SET FOREIGN_KEY_CHECKS=0".to_owned()]).await?;
+                let before = statements.len();
                 let filled = |database: &str| known.iter().map(|table| format!("SELECT '{table}' FROM DUAL WHERE EXISTS (SELECT 1 FROM `{database}`.`{table}`)")).collect::<Vec<_>>().join(" UNION ALL ");
                 let seeded: Vec<String> = texts(connection, filled(template)).await?.into_iter().filter_map(|mut row| row.remove(0)).collect();
                 let used: Vec<String> = texts(connection, filled(name)).await?.into_iter().filter_map(|mut row| row.remove(0)).collect();
                 for table in &known {
                     let has_seeds = seeded.contains(table);
-                    if !has_seeds && !used.contains(table) {
+                    // A row that is gone took a number.
+                    let same_next = made.next.get(table) == now.next.get(table);
+                    if !has_seeds && !used.contains(table) && same_next {
                         continue;
                     }
-                    if has_seeds {
+                    if has_seeds && same_next {
                         let sums = texts(connection, format!("CHECKSUM TABLE `{template}`.`{table}`, `{name}`.`{table}`")).await;
                         if let Ok(sums) = &sums {
                             if sums.len() == 2 && sums[0][1].is_some() && sums[0][1] == sums[1][1] {
@@ -912,7 +995,13 @@ pub mod browser_data {
                             }
                         }
                     }
-                    all(connection, &[format!("DELETE FROM `{name}`.`{table}`"), format!("ALTER TABLE `{name}`.`{table}` AUTO_INCREMENT = 1"), format!("INSERT INTO `{name}`.`{table}` SELECT * FROM `{template}`.`{table}`")]).await?;
+                    statements.extend([format!("DELETE FROM `{name}`.`{table}`"), format!("ALTER TABLE `{name}`.`{table}` AUTO_INCREMENT = {}", made.next.get(table).map_or("1", String::as_str)), fill(connection, name, table).await?]);
+                }
+                if statements.len() > before {
+                    if !triggers.is_empty() {
+                        statements.push(triggers);
+                    }
+                    all(connection, &statements).await?;
                 }
                 Ok(true)
             }

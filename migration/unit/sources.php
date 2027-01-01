@@ -97,6 +97,7 @@ trait UnitSources
     private array $sourceHashes = [];
     private array $sourcePaths = []; // SHA-256 => the source files with that content
     private array $listedSources = []; // the folders whose files are rows of a dataset
+    private array $lookups = []; // what was asked for and may be there or not, with its SHA-256 or null
 
     private function readSource(string $path, string $name): string
     {
@@ -106,8 +107,8 @@ trait UnitSources
     }
 
     // The sources and helpers that the last file compiled took something from, relative to the
-    // application, with their SHA-256; all the helpers for a file with cases that were not translated,
-    // because a change to any of them can be what it needs. A folder ends in a slash and stands for
+    // application, with their SHA-256, or null for one that was asked for and is not there; all the
+    // helpers for a file with cases that were not translated, because a change to any of them can be what it needs. A folder ends in a slash and stands for
     // all its PHP files: src/suite.rs hashes it in the same way.
     public function usedSources(string $root, bool $incomplete): array
     {
@@ -119,15 +120,24 @@ trait UnitSources
         $files = $incomplete ? $this->helperFiles : $this->namedHelpers($words);
         foreach ($this->sourceHashes as $hash) $files += array_fill_keys(array_keys($this->sourcePaths[$hash] ?? []),$hash);
         foreach ($this->listedSources as $name=>$paths) {
-            $lines = [];
-            foreach ($paths as $path) $lines[] = substr($path,strlen(realpath($name))+1)."\0".hash_file('sha256',$path)."\n";
-            sort($lines,SORT_STRING);
-            $files[$name.'/'] = hash('sha256',implode('',$lines));
+            $hashes = [];
+            foreach ($paths as $path) $hashes[$path] = hash_file('sha256',$path);
+            $files[$name.'/'] = self::folderDigest(realpath($name),$hashes);
         }
+        $files += $this->lookups;
         ksort($files,SORT_STRING);
         $used = [];
         foreach ($files as $name=>$hash) $used[str_starts_with($name,$root.'/') ? substr($name,strlen($root)+1) : $name] = $hash;
         return $used;
+    }
+
+    /** @param array<string, string> $hashes of its PHP files, by path */
+    private static function folderDigest(string $folder, array $hashes): string
+    {
+        $lines = [];
+        foreach ($hashes as $path=>$hash) $lines[] = substr($path,strlen($folder)+1)."\0$hash\n";
+        sort($lines,SORT_STRING);
+        return hash('sha256',implode('',$lines));
     }
 
     private array $publicFixtureProperties = [];

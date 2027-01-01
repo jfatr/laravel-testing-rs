@@ -10,7 +10,7 @@ function foldRows(string $body): string
     foreach ($pieces as $at=>$piece) {
         if (!preg_match('/^pub\(super\) async fn (pest_\w+)_row_(\d+)\(browser: TestApp\) -> Result<\(\)> \{\n(.*)\n\}\s*$/Ds',$piece,$found)) continue;
         // Only the name of the case in this report tells the rows apart.
-        $label='("case_%s: {} checks", _checks.get()%s); }';
+        $label='("case_%s: {} checks", _checks.get() + ASSERTED.get()%s); }';
         $number=preg_replace('/^pest_(\d+)_.*$/Ds','$1_',$found[1]);
         $lines=explode("\n",str_replace(sprintf($label,$number.($found[2]-1),''),sprintf($label,$number.'{row}',', row = _row - 1'),$found[3]));
         $groups[$found[1].' '.count($lines)][$at]=[(int)$found[2],$lines];

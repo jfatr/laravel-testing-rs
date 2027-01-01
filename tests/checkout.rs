@@ -4,7 +4,7 @@ mod checkout {
     include!("../migration/unit/checkout.rs");
 }
 
-use checkout::{Answer, Checkout, Guests};
+use checkout::{Answer, Checkout, Guests, Paths};
 
 const RELEASE: &str = "RELEASE SAVEPOINT laravel_checkout";
 const SAVEPOINT: &str = "SAVEPOINT laravel_checkout";
@@ -185,4 +185,78 @@ fn a_connection_inside_the_transaction_of_another_has_a_savepoint_under_that_of_
     );
     guests.commit(9);
     assert_eq!(guests.roll_back(9, true), None);
+}
+
+/// The path of a connection after these queries, each with whether the transaction had failed: `SET x` sets it to x.
+fn path(queries: &[(&str, bool)]) -> String {
+    let mut path = Paths::new(b"first".to_vec());
+    for (sql, failed) in queries {
+        if let Some(set) = sql.strip_prefix("SET ") {
+            path.now = set.as_bytes().to_vec();
+        }
+        path.ran(sql, *failed);
+    }
+    String::from_utf8(path.now).unwrap()
+}
+
+#[test]
+fn the_path_goes_back_with_what_it_was_set_in() {
+    let well =
+        |queries: &[&str]| path(&queries.iter().map(|sql| (*sql, false)).collect::<Vec<_>>());
+    assert_eq!(well(&["BEGIN", "SET a", "ROLLBACK"]), "first");
+    assert_eq!(well(&["BEGIN", "SET a", "COMMIT"]), "a");
+    assert_eq!(well(&["BEGIN", "SET a", "COMMIT", "ROLLBACK"]), "a");
+    // To a savepoint, which stays for the next time.
+    let back = [
+        "BEGIN",
+        "SET a",
+        "SAVEPOINT s",
+        "SET b",
+        "ROLLBACK TO SAVEPOINT s",
+    ];
+    assert_eq!(well(&back), "a");
+    assert_eq!(
+        well(&[&back[..], &["SET c", "rollback to s"]].concat()),
+        "a"
+    );
+    assert_eq!(well(&[&back[..], &["ROLLBACK"]].concat()), "first");
+    // The last one of its name, until it is released.
+    let nested = ["BEGIN", "SAVEPOINT s", "SET a", "SAVEPOINT s", "SET b"];
+    assert_eq!(well(&[&nested[..], &["ROLLBACK TO s"]].concat()), "a");
+    assert_eq!(
+        well(&[&nested[..], &["RELEASE s", "ROLLBACK TO s"]].concat()),
+        "first"
+    );
+    // Several in one query, as the relay sends them.
+    assert_eq!(
+        well(&[
+            "BEGIN; SAVEPOINT s",
+            "SET a",
+            "ROLLBACK TO SAVEPOINT s; RELEASE SAVEPOINT s; SAVEPOINT t"
+        ]),
+        "first"
+    );
+    // The body of a function is no transaction.
+    assert_eq!(
+        well(&["BEGIN", "SET a", "DO $$ BEGIN; ROLLBACK; END $$"]),
+        "a"
+    );
+}
+
+#[test]
+fn the_path_of_a_transaction_that_failed_goes_back() {
+    assert_eq!(
+        path(&[("BEGIN", false), ("SET a", false), ("COMMIT", true)]),
+        "first"
+    );
+    // It goes well again after a savepoint.
+    let mended = [
+        ("BEGIN", false),
+        ("SET a", false),
+        ("SAVEPOINT s", false),
+        ("SET b", false),
+        ("ROLLBACK TO s", true),
+        ("COMMIT", false),
+    ];
+    assert_eq!(path(&mended), "a");
 }

@@ -322,18 +322,14 @@ impl TestApp {
     /// As [`crate::TestApp::assert_visibility`].
     pub async fn assert_visibility(&self, page: &Page, selector: &str, visible: bool) {
         let locator = page.0.locator(selector);
-        let held = if visible {
-            let shown = page.0.page().assert_visibility(selector, true).await;
-            shown.map_err(Error::from)
-        } else {
-            Self::expect_hidden(&locator).await
-        };
-        held.unwrap_or_else(|error| {
-            panic!(
-                "expected visible={visible} for {selector} at {}: {error:?}",
-                page.url()
-            )
-        });
+        Self::expect_visibility(&locator, visible)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "expected visible={visible} for {selector} at {}: {error:?}",
+                    page.url()
+                )
+            });
     }
 
     /// As [`crate::TestApp::assert_enabled`].
@@ -423,11 +419,11 @@ impl TestApp {
 
     /// The engine's own lists are complete once a step has its answer.
     #[doc(hidden)]
-    pub async fn first_document_signals(tab: &Tab) -> Result<(bool, bool)> {
+    pub async fn first_document_signals(tab: &Tab) -> Result<(Option<bool>, Option<bool>)> {
         let logged = |entry: &engine::ConsoleMessage| entry.kind == "log";
         Ok((
-            tab.page().console_messages().iter().any(logged),
-            !tab.page().page_errors().is_empty(),
+            Some(tab.page().console_messages().iter().any(logged)),
+            Some(!tab.page().page_errors().is_empty()),
         ))
     }
 
@@ -507,18 +503,27 @@ impl TestApp {
 
     #[doc(hidden)]
     pub async fn expect_hidden(locator: &Locator) -> Result<()> {
+        Self::expect_visibility(locator, false).await
+    }
+
+    async fn expect_visibility(locator: &Locator, wanted: bool) -> Result<()> {
+        let (wanted_state, other_state) = if wanted {
+            ("visible", "hidden")
+        } else {
+            ("hidden", "visible")
+        };
         let deadline = Instant::now() + wait_limit();
-        let mut last = String::from("still visible");
+        let mut last = format!("still {other_state}");
         loop {
             match Self::locator_visible(locator).await {
-                Ok(false) => return Ok(()),
-                Ok(true) => {}
+                Ok(visible) if visible == wanted => return Ok(()),
+                Ok(_) => {}
                 Err(Error::Other(error)) if error.contains("strict mode violation") => last = error,
                 Err(error) => return Err(error),
             }
             if !pause(deadline, INTERVAL).await {
                 return Err(Error::AssertionTimeout(format!(
-                    "expected {} to be hidden within {:?}: {last}",
+                    "expected {} to be {wanted_state} within {:?}: {last}",
                     locator.selector,
                     wait_limit()
                 )));
@@ -1467,6 +1472,7 @@ impl ScreenshotOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser::limit_waits;
     use axum::{Router, http::HeaderMap, response::Html, routing::get};
 
     fn app(url: &str, case_id: Option<&str>) -> TestApp {
@@ -1511,6 +1517,23 @@ mod tests {
         assert_eq!(pages.2.text("#case").await, "none false");
         pages.0.visit("/").await;
         assert_eq!(pages.0.text("#case").await, "a true");
+    }
+
+    #[tokio::test]
+    async fn an_element_that_never_shows_fails_at_the_limit_of_the_case() {
+        let url = serve().await;
+        let app = app(&url, None);
+        let page = app.visit("/").await;
+        let absent = page.playwright().get_by_text("Absent", false).first();
+        let limited = limit_waits(200);
+        let started = Instant::now();
+        let shown = TestApp::expect_visibility(&absent, true).await;
+        drop(limited);
+        assert!(
+            matches!(shown, Err(Error::AssertionTimeout(_))),
+            "{shown:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]

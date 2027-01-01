@@ -32,9 +32,12 @@ it('goes on when an object takes a failure', function () {
 });
 it('goes on when rescue() takes a failure', function () { expect(rescue(function () { expect(1)->toBe(2); }, 'rescued', false))->toBe('rescued'); });
 it('fails: the application takes another exception', function () { Rule::denied(function () { expect(1)->toBe(2); }); });
+it('fails: the application throws a failure again', function () { Rule::undone(function () { expect(1)->toBe(2); }); });
 it('fails: the application takes no failure', function () { Rule::run(function () { expect(1)->toBe(2); }); });
 it('checks in a closure of the application', function () {
     User::factory()->create();
     Rule::run(function () { expect(User::count())->toBe(1); });
+    Rule::undone(function () { expect(User::count())->toBe(1); });
+    expect(Rule::$undone)->toBeFalse();
     expect(Rule::denied(fn () => throw new DomainException))->toBeTrue();
 });

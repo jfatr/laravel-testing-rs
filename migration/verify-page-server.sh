@@ -55,6 +55,7 @@ final class ExampleCase extends \Tests\TestCase {
             Route::get('/late',fn() => \$page('<ul></ul><button disabled>Go</button><button data-test="again">Again</button><input name="state"><output id="out"></output><script>setTimeout(()=>{'.
                 'window.items=[1,2];document.querySelector("ul").innerHTML="<li>1</li><li>2</li>";document.querySelector("ul").dataset.size=2;const input=document.querySelector("input");input.value="on";'.
                 'const [go,again]=document.querySelectorAll("button"),out=document.querySelector("output");go.disabled=false;go.onclick=()=>out.textContent=input.value;again.onclick=()=>out.textContent+=" again";window.ready=true},700)</script>'));
+            Route::get('/where',fn() => \$page('<p id="host">'.request()->getHost().'</p>'))->name('where');
             Route::get('/tick',fn() => 'tick')->name('tick');
             Route::get('/ticks',fn() => \$page('<script>window.ticks=window.wrong=0;(async()=>{while(ticks+wrong<200){const answer=await fetch("/tick");answer.ok?ticks++:wrong++}})()</script>'));
             Route::get('/done',function () { cache(['slow'=>'done']); return 'done'; });
@@ -126,11 +127,15 @@ test('a closure of the test in every request',function () {
     expect($seen)->toBeGreaterThan(20);
 });
 test('an asset',function () { expect(visit('/asset')->script('window.loaded'))->toBe('asset'); });
+test('a URL after a visit of another host',function () {
+    $page = visit('/where')->withHost('acme.localhost')->assertSeeIn('#host','acme.localhost');
+    $page->navigate(route('where',['n'=>1]))->assertSeeIn('#host','acme.localhost')->assertQueryStringHas('n','1');
+});
 test('nobody after another case',function () { visit('/me')->assertSee('User nobody')->assertDontSee('User 7'); });
 PHP
 translate Good
 "$dest/Good/run" --test-threads=2 >> "$dest/Good/log" 2>&1 || { cat "$dest/Good/log"; exit 1; }
-grep -q '14 passed; 0 failed' "$dest/Good/log"
+grep -q '15 passed; 0 failed' "$dest/Good/log"
 
 # Each case fails, for the reason after its name.
 cat > "$dest/tests/Browser/BadTest.php" <<'PHP'
@@ -177,7 +182,7 @@ suite() {
     cargo test --locked --test "$target" >> "$dest/$1.log" 2>&1 || status=$?
 }
 suite Good
-test "$status" = 0 && grep -q '16 passed; 0 failed; 1 ignored' "$dest/Good.log" || { tail -80 "$dest/Good.log"; exit 1; }
+test "$status" = 0 && grep -q '17 passed; 0 failed; 1 ignored' "$dest/Good.log" || { tail -80 "$dest/Good.log"; exit 1; }
 python3 - "$dest/Good.json" <<'PYTHON'
 import json, os, sys
 pages = [case.get("page", "rust") for case in json.loads(open(sys.argv[1]).read())["cases"]]

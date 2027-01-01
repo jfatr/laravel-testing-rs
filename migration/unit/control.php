@@ -2035,7 +2035,7 @@ PHP;
     {
         if ($owner->returnType instanceof Identifier && (string)$owner->returnType==='never') {
             if ($expr) $this->value($expr);
-            return $this->invoke('(throw new \\LogicException("never-returning function returned"))',[]);
+            return $this->invoke('(throw new \\TypeError("never-returning function must not implicitly return"))',[]);
         }
         if ($owner->returnType instanceof Identifier && (string)$owner->returnType==='void') {
             must(!$expr,$owner,'void function with value');

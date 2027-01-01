@@ -17,7 +17,7 @@ final class AppServiceProvider extends ServiceProvider
         Relation::morphMap(['1'=>User::class,'2'=>Invoice::class,'3'=>Parcel::class]);
         // SQLite's schemas are the files that a connection attaches.
         Event::listen(ConnectionEstablished::class, static function (ConnectionEstablished $event): void {
-            if ($event->connection->getDriverName()==='sqlite' && $event->connectionName==='central') $event->connection->statement("attach database '".env('DB_BILLING')."' as billing");
+            if ($event->connection->getDriverName()==='sqlite' && $event->connectionName==='central') $event->connection->statement('attach database ? as billing', [env('DB_BILLING')]);
         });
     }
 }

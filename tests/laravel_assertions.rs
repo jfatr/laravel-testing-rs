@@ -87,6 +87,19 @@ fn a_body_that_is_one_value_and_keys_in_another_order() {
     assert!(fails(|| {
         response_with("[10]").assert_json_structure(json(r#"["1"]"#));
     }));
+    // Laravel takes both for a body that is no JSON.
+    assert!(fails(|| {
+        response_with("false").assert_exact_json(json("[false]"));
+    }));
+    assert!(fails(|| {
+        response_with("null").assert_exact_json(json("[null]"));
+    }));
+    assert!(fails(|| {
+        response_with("null").assert_json(json("[]"));
+    }));
+    assert!(fails(|| {
+        response_with("null").assert_json_structure(json("[]"));
+    }));
 }
 
 #[test]

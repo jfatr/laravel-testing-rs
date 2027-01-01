@@ -104,7 +104,9 @@ trait BrowserDirectEngine
         // Its first line only names the test.
         $title=substr($rust,0,strpos($rust,"\n"));
         [$code,$texts,$written]=self::withoutTexts(substr($rust,strlen($title)));
-        if (preg_match_all('/\bbrowser\.visit(?:_frontend|_at)?\(/',$code)>1 || self::repeatsVisit($code)) return 'a second tab';
+        // The openings of one page that opens at its first look are one tab: each asks first whether it is open.
+        $tabs = preg_replace(['/\bif _open_\d+\.is_none\(\) \{\s*let page = browser\.visit\w*\(/','/\blet mut _open_\d+ = None;/'],['if first {(','browser.visit('],$code);
+        if (preg_match_all('/\bbrowser\.visit(?:_frontend|_at)?\(/',$tabs)>1 || self::repeatsVisit($tabs)) return 'a second tab';
         // A foreach of PHP takes its items one by one.
         preg_match_all('/\b([A-Za-z_]\w*)\s*(?:::<[^;{}]*?>)?!?\s*\(/',preg_replace([self::ROLE_MODULE,'/\b_items_\d+\.next\(\)/'],'',$code),$used);
         $known=array_flip([...self::DIRECT_STEPS,...self::PLAIN,...$roles,...self::runtimeFunctions(),...($this->portable ? self::dataFunctions() : [])]);

@@ -10,6 +10,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Tests\Elsewhere;
 
 uses(RefreshDatabase::class);
 
@@ -130,6 +131,19 @@ it('stores a text of a fixed width and an instant in the zone of the application
     User::factory()->create(['code' => '0d754005', 'seen_at' => now()]);
 
     expect(User::where('code', '0d754005')->whereBetween('seen_at', [now()->subMinute(), now()->addMinute()])->exists())->toBeTrue();
+});
+
+it('counts the days between two dates when the clocks change', function () {
+    foreach (['a' => '2026-01-01', 'b' => '2026-06-30', 'c' => '2026-10-24 12:00:00', 'd' => '2026-10-25 08:00:00', 'e' => '2026-10-26 11:00:00'] as $name => $seen) {
+        $at[$name] = User::factory()->create(['created_at' => $seen])->fresh()->created_at;
+    }
+
+    expect($at['a']->diffInDays($at['b']))->toBe(180.0)
+        ->and($at['b']->diffInDays($at['a']))->toBe(-180.0)
+        ->and($at['b']->diffInDays($at['a'], true))->toBe(180.0)
+        ->and($at['a']->diffInWeeks($at['b']))->toBe(180 / 7)
+        ->and($at['c']->diffInDays($at['d']))->toBe(0.84)
+        ->and($at['c']->diffInDays($at['e']))->toBe(47 / 24);
 });
 
 it('has one password in PHP and in Rust', function () {
@@ -369,4 +383,61 @@ it('knows the date that a cast of the application gives', function () {
     expect($team->opensOnADate())->toBeTrue()
         ->and($team->datesAmong('opens_at', 'created_at'))->toBe(['opens_at' => true, 'created_at' => true])
         ->and(Team::factory()->create()->opensOnADate())->toBeFalse();
+});
+
+it('asks another connection for the rows of a model that is there', function () {
+    config(['database.connections.second' => config('database.connections.pgsql')]);
+    account('Ada');
+
+    $this->assertDatabaseCount(Elsewhere::class, 0);
+    $this->assertDatabaseCount((new User)->setConnection('second'), 0);
+    $this->assertDatabaseCount(User::class, 1);
+    DB::purge('second');
+});
+
+it('asks for the rows of a table with a prefix', function () {
+    account('Ada');
+    DB::statement('create table app_users (id bigint)');
+    DB::connection()->setTablePrefix('app_');
+    $this->assertDatabaseCount('users', 0);
+    DB::connection()->setTablePrefix('');
+
+    $this->assertDatabaseCount('users', 1);
+});
+
+it('leaves a row that an event refuses, and a column that one takes away', function () {
+    $refused = Team::factory()->create(['name' => 'Refused']);
+    $unpriced = Team::factory()->create(['name' => 'Unpriced', 'price' => 10]);
+
+    expect($refused->exists)->toBeFalse()
+        ->and(Team::query()->pluck('name')->all())->toBe(['Unpriced'])
+        ->and($unpriced->fresh()->price)->toBeNull();
+});
+
+it('makes once what the test gives to a factory that it kept', function () {
+    $factory = Badge::factory()->state(['given_at' => '2026-01-02 03:04:05'])->counted();
+    $badge = $factory->create(['team_id' => Team::factory()->create()->id]);
+
+    expect($badge->counted_from)->toBe('2026-01-02 03:04:05')
+        ->and(Team::count())->toBe(1);
+});
+
+it('gives back the numbers of the rows that it tried first', function () {
+    DB::statement('alter sequence teams_id_seq restart with 1000');
+    $next = DB::selectOne('select last_value + is_called::int as next from badges_id_seq')->next;
+    $badge = Badge::factory()->for(Team::factory()->state(['name' => 'Tried']))->create(['label' => 'tried']);
+
+    expect([$badge->team_id, $badge->id])->toBe([1000, $next]);
+});
+
+it('changes how its connection gives a row', function () {
+    $pdo = DB::connection()->getPdo();
+    $pdo->setAttribute(PDO::ATTR_STRINGIFY_FETCHES, true);
+    $pdo->setAttribute(PDO::ATTR_CASE, PDO::CASE_UPPER);
+
+    expect(DB::selectOne('select 7 as seven')->SEVEN)->toBe('7');
+});
+
+it('has a connection as new after the case before it', function () {
+    expect(DB::selectOne('select 7 as seven')->seven)->toBe(7);
 });

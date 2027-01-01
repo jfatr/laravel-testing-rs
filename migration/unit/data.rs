@@ -83,7 +83,7 @@ pub mod browser_data {
             self
         }
 
-        pub fn body(self, _: String) -> Self {
+        pub fn body(self, _: impl Into<Vec<u8>>) -> Self {
             self
         }
 
@@ -349,17 +349,39 @@ fn row_values(mut body: &[u8]) -> Option<Vec<Option<Vec<u8>>>> {
 
 /// Runs statements of this process itself, in Rust's turn.
 async fn run(session: &Shared, sql: &str) -> Result<()> {
+    ask(session, sql).await.map(drop)
+}
+
+/// The same, with the first value that they give.
+async fn ask(session: &Shared, sql: &str) -> Result<Option<String>> {
     let mut session = session.lock().await;
     session.server()?.write_all(&written(b'Q', format!("{sql}\0").as_bytes())).await?;
     let mut failed = false;
+    let mut first = None;
     loop {
         let answer = message(session.server()?).await?;
         failed |= answer[0] == b'E';
+        if answer[0] == b'D' && first.is_none() {
+            first = row_values(&answer[5..]).map(|row| row.into_iter().next().flatten());
+        }
         if answer[0] == b'Z' {
             break;
         }
     }
-    if failed { Err(format!("PostgreSQL refused {sql}").into()) } else { Ok(()) }
+    if failed {
+        return Err(format!("PostgreSQL refused {sql}").into());
+    }
+    Ok(first.flatten().map(String::from_utf8).transpose()?)
+}
+
+/// What puts every sequence back where it is now, or None without any: a savepoint doesn't give back the numbers that the
+/// rows of a trial took. Those that this user can't read or change stay out.
+async fn sequences(session: &Shared) -> Result<Option<String>> {
+    const STATES: &str = "SELECT string_agg(format('SELECT %L AS id, last_value, is_called FROM %s', c.oid, c.oid::regclass), ' UNION ALL ') FROM pg_class c \
+        WHERE CASE WHEN c.relkind = 'S' AND NOT pg_is_other_temp_schema(c.relnamespace) AND has_schema_privilege(c.relnamespace, 'USAGE') \
+        THEN has_sequence_privilege(c.oid, 'SELECT') AND has_sequence_privilege(c.oid, 'UPDATE') ELSE false END";
+    let Some(states) = ask(session, STATES).await? else { return Ok(None) };
+    ask(session, &format!("SELECT string_agg(format('SELECT setval(%L::regclass, %s, %L)', id, last_value, is_called), ' UNION ALL ') FROM ({states}) AS known")).await
 }
 
 // --- The events of the models ------------------------------------------------------
@@ -641,7 +663,7 @@ fn made(app: &laravel::Application, session: &Shared, request: &serde_json::Valu
         let asked = TRIAL.take() == Some(true);
         let reply = reply?;
         // A row can lack here what only its events give.
-        let leaves = reply["php"].as_str().is_some_and(|why| why.contains("needs PHP") && !(asked && why.contains("can't create a")));
+        let leaves = reply["php"].as_str().is_some_and(|why| rust_backend::is_refusal(why) && !(asked && why.contains("can't create a")));
         if reply.get("php").is_none() || asked && !leaves {
             known().insert(code.to_owned());
         }
@@ -651,6 +673,8 @@ fn made(app: &laravel::Application, session: &Shared, request: &serde_json::Valu
     }
     attempt(app, session, request)
 }
+
+const UNDO: &str = "ROLLBACK TO SAVEPOINT laravel_test_data; RELEASE SAVEPOINT laravel_test_data";
 
 /// Runs a step, and leaves its rows unless it fails or was a trial of one with events.
 fn attempt(app: &laravel::Application, session: &Shared, request: &serde_json::Value) -> Result<serde_json::Value> {
@@ -666,6 +690,14 @@ fn attempt(app: &laravel::Application, session: &Shared, request: &serde_json::V
     if let Err(why) = begun {
         return Ok(serde_json::json!({"php": why.to_string()}));
     }
+    let before = if TRIAL.get().is_some() { rust_backend::block_on(sequences(session)) } else { Ok(None) };
+    let before = match before {
+        Ok(before) => before,
+        Err(why) => {
+            rust_backend::block_on(run(session, UNDO))?;
+            return Ok(serde_json::json!({"php": why.to_string()}));
+        }
+    };
     let reply = std::sync::Mutex::new(None);
     let outcome = rust_backend::served("data", &|_| app.clone(), &[], &|| {
         match request["now"].as_str() {
@@ -690,9 +722,14 @@ fn attempt(app: &laravel::Application, session: &Shared, request: &serde_json::V
         (Err(_), _) => serde_json::json!({"php": "the models in Rust panicked"}),
     };
     let undo = reply.get("php").is_some() || TRIAL.get() == Some(true);
-    let end = if undo { "ROLLBACK TO SAVEPOINT laravel_test_data; RELEASE SAVEPOINT laravel_test_data" } else { "RELEASE SAVEPOINT laravel_test_data" };
+    let end = if undo { UNDO } else { "RELEASE SAVEPOINT laravel_test_data" };
     rust_backend::block_on(async {
         session.lock().await.depth = 0;
+        if let Some(before) = before.filter(|_| undo) {
+            run(session, "ROLLBACK TO SAVEPOINT laravel_test_data").await?;
+            // One that the case took away fails, and the end undoes the error.
+            let _ = run(session, &before).await;
+        }
         run(session, end).await
     })?;
     Ok(reply)

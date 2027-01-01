@@ -7,6 +7,9 @@ use super::facades::CONNECTION;
 const BUILDER: &str = "Illuminate\\Database\\Schema\\Builder";
 const PDO: &str = "PDO";
 const SETTING: &str = "database.connections.";
+/// The setting that makes `DB::transaction()` of the test a savepoint, which the whole application is in.
+#[cfg(not(php_application))]
+pub const SHARED: &str = "laravel-test.shared-transactions";
 
 thread_local! {
     /// The connection that a step works on, when it isn't the default one.
@@ -42,6 +45,31 @@ pub fn beside(table: &str) -> Option<&str> {
         Some((name, table)) => (current_name() == name).then_some(table),
         None => CURRENT.with_borrow(Option::is_none).then_some(table),
     }
+}
+
+/// A query with the name of the connection that the evaluator queries now, for another to have it inside.
+pub fn named(query: &Value) -> Result<Value> {
+    let (class, table, conditions, orders, limit) = query_parts(query)?;
+    Ok(match CURRENT.with_borrow(Clone::clone) {
+        Some(name) if of(&table).is_none() => query_with(class, &marked(&name, &table), conditions, orders, limit),
+        // Laravel writes its SQL here: a later change of the query is not of the one that has it inside.
+        _ => query_with(class, &table, conditions, orders, limit),
+    })
+}
+
+/// What a method of a query of another connection takes: a query there is keeps the connection that it has.
+pub fn given(name: &str, args: &[Value]) -> Result<Vec<Value>> {
+    let taken = |arg: &Value| {
+        if !name.ends_with("In") || arg.plain_entry(&text("__query")).is_none() {
+            return Ok(arg.clone());
+        }
+        let query = named(arg)?;
+        if of(&query_parts(&query)?.1).is_none() {
+            return Err(format!("needs PHP (->{name}() of a query of another connection)").into());
+        }
+        Ok(query)
+    };
+    args.iter().map(taken).collect()
 }
 
 /// Does the work on a connection. A query that it gives goes on there.
@@ -129,16 +157,20 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         ("DB", "select", [sql, bindings @ Array(_)]) => super::steps::list_of(rows(&string(sql)?, bindings)?),
         ("DB", "update" | "delete" | "affectingStatement", [sql, rest @ ..]) if matches!(rest, [] | [Array(_)]) => {
             let (written, values) = marked_query(&string(sql)?, rest.first().unwrap_or(&Null))?;
-            Int(super::data::execute(&written, values)?)
+            let count = super::data::execute(&written, values)?;
+            super::data::schema_changed(&written);
+            Int(count)
         }
         ("DB", "statement" | "insert", [sql, rest @ ..]) if matches!(rest, [] | [Array(_)]) => {
             let (written, values) = marked_query(&string(sql)?, rest.first().unwrap_or(&Null))?;
             super::data::run_statement(&written, values)?;
+            super::data::schema_changed(&written);
             Bool(true)
         }
         // PDO sends it as it is, so it may be of several statements.
         ("DB", "unprepared", [sql]) => {
             wait(current()?.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(super::data::refused_statement)?;
+            super::data::schema_changed(&string(sql)?);
             Bool(true)
         }
         ("DB", "selectOne", [sql, rest @ ..]) if matches!(rest, [] | [Array(_)]) => rows(&string(sql)?, rest.first().unwrap_or(&Null))?.into_iter().next().unwrap_or(Null),
@@ -162,6 +194,20 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
         }
         _ => return Ok(None),
     }))
+}
+
+#[cfg(not(php_application))]
+pub fn is_shared() -> bool {
+    STATE.with_borrow(|state| state.config.iter().any(|(key, _)| key == SHARED))
+}
+
+/// `DB::transaction()` as its two halves. What the application leaves for after a commit doesn't wait for this one.
+#[cfg(not(php_application))]
+pub fn shared_transaction(callback: &Value) -> Result<Value> {
+    static_call("DB", "beginTransaction", &[])?;
+    let done = catching(|| invoke(callback, Vec::new()));
+    static_call("DB", if done.is_ok() { "commit" } else { "rollBack" }, &[])?;
+    done
 }
 
 fn current_name() -> String {
@@ -208,15 +254,26 @@ fn rows(sql: &str, bindings: &Value) -> Result<Vec<Value>> {
     if !matches!(first.as_str(), "select" | "with" | "values" | "table") {
         return Err(format!("needs PHP (the rows of a query that begins with {first})").into());
     }
+    // By their place: two columns may have one name.
+    let values_of = "(SELECT json_agg(json_build_array(key, value)) FROM json_each(row_to_json(rows_of_the_test)))";
     let texts = "(SELECT json_agg(value) FROM json_each_text(row_to_json(rows_of_the_test)))";
-    let rows = super::data::typed_rows(&format!("SELECT json_build_array(row_to_json(rows_of_the_test), {texts})::text, rows_of_the_test.* FROM ({written}\n) AS rows_of_the_test"), values)?;
+    let rows = super::data::typed_rows(&format!("SELECT json_build_array({values_of}, {texts})::text, rows_of_the_test.* FROM ({written}\n) AS rows_of_the_test"), values)?;
     rows.into_iter()
         .map(|(row, types)| {
             let mut parts = array_items(row).into_iter().map(|(_, part)| part);
-            let columns = by_name(array_items(parts.next().unwrap_or(Null)))?;
+            let given = array_items(parts.next().unwrap_or(Null));
             let texts = array_items(parts.next().unwrap_or(Null));
-            let columns = columns.into_iter().zip(texts).zip(types).map(|(((name, value), (_, text)), of)| Ok((name, of.map_or(Ok(Null), |of| as_pdo(&of, value, text))?)));
-            Ok(object("stdClass", columns.collect::<Result<_>>()?))
+            if given.len() != types.len() || texts.len() != types.len() {
+                return Err("the columns of a row".into());
+            }
+            let mut columns = Vec::new();
+            for (((_, pair), (_, text)), of) in given.into_iter().zip(texts).zip(types) {
+                let pair: Vec<Value> = array_items(pair).into_iter().map(|(_, part)| part).collect();
+                let [name, value] = pair.as_slice() else { return Err("a column of a row".into()) };
+                // PDO keeps the last value of a name, in the place of the first.
+                super::events::put(&mut columns, &string(name)?, of.map_or(Ok(Null), |of| as_pdo(&of, value.clone(), text))?);
+            }
+            Ok(object("stdClass", columns))
         })
         .collect()
 }
@@ -304,6 +361,7 @@ fn pdo(class: &str, properties: Vec<(String, Value)>, name: &str, args: &[Value]
     let ("exec", [sql @ Text(_)]) = (name, args) else { return Err(format!("needs PHP ({class}->{name}())").into()) };
     let run = || {
         let done = wait(current()?.query(laravel::db::AssertSqlSafe(string(sql)?)).unprepared()).map_err(|error| format!("needs PHP (PDO->exec(): {error:#})"))?;
+        super::data::schema_changed(&string(sql)?);
         Ok(Int(i64::try_from(done.rows_affected())?))
     };
     match properties.first().map(|(_, name)| string(name)).transpose()?.filter(|name| !is_default(name)) {

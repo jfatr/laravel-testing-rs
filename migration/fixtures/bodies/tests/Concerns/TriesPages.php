@@ -118,6 +118,16 @@ trait TriesPages
         return 'there';
     }
 
+    // Who calls it hears of the order, and not of what the page lacks.
+    protected function mustBeAt(object $page, string $path): void
+    {
+        try {
+            $page->assertPathIs($path);
+        } catch (RuntimeException) {
+            throw new LogicException("the order is not at [$path]");
+        }
+    }
+
     protected function leavesMark(object $page, string $text): void
     {
         try {

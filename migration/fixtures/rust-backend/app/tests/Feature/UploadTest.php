@@ -15,3 +15,11 @@ it('stores an uploaded file with a name', function () {
         ->and(Storage::get('big.txt'))->toBe('short');
     Storage::disk('local')->assertMissing('brand/own.png');
 });
+
+it('reads what an uploaded file has, and the extension of its type', function () {
+    expect(UploadedFile::fake()->create('scan.pdf', 10)->get())->toBe('')
+        ->and(UploadedFile::fake()->createWithContent('notes.txt', 'read me')->getContent())->toBe('read me')
+        ->and(UploadedFile::fake()->create('photo.jpeg')->extension())->toBe('jpg')
+        ->and(UploadedFile::fake()->create('photo.jpeg')->getClientOriginalExtension())->toBe('jpeg')
+        ->and(UploadedFile::fake()->create('scan.pdf', 10, 'image/png')->extension())->toBe('png');
+});

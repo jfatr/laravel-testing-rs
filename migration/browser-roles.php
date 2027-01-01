@@ -209,7 +209,7 @@ final class RoleAdapter
                 if (preg_match('/#\[path=("[^"]+")\](?:pub(?:\([^)]*\))?)?$/D',implode('',array_column(array_slice($out,-12),1)),$given)) {
                     $file=dirname($path).'/'.json_decode($given[1]);
                     for ($n=count($out)-1; $out[$n][1]!=='#'; $n--);
-                    array_splice($out,$n,7);
+                    array_splice($out,$n,6);
                 }
                 $file??=is_file("$folder/$name.rs") ? "$folder/$name.rs" : "$folder/$name/mod.rs";
                 if (!is_file($file)) self::leave("the module $name, whose file is missing");
@@ -268,9 +268,13 @@ final class RoleAdapter
             if (in_array($text,['macro_rules','include_str','include_bytes'],true) && $this->text($i+1)==='!') self::leave("$text!");
             if ($text==='extern') self::leave('extern');
             if ($text==='use') $this->imported($i+1,[],true);
+            // JavaScript's expressions, which the direct engine doesn't read.
+            if (preg_match('/^(?:name|domain|path)_regex(?:_source|_flags)?$/D',$text)) self::leave("ClearCookiesOptions::$text");
         }
         foreach ($this->tokens as $i=>[$kind,$text]) {
             if ($kind!=='name' || !$this->beginsPath($i)) continue;
+            // pub(crate) is right in a module of the tests too.
+            if ($text==='crate' && $this->text($i-2)==='pub' && $this->text($i-1)==='(' && $this->text($i+1)===')') continue;
             $path=$this->path($i);
             $this->known($path);
             $before=$this->text($i-1)==='::' ? $i-1 : null;

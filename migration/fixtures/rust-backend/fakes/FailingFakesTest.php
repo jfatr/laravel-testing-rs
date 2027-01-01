@@ -1,12 +1,15 @@
 <?php
 
 // Each case expects of a fake what the application didn't do: all of them fail, on PHP and on Rust.
+use App\Jobs\CheckAccount;
 use App\Jobs\SyncAccount;
+use App\Mail\SeatFreedMail;
 use App\Mail\Welcome;
 use App\Models\User;
 use App\Notifications\AccountOpened;
 use Illuminate\Mail\Mailable;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Queue;
@@ -63,6 +66,13 @@ it('counts the dispatched jobs', function () {
     Bus::assertDispatchedTimes(SyncAccount::class, 2);
 });
 
+it('counts every dispatch of a unique job', function () {
+    Bus::fake();
+    CheckAccount::dispatch(1);
+    CheckAccount::dispatch(1);
+    Bus::assertDispatchedTimes(CheckAccount::class, 2);
+});
+
 it('finds no dispatched job of a class', function () {
     Bus::fake();
     $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
@@ -79,6 +89,13 @@ it('finds no sent email of a class', function () {
     Mail::fake();
     $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])->assertCreated();
     Mail::assertNotSent(Welcome::class);
+});
+
+it('finds no sent email that has another name in Rust', function () {
+    Mail::fake();
+    $user = User::factory()->create();
+    $this->postJson('/api/accounts/'.$user->id.'/free')->assertOk();
+    Mail::assertNotSent(SeatFreedMail::class);
 });
 
 it('tells a sent email from a queued one', function () {
@@ -139,9 +156,31 @@ it('finds no notification', function () {
     Notification::assertNothingSent();
 });
 
+it('takes no empty start of a text', function () {
+    $this->assertStringStartsWith('', 'abc');
+});
+
+it('takes no empty end of a text', function () {
+    $this->assertStringEndsWith('', 'abc');
+});
+
 it('finds no notification of the class of an email', function () {
     Notification::fake();
     $user = User::factory()->create();
     $this->postJson('/api/accounts/'.$user->id.'/notify')->assertOk();
     Notification::assertSentTo($user, 'App\Mail\AccountOpened');
+});
+
+it('fails with what the application reported of a page that broke', function () {
+    $this->getJson('/api/rate')->assertOk();
+});
+
+it('waits for a line that the application does not write', function () {
+    Log::shouldReceive('critical')->once();
+    $this->getJson('/api/accounts')->assertOk();
+});
+
+it('fails in what it leaves for the end', function () {
+    $this->beforeApplicationDestroyed(fn () => throw new RuntimeException('It ends badly.'));
+    $this->getJson('/api/accounts')->assertOk();
 });

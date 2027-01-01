@@ -4,6 +4,7 @@
 # With a Composer autoload that has Laravel and Mockery it also signs in on the server of each case.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export PAO_DISABLE=1  # with laravel/pao, Pest writes JSON when an agent runs it
 autoload=${1:+$(realpath "$1")}
 fixtures="$PWD/migration/fixtures/roles"
 dest=$(mktemp -d "$PWD/baseline/RolesXXXXXX")
@@ -76,7 +77,9 @@ run operations --test "${prefix}_operations_playwright" --test "${prefix}_operat
 for engine in playwright direct; do
     ROLES_NOTES="$dest/notes.$engine" run operations --test "${prefix}_operations_$engine" -- ::php
 done
-diff "$dest/notes.playwright" "$dest/notes.direct"
+# Each engine can start a Chromium of another version, which the browser says in each request.
+for engine in playwright direct; do sed 's|HeadlessChrome[^ ]*|HeadlessChrome|g' "$dest/notes.$engine" > "$dest/same.$engine"; done
+diff "$dest/same.playwright" "$dest/same.direct"
 run browser_roles --test "${prefix}_works_playwright" --test "${prefix}_works_direct" --test "${prefix}_only_direct" -- ::php
 if run browser_roles --test "${prefix}_fails_playwright" --test "${prefix}_fails_direct" -- ::php > "$dest/log" 2>&1; then
     echo "Expected both engines to reject the mistakes"

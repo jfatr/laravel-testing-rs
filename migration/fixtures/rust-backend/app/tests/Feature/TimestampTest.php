@@ -9,6 +9,13 @@ function abroad(string $column): string
     return DB::table('users')->value($column);
 }
 
+it('reads a time with the clock of the machine, in the zone that it says', function () {
+    $this->travelTo('2030-01-01 00:00:00');
+
+    expect(date('Y', strtotime('now')))->toBe(date('Y'))->not->toBe('2030')
+        ->and(strtotime('2026-01-15 00:00:00 UTC'))->toBe(1768435200);
+});
+
 it('keeps the timestamps of a model as its own cast does', function () {
     $this->travelTo(now()->setDate(2026, 1, 2)->setTime(3, 4, 5));
     $start = now();
