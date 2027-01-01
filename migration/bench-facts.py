@@ -55,6 +55,7 @@ class Item{i} extends \Illuminate\Database\Eloquent\Model
     protected static function booted(): void {{ static::observe(\App\Observers\ItemObserver::class); }}
     public function parentItem(): BelongsTo {{ return $this->belongsTo(Item{i // 2}::class, 'parent_id'); }}
     public function getLabelAttribute(): string {{ return strtoupper($this->title); }}
+    public function scopePublished($query) {{ return $query->where('phase', '>', 9); }}
     public function isOpen(): bool {{ return $this->phase->open(); }}
 }}''')
 write('app/Observers/ItemObserver.php', r'''namespace App\Observers;
@@ -76,6 +77,26 @@ class Item{i}Factory extends \Illuminate\Database\Eloquent\Factories\Factory
     public function closed(): static {{ return $this->state(fn() => ['phase' => Phase{i % enums}::Stage15]); }}
     public function childOf(int $id): static {{ return $this->state(fn() => ['parent_id' => $id]); }}
 }}''')
+write('database/seeders/SeedsRegions.php', r'''namespace Database\Seeders;
+trait SeedsRegions
+{
+    protected function label(): string { return 'region'; }
+}''')
+for i in range(1 if small else 120):
+    write(f'app/Jobs/Publish{i}.php', rf'''namespace App\Jobs;
+class Publish{i} implements \Illuminate\Contracts\Queue\ShouldQueue
+{{
+    use \Illuminate\Bus\Batchable;
+    public function __construct(public int $id) {{}}
+    public function handle(): void {{ \App\Models\Item{i}::findOrFail($this->id)->save(); }}
+}}''')
+    write(f'app/Actions/PublishRegion{i}.php', rf'''namespace App\Actions;
+use Illuminate\Support\Facades\Bus;
+use App\Jobs\Publish{i};
+class PublishRegion{i}
+{{
+    public function run(int $id): void {{ Bus::batch([new Publish{i}($id)])->dispatch(); }}
+}}''')
 for i in range(seeders):
     rows = ''.join(f"            ['title' => 'Region {i}-{k}', 'phase' => {k % 20}],\n"
                    for k in range(4 if small else 200))
@@ -83,6 +104,7 @@ for i in range(seeders):
 use App\Models\Item{i % models};
 class Region{i} extends \Illuminate\Database\Seeder
 {{
+    use SeedsRegions;
     public function run(): void {{
         Item{i % models}::insert([
 {rows}        ]);
@@ -95,11 +117,17 @@ it('updates item {i} in region {k}', function () {{
     $this->seed(Region{i % seeders}::class);
     $parent = Item{n}::factory()->create();
     $item = Item{n}::factory()->childOf($parent->id)->closed()->create();
+    expect(Item{n}::published()->where(column: 'id', value: $item->id)->exists())->toBeTrue();
     expect($item->parentItem->id)->toBe($parent->id);
     expect($item->isOpen())->toBeFalse();
     $this->assertDatabaseHas('items_{n}', ['id' => $item->id, 'phase' => 15]);
 }});
 ''' for k in range(5))
+    if i % 20 == 0:
+        cases += rf'''class Example{i} {{
+    public function first(): int {{ return \App\Phase{i % enums}::Stage1->value; }}
+}}
+'''
     write(f'tests/Feature/Region{i}Test.php', rf'''use App\Models\Item{n};
 use Database\Seeders\Region{i % seeders};
 {cases}''')
