@@ -484,10 +484,22 @@ files under `ci/mago`. The repository passed
 (127 shared cases, one exclusion control, 131 with Rust data and the
 expected failure and fallback checks). The concurrent `cargo test --no-fail-fast`
 had one failure, `a_pending_image_does_not_delay_completed_negative_reads`.
-The browser group and then all library tests passed separately with
-`--test-threads=1` (53 passed, one ignored in the library). The Playwright
+The browser group and the library passed in isolation. A complete
+`cargo test --no-fail-fast -- --test-threads=1` rerun passed with
+746 passed and six ignored across targets. The Playwright
 download returned HTTP 403, so these checks used system Chromium 156
-with Playwright 1.65.1. The requested browser was Chromium 159.
+with Playwright 1.65.1. Where a headless shell was needed we also used
+Debian's Chromium headless shell 156. The pinned Chromium 159 was unavailable.
+
+Of the 69 `migration/verify-*.sh` files, **62 passed and seven did not**
+after retries, counting the frontend and direct browser helpers through
+`verify-browser.sh` and the mock boundary through `verify-template.sh`.
+Reruns included serial browser checks, allowing slow builds to finish,
+and `PAO_DISABLE=1` where tests expected Pest's text format. The browser
+data check passed on SQLite including the planted errors, missing server,
+and three rounds of 48 cases with eight workers. The browser operations
+check passed all 140 cases and its separate diagnostics. All 56 browser
+page cases agreed with Pest.
 
 The model fixture check agreed after each of 21 steps on SQLite,
 PostgreSQL and MariaDB 11.8.9. The mobile check used TypeScript 7.1.2.
@@ -505,7 +517,19 @@ extracted directly from b2ad17b with the same dependencies.
 | verify-packages | All 23 negative cases failed, but the diagnostic count for Box::fill differed |
 | verify-sources | Found two occurrences of fake_disk_guard(), expected one |
 
-The snapshot test ran its four translated cases successfully, then
-Chromium blocked the local image comparison HTML with
-`ERR_BLOCKED_BY_ADMINISTRATOR`. No assertions or browser policies were
-changed.
+The remaining three failures are browser checks. No assertions or
+browser policies were changed.
+
+* `verify-snapshots.sh` ran four translated cases successfully, then
+  Chromium blocked the local image comparison HTML with
+  `ERR_BLOCKED_BY_ADMINISTRATOR`.
+* `verify-page-bodies.sh` stopped at its Pest reference. The full run
+  had a callback timing failure and a negative origin case that passed.
+  Retrying Callbacks and Origins together still gave eight failures and
+  one unexpected pass in OriginsMistakes. Pest accepted the negative
+  test visiting `portal.invalid`. The Rust comparison did not run.
+* `verify-page-engines.sh` passed three of four tests. With both hosts
+  using the same Chromium 156 in a serial run, `both_hosts_answer_alike`
+  reported five differences. The slow link and a locator click timed out
+  only under Playwright, with subsequent URL and event log differences.
+  The two hosts also differed in time to fail a date field fill.
