@@ -8,6 +8,7 @@ use App\Jobs\CloseAccount;
 use App\Jobs\CloseCount;
 use App\Jobs\CountAccount;
 use App\Jobs\ExportAccount;
+use App\Jobs\RenameAccount;
 use App\Jobs\SyncAccount;
 use App\Mail\Goodbye;
 use App\Mail\SeatFreedMail;
@@ -16,6 +17,7 @@ use App\Mail\Welcome;
 use App\Models\User;
 use App\Notifications\AccountClosed;
 use App\Notifications\AccountOpened;
+use App\Notifications\SeatTaken;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
@@ -25,6 +27,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Facades\Storage;
 
 Route::get('/labels', fn () => '')->name('labels.index');
 Route::get('/labels/{label?}', fn () => '')->name('labels.show');
@@ -133,6 +136,23 @@ Route::prefix('api')->group(function () {
         return ['ok' => true];
     });
 
+    Route::post('/accounts/{user}/rename', function (User $user) {
+        RenameAccount::dispatch($user->id, 'renamed');
+
+        return ['ok' => true];
+    });
+
+    Route::post('/links/upload', function () {
+        $link = Storage::temporaryUploadUrl('notes/one two.txt', now()->addHour(), ['ContentType' => 'text/plain']);
+
+        return ['url' => $link['url'], 'headers' => $link['headers']];
+    });
+
+    Route::post('/links/download', fn () => ['url' => Storage::temporaryUrl('notes/one two.txt', now()->addHour())]);
+
+    // What a program of the application finds.
+    Route::get('/surroundings', fn () => ['said' => Process::run('echo "$APP_ENV ${DB_DATABASE%_test_*}"')->output()]);
+
     Route::get('/said', fn () => ['said' => Process::run('echo real')->output()]);
 
     Route::post('/accounts/{user}/free', function (User $user) {
@@ -147,11 +167,24 @@ Route::prefix('api')->group(function () {
         return ['ok' => true];
     });
 
+    Route::post('/accounts/{user}/open', function (User $user) {
+        $user->notify(new AccountOpened);
+
+        return ['ok' => true];
+    });
+
+    Route::post('/accounts/{user}/take', function (User $user) {
+        $user->notify(new SeatTaken);
+
+        return ['ok' => true];
+    });
+
     // What a request asks for, as it came.
     Route::any('/echo', fn (Request $request) => [
         'query' => rawurldecode((string) $request->server('QUERY_STRING')),
         'body' => json_decode($request->getContent(), true),
         'header' => $request->header('X-Said'),
+        'token' => $request->header('Authorization'),
     ]);
 
     Route::post('/accounts/{user}/warn', function (User $user) {
@@ -161,5 +194,6 @@ Route::prefix('api')->group(function () {
         return ['ok' => true];
     });
 
+    Route::get('/rates', fn () => array_map(fn (string $day) => rescue(fn () => Http::get("https://rates.test/$day")->successful(), false, false), ['yesterday', 'today']));
     Route::get('/rate', fn () => Http::get('https://rates.test/today')->json());
 });

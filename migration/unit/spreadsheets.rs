@@ -756,7 +756,7 @@ fn archive(target: &Value, properties: &[(String, Value)], name: &str, args: &[V
                     return Err("needs PHP (ZipArchive->extractTo() of an archive with folders)".into());
                 }
                 let content = archive.read(entry)?.ok_or("an entry of a ZIP file")?;
-                super::php("file_put_contents($path, $content)", vec![text(&format!("{folder}/{entry}")), Text(content)])?;
+                super::write_file(&text(&format!("{folder}/{entry}")), &content, "ZipArchive->extractTo()")?;
             }
             Bool(true)
         }
@@ -792,7 +792,7 @@ fn archive(target: &Value, properties: &[(String, Value)], name: &str, args: &[V
                     let (Text(name), Text(content)) = (entry.get(&Int(0))?, entry.get(&Int(1))?) else { return Err("an entry of a ZIP file".into()) };
                     added.push((name.to_vec(), content.to_vec()));
                 }
-                super::php("file_put_contents($path, $content)", vec![path.clone(), Text(zipped(&added)?)])?;
+                super::write_file(path, &zipped(&added)?, "ZipArchive->close()")?;
             }
             super::set_property(target, "path", Null);
             super::set_property(target, "numFiles", Int(0));

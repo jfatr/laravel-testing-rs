@@ -43,6 +43,7 @@ use App\Support\Till;
 use Illuminate\Bus\ChainedBatch;
 use Illuminate\Database\MultipleRecordsFoundException;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Context;
 use Illuminate\Support\Facades\Cache;
@@ -528,6 +529,13 @@ it('reads the context after the application', function () {
     expect(Context::get('sealing'))->toBeNull();
 });
 
+it('signs an upload with a header of its own', function () {
+    Storage::fake();
+    Storage::disk()->buildTemporaryUploadUrlsUsing(fn (string $path) => ['url' => $path, 'headers' => ['X-Own' => 'yes']]);
+
+    expect($this->postJson('/api/links/upload')->json('headers'))->toBe(['X-Own' => 'yes']);
+});
+
 it('asks with the groups of another query', function () {
     $owner = Owner::create(['name' => 'x']);
     $grouped = Owner::query()->select('id')->groupBy('id')->havingRaw('count(*) > 1');
@@ -582,4 +590,17 @@ it('keeps a date', function () {
     Cache::put('at', now(), 60);
 
     expect(Cache::get('at'))->toBeInstanceOf(DateTimeInterface::class);
+});
+
+it('expects no command of an application that has no place to say so', function () {
+    Artisan::shouldReceive('call')->never();
+
+    $this->getJson('/api/accounts')->assertOk();
+});
+
+it('sends the email of a notification, which is a mailable', function () {
+    Mail::fake();
+    $user = User::factory()->create();
+    $this->postJson('/api/accounts/'.$user->id.'/take')->assertOk();
+    Mail::assertNotSent(Welcome::class);
 });

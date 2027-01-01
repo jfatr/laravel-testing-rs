@@ -38,6 +38,16 @@ it('forgets what has lived its time', function () {
         ->and(Cache::get('kept'))->toBe(4);
 });
 
+it('forgets a value that is given no time', function () {
+    expect(Cache::put('gone', 1, 0))->toBeFalse()
+        ->and(Cache::put('gone', 1, now()->subMinute()))->toBeFalse()
+        ->and(Cache::put('gone', 1, 60))->toBeTrue()
+        ->and(Cache::put('gone', 2, -5))->toBeTrue()
+        ->and(Cache::has('gone'))->toBeFalse()
+        ->and(Cache::remember('gone', 0, fn () => 7))->toBe(7)
+        ->and(Cache::has('gone'))->toBeFalse();
+});
+
 it('makes a value once', function () {
     $made = 0;
     $make = function () use (&$made) {

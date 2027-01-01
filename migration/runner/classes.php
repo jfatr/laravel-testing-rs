@@ -31,10 +31,30 @@ final class TestClass
         foreach ($words as $n=>$i) {
             if (!$tokens[$i]->is(T_CLASS) || $tokens[$words[$n+1] ?? $i]->text!==$class) continue;
             while ($tokens[$i]->text!=='{') ++$i;
-            $tokens[$i]->text = '{ use \PestRustUnit\FeatureLifecycle, \PestRustUnit\UsesTemplateCopy; public $app;';
+            $tokens[$i]->text = '{ use \PestRustUnit\FeatureLifecycle'.(self::ownArtisan($source,$class) ? '' : ', \PestRustUnit\UsesTemplateCopy').'; public $app;';
             break;
         }
         return implode('',array_column($tokens,'text'));
+    }
+
+    // Whether an ancestor of the class has an artisan() of the project. Those of the file are not loaded yet.
+    private static function ownArtisan(string $source, string $class): bool
+    {
+        $tree = (new \PhpParser\NodeTraverser(new \PhpParser\NodeVisitor\NameResolver))->traverse(
+            (new \PhpParser\ParserFactory)->createForHostVersion()->parse($source) ?? []);
+        $classes = [];
+        foreach ((new \PhpParser\NodeFinder)->findInstanceOf($tree,\PhpParser\Node\Stmt\Class_::class) as $node)
+            if ($node->namespacedName!==null) $classes[strtolower((string)$node->namespacedName)] = $node;
+        $node = array_find($classes,static fn($node)=>(string)$node->name===$class);
+        while ($node!==null) {
+            foreach ($node->getTraitUses() as $use)
+                if (array_any($use->traits,static fn($trait)=>trait_exists((string)$trait) && Suite::ownArtisan((string)$trait))) return true;
+            $parent = (string)$node->extends;
+            $node = $classes[strtolower($parent)] ?? null;
+            if ($node===null) return class_exists($parent) && Suite::ownArtisan($parent);
+            if ($node->getMethod('artisan')!==null) return true;
+        }
+        return false;
     }
 
     public static function has(string $class): bool

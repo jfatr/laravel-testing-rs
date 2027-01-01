@@ -829,8 +829,10 @@ function translateAll(UnitCompiler $compiler, array $files, array $config, array
     $early = array_fill_keys($early,true);
     $known = $early ? null : $known;
     // Largest first, so that the last process is busy for less time.
-    $order = $files;
-    usort($order,static fn($a,$b)=>filesize($b)<=>filesize($a));
+    // Stat each file once. The stable sort keeps the input order for equal sizes.
+    $sizes = array_map('filesize',$files);
+    arsort($sizes,SORT_NUMERIC);
+    $order = array_map(static fn($i)=>$files[$i],array_keys($sizes));
     // The processes share the position of this file: each one takes the next number when it ends with a test file.
     $queue = tmpfile();
     fwrite($queue,pack('N*',...array_keys($order)));

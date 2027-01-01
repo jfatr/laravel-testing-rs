@@ -43,6 +43,7 @@ trait BootsFromSuite
         }
         Suite::useConnector($app);
         Suite::hook('application')?->__invoke($app);
+        WarmStart::watch($app);
         Suite::noteReads(true);
         return $app;
     }
@@ -460,9 +461,8 @@ trait UsesTemplateCopy
     // case or at its first query, and does not read the answer. Any other caller runs the command.
     public function artisan($command, $parameters = [])
     {
-        // The other test cases with their own artisan() do not have this trait.
-        if ($command!=='migrate:fresh' || ((TestClass::has(static::class) || WholeTest::has(static::class)) &&
-            (new \ReflectionMethod(parent::class,'artisan'))->getFileName()!==(new \ReflectionClass(InteractsWithConsole::class))->getFileName()) ||
+        // A test case with its own artisan() does not have this trait (Suite::ownArtisan).
+        if ($command!=='migrate:fresh' ||
             (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS,1)[0]['file'] ?? null)!==(new \ReflectionClass(RefreshDatabase::class))->getFileName()) return parent::artisan($command,$parameters);
         if (Suite::holdsTemplate($this->app,$parameters)) return 0;
         return parent::artisan($command,$parameters);

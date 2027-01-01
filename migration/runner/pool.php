@@ -54,7 +54,8 @@ try {
         if (!$lock || !flock($lock,LOCK_EX)) throw new \RuntimeException('Cannot hold slot lock');
         $pending[$offset+$i+1] = $lock;
     }
-    $poll = static function () use (&$pending,$queue): bool {
+    $warm = WarmStart::pays($priorities);
+    $poll = static function () use (&$pending,$queue,&$warm,$shared,$files,$dir,$offset): bool {
         if (is_file("$queue/prepare.failed")) throw new \RuntimeException('The worker databases were not prepared');
         foreach ($pending as $token=>$lock) {
             if (!is_file("$queue/token-$token")) continue;
@@ -68,6 +69,19 @@ try {
                     $_ENV[$name] = $_SERVER[$name] = $value;
                 }
             }
+            if ($warm) {
+                $warm = false;
+                $why = WarmStart::run($shared->application(),$token,$files);
+                if ($why!==null) {
+                    // What it left stays in this process: begin again without it.
+                    if ($offset===0) fwrite(STDERR,"NOTE each process of this run sets up its own statics: $why\n");
+                    foreach (glob("$dir/*") as $path) unlink($path);
+                    rmdir($dir);
+                    [$command,$environment] = unserialize(file_get_contents("$queue/pool-$offset"),['allowed_classes'=>false]);
+                    pcntl_exec($command[0],array_slice($command,1),['UNIT_WARM'=>'0']+$environment);
+                    throw new \RuntimeException('Cannot start the pool again');
+                }
+            }
             flock($lock,LOCK_UN);
             fclose($lock);
             unset($pending[$token]);
@@ -77,6 +91,11 @@ try {
     putenv('UNIT_OCTANE_SOCKETS=1');
     putenv('UNIT_OCTANE_NAMED=1');
     putenv("UNIT_OCTANE_WORKERS=$slots");
+    // Before it claims a batch: the pool may have to begin again.
+    while ($warm) {
+        $poll();
+        usleep(5_000);
+    }
     $ready = readyBatches($order,$runs,$queue);
     $next = static function () use ($ready,$queue,$runs,$root,$config,$priorities,$shared): array|false|null {
         while (true) {

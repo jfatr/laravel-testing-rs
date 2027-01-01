@@ -207,7 +207,7 @@ pub fn only_answers(value: &Value) -> Option<Vec<(String, Value)>> {
 
 pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
     // `Storage::shouldReceive('disk')`: a double in the place of the facade, where the project has one for it.
-    if matches!(name, "shouldReceive" | "expects" | "allows") && place(class).is_some() {
+    if matches!(name, "shouldReceive" | "shouldNotReceive" | "expects" | "allows") && place(class).is_some() {
         let of = text(class);
         let double = match resolved(class).filter(is_double) {
             Some(double) => double,
@@ -224,6 +224,18 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
             }
         }
         return method(&double, name, args);
+    }
+    #[cfg(all(rust_data, not(php_application)))]
+    if facade(class) == "Artisan" {
+        // What the test itself runs goes to the double too.
+        if let Some(double) = resolved(class).filter(is_double) {
+            return call(&double, name, args).map(Some);
+        }
+        // laravel-rust runs no command by its name: only the project knows where its application begins one, and a
+        // double that it never asks would say of any case that no command ran.
+        if matches!(name, "shouldReceive" | "shouldNotReceive" | "expects" | "allows") {
+            return Err(super::lacks_place("Artisan", name).into());
+        }
     }
     #[cfg(all(rust_data, not(php_application)))]
     if facade(class) == "DB" {

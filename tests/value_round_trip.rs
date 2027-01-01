@@ -268,3 +268,19 @@ fn main() -> Result<()> {
         assert!(!log.contains("second detail"), "{log}");
     }
 }
+
+/// A fixture over some limit, such as 100 MB of zeros, travels as what it repeats.
+#[test]
+fn long_repeated_texts_are_short_frames() {
+    let size = 100 << 20;
+    for text in [
+        Text(vec![0; size]),
+        Text(b"ab".iter().copied().cycle().take(size).collect()),
+    ] {
+        let mut line = String::new();
+        text.encode(&mut line);
+        assert!(line.len() < 100, "{} bytes", line.len());
+        // assert_eq! would print both.
+        assert!(Value::decode(&mut line.split(' '), 0).unwrap() == text);
+    }
+}

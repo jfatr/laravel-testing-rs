@@ -166,7 +166,8 @@ impl Document {
             self.fonts.len() - 1
         });
         let size = if size == 0.0 { self.font.map_or(12.0, |(_, size)| size) } else { size };
-        if self.font != Some((at, size)) {
+        // It asks by the name that it was given, and none of its fonts has this one.
+        if self.font != Some((at, size)) || family.eq_ignore_ascii_case("arial") {
             self.font = Some((at, size));
             self.write_font()?;
         }
@@ -373,7 +374,10 @@ fn of_document(document: &mut Document, name: &str, args: &[Value]) -> Result<Va
                 ("F" | "f", [path]) => {
                     let path = string(path)?;
                     let file = document.output()?;
-                    std::fs::write(&path, file).map_err(|_| refused(&format!("Unable to create output file: {path}")))?;
+                    if !std::path::Path::new(&path).parent().is_some_and(|folder| folder.as_os_str().is_empty() || folder.is_dir()) {
+                        return Err(refused(&format!("Unable to create output file: {path}")));
+                    }
+                    super::write_file(&text(&path), &file, "->Output()")?;
                     Ok(text(""))
                 }
                 _ => unknown(),

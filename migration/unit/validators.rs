@@ -87,20 +87,25 @@ fn schema_method(target: &Value, class: &str, properties: &[(String, Value)], na
             ("object", [] | [Array(_)]) => "Object",
             _ => return Ok(None),
         };
-        let inside = if kind == "Object" { vec![("properties".into(), args.first().cloned().unwrap_or_else(|| list![]))] } else { Vec::new() };
+        // What `instanceof` asks them besides their own class.
+        let mut inside = vec![("extends".into(), list!["Illuminate\\JsonSchema\\Types\\Type", "Illuminate\\JsonSchema\\JsonSchema", "Stringable"])];
+        if kind == "Object" {
+            inside.push(("properties".into(), args.first().cloned().unwrap_or_else(|| list![])));
+        }
         return Ok(Some(object(&format!("{SCHEMA_TYPES}{kind}Type"), inside)));
     }
     let Some(kind) = class.strip_prefix(SCHEMA_TYPES).and_then(|kind| kind.strip_suffix("Type")) else { return Ok(None) };
     Ok(Some(match (kind, name, args) {
         (_, "required" | "nullable", [] | [Bool(_)]) => set(name, said(args)),
         (_, "title" | "description", [Text(_)]) => set(name, args[0].clone()),
-        (_, "default", [value]) => set(name, value.clone()),
+        // PHP makes another one of the type of it, or refuses it.
+        ("String", "default", [Text(_)]) | ("Integer", "default", [Int(_)]) | ("Number", "default", [Int(_) | Float(_)]) | ("Boolean", "default", [Bool(_)]) | ("Array" | "Object", "default", [Array(_)]) => set(name, args[0].clone()),
         (_, "enum", [Array(values)]) => set(name, list_of(values.iter().map(|(_, value)| value.clone()))),
         ("String", "pattern" | "format", [Text(_)]) => set(name, args[0].clone()),
         ("String", "min" | "max", [Int(_)]) => set(&format!("{name}Length"), args[0].clone()),
         ("Array", "min" | "max", [Int(_)]) => set(&format!("{name}Items"), args[0].clone()),
-        ("Integer" | "Number", "min" | "max", [Int(_) | Float(_)]) => set(&format!("{name}imum"), args[0].clone()),
-        ("Integer" | "Number", "multipleOf", [Int(_) | Float(_)]) => set(name, args[0].clone()),
+        ("Integer" | "Number", "min" | "max", [Int(_)]) | ("Number", "min" | "max", [Float(_)]) => set(&format!("{name}imum"), args[0].clone()),
+        ("Integer" | "Number", "multipleOf", [Int(_)]) | ("Number", "multipleOf", [Float(_)]) => set(name, args[0].clone()),
         ("Array", "items", [of]) => set(name, of.clone()),
         ("Array", "unique", [] | [Bool(_)]) => set("uniqueItems", said(args)),
         ("Object", "withoutAdditionalProperties", []) => set("additionalProperties", Bool(false)),
@@ -191,6 +196,11 @@ fn unread(keyword: &str) -> Box<dyn std::error::Error> {
 
 fn properties_of(value: &Value) -> Option<Vec<(String, Value)>> {
     plain_object(value).filter(|(class, _)| class == "stdClass").map(|(_, properties)| properties)
+}
+
+/// Whether it may be a schema: Opis looks at each part as it reads the keyword, whether the value has use for it or not.
+fn is_schema(value: &Value) -> bool {
+    matches!(value, Bool(_)) || properties_of(value).is_some()
 }
 
 fn kind(value: &Value) -> Result<&'static str> {
@@ -300,7 +310,7 @@ impl Schema<'_> {
         }
         let schemas = |name: &str, said: &Value| -> Result<Vec<Value>> {
             let Array(all) = said else { return Err(unread(name)) };
-            if all.is_empty() || all.iter().any(|(_, one)| !matches!(one, Bool(_)) && properties_of(one).is_none()) {
+            if all.is_empty() || !all.iter().all(|(_, one)| is_schema(one)) {
                 return Err(unread(name));
             }
             Ok(all.iter().map(|(_, one)| one.clone()).collect())
@@ -394,7 +404,7 @@ impl Schema<'_> {
                     !wanted || !twice
                 }
                 "items" => {
-                    if !matches!(said_of_it, Bool(_)) && properties_of(said_of_it).is_none() {
+                    if !is_schema(said_of_it) {
                         return Err(unread(keyword));
                     }
                     let Array(items) = value else { continue };
@@ -412,7 +422,7 @@ impl Schema<'_> {
                     names.iter().all(|name| held.iter().any(|(known, _)| known == name))
                 }
                 "properties" => {
-                    let wanted = properties_of(said_of_it).ok_or_else(|| unread(keyword))?;
+                    let wanted = properties_of(said_of_it).filter(|wanted| wanted.iter().all(|(_, one)| is_schema(one))).ok_or_else(|| unread(keyword))?;
                     if self.defaults && wanted.iter().any(|(_, one)| properties_of(one).is_some_and(|one| one.iter().any(|(name, _)| name == "default"))) {
                         return Err("needs PHP (a JSON schema that gives its default values)".into());
                     }
@@ -421,7 +431,7 @@ impl Schema<'_> {
                     self.all(pairs, depth)?
                 }
                 "additionalProperties" => {
-                    if !matches!(said_of_it, Bool(_)) && properties_of(said_of_it).is_none() {
+                    if !is_schema(said_of_it) {
                         return Err(unread(keyword));
                     }
                     let Some(held) = properties_of(value) else { continue };
@@ -442,6 +452,9 @@ impl Schema<'_> {
                 }
                 "not" => !self.takes(value, said_of_it, depth + 1)?,
                 "if" => {
+                    if ["then", "else"].into_iter().filter_map(said).any(|part| !is_schema(part)) {
+                        return Err(unread(keyword));
+                    }
                     let branch = if self.takes(value, said_of_it, depth + 1)? { "then" } else { "else" };
                     said(branch).map_or(Ok(true), |schema| self.takes(value, schema, depth + 1))?
                 }

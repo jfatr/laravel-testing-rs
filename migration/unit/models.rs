@@ -3191,7 +3191,6 @@ pub fn query_method(query: &Value, name: &str, args: &[Value]) -> Result<Value> 
             let (page, size) = (int_of(page)?, rest.first().map_or(Ok(15), int_of)?);
             return query_method(&query_method(query, "skip", &[Int((page - 1) * size)])?, "take", &[Int(size)]);
         }
-        ("getModel", []) if model_info.is_some() => return super::unsaved(model_info.ok_or("a model")?, Vec::new()),
         ("qualifyColumn", [column]) if model_info.is_some() => return qualified(&table, column),
         ("findMany", [ids @ Array(_), columns @ ..]) if columns.len() <= 1 => {
             return query_method(query, "find", &[std::slice::from_ref(ids), columns].concat());
@@ -4492,8 +4491,12 @@ pub fn relation_kind_of(value: &Value) -> Option<&'static str> {
 /// What `$model->relation()` says of itself: the model that it gives, and the columns that join both.
 pub fn relation_says(info: &ModelInfo, relation: &str, name: &str) -> Result<Option<Value>> {
     Ok(Some(match (name, relation_kind(info, relation)) {
-        ("getRelated", Some(_)) => unsaved(super::info(related_class(info, relation)?)?, Vec::new())?,
+        ("getRelated", _) => unsaved(super::info(related_class(info, relation)?)?, Vec::new())?,
         ("getForeignKeyName", Some(Relation::Parent(foreign, _) | Relation::Children(foreign, _))) => text(foreign),
+        ("getForeignKeyName", None) => match morph(info.class, relation).map(|entry| entry.5).or_else(|| morph_to(info, relation).map(|(_, id)| id)) {
+            Some(id) => text(id),
+            None => return Ok(None),
+        },
         ("getOwnerKeyName", Some(Relation::Parent(_, owner))) => text(owner),
         ("getLocalKeyName", Some(Relation::Children(_, local))) => text(local),
         ("getRelationName", Some(Relation::Parent(..))) => text(relation),
@@ -4703,18 +4706,6 @@ fn qualified(table: &str, column: &Value) -> Result<Value> {
     let table = super::connections::of(table).map_or(table, |(_, table)| table);
     let column = string(column)?;
     Ok(text(&if column.contains('.') { column } else { format!("{table}.{column}") }))
-}
-
-/// `->getRelated()` and `->getForeignKeyName()` of a relation, by what its class says of it.
-pub fn of_relation(info: &'static ModelInfo, relation: &str, name: &str) -> Result<Option<Value>> {
-    match name {
-        "getRelated" => super::unsaved(self::info(related_class(info, relation)?)?, Vec::new()).map(Some),
-        "getForeignKeyName" => {
-            let own = info.parents.iter().chain(info.children).find(|entry| entry.0 == relation).map(|entry| entry.2);
-            Ok(own.or_else(|| morph(info.class, relation).map(|entry| entry.5)).or_else(|| morph_to(info, relation).map(|(_, id)| id)).map(text))
-        }
-        _ => Ok(None),
-    }
 }
 
 /// What HasRoles of spatie/laravel-permission asks of the roles of a model: by their names, any of them or all.

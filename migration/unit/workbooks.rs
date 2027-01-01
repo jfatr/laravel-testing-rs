@@ -100,11 +100,14 @@ fn work<T>(index: usize, read: impl FnOnce(&mut Work) -> T) -> T {
     WORKS.with_borrow_mut(|works| read(&mut works[index]))
 }
 
+/// The last row and the last column that a sheet may have: PhpSpreadsheet refuses any other.
+const LAST: (usize, usize) = (1_048_576, 16_384);
+
 /// `AB12`: its row and its column, from 1.
 fn place(address: &Value) -> Result<(usize, usize)> {
     if let Array(both) = address {
         if let [(_, Int(column)), (_, Int(row))] = both.as_slice() {
-            if *column > 0 && *row > 0 {
+            if (1..=LAST.1 as i64).contains(column) && (1..=LAST.0 as i64).contains(row) {
                 return Ok((*row as usize, *column as usize));
             }
         }
@@ -113,7 +116,8 @@ fn place(address: &Value) -> Result<(usize, usize)> {
     let written = string(address)?.to_ascii_uppercase().replace('$', "");
     let (letters, digits) = written.split_at(written.find(|letter: char| !letter.is_ascii_uppercase()).unwrap_or(written.len()));
     match (column_of(letters), digits.parse::<usize>()) {
-        (Some(column), Ok(row)) if row > 0 && !digits.starts_with('+') => Ok((row, column)),
+        // `A01` is another cell than `A1` for it.
+        (Some(column), Ok(row)) if column <= LAST.1 && (1..=LAST.0).contains(&row) && !digits.starts_with(['+', '0']) => Ok((row, column)),
         _ => Err(format!("needs PHP (the cell {written:?})").into()),
     }
 }
@@ -203,8 +207,24 @@ fn shown_as(cell: &Cell) -> Result<Value> {
         value if cell.styled && !matches!(value, Text(letters) if std::str::from_utf8(letters).is_ok_and(|letters| number(letters.trim()).is_none())) => {
             return Err("needs PHP (a cell with a format of its own)".into());
         }
-        value => text(&string(value)?),
+        value => text(&said_number(value)?),
     })
+}
+
+/// A value as a text. A newer PhpSpreadsheet shows a number with the digits that its part after the point has alone: 1234.56 is
+/// 1234.55999999999995 for it, and nobody says here which version the project has.
+fn said_number(value: &Value) -> Result<String> {
+    let shown = string(value)?;
+    if let Float(number) = value {
+        let whole = number.abs().floor();
+        let rest = string(&Float(number.abs() - whole))?;
+        if let Some(digits) = rest.strip_prefix("0.").filter(|digits| !digits.contains('E') && !shown.contains('E')) {
+            if shown.trim_start_matches('-') != format!("{whole}.{digits}") {
+                return Err(format!("needs PHP (how PhpSpreadsheet shows {shown}, which depends on its version)").into());
+            }
+        }
+    }
+    Ok(shown)
 }
 
 fn worked_out(cell: &Cell) -> Result<()> {
@@ -246,6 +266,14 @@ fn rows(index: usize, (from, to): ((usize, usize), (usize, usize)), rest: &[Valu
 fn titled(wanted: &str) -> Result<()> {
     let refused = wanted.is_empty() || wanted.chars().count() > 31 || wanted.contains(['*', ':', '/', '\\', '?', '[', ']']) || wanted.starts_with('\'') || wanted.ends_with('\'');
     if refused { Err(format!("needs PHP (a sheet called {wanted:?})").into()) } else { Ok(()) }
+}
+
+/// Whether another sheet of the same file has this name.
+fn is_twin(index: usize, title: &str) -> bool {
+    WORKS.with_borrow(|works| {
+        let pages = works.iter().find(|work| work.pages.contains(&index)).map(|work| work.pages.clone()).unwrap_or_default();
+        pages.into_iter().any(|other| other != index && page(other, |page| page.title.to_lowercase() == title.to_lowercase()))
+    })
 }
 
 fn named(book: usize, name: &Value) -> Result<Option<usize>> {
@@ -299,7 +327,11 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
             ("setName", [title]) => {
                 let title = string(title)?;
                 titled(&title)?;
-                page(index_of(&properties, "index")?, |page| page.title = title);
+                let index = index_of(&properties, "index")?;
+                if is_twin(index, &title) {
+                    return Err(format!("needs PHP (two sheets called {title:?})").into());
+                }
+                page(index, |page| page.title = title);
                 target.clone()
             }
             _ => return Err(unknown(SPOUT_SHEET, name)),
@@ -313,7 +345,7 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
                     worked_out(&cell)?;
                     given(&cell)
                 }
-                ("getValueString", []) => text(&string(&cell.value)?),
+                ("getValueString", []) => text(&said_number(&cell.value)?),
                 ("getFormattedValue", []) => {
                     worked_out(&cell)?;
                     shown_as(&cell)?
@@ -347,7 +379,7 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
         WRITER => match (name, args) {
             ("save", [path @ Text(_)]) => {
                 let Some((_, book)) = plain_object(property(&properties, "book")) else { return Err("a spreadsheet to save".into()) };
-                let pages = work(index_of(&book, "index")?, |work| work.pages.clone());
+                let (pages, active) = work(index_of(&book, "index")?, |work| (work.pages.clone(), work.active));
                 let mut written = Vec::new();
                 for index in pages {
                     written.push(page(index, |page| {
@@ -360,7 +392,7 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
                         cells.collect::<Result<Vec<_>>>().map(|cells| (page.title.clone(), cells))
                     })?);
                 }
-                save(path, &written, false)?;
+                save(path, &written, active, false)?;
                 Null
             }
             _ => return Err(unknown(&class, name)),
@@ -374,6 +406,7 @@ fn of_book(book: usize, name: &str, args: &[Value]) -> Result<Value> {
     let pages = work(book, |work| work.pages.clone());
     Ok(match (name, args) {
         ("getActiveSheet", []) => sheet(*pages.get(work(book, |work| work.active)).ok_or("needs PHP (the sheet of a spreadsheet without sheets)")?),
+        ("getActiveSheetIndex", []) if pages.is_empty() => Int(-1),
         ("getActiveSheetIndex", []) => Int(work(book, |work| work.active) as i64),
         ("getSheet", [Int(at)]) => sheet(*usize::try_from(*at).ok().and_then(|at| pages.get(at)).ok_or("needs PHP (a sheet that isn't there)")?),
         ("getSheetByName", [name]) => named(book, name)?.map_or(Null, sheet),
@@ -398,7 +431,11 @@ fn of_book(book: usize, name: &str, args: &[Value]) -> Result<Value> {
             work(book, |work| work.active = *at as usize);
             sheet(pages[*at as usize])
         }
-        ("disconnectWorksheets" | "garbageCollect", []) => Null,
+        ("garbageCollect", []) => Null,
+        ("disconnectWorksheets", []) => {
+            work(book, |work| work.pages.clear());
+            Null
+        }
         _ => return Err(unknown(BOOK, name)),
     })
 }
@@ -409,11 +446,7 @@ fn of_sheet(target: &Value, index: usize, name: &str, args: &[Value]) -> Result<
         ("setTitle", [title]) => {
             let title = string(title)?;
             titled(&title)?;
-            let twin = WORKS.with_borrow(|works| {
-                let pages = works.iter().find(|work| work.pages.contains(&index)).map(|work| work.pages.clone()).unwrap_or_default();
-                pages.into_iter().any(|other| other != index && page(other, |page| page.title.to_lowercase() == title.to_lowercase()))
-            });
-            if twin {
+            if is_twin(index, &title) {
                 return Err(format!("needs PHP (two sheets called {title:?})").into());
             }
             page(index, |page| page.title = title);
@@ -504,7 +537,7 @@ type Written = (String, Vec<((usize, usize), Value)>);
 
 /// A file with these sheets, without styles. Its texts are in one list that the cells share, or `inline` as OpenSpout has
 /// them, which PhpSpreadsheet reads as texts with parts.
-fn save(path: &Value, pages: &[Written], inline: bool) -> Result<()> {
+fn save(path: &Value, pages: &[Written], active: usize, inline: bool) -> Result<()> {
     const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     const KINDS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006";
@@ -525,7 +558,7 @@ fn save(path: &Value, pages: &[Written], inline: bool) -> Result<()> {
         for (at, _) in cells {
             widths.entry(at.0).and_modify(|width| *width = at.1.max(*width)).or_insert(at.1);
         }
-        for (at, value) in cells.iter().filter(|(_, value)| *value != Null) {
+        for (at, value) in cells.iter().filter(|(_, value)| *value != Null && !matches!(value, Text(letters) if letters.is_empty())) {
             if at.0 != row {
                 body += if row == 0 { "" } else { "</row>" };
                 // OpenSpout says how wide each row is, and nothing of the sheet.
@@ -561,15 +594,14 @@ fn save(path: &Value, pages: &[Written], inline: bool) -> Result<()> {
     let texts: String = shared.iter().map(|written| format!("<si><t xml:space=\"preserve\">{written}</t></si>")).collect();
     files.push(("xl/sharedStrings.xml".into(), format!("<sst xmlns=\"{MAIN}\" count=\"{uses}\" uniqueCount=\"{}\">{texts}</sst>", shared.len())));
     files.push(("xl/styles.xml".into(), format!("<styleSheet xmlns=\"{MAIN}\"><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border/></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>")));
-    files.push(("xl/workbook.xml".into(), format!("<workbook xmlns=\"{MAIN}\" xmlns:r=\"{KINDS}\"><sheets>{sheets}</sheets></workbook>")));
+    files.push(("xl/workbook.xml".into(), format!("<workbook xmlns=\"{MAIN}\" xmlns:r=\"{KINDS}\"><bookViews><workbookView activeTab=\"{active}\"/></bookViews><sheets>{sheets}</sheets></workbook>")));
     files.push(("xl/_rels/workbook.xml.rels".into(), format!("<Relationships xmlns=\"{PACKAGE}/relationships\">{links}</Relationships>")));
     files.push(("_rels/.rels".into(), format!("<Relationships xmlns=\"{PACKAGE}/relationships\"><Relationship Id=\"rId1\" Type=\"{KINDS}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")));
     files.push(("[Content_Types].xml".into(), format!("<Types xmlns=\"{PACKAGE}/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"{TYPES}.sheet.main+xml\"/>{types}</Types>")));
     // The types come first, where a program that reads the kind of the file looks for them.
     files.rotate_right(1);
     let entries: Vec<(Vec<u8>, Vec<u8>)> = files.into_iter().map(|(name, content)| (name.into_bytes(), format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n{content}").into_bytes())).collect();
-    super::php("file_put_contents($path, $content)", vec![path.clone(), Text(zipped(&entries)?)])?;
-    Ok(())
+    super::write_file(path, &zipped(&entries)?, "the file of a spreadsheet,")
 }
 
 /// OpenSpout's writer: rows one after the other, each text as it was given.
@@ -577,11 +609,15 @@ fn spout(target: &Value, properties: &[(String, Value)], name: &str, args: &[Val
     let of = |name: &str| property(properties, name);
     let book = plain_object(of("book")).ok_or("the sheets of a writer").and_then(|(_, book)| index_of(&book, "index").map_err(|_| "the sheets of a writer"))?;
     let open = *of("path") != Null;
-    let add = || {
-        let made = new_page(Page { title: format!("Sheet{}", work(book, |work| work.pages.len()) + 1), ..Page::default() });
+    let add = || -> Result<usize> {
+        let title = format!("Sheet{}", work(book, |work| work.pages.len()) + 1);
+        if named(book, &text(&title))?.is_some() {
+            return Err(format!("needs PHP (two sheets called {title:?})").into());
+        }
+        let made = new_page(Page { title, ..Page::default() });
         work(book, |work| work.pages.push(made));
         super::set_property(target, "row", Int(0));
-        made
+        Ok(made)
     };
     let current = || work(book, |work| work.pages.last().copied()).ok_or("a writer without a sheet");
     let of_spout = |page: usize| object(SPOUT_SHEET, vec![("index".into(), Int(page as i64))]);
@@ -605,8 +641,11 @@ fn spout(target: &Value, properties: &[(String, Value)], name: &str, args: &[Val
     let written = int_of(of("row"))? as usize;
     Ok(match (name, args) {
         ("openToFile", [path]) if !open => {
+            if !super::case_path(path, "->openToFile()")?.parent().is_some_and(std::path::Path::is_dir) {
+                return Err(format!("needs PHP (->openToFile() of {}, in a folder that isn't there)", shown(path)).into());
+            }
             super::set_property(target, "path", path.clone());
-            add();
+            add()?;
             Null
         }
         ("addRow", [one]) if open => {
@@ -619,12 +658,12 @@ fn spout(target: &Value, properties: &[(String, Value)], name: &str, args: &[Val
             }
             target.clone()
         }
-        ("addNewSheetAndMakeItCurrent", []) if open => of_spout(add()),
+        ("addNewSheetAndMakeItCurrent", []) if open => of_spout(add()?),
         ("getCurrentSheet", []) if open => of_spout(current()?),
         ("close", []) if !open => Null,
         ("close", []) => {
             let pages: Vec<Written> = work(book, |work| work.pages.clone()).into_iter().map(|index| page(index, |page| (page.title.clone(), page.cells.iter().map(|(at, cell)| (*at, cell.value.clone())).collect()))).collect();
-            save(of("path"), &pages, true)?;
+            save(of("path"), &pages, 0, true)?;
             super::set_property(target, "path", Null);
             Null
         }
@@ -696,11 +735,14 @@ fn csv_rows(path: &str, options: &Value) -> Result<Vec<Vec<Value>>> {
     let bytes = std::fs::read(path).map_err(|_| format!("needs PHP ({path}, which isn't there)"))?;
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
     let (mut rows, mut row, mut cell) = (Vec::new(), Vec::new(), Vec::new());
-    let mut at = 0;
-    // A cell that starts with the quote ends with it, and has two for each one of its own.
+    let (mut at, mut start) = (0, 0);
+    // The end of a line, which is no part of its last cell.
+    let ends = |at: usize| bytes[at..].iter().find(|letter| **letter != b'\r').is_none_or(|letter| *letter == b'\n');
     while at < bytes.len() {
-        if cell.is_empty() && bytes[at] == quote {
-            at += 1;
+        // A cell that starts with the quote, maybe after blanks, ends with it, and has two for each one of its own.
+        let blanks = bytes[at..].iter().take_while(|letter| **letter != delimiter && matches!(letter, b' ' | b'\t' | b'\r' | 11 | 12)).count();
+        if bytes.get(at + blanks) == Some(&quote) {
+            at += blanks + 1;
             loop {
                 match bytes.get(at) {
                     Some(letter) if *letter == quote && bytes.get(at + 1) == Some(&quote) => {
@@ -718,28 +760,32 @@ fn csv_rows(path: &str, options: &Value) -> Result<Vec<Vec<Value>>> {
                     None => return Err("needs PHP (a CSV with a quote that doesn't end)".into()),
                 }
             }
-            if bytes.get(at).is_some_and(|next| *next != delimiter && !matches!(next, b'\n' | b'\r')) {
+            if !ends(at) && bytes[at] != delimiter {
                 return Err("needs PHP (a CSV with letters after a quote)".into());
             }
-        }
-        match bytes.get(at) {
-            Some(letter) if *letter == delimiter => row.push(Text(std::mem::take(&mut cell))),
-            Some(b'\n') | None => {
-                if cell.last() == Some(&b'\r') {
-                    cell.pop();
-                }
-                row.push(Text(std::mem::take(&mut cell)));
-                rows.push(std::mem::take(&mut row));
+        } else {
+            while !ends(at) && bytes[at] != delimiter {
+                cell.push(bytes[at]);
+                at += 1;
             }
-            Some(letter) => cell.push(*letter),
+        }
+        row.push(Text(std::mem::take(&mut cell)));
+        if ends(at) {
+            // A line without letters is no row.
+            let is_blank = row.len() == 1 && at == start;
+            at += bytes[at..].iter().take_while(|letter| **letter == b'\r').count();
+            let row = std::mem::take(&mut row);
+            if !is_blank {
+                rows.push(row);
+            }
+            start = at + 1;
+        } else if at + 1 == bytes.len() {
+            // The delimiter is the last letter, and an empty cell follows it.
+            row.push(text(""));
+            rows.push(std::mem::take(&mut row));
         }
         at += 1;
     }
-    if !cell.is_empty() || !row.is_empty() {
-        row.push(Text(cell));
-        rows.push(row);
-    }
-    rows.retain(|row| !matches!(row.as_slice(), [Text(only)] if only.is_empty()));
     Ok(rows)
 }
 
@@ -810,10 +856,18 @@ fn export(path: &Value, data: &Value, with_headers: bool, csv: &Value, callback:
     let data = super::php("collect($data)->all()", vec![data.clone()])?;
     let Array(items) = data else { return Err("needs PHP (->export() of these data)".into()) };
     let mut rows: Vec<Vec<(Value, Value)>> = Vec::new();
-    for (key, mut item) in items {
-        if let Some(callback) = callback.filter(|callback| **callback != Null) {
-            item = super::invoke(callback, vec![item, key])?;
+    let callback = callback.filter(|callback| **callback != Null);
+    // Since its version 5.18 the function gets the key too, and the first row may be none. Before, that was an error.
+    if callback.is_some_and(|callback| super::takes_one(callback) != Some(true)) {
+        return Err("needs PHP (->export() with a function that may take more than the row: what it gets depends on the version of FastExcel)".into());
+    }
+    for (_, mut item) in items {
+        if let Some(callback) = callback {
+            item = super::invoke(callback, vec![item])?;
             if matches!(item, Null | Bool(false)) {
+                if rows.is_empty() {
+                    return Err("needs PHP (->export() without its first row, which depends on the version of FastExcel)".into());
+                }
                 continue;
             }
         }
@@ -850,7 +904,7 @@ fn export(path: &Value, data: &Value, with_headers: bool, csv: &Value, callback:
             }
         }
     }
-    save(path, &[("Sheet1".into(), cells)], true)
+    save(path, &[("Sheet1".into(), cells)], 0, true)
 }
 
 fn is_time(letters: &[u8]) -> bool {

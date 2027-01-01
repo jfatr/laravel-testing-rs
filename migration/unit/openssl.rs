@@ -341,7 +341,7 @@ const BINARY: i64 = 128;
 /// The signature of a file by `openssl_cms_sign()`, which it writes in another one.
 fn cms(content: &Value, signature: &Value, certificate: &Value, key: &Value, form: &str, flags: i64, others: Option<&Value>) -> Result<Value> {
     let (Some(certificate), Some(key)) = (certificate_of(certificate)?, key_of(key)?) else { return Ok(Bool(false)) };
-    let (content, signature) = (string(content)?, string(signature)?);
+    let content = string(content)?;
     let folder = Folder::new()?;
     let (certificate, key) = (folder.file("certificate", certificate.as_bytes())?, folder.file("key", key.as_bytes())?);
     let others = others.filter(|others| **others != Null).map(string).transpose()?;
@@ -356,8 +356,8 @@ fn cms(content: &Value, signature: &Value, certificate: &Value, key: &Value, for
     if std::iter::once(&content).chain(&others).any(|file| std::fs::read(file).is_err()) {
         return Ok(Bool(false));
     }
-    let made = sure(&command, b"", None)?;
-    Ok(Bool(std::fs::write(signature, made).is_ok()))
+    super::write_file(signature, &sure(&command, b"", None)?, "openssl_cms_sign()")?;
+    Ok(Bool(true))
 }
 
 fn unbundled(bundle: &Value, password: &Value) -> Result<Option<Value>> {
@@ -476,7 +476,8 @@ pub(super) fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         ("openssl_x509_export_to_file", [certificate, file] | [certificate, file, Bool(true)]) => {
             let Some(pem) = certificate_of(certificate)? else { return Ok(Some(Bool(false))) };
-            Bool(std::fs::write(string(file)?, pem).is_ok())
+            super::write_file(file, pem.as_bytes(), "openssl_x509_export_to_file()")?;
+            Bool(true)
         }
         // Without BINARY it changes the ends of the lines, and a header goes only in a message.
         ("openssl_cms_sign", [content, signature, certificate, key, Null | Array(_), Int(flags), Int(encoding @ (0 | 2)), rest @ ..])

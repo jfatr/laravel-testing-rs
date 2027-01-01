@@ -317,6 +317,39 @@ uses(Tests\TestCase::class, RefreshDatabase::class, Tests\CountsHooks::class)->b
     expect($count)->toBe(1)->and(++self::$hooks)->toBeLessThan(self::LIMIT);
 })->in('Feature/Hooks');
 uses(Tests\LateSeedTestCase::class, RefreshDatabase::class)->in('Feature/LateSeed');
+uses(Tests\TestCase::class, RefreshDatabase::class)->beforeEach(fn () => Tests\Once::work())->in('Feature/Once');
+PHP
+# What a suite works out once for each process.
+cat > app/tests/Once.php <<'PHP'
+<?php
+
+namespace Tests;
+
+use Illuminate\Support\Facades\DB;
+
+final class Once
+{
+    private static ?array $names = null;
+
+    private static ?object $app = null;
+
+    public static function work(): void
+    {
+        // One that keeps the application of an earlier case, as no suite should.
+        self::$app ??= app();
+        self::$app->make('config');
+        if (self::$names === null) {
+            file_put_contents(getenv('MIGRATIONS_LOG').'.once', "work\n", FILE_APPEND);
+            if ($sql = getenv('ONCE_SQL')) {
+                DB::connection('other')->statement($sql);
+            }
+            if (getenv('ONCE_CONNECTION')) {
+                $GLOBALS['kept'] = new \PDO('pgsql:host='.config('database.connections.pgsql.host').';port='.config('database.connections.pgsql.port').';dbname=postgres', 'suite');
+            }
+        }
+        self::$names ??= ['worked' => DB::table('users')->count()];
+    }
+}
 PHP
 # counts FILE NAMES: two cases that find only the users NAMES and write one more.
 counts() {
@@ -345,6 +378,7 @@ counts Twice/DTest.php ''
 counts LazyAfter/SecondTest.php ''
 counts Order/ThirdTest.php ''
 counts ConnectedAfter/SecondTest.php ''
+counts Once/OnceTest.php ''
 for name in Path Reversed Recorded Config Listener Schema Before Connected OwnArtisan LateSeed Hooks; do counts "$name/${name}Test.php" ''; done
 cat > app/tests/Feature/Order/FirstTest.php <<'PHP'
 <?php
@@ -526,6 +560,8 @@ databases = ["double_testing", "123_testing", "other_testing"]' 'OTHER_DATABASE 
 # With cached_boot = false the second connection of a shared case names the suite's database itself.
 config direct '' 'cached_boot = false
 databases = ["direct_testing", "other_testing"]' 'OTHER_DATABASE = "1"'
+config once '' 'shared = []
+databases = ["once_testing", "other_testing"]' 'OTHER_DATABASE = "1"'
 # A connection that nobody can use.
 config broken '' 'shared = []' 'BROKEN = "1"'
 # The second connection's URL names the database for every case.
@@ -670,6 +706,25 @@ expect direct 2 --workers 1 tests/Feature/Direct # The template and the case.
 expect direct 1 --workers 1 tests/Feature/Direct # The row is not in the copies, which are the same.
 expect linked 2 --workers 1 tests/Feature/Direct
 expect linked 1 --workers 1 tests/Feature/Direct
+expect once 1 --workers 1 tests/Feature/Once # The template.
+# work COUNT: that many processes of that run worked it out.
+work() {
+    if [[ $(grep -c '^work$' once.migrations.once) -ne $1 ]]; then cat run.log; cat once.migrations.once; echo "It was not worked out $1 times"; exit 1; fi
+    rm once.migrations.once
+}
+work 2
+UNIT_WARM=1 expect once 0 --workers 1 tests/Feature/Once
+work 1
+if grep -q '^NOTE each process' run.log; then cat run.log; exit 1; fi
+# The pool begins again when its slots cannot share what the setup leaves, and each of them works it out.
+sed 's/^OTHER_DATABASE.*/&\nONCE_SQL = "create table if not exists mark (id int)"/' once.toml > once-writes.toml
+sed 's/^OTHER_DATABASE.*/&\nONCE_CONNECTION = "1"/' once.toml > once-connects.toml
+for name in once-writes:'writes outside a transaction: create table' once-connects:'leaves a connection open'; do
+    UNIT_WARM=1 "$bin" laravel-test suite test --config "${name%%:*}.toml" --workers 1 tests/Feature/Once > run.log 2>&1 || { cat run.log; exit 1; }
+    grep -q "^NOTE each process of this run sets up its own statics: its setup ${name#*:}" run.log || { cat run.log; exit 1; }
+    work 3
+done
+echo 'Verified that the pool hands its slots what a suite works out once for each process'
 expect broken 3 --workers 1 tests/Feature/Plain # The template and both cases.
 # While a worker's rows are not committed, autovacuum would tell PostgreSQL that its tables are empty.
 tables=$(psql -h 127.0.0.1 -p "$port" -U suite -d plain_testing_test_1 -Atc "select count(*) from pg_class where relkind = 'r' and relnamespace = 'public'::regnamespace and reloptions is distinct from '{autovacuum_enabled=false}'")
@@ -1054,6 +1109,108 @@ $report = json_decode(file_get_contents('binary.json'),true,flags:JSON_THROW_ON_
 if ($report['expected'] !== 6 || $report['passed'] !== 6 || $report['whole_in_php'] !== 3 ||
     $report['skipped'] !== 0 || $report['failed'] || $report['untranslated']) exit(1);
 PHP
+
+# A test case of the project whose artisan() has types keeps it, in a file and in a class that run whole.
+typed=tests/Feature/OwnArtisan
+cat > "app/$typed/WholeTest.php" <<'PHP'
+<?php
+it('runs whole with the artisan() of its test case', function () {
+    goto verify;
+    verify:
+    $this->assertDatabaseCount('users', 0);
+});
+PHP
+cat > "app/$typed/ClassTest.php" <<'PHP'
+<?php
+namespace Tests\Feature\OwnArtisan;
+abstract class TypedBase extends \Tests\OwnArtisanTestCase {
+    use \Illuminate\Foundation\Testing\RefreshDatabase;
+}
+class ClassTest extends TypedBase {
+    public function test_local(): void { $this->assertDatabaseCount('users', 0); }
+}
+PHP
+# A listener and a job that the case runs see what it bound, though their dispatchers came with the worker's application.
+cat > app/app/Providers/BoundServiceProvider.php <<'PHP'
+<?php
+
+namespace App\Providers;
+
+use Illuminate\Contracts\Bus\Dispatcher;
+use Illuminate\Support\ServiceProvider;
+
+class BoundServiceProvider extends ServiceProvider
+{
+    public function boot(): void
+    {
+        $this->app->make(Dispatcher::class);
+    }
+}
+PHP
+cp app/bootstrap/providers.php providers.php
+sed 's|^\];|    App\\Providers\\BoundServiceProvider::class,\n];|' providers.php > app/bootstrap/providers.php
+grep -q Bound app/bootstrap/providers.php
+mkdir -p app/app/Jobs
+cat > app/app/Jobs/Greets.php <<'PHP'
+<?php
+
+namespace App\Jobs;
+
+use Illuminate\Contracts\Container\Container;
+use Illuminate\Foundation\Bus\Dispatchable;
+
+class Greets
+{
+    use Dispatchable;
+
+    public static array $said = [];
+
+    public function handle(Container $container): void
+    {
+        self::$said[] = $container->make('greeting');
+    }
+}
+PHP
+mkdir -p app/app/Listeners
+cat > app/app/Listeners/Hears.php <<'PHP'
+<?php
+
+namespace App\Listeners;
+
+use App\Jobs\Greets;
+use Illuminate\Contracts\Container\Container;
+
+class Hears
+{
+    public function __construct(private Container $container) {}
+
+    public function handle(): void
+    {
+        Greets::$said[] = $this->container->make('greeting');
+    }
+}
+PHP
+cat > "app/$typed/BoundTest.php" <<'PHP'
+<?php
+
+use App\Jobs\Greets;
+use App\Listeners\Hears;
+use Illuminate\Support\Facades\Event;
+
+it('binds for its jobs and its listeners', function (string $greeting) {
+    Greets::$said = [];
+    app()->instance('greeting', $greeting);
+    Event::listen('asked', Hears::class);
+    Greets::dispatchSync();
+    event('asked');
+    expect(Greets::$said)->toBe([$greeting, $greeting]);
+})->with(['one', 'two']);
+PHP
+"$bin" laravel-test suite test --config classes.toml --workers 1 "$typed/BoundTest.php" > bound.log 2>&1 || { cat bound.log; exit 1; }
+grep -q '2 passed, 0 skipped, 0 failed of 2 cases' bound.log || { cat bound.log; exit 1; }
+cp providers.php app/bootstrap/providers.php
+"$bin" laravel-test suite test --config classes.toml --workers 1 "$typed/WholeTest.php" "$typed/ClassTest.php" > typed.log 2>&1 || { cat typed.log; exit 1; }
+grep -q '2 passed, 0 skipped, 0 failed of 2 cases' typed.log || { cat typed.log; exit 1; }
 
 # A skipped class never reaches its test or afterClass. The inherited case
 # runs whole and the local one translates. Two more classes share the worker.

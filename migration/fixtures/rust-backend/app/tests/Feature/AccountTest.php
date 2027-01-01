@@ -1,5 +1,6 @@
 <?php
 
+use App\Exceptions\NotEnoughSeats;
 use App\Http\Requests\RenameRequest;
 use App\Jobs\AccountJob;
 use App\Jobs\CheckAccount;
@@ -9,6 +10,8 @@ use App\Jobs\RefreshAccount;
 use App\Jobs\RenameAccount;
 use App\Jobs\SyncAccount;
 use App\Jobs\TidyAccount;
+use App\Jobs\WarnAccount;
+use App\Jobs\WarnAccountAgain;
 use App\Mail\Archive\AccountMail;
 use App\Mail\SeatFreedMail;
 use App\Mail\Welcome;
@@ -24,6 +27,7 @@ use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Str;
 
 it('opens an account', function () {
     $this->postJson('/api/accounts', ['name' => 'Ada', 'email' => 'ada@example.org'])
@@ -398,6 +402,13 @@ it('keeps what a job did to the queue that the test fakes', function () {
     $missing->assertNotFailed();
 });
 
+it('knows the class of an error that the application says without its namespace', function () {
+    $rename = fn () => (new RenameAccount(User::factory()->create()->id, ''))->handle();
+
+    expect($rename)->toThrow(NotEnoughSeats::class, 'Nobody is called so.')
+        ->and($rename)->toThrow(RuntimeException::class);
+});
+
 it('asks the function that says whether a job is dispatched', function () {
     Queue::fake();
     RenameAccount::dispatchIf(fn () => false, 1, 'Ada');
@@ -525,6 +536,35 @@ it('has no response of a connection that failed', function () {
     expect(Http::recorded()[0][1])->toBeNull();
 });
 
+it('knows which request got no response', function () {
+    Http::fake(['rates.test/yesterday' => Http::failedConnection(), 'rates.test/*' => Http::response(['eur' => 2])]);
+    $this->getJson('/api/rates')->assertOk()->assertExactJson([false, true]);
+
+    expect(Http::recorded()[0][1])->toBeNull()
+        ->and(Http::recorded()[1][1]->json('eur'))->toBe(2);
+});
+
+it('sends the email of a notification, which is no mailable', function () {
+    Mail::fake();
+    $user = User::factory()->create();
+    $this->postJson('/api/accounts/'.$user->id.'/open')->assertOk();
+
+    Mail::assertNotSent(SeatFreedMail::class);
+});
+
+it('runs and queues each of two jobs that are one in Rust', function () {
+    Queue::fake();
+    $user = User::factory()->create();
+    (new WarnAccountAgain($user->id))->handle();
+    expect($user->refresh()->name)->toBe('warned again');
+    (new WarnAccount($user->id))->handle();
+    expect($user->refresh()->name)->toBe('warned');
+
+    Queue::push(new WarnAccountAgain($user->id));
+    Queue::assertPushed(WarnAccountAgain::class, 1);
+    Queue::assertNotPushed(WarnAccount::class);
+});
+
 it('runs a command that a helper does', function () {
     $this->artisan('accounts:greet')->assertExitCode(0);
 });
@@ -561,4 +601,18 @@ it('runs a command inside a transaction of its own', function () {
 
     expect($undo)->toThrow(RuntimeException::class, 'undone')
         ->and($user->fresh()->name)->toBe('Grace');
+});
+
+it('answers one after the other with the list that a sequence begins with', function () {
+    Http::fake(['rates.test/*' => Http::sequence([Http::response(['eur' => 7]), Http::response(['eur' => 8])])
+        ->push(['eur' => 9])
+        ->whenEmpty(Http::response(['eur' => 0]))]);
+
+    $read = array_map(fn () => $this->getJson('/api/rate')->assertOk()->json('eur'), range(1, 4));
+
+    expect($read)->toBe([7, 8, 9, 0]);
+});
+
+it('writes in Latin letters what has no others', function () {
+    expect(Str::transliterate('ann.1+a@b.test|127.0.0.1'))->toBe('ann.1+a@b.test|127.0.0.1');
 });

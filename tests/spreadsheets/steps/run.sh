@@ -8,7 +8,7 @@ require $argv[1]."/vendor/autoload.php";
 $here = $argv[2];
 $dir = sys_get_temp_dir()."/steps_".getmypid();
 mkdir($dir);
-foreach (["cells", "saved", "fast", "csv", "formulas", "spout"] as $step) {
+foreach (["cells", "saved", "fast", "csv", "formulas", "spout", "more"] as $step) {
     $answer = (static fn (string $dir, string $book) => include "$here/$step.php")($dir, dirname($here)."/book.xlsx");
     file_put_contents("$here/$step.json", $answer."\n");
 }

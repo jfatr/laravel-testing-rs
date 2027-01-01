@@ -151,10 +151,19 @@ for text in 'matches expected 4' 'Total 0</div>' 'event [added] was not fired' '
 # What the tests of packages lean on: their facades as a mock, $this->fail() in a callback of the application, an
 # event for a component, the files of the application that a test reads, and rows that are declared elsewhere.
 mkdir -p "$dest"/{tests/Datasets,database/migrations}
+cat > "$dest/billing/Rows.php" <<'PHP'
+<?php
+namespace Billing;
+trait Rows {
+    public function append(string $key, array &$rows): void { $rows[] = $key; }
+}
+PHP
 cat > "$dest/billing/Box.php" <<'PHP'
 <?php
 namespace Billing;
+require_once __DIR__.'/Rows.php';
 class Box {
+    use Rows;
     private array $items = [];
     public function put(string $key,mixed $value): static { $this->items[$key] = $value; return $this; }
     public function get(string $key): mixed { return $this->items[$key]; }
@@ -264,6 +273,7 @@ test('event',function () { Livewire::test(Counter::class)->dispatch('refresh')->
 test('files',function () { expect((require base_path('config/limits.php'))['limit'])->toBe(4); });
 test('rows of a folder',function (string $name,string $class) { expect($class)->toBe('Nobody'); })->with('names');
 test('rows of a constant',function (string $name,int $number) { expect($number)->toBe(1); })->with(['b'=>ROUTES['second']]);
+test('trait reference by name',function () { $box = new Billing\Box; $rows = []; $box->APPEND(rows: $rows, key: 'x'); expect($rows)->toBe([]); });
 test('variable to fill',function () { $box = new Billing\Box; $rows = []; expect($box->fill($rows))->toBe(2); });
 test('variable to fill by its name',function () { $box = new Billing\Box; $rows = []; expect($box->fill(rows: $rows))->toBe(2); });
 test('variables to fill',function () { $box = new Billing\Box; $one = 'a'; $two = 'b'; expect($box->each('a',$one,$two))->toBe(2); });
@@ -283,6 +293,7 @@ test('rows of a provider',function (array $draft) { expect($draft['title'])->toB
 PHP
 translate Less
 if "$dest/Less/run" --test-threads=2 2>&1 | cat > "$dest/log"; then cat "$dest/log"; exit 1; fi
-grep -q '0 passed; 23 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
+grep -q '0 passed; 24 failed' "$dest/log" || { cat "$dest/log"; exit 1; }
+grep -qi 'reference parameter of .*Box::append' "$dest/log" || { cat "$dest/log"; exit 1; }
 # The other cases that fill a variable get its new value, as in PHP, so their last check fails.
 for method in 'Box::fill' 'Box::each'; do count=$([ "$method" = 'Box::fill' ] && echo 3 || echo 2); test "$(grep -c "reference parameter of .*$method" "$dest/log")" -ge "$count" || { echo "missing: $method"; cat "$dest/log"; exit 1; }; done

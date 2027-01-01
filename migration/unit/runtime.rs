@@ -165,10 +165,13 @@ pub fn class_constant(code: &str) -> bool {
             .any(|special| class.eq_ignore_ascii_case(special))
 }
 
+/// The longest text that travels as its repeated part: a wrong size in a frame must not take all the memory.
+const MOST_REPEATED: usize = 256 << 20;
+
 // Large fixtures often consist of repeated HTML or a short binary header
 // followed by padding. A candidate is only valid if every byte matches.
 pub fn periodic(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-    if !(65_536..=33_554_432).contains(&bytes.len()) {
+    if !(65_536..=MOST_REPEATED).contains(&bytes.len()) {
         return None;
     }
     for start in [0, 512] {
@@ -222,8 +225,8 @@ pub fn expand_periodic(data: &str) -> Result<Value> {
     let (size, rest) = data.split_once(':').ok_or("missing size")?;
     let (head, period) = rest.split_once(':').ok_or("missing period")?;
     let len = size.parse::<usize>()?;
-    if !(65_536..=33_554_432).contains(&len)
-        || size.len() > 8
+    if !(65_536..=MOST_REPEATED).contains(&len)
+        || size.len() > 9
         || !size.bytes().all(|b| b.is_ascii_digit())
         || head.len() > 1024
         || !(2..=2048).contains(&period.len())
@@ -563,7 +566,7 @@ impl Value {
                 }
                 // Stream fixtures often consist of repeated chunks. Check every
                 // byte before using the bounded run token, including binary NULs.
-                if (1024..=16_777_216).contains(&bytes.len()) {
+                if (1024..=MOST_REPEATED).contains(&bytes.len()) {
                     let block = [bytes[0]; 1024];
                     if bytes.chunks(1024).all(|part| part == &block[..part.len()]) {
                         let _ = write!(out, "b{:02x}{} ", bytes[0], bytes.len());
@@ -633,7 +636,7 @@ impl Value {
             "b" if data.len() >= 3 => {
                 let (hex, size) = data.split_at(2);
                 let len = size.parse::<usize>()?;
-                if !(1024..=16_777_216).contains(&len) {
+                if !(1024..=MOST_REPEATED).contains(&len) {
                     return Err("invalid byte run".into());
                 }
                 Text(vec![u8::from_str_radix(hex, 16)?; len])
@@ -2788,7 +2791,8 @@ impl Application {
             // The rest of the teardown can call them too, until the task ends.
             self.write("finish\n")?;
             if self.serve()? != "done\n" {
-                return Err("Octane task did not finish".into());
+                // PHP wrote why to its error output, just before this case's result.
+                return Err("the end of this case failed: see the PHP error above".into());
             }
         }
         let mut connection = self.shared.borrow_mut();

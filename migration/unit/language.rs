@@ -304,6 +304,19 @@ fn not_found(target: &Value, properties: &[(String, Value)], name: &str, args: &
     }))
 }
 
+/// The whole name of an exception that an error of the application in Rust says without its namespace: the one of PHP itself, or
+/// else the only one of the application that is called so.
+pub(super) fn whole_name(class: &str) -> &str {
+    if class.contains('\\') || EXCEPTIONS.iter().any(|(name, _)| *name == class) {
+        return class;
+    }
+    let mut called = crate::factories::EXCEPTIONS.iter().map(|(name, ..)| *name).filter(|name| short(name) == class);
+    match (called.next(), called.next()) {
+        (Some(only), None) => only,
+        _ => class,
+    }
+}
+
 pub(super) fn known_parents(class: &str) -> Option<Vec<String>> {
     let class = class.trim_start_matches('\\');
     if let Some((_, parents, _)) = crate::factories::EXCEPTIONS.iter().find(|(known, ..)| *known == class) {
@@ -868,6 +881,24 @@ pub fn overrides(target: &Value, name: &str) -> Result<bool> {
     let Some((class, _)) = plain_object(target) else { return Ok(false) };
     let Some(class) = class_of(&class)? else { return Ok(false) };
     Ok(lineage(&class)?.iter().any(|class| class.method(name).is_some()))
+}
+
+/// `clone $value`: an object with the same properties. One that stands for something kept elsewhere, and one of a package,
+/// which may say how it is copied, needs PHP.
+pub(super) fn copy(value: &Value) -> Result<Value> {
+    let Object(_) = value else { return Ok(value.clone()) };
+    let Some((class, properties)) = plain_object(value) else { return Err(format!("needs PHP (a clone of {})", shown(value)).into()) };
+    let name = class.trim_start_matches('\\');
+    let is_plain = matches!(name, "stdClass" | "ArrayObject" | "Illuminate\\Foundation\\Application" | "Illuminate\\Support\\Fluent") || name.starts_with("Illuminate\\JsonSchema\\Types\\");
+    let is_own = || -> Result<bool> {
+        #[cfg(rust_data)]
+        if let Some(path) = name.strip_prefix("App\\") {
+            let source = std::fs::read_to_string(format!("{}/app/{}.php", crate::app_facts::ROOT, path.replace('\\', "/")));
+            return Ok(source.is_ok_and(|source| !source.contains("__clone")));
+        }
+        Ok(class_of(name)?.is_some() && !overrides(value, "__clone")?)
+    };
+    if is_plain || is_own()? { Ok(object(&class, properties)) } else { Err(format!("needs PHP (a clone of a {name})").into()) }
 }
 
 /// The constructor that this class writes, on an object of it or of one that extends it.
@@ -2894,6 +2925,10 @@ fn of_arrays(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             out
         }
+        // PHP draws again for each item that the array had and has no more, which only a list is sure not to have.
+        ("array_rand", [all @ Array(items)]) if !items.is_empty() && !all.is_list() && STATE.with_borrow(|state| state.twister.is_some()) => {
+            return Err("needs PHP (array_rand() of an array with keys, after mt_srand())".into());
+        }
         ("array_rand", [Array(items)]) if !items.is_empty() => items[drawn(0, items.len() as i64 - 1) as usize].0.clone(),
         // The largest or the smallest of some texts. Which one PHP gives of two that are equal and not the same isn't said here.
         ("max" | "min", [Array(items)]) if !items.is_empty() => {
@@ -3705,6 +3740,8 @@ pub(super) fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Opt
         // It takes a line break for a space, and what isn't seen away.
         ("Str", "ascii", [value]) if utf8(value)?.contains(|letter: char| letter.is_control()) => return Err("needs PHP (Str::ascii() of a letter that isn't seen)".into()),
         ("Str", "ascii", [value]) => text(&plain_letters(&utf8(value)?).ok_or("needs PHP (Str::ascii() of a letter that some languages write otherwise)")?),
+        // Another alphabet needs the tables of its package.
+        ("Str", "transliterate", [value]) if bytes_of(value)?.iter().all(|byte| matches!(byte, b' '..=b'~')) => text(&utf8(value)?),
         ("Str", "slug", [value, rest @ ..]) if rest.len() <= 1 => {
             let separator = rest.first().map_or(Ok("-".to_owned()), string)?;
             text(&slug(&string(value)?, &separator).ok_or("Str::slug() of letters that PHP transliterates")?)
@@ -4390,7 +4427,10 @@ pub(super) fn in_php(class: &str, name: &str) -> Option<&'static str> {
         ("Collection", "multiply") => "function (array $items, int $times) { $all = []; for ($time = 0; $time < $times; $time++) { $named = false; foreach ($items as $key => $item) { if ($named && is_int($key)) { throw new Error('Cannot use positional argument after named argument during unpacking'); } $named = is_string($key); $all[] = $item; } } return $all; }",
         ("Collection", "percentage") => "fn (array $items, $function, int $digits = 2) => $items === [] ? null : round(count(array_filter($items, $function, ARRAY_FILTER_USE_BOTH)) / count($items) * 100, $digits)",
         ("Collection", "select") => "fn (array $items, ...$keys) => is_null($keys[0]) ? $items : Arr::select($items, is_array($keys[0]) ? $keys[0] : $keys)",
-        ("Collection", "shuffle") | ("Arr", "shuffle") => "function (array $items) { shuffle($items); return $items; }",
+        ("Collection", "shuffle") | ("Arr", "shuffle") => {
+            // Laravel's has numbers of its own, which mt_srand() doesn't say.
+            "function (array $items) { $items = array_values($items); for ($at = count($items) - 1; $at > 0; $at--) { $other = random_int(0, $at); [$items[$at], $items[$other]] = [$items[$other], $items[$at]]; } return $items; }"
+        }
         ("Collection", "sliding") => {
             "function (array $items, int $size = 2, int $step = 1) { if ($size < 1 || $step < 1) { throw new \\InvalidArgumentException(($size < 1 ? 'Size' : 'Step').' value must be at least 1.'); } $all = []; for ($at = 0; $at + $size <= count($items); $at += $step) { $all[] = array_slice($items, $at, $size, true); } return $all; }"
         }

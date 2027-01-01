@@ -3,7 +3,7 @@
 $rows = [['name' => 'Ana', 'n' => 1, 'on' => true, 'none' => null], ['name' => 'ñ <b>', 'n' => 2.5, 'on' => false, 'none' => 'x']];
 $path = (new \Rap2hpoutre\FastExcel\FastExcel($rows))->export($dir.'/fast.xlsx');
 $texts = (new \Rap2hpoutre\FastExcel\FastExcel(collect([['a' => 'x', 'b' => 'y'], ['a' => null, 'b' => 7], ['a' => '', 'b' => '']])))->export($dir.'/texts.xlsx');
-$kept = (new \Rap2hpoutre\FastExcel\FastExcel($rows))->export($dir.'/kept.xlsx', fn ($row) => $row['n'] > 2 ? ['N' => $row['n'], 7 => 'seven'] : null);
+$kept = (new \Rap2hpoutre\FastExcel\FastExcel($rows))->export($dir.'/kept.xlsx', fn ($row) => $row['n'] < 2 ? ['N' => $row['n'], 7 => 'seven'] : null);
 $read = fn ($file) => (new \Rap2hpoutre\FastExcel\FastExcel)->import($file)->all();
 $book = \PhpOffice\PhpSpreadsheet\IOFactory::createReader('Xlsx')->load($dir.'/fast.xlsx');
 $cell = $book->getActiveSheet()->getCell('A2')->getValue();

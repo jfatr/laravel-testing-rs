@@ -64,6 +64,8 @@ pub enum Kind {
     Faker,
     Disk,
     Config,
+    /// `$this->travel(5)`, which waits for its unit.
+    Travel,
     /// What a test puts in the place of a service.
     Double,
     Closure(usize),
@@ -228,6 +230,8 @@ pub struct Known<'a> {
     pub methods: &'a HashSet<String>,
     /// The functions that the translation takes out of the tests.
     removed: &'a BTreeSet<String>,
+    /// The checks that the translation writes itself.
+    written: &'a BTreeSet<String>,
     /// What each seeder reaches, which is the same for every case that runs it.
     seeded: std::cell::RefCell<HashMap<String, Reasons>>,
     index: HashMap<(u8, &'a str), Vec<(&'a str, &'a Arm)>>,
@@ -241,6 +245,7 @@ impl<'a> Known<'a> {
         shared: &'a File,
         methods: &'a HashSet<String>,
         removed: &'a BTreeSet<String>,
+        written: &'a BTreeSet<String>,
     ) -> Self {
         let mut index: HashMap<(u8, &'a str), Vec<(&'a str, &'a Arm)>> = HashMap::new();
         for (table, found) in &tables.all {
@@ -266,6 +271,7 @@ impl<'a> Known<'a> {
             shared,
             methods,
             removed,
+            written,
             seeded: Default::default(),
             index,
         }
@@ -284,9 +290,17 @@ pub struct Walk<'a> {
     bound: HashMap<String, Kind>,
     locals: Locals,
     closures: Vec<(Rc<Closure>, Locals)>,
-    /// What was walked already in this case, and what it gave.
-    done: HashMap<String, Kind>,
+    /// What was walked already in this case, how sure it was that it ran, and what it gave.
+    done: HashMap<String, Vec<(When, Kind)>>,
+    /// The closures that run now, and with what.
+    running: Vec<(usize, Vec<Kind>)>,
+    /// The methods that the doubles of the case were told of.
+    told: HashSet<String>,
+    /// Whether one of its doubles answers a method that it wasn't told of.
+    lenient: bool,
     depth: usize,
+    /// How many functions it has entered.
+    calls: usize,
     lineage: Vec<String>,
     /// The class of the case, where the file writes one.
     class: Option<Rc<language::Class>>,
@@ -299,7 +313,11 @@ pub struct Walk<'a> {
     own: Vec<String>,
 }
 
-const DEEPEST: usize = 14;
+const DEEPEST: usize = 40;
+/// How many functions the walk of a case enters: two calls to itself in each would never end.
+const MOST: usize = 20_000;
+/// How many turns of a loop are walked one by one.
+const TURNS: usize = 12;
 
 /// How many columns the name of Laravel's dynamic where has: 2 in `whereCodeAndKind`, none in another method.
 fn name_of_columns(name: &str) -> usize {
@@ -313,6 +331,13 @@ fn name_of_columns(name: &str) -> usize {
         }
         None => 0,
     }
+}
+
+/// Whether a class is of a package that isn't Laravel's, nor the one of the tenants, which the evaluator knows.
+fn of_package(class: &str) -> bool {
+    class
+        .split_once('\\')
+        .is_some_and(|(vendor, _)| !matches!(vendor, "Illuminate" | "Laravel" | "Stancl"))
 }
 
 /// What only PHP can say of PHP.
@@ -339,7 +364,11 @@ impl<'a> Walk<'a> {
             locals: Locals::new(),
             closures: Vec::new(),
             done: HashMap::new(),
+            running: Vec::new(),
+            told: HashSet::new(),
+            lenient: false,
             depth: 0,
+            calls: 0,
             lineage,
             class: None,
             returned: Vec::new(),
@@ -360,6 +389,21 @@ impl<'a> Walk<'a> {
         let when = self.when;
         let known = self.reasons.entry((whose, what.into())).or_insert(when);
         *known = (*known).max(when);
+    }
+
+    /// What this gave when it was walked before, if that says all that walking it here would: what stopped in
+    /// `setUp()` is only aside, and the same stops the case that asks for it itself.
+    fn walked(&self, key: &str) -> Option<Kind> {
+        let before = self.done.get(key)?;
+        let found = before.iter().find(|(when, _)| *when >= self.when)?;
+        Some(found.1.clone())
+    }
+
+    fn walks(&mut self, key: &str, kind: Kind) {
+        let when = self.when;
+        let before = self.done.entry(key.to_owned()).or_default();
+        before.retain(|(other, _)| *other != when);
+        before.push((when, kind));
     }
 
     /// Whether a helper of the project does this, and the case relies on it.
@@ -514,16 +558,23 @@ impl<'a> Walk<'a> {
                         .datasets
                         .get(&name)
                         .or_else(|| self.known.shared.datasets.get(&name));
-                    let Some(set) = named else { continue };
+                    let Some(set) = named else { break };
                     set
                 }
                 set => set,
             };
             let mut width = 1;
+            // One that a function gives doesn't say how many parameters it fills, so none is known from there on.
             let rows: Vec<&Expr> = match set {
-                Expr::Array(items) => items.iter().map(|(_, item, _)| item).collect(),
-                _ => continue,
+                Expr::Array(items) if is_told(items) => {
+                    items.iter().map(|(_, item, _)| item).collect()
+                }
+                _ => break,
             };
+            let unclear = |row: &&Expr| matches!(row, Expr::Array(items) if !is_told(items));
+            if count > from && rows.iter().any(unclear) {
+                break;
+            }
             for row in rows {
                 let parts: Vec<&Expr> = match row {
                     Expr::Array(items) if count > from => {
@@ -591,8 +642,10 @@ impl<'a> Walk<'a> {
                     });
                     continue;
                 }
-                // Most cases ask nothing of what it leaves undone.
-                self.at(When::Aside, |walk| {
+                // Most cases ask nothing of what it leaves undone. A trait that the file names stops its cases.
+                let own = name != "setUp"
+                    && (self.file.imports.contains(class) || self.file.uses.contains(class));
+                self.at(if own { When::Sure } else { When::Aside }, |walk| {
                     walk.method_of_case(class, &name, Vec::new())
                 });
             }
@@ -616,10 +669,10 @@ impl<'a> Walk<'a> {
     /// A function in PHP that the facts have.
     fn source(&mut self, named: &str, source: &str, given: Vec<Kind>) -> Kind {
         let key = format!("{named} {given:?}");
-        if let Some(kind) = self.done.get(&key) {
-            return kind.clone();
+        if let Some(kind) = self.walked(&key) {
+            return kind;
         }
-        self.done.insert(key.clone(), K::Unknown);
+        self.walks(&key, K::Unknown);
         // Of the application, one that the evaluator has no form for: a cast, or a relation of another kind.
         if source.is_empty() {
             self.why(Whose::Helper, named);
@@ -657,15 +710,21 @@ impl<'a> Walk<'a> {
                 K::Unknown
             }
         };
-        self.done.insert(key, kind.clone());
+        self.walks(&key, kind.clone());
         kind
     }
 
     /// Walks a function, with these arguments, over the variables that are in reach.
     fn body(&mut self, function: &Closure, given: Vec<Kind>) -> Kind {
         if self.depth >= DEEPEST {
+            self.why(Whose::Unknown, "calls deeper than the check follows");
             return K::Unknown;
         }
+        if self.calls >= MOST {
+            self.why(Whose::Unknown, "more calls than the check follows");
+            return K::Unknown;
+        }
+        self.calls += 1;
         self.depth += 1;
         let mut given = given.into_iter();
         for param in &function.params {
@@ -750,11 +809,15 @@ impl<'a> Walk<'a> {
         let Some((closure, captured)) = self.closures.get(*id).cloned() else {
             return K::Unknown;
         };
-        if self.depth >= DEEPEST {
+        // One that calls itself asks nothing new.
+        let run = (*id, given.clone());
+        if self.running.contains(&run) {
             return K::Unknown;
         }
+        self.running.push(run);
         let outside = std::mem::replace(&mut self.locals, captured);
         let kind = self.body(&closure, given);
+        self.running.pop();
         // `use (&$found)`: what it sets stays.
         let inside = std::mem::replace(&mut self.locals, outside);
         if let Expr::Keeping(names, _) = &closure.body {
@@ -788,6 +851,33 @@ impl<'a> Walk<'a> {
             }
             Stmt::Foreach(items, key, target, body) => {
                 let items = self.eval(items);
+                if let K::Array(entries, rest) = &items
+                    && **rest == K::Null
+                    && (2..=TURNS).contains(&entries.len())
+                    && entries.iter().any(|(_, item)| *item != entries[0].1)
+                {
+                    // Of a list that is written whole, each turn has its own names. One before may end it.
+                    let code = format!("{body:?}");
+                    let ends = ["Break(", "Return(", "Throw"]
+                        .iter()
+                        .any(|end| code.contains(end));
+                    for (turn, (name, item)) in entries.iter().enumerate() {
+                        if let Some(key) = key {
+                            let known = match name.parse::<i64>() {
+                                Ok(_) => K::Int,
+                                Err(_) => K::Text(Some(name.clone())),
+                            };
+                            self.locals.insert(key.clone(), known);
+                        }
+                        self.assign(target, item.clone());
+                        if ends && turn > 0 {
+                            self.maybe(|walk| walk.run(body));
+                        } else {
+                            self.run(body);
+                        }
+                    }
+                    return;
+                }
                 if let Some(key) = key {
                     self.locals.insert(key.clone(), K::Plain);
                 }
@@ -1018,9 +1108,13 @@ impl<'a> Walk<'a> {
             }
             Expr::Property(object, name, _) => self.property(object, name),
             Expr::DynamicProperty(object, name, _) => {
-                self.eval(name);
-                self.eval(object);
-                K::Unknown
+                match self.eval(name).text().map(str::to_owned) {
+                    Some(name) => self.property(object, &name),
+                    None => {
+                        self.eval(object);
+                        K::Unknown
+                    }
+                }
             }
             Expr::Method(object, name, args, _) => self.method(object, name, args),
             Expr::Static(class, name, args) => self.statics(class, name, args),
@@ -1260,6 +1354,13 @@ impl<'a> Walk<'a> {
                         .iter()
                         .find(|(own, _)| own == name)
                         .map_or(K::Unknown, |(_, kind)| self.instance(kind));
+                }
+                if let Some(data) = self.facts().data.get(class) {
+                    // Only one type says what it holds.
+                    return match data.properties.get(name).map(|(types, _)| types.as_slice()) {
+                        Some([kind]) => self.typed(kind, kind),
+                        _ => K::Unknown,
+                    };
                 }
                 if self.facts().is_app(class) || class.contains("Tests\\") {
                     K::Unknown
@@ -1501,6 +1602,12 @@ impl<'a> Walk<'a> {
                     (Some(name), Expr::Method(object, _, given, nullsafe)) => self.eval(
                         &Expr::Method(object.clone(), name, given.clone(), *nullsafe),
                     ),
+                    (None, Expr::Method(object, _, given, _)) => {
+                        self.eval(object);
+                        self.eval_all(given);
+                        self.why(Whose::Unknown, "a method whose name only a run says");
+                        K::Unknown
+                    }
                     _ => K::Unknown,
                 };
             }
@@ -1530,16 +1637,20 @@ impl<'a> Walk<'a> {
                 self.why(Whose::Php, "arch()");
                 return K::Unknown;
             }
-            "tap" | "value" | "with" if !args.is_empty() => {
+            "tap" | "value" | "with" => {
                 let given = self.eval_all(args);
-                if let (Some(of), Some(function @ K::Closure(_))) = (given.first(), given.get(1)) {
-                    let answer = self.invoke(function, vec![of.clone()]);
-                    return if name == "tap" { of.clone() } else { answer };
-                }
-                if let K::Closure(_) = given[0] {
-                    return self.invoke(&given[0], Vec::new());
-                }
-                return given[0].clone();
+                return match given.as_slice() {
+                    [of, function @ K::Closure(_), ..] => {
+                        let answer = self.invoke(function, vec![of.clone()]);
+                        if name == "tap" { of.clone() } else { answer }
+                    }
+                    [function @ K::Closure(_), ..] => self.invoke(function, Vec::new()),
+                    [of, ..] => of.clone(),
+                    [] => {
+                        self.why(Whose::Translator, format!("{name}() without arguments"));
+                        K::Unknown
+                    }
+                };
             }
             "mock" | "spy" | "partialMock" | "swap" => {
                 return self.double(name, args);
@@ -1550,7 +1661,7 @@ impl<'a> Walk<'a> {
             && all == "..."
             && none.is_empty()
         {
-            return K::Unknown;
+            return self.named_function(name);
         }
         // The functions of the tests.
         let own = self
@@ -1570,14 +1681,14 @@ impl<'a> Walk<'a> {
                 });
             }
             let key = format!("{name}() {given:?}");
-            if let Some(kind) = self.done.get(&key) {
-                return kind.clone();
+            if let Some(kind) = self.walked(&key) {
+                return kind;
             }
-            self.done.insert(key.clone(), K::Unknown);
+            self.walks(&key, K::Unknown);
             let outside = std::mem::take(&mut self.locals);
             let kind = self.body(&function, given);
             self.locals = outside;
-            self.done.insert(key, kind.clone());
+            self.walks(&key, kind.clone());
             return kind;
         }
         let given = self.eval_all(args);
@@ -1609,6 +1720,9 @@ impl<'a> Walk<'a> {
                     K::Unknown
                 }
             };
+        }
+        if let Some(kind) = self.calls_back(name, &given) {
+            return kind;
         }
         // What the functions that it is given do runs with it.
         for (at, function) in given.iter().enumerate() {
@@ -1694,7 +1808,6 @@ impl<'a> Walk<'a> {
                     )
                 {
                     // The evaluator has them out of its tables: casts, and what writes a variable.
-                } else if name.starts_with("assert") {
                 } else if name == "view" && !given.is_empty() {
                     let view = given[0].text().unwrap_or("that a value names");
                     self.why(Whose::Helper, format!("the view {view} of the application"));
@@ -1738,10 +1851,119 @@ impl<'a> Walk<'a> {
         self.gives(name, args, &given)
     }
 
+    /// `name(...)`: the function of the tests, or one that the evaluator has.
+    fn named_function(&mut self, name: &str) -> Kind {
+        let own = self
+            .file
+            .functions
+            .get(name)
+            .or_else(|| self.known.shared.functions.get(name));
+        if let Some(function) = own {
+            self.closures.push((function.clone(), Locals::new()));
+            return K::Closure(self.closures.len() - 1);
+        }
+        self.maybe(|walk| walk.named(&K::Text(Some(name.to_owned())), None));
+        K::Foreign
+    }
+
+    /// What PHP runs of a function that it is given by its name, or as `[$object, 'method']`. Without `given`, it is
+    /// only known that something may run it.
+    fn named(&mut self, function: &Kind, given: Option<Vec<Kind>>) -> Kind {
+        let known = given.is_some();
+        let given = given.unwrap_or_default();
+        // The values, in variables that no PHP has.
+        let mut args = Vec::new();
+        for (at, kind) in given.iter().enumerate() {
+            let name = format!(" {at}");
+            self.locals.insert(name.clone(), kind.clone());
+            args.push(Expr::Variable(name));
+        }
+        match function {
+            K::Text(Some(name)) => match name.split_once("::") {
+                Some((class, method)) => self.statics(class, method, &args),
+                None => {
+                    let name = name.trim_start_matches('\\');
+                    let has = self.known.index.contains_key(&(Of::Function as u8, name));
+                    let of_tests = self.file.functions.contains_key(name)
+                        || self.known.shared.functions.contains_key(name)
+                        || self.facts().test_functions.contains_key(name);
+                    // How many arguments it gets is of who calls it, which its arms can't tell.
+                    if has && !of_tests || !known && self.facts().helper(name) {
+                        self.gives(name, &args, &given)
+                    } else {
+                        self.call(name, &args)
+                    }
+                }
+            },
+            K::Array(pair, _) if pair.len() == 2 => match (&pair[0].1, pair[1].1.text()) {
+                (K::Text(Some(class)), Some(method)) => self.statics(class, method, &args),
+                (object, Some(method)) => self.called(object, method, given, &args),
+                _ => {
+                    self.why(Whose::Unknown, "a function that only a run says");
+                    K::Unknown
+                }
+            },
+            K::Closure(_) | K::Choice(_) => self.invoke(function, given),
+            // `strlen(...)`, which was looked for where it is written.
+            K::Foreign => K::Unknown,
+            _ => {
+                self.why(Whose::Unknown, "a function that only a run says");
+                K::Unknown
+            }
+        }
+    }
+
+    /// What the functions of PHP that take another by its name do with it. None when it is a closure, which whoever
+    /// reads the arguments runs.
+    fn calls_back(&mut self, name: &str, given: &[Kind]) -> Option<Kind> {
+        let item = |at: usize| given.get(at).map_or(K::Unknown, Kind::item);
+        if name == "call_user_func" {
+            return Some(self.named(given.first()?, Some(given[1..].to_vec())));
+        }
+        if name == "call_user_func_array" {
+            let args = match given.get(1) {
+                Some(K::Array(entries, rest)) if **rest == K::Null => {
+                    entries.iter().map(|(_, kind)| kind.clone()).collect()
+                }
+                all => vec![all.map_or(K::Unknown, Kind::item)],
+            };
+            return Some(self.named(given.first()?, Some(args)));
+        }
+        let (at, args) = match name {
+            "array_map" => (0, (1..given.len()).map(item).collect()),
+            "array_filter" => (1, vec![item(0)]),
+            "usort" | "uasort" => (1, vec![item(0), item(0)]),
+            "uksort" => (1, vec![K::Plain, K::Plain]),
+            "array_walk" | "array_find" | "array_any" | "array_all" => (1, vec![item(0), K::Plain]),
+            "array_reduce" => (1, vec![K::Unknown, item(0)]),
+            "preg_replace_callback" => (1, vec![K::any()]),
+            _ => return None,
+        };
+        let function = given.get(at)?;
+        if !matches!(function, K::Closure(_) | K::Choice(_) | K::Null) {
+            self.named(function, Some(args));
+        }
+        None
+    }
+
     /// The arguments in the order of the parameters.
     fn given(&mut self, params: &[Param], args: &[Expr]) -> Vec<Kind> {
         let mut found = Vec::new();
         let mut named = Vec::new();
+        let counted = !args
+            .iter()
+            .any(|arg| matches!(arg, Expr::Call(all, _) if all == "..."));
+        // A text that it gives by default is that text when the call leaves it out.
+        let omitted = |param: &Param| match &param.default {
+            Some(Expr::Literal(text @ Value::Text(_))) if counted => Some(K::of_value(text)),
+            _ => None,
+        };
+        let last = params
+            .iter()
+            .take_while(|param| !param.variadic)
+            .collect::<Vec<_>>()
+            .iter()
+            .rposition(|param| omitted(param).is_some());
         for arg in args {
             match arg {
                 Expr::Named(name, value) => {
@@ -1754,13 +1976,13 @@ impl<'a> Walk<'a> {
                 arg => found.push(self.eval(arg)),
             }
         }
-        for param in params.iter().skip(found.len()) {
-            if named.is_empty() {
+        for (at, param) in params.iter().enumerate().skip(found.len()) {
+            if named.is_empty() && last.is_none_or(|last| at > last) {
                 break;
             }
             let at = named.iter().position(|(name, _)| *name == param.name);
             found.push(at.map_or_else(
-                || param.default.as_ref().map_or(K::Unknown, |_| K::Unknown),
+                || omitted(param).unwrap_or(K::Unknown),
                 |at| named.remove(at).1,
             ));
         }
@@ -1827,6 +2049,8 @@ impl<'a> Walk<'a> {
             | "array_slice" | "array_merge" | "array_diff" | "iterator_to_array"
             | "array_intersect" | "array_replace" => match (&first, given.len()) {
                 (K::Array(..), 1) if name == "(array)" => first,
+                // Of a list that only a run knows, so are its items.
+                _ if given.iter().any(|kind| kind.letters().is_empty()) => K::any(),
                 _ => K::array(
                     given
                         .iter()
@@ -1897,6 +2121,11 @@ impl<'a> Walk<'a> {
             self.why(Whose::Php, format!("resolve({})", short(class)));
         } else if facts.is_app(class) {
             self.why(Whose::Class, format!("the service {}", short(class)));
+        } else if of_package(class) {
+            // The project can write the helper `Service::resolve` for it.
+            if !facts.helper(&format!("{}::resolve", short(class))) {
+                self.why(Whose::Class, format!("the service {}", short(class)));
+            }
         } else {
             self.why(Whose::Translator, format!("resolve({})", short(class)));
         }
@@ -2135,7 +2364,7 @@ impl<'a> Walk<'a> {
         }
         if name.starts_with("migrate") || name.starts_with("make:") || name.starts_with("schema:") {
             self.why(Whose::Php, format!("the command {name}"));
-        } else {
+        } else if !facts.port.commands_of_packages.contains(name) {
             self.why(Whose::Port, format!("the command {name}"));
         }
     }
@@ -2151,6 +2380,11 @@ impl<'a> Walk<'a> {
             return K::Unknown;
         }
         let facts = self.facts();
+        // `TestResponse::cast($response)`, of the package of JSON:API: the same response.
+        if class == "LaravelJsonApi\\Testing\\TestResponse" && name == "cast" {
+            self.eval_all(args);
+            return K::Response;
+        }
         // They change the variable that they are given, so the evaluator has them where it reads one.
         if short(class) == "Arr" && matches!((name, args.len()), ("set", 3) | ("forget", 2)) {
             self.eval_all(args);
@@ -2250,6 +2484,12 @@ impl<'a> Walk<'a> {
         {
             return K::Factory(model.clone(), false);
         }
+        if name == "factory"
+            && given.is_empty()
+            && let Some(factory) = self.factory_of_request(class)
+        {
+            return self.statics(&factory, "new", &[]);
+        }
         if name == "new" && self.makes_requests(class) {
             return K::Object(class.to_owned());
         }
@@ -2281,6 +2521,11 @@ impl<'a> Walk<'a> {
                 "from" | "collect" | "optional" | "empty" | "factory" | "validateAndCreate"
             )
         {
+            if matches!(name, "from" | "optional")
+                && facts.data.get(class).is_some_and(|data| data.lacks)
+            {
+                self.why(Whose::Class, format!("{}::{name}()", short(class)));
+            }
             return K::Object(class.to_owned());
         }
         if facts.jobs.contains(class) && name.starts_with("dispatch") {
@@ -2315,6 +2560,21 @@ impl<'a> Walk<'a> {
         if own == "Config" && name == "set" {
             self.configured();
         }
+        if own == "Artisan"
+            && matches!(
+                name,
+                "shouldReceive" | "shouldNotReceive" | "expects" | "allows"
+            )
+        {
+            // laravel-rust runs no command by its name: the project says where its application begins one.
+            if !facts.helper("Artisan::double") {
+                self.why(
+                    Whose::Helper,
+                    "Artisan::double, the place for a double of the commands",
+                );
+            }
+            return K::Double;
+        }
         if own == "Artisan" && matches!(name, "call" | "queue") {
             if let Some(line) = given.first() {
                 self.command(line);
@@ -2347,9 +2607,6 @@ impl<'a> Walk<'a> {
                 );
             }
             return self.double(name, args);
-        }
-        if own == "Exceptions" || name == "assertTrue" && own == "Assert" {
-            return K::Unknown;
         }
         if own == "Event"
             && matches!(
@@ -2385,21 +2642,31 @@ impl<'a> Walk<'a> {
             // One of the functions that say what the facade is by themselves.
             answer = match own {
                 "Mail" | "Notification" | "Queue" | "Bus"
-                    if self.decides("backend::fake_call", name, &given) =>
+                    if self.decides("backend::fake_call", name, &given)
+                        || own == "Notification"
+                            && self.decides("forms::notices", name, &given) =>
                 {
                     Answer::Yes
                 }
-                // The translation counts what these give: `assertSentTo()` with a function is `sent()->count()`.
-                "Mail" | "Notification" | "Queue" | "Bus" | "Http"
-                    if name.starts_with("assert") =>
-                {
-                    let gives = ["sent", "queued", "pushed", "dispatched", "recorded"];
-                    let some = gives.iter().any(|gives| {
-                        matches!(self.table(Of::Static, gives, &given, &fits), Answer::Yes)
-                            || self.decides("backend::fake_call", gives, &given)
-                    });
-                    if some { Answer::Yes } else { answer }
-                }
+                // The translation counts what these give: `Mail::assertQueued()` is `queued()->count()`.
+                "Mail" | "Queue" | "Bus" => match counted_as(own, name) {
+                    Some(gives) => {
+                        // The evaluator has them by the count that the translation writes. How many there should be is
+                        // not for it, and a mail takes its function apart.
+                        let counts = format!("{gives}()->count");
+                        let filter = given
+                            .get(1)
+                            .filter(|one| matches!(one, K::Closure(_) | K::Choice(_) | K::Unknown));
+                        let asked: Vec<Kind> =
+                            given.first().into_iter().chain(filter).cloned().collect();
+                        let of_mail = own == "Mail" && !asked.is_empty();
+                        let some = self.decides("backend::recorded_jobs", &counts, &asked)
+                            || self.decides("backend::fake_call", &counts, &asked)
+                            || of_mail && self.decides("backend::fake_call", &counts, &asked[..1]);
+                        if some { Answer::Yes } else { answer }
+                    }
+                    None => answer,
+                },
                 _ => answer,
             };
         }
@@ -2412,6 +2679,8 @@ impl<'a> Walk<'a> {
             },
         );
         match answer {
+            // As `fake()`, in any language.
+            Answer::Yes if class == "Faker\\Factory" && name == "create" => return K::Faker,
             Answer::Yes => return self.given_by(own, name, &given),
             Answer::Notes(note) => {
                 self.why(Whose::Unknown, note);
@@ -2497,7 +2766,10 @@ impl<'a> Walk<'a> {
                 | "shouldNotReceive"
                 | "expects"
                 | "shouldNotHaveReceived",
-            ) => K::Double,
+            ) => {
+                self.tells(name, given);
+                K::Double
+            }
             ("Auth", "user")
             | ("Cache", "get" | "remember" | "pull" | "rememberForever" | "sear") => K::Unknown,
             ("UploadedFile", _) => K::Object("Illuminate\\Http\\UploadedFile".into()),
@@ -2598,11 +2870,12 @@ impl<'a> Walk<'a> {
             .filter(|(event, _)| events.contains(&event.as_str()))
         {
             let key = format!("{class} {event} {place}");
-            if self.done.contains_key(&key) {
-                continue;
-            }
-            self.done.insert(key, K::Null);
-            self.at(When::Aside, |walk| walk.listener(class, event, place));
+            self.at(When::Aside, |walk| {
+                if walk.walked(&key).is_none() {
+                    walk.walks(&key, K::Null);
+                    walk.listener(class, event, place);
+                }
+            });
         }
     }
 
@@ -2990,6 +3263,8 @@ impl<'a> Walk<'a> {
                         | "toBeEnums"
                 ) {
                     self.why(Whose::Php, "expect()->toUse(), of the architecture");
+                } else if !self.knows(name) && !self.writes_check(name) {
+                    self.why(Whose::Translator, format!("expect()->{name}()"));
                 }
                 same
             }
@@ -2999,6 +3274,12 @@ impl<'a> Walk<'a> {
                 K::Expectation(Box::new(kind))
             }
         }
+    }
+
+    /// Whether the translation writes this check itself, with other steps. What the evaluator runs in PHP, as a method
+    /// of the class of the tests, isn't written by it.
+    fn writes_check(&self, name: &str) -> bool {
+        self.own.is_empty() && self.known.written.contains(name)
     }
 
     /// Whether the evaluator has a method of this name of any value.
@@ -3017,10 +3298,10 @@ impl<'a> Walk<'a> {
     ) -> Kind {
         // What an inherited one gives may be the object that it is asked of.
         let key = format!("{}->{name} {this:?} {given:?}", class.name);
-        if let Some(kind) = self.done.get(&key) {
-            return kind.clone();
+        if let Some(kind) = self.walked(&key) {
+            return kind;
         }
-        self.done.insert(key.clone(), K::Unknown);
+        self.walks(&key, K::Unknown);
         let outside = std::mem::take(&mut self.locals);
         self.locals
             .extend(this.map(|this| ("this".to_owned(), this)));
@@ -3028,7 +3309,7 @@ impl<'a> Walk<'a> {
         let kind = self.body(method, given);
         self.own.pop();
         self.locals = outside;
-        self.done.insert(key, kind.clone());
+        self.walks(&key, kind.clone());
         kind
     }
 
@@ -3064,21 +3345,37 @@ impl<'a> Walk<'a> {
             }
             K::Foreign => {
                 self.run_functions(&given, K::Unknown);
-                let of_any = [Of::Method, Of::Static, Of::Function]
+                // A method of a collection, of a query or of a text says nothing of this one.
+                let of_object = self.table(Of::Method, name, &given, &|table, arm| {
+                    arm.class.is_some() || is_of_object(table, arm)
+                });
+                let by_name = [Of::Static, Of::Function]
                     .iter()
                     .any(|sort| self.known.index.contains_key(&(*sort as u8, name)));
-                if self.known.methods.contains(name) && !of_any {
-                    self.why(
+                match of_object {
+                    Answer::Yes | Answer::Notes(_) => {}
+                    _ if by_name || self.known.natives.contains(name) => {}
+                    _ if self.known.methods.contains(name) => self.why(
                         Whose::Unknown,
                         format!("->{name}() of the application, of a value that only a run says"),
-                    );
-                } else if !of_any {
-                    self.why(
+                    ),
+                    _ if self.knows(name) => self.why(
+                        Whose::Unknown,
+                        format!("->{name}() of an object of Laravel, which the evaluator has of other values"),
+                    ),
+                    _ => self.why(
                         Whose::Translator,
                         format!("->{name}() of an object of Laravel"),
-                    );
+                    ),
                 }
                 K::Foreign
+            }
+            K::Travel => {
+                match self.arms_on(&["Travel"], name, &given) {
+                    Answer::Yes | Answer::Notes(_) => {}
+                    _ => self.why(Whose::Translator, format!("$this->travel()->{name}()")),
+                }
+                K::Null
             }
             K::Closure(_) | K::Choice(_) if matches!(name, "bindTo" | "bind") => target.clone(),
             K::Closure(_) | K::Choice(_) if matches!(name, "call" | "__invoke") => {
@@ -3098,10 +3395,7 @@ impl<'a> Walk<'a> {
                 self.statics("DB", name, args)
             }
             K::Case => self.of_case(name, given, args),
-            K::Double => {
-                self.run_functions(&given, K::Unknown);
-                K::Double
-            }
+            K::Double => self.of_double(name, &given),
             K::Model(class) => self.of_model(class, name, given, args),
             K::Query(class) => self.query(class, name, given, args),
             K::Factory(class, many) => self.factory(class, *many, name, given),
@@ -3240,6 +3534,7 @@ impl<'a> Walk<'a> {
             }
             K::Date => K::Date,
             K::Disk if matches!(name, "allFiles" | "files" | "directories") => K::any(),
+            K::Faker if name.starts_with("dateTime") => K::Date,
             _ => K::Plain,
         }
     }
@@ -3247,6 +3542,13 @@ impl<'a> Walk<'a> {
     fn of_list(&mut self, target: &Kind, name: &str, given: Vec<Kind>) -> Kind {
         let item = target.item();
         let mut answers = K::Unknown;
+        if let (
+            "map" | "flatMap" | "each" | "filter" | "mapWithKeys" | "transform",
+            Some(function @ K::Text(Some(_))),
+        ) = (name, given.first())
+        {
+            answers = self.named(function, Some(vec![item.clone()]));
+        }
         for function in given.iter().filter(|kind| matches!(kind, K::Closure(_))) {
             answers = self.invoke(
                 function,
@@ -3493,6 +3795,29 @@ impl<'a> Walk<'a> {
                 _ => {}
             }
         }
+        if let Some(data) = facts.data.get(class) {
+            if let Some(source) = data.methods.get(name) {
+                let given = [vec![target.clone()], given].concat();
+                return self.source(&format!("{}->{name}()", short(class)), source, given);
+            }
+            if name == "toArray" && data.own_array {
+                self.why(Whose::Class, format!("{}->toArray()", short(class)));
+                return K::any();
+            }
+            if self.decides("laravel_data::method", name, &given) {
+                if name != "all" && !self.is_all_data(class, &mut Vec::new()) {
+                    self.why(
+                        Whose::Unknown,
+                        format!("->{name}() of {}, which has more than data", short(class)),
+                    );
+                }
+                return if name == "toJson" {
+                    K::Text(None)
+                } else {
+                    K::any()
+                };
+            }
+        }
         if facts.data_classes.contains(class) && !self.known.methods.contains(name) {
             return self.framework(class, target, name, &given);
         }
@@ -3542,8 +3867,7 @@ impl<'a> Walk<'a> {
             Some(classes) => classes.contains(class) || classes.contains(short(class)),
             None if table == "steps::command" => short(class) == "PendingCommand",
             None => {
-                arm.on == Some("Object")
-                    || arm.on.is_none() && !OF_OTHERS.contains(&table)
+                is_of_object(table, arm)
                     || arm.on == Some("HttpRequest") && class.ends_with("Client\\Request")
             }
         });
@@ -3569,6 +3893,10 @@ impl<'a> Walk<'a> {
                         && self.known.index.contains_key(&(Of::Function as u8, name)) => {}
             Answer::No if is_about_php(class) => {
                 self.why(Whose::Php, format!("->{name}() of {}", short(class)))
+            }
+            // An object that the application gives by a name of its own, as `resolve()` has it.
+            Answer::No if class.contains('-') && !class.contains('\\') => {
+                self.why(Whose::Class, format!("{class}->{name}()"))
             }
             Answer::No => self.why(Whose::Translator, format!("->{name}() of {}", short(class))),
         }
@@ -3600,6 +3928,34 @@ impl<'a> Walk<'a> {
         )
     }
 
+    /// Whether the evaluator makes an array of a data object whatever it holds: a cast that only PHP has, a model or an
+    /// object of another class stops it.
+    fn is_all_data(&self, class: &str, seen: &mut Vec<String>) -> bool {
+        if seen.iter().any(|known| known == class) {
+            return true;
+        }
+        seen.push(class.to_owned());
+        let Some(data) = self.facts().data.get(class) else {
+            return false;
+        };
+        let plain = |kind: &str| {
+            matches!(
+                kind,
+                "int" | "float" | "string" | "bool" | "true" | "false" | "null"
+            )
+        };
+        data.properties.values().all(|(types, of_items)| {
+            types.iter().all(|kind| match kind.as_str() {
+                kind if plain(kind) => true,
+                "array" => of_items.is_empty() || self.is_all_data(of_items, seen),
+                kind => {
+                    matches!(self.instance(kind), K::Enum(_) | K::Date)
+                        || self.is_all_data(kind, seen)
+                }
+            })
+        })
+    }
+
     /// Whether it is a factory of requests of the package that has them.
     fn makes_requests(&self, class: &str) -> bool {
         self.written(class).is_some_and(|written| {
@@ -3607,6 +3963,32 @@ impl<'a> Walk<'a> {
                 .parents
                 .iter()
                 .any(|parent| short(parent) == "RequestFactory" || self.makes_requests(parent))
+        })
+    }
+
+    /// The factory that the evaluator takes for `Request::factory()`, which the package gives to every request: the one
+    /// that the request names, or that of the tests with its name, the nearest to their root.
+    fn factory_of_request(&self, class: &str) -> Option<String> {
+        let facts = self.facts();
+        let class = class.trim_start_matches('\\');
+        if self.written(class).is_some()
+            || facts.models.contains_key(class)
+            || facts.helper(&format!("{}::factory", short(class)))
+        {
+            return None;
+        }
+        if let Some(factory) = facts.request_factories.get(class) {
+            return Some(factory.clone());
+        }
+        let within = class.strip_prefix("App\\Http\\Requests\\").unwrap_or(class);
+        [class, within].into_iter().find_map(|own| {
+            let own = format!("\\{own}Factory");
+            facts
+                .test_classes
+                .keys()
+                .filter(|known| known.ends_with(&own) && self.makes_requests(known))
+                .min_by_key(|known| (known.len(), (*known).clone()))
+                .cloned()
         })
     }
 
@@ -3676,7 +4058,9 @@ impl<'a> Walk<'a> {
         let class = given
             .first()
             .and_then(|class| class.text().map(str::to_owned));
-        self.run_functions(&given, K::Double);
+        // `Mockery::on(fn ($user) => ...)` is asked of what the application gives the double.
+        self.run_functions(&given, if name == "on" { K::Unknown } else { K::Double });
+        self.tells(name, &given);
         match (name, class) {
             (
                 "mock" | "spy" | "partialMock" | "swap" | "instance" | "bind" | "singleton",
@@ -3692,6 +4076,51 @@ impl<'a> Walk<'a> {
                 double
             }
             _ => K::Double,
+        }
+    }
+
+    /// A method of a double or of what it expects, or one that the test told it to answer.
+    fn of_double(&mut self, name: &str, given: &[Kind]) -> Kind {
+        self.run_functions(given, K::Unknown);
+        self.tells(name, given);
+        if ["doubles::of_double", "doubles::of_expectation"]
+            .iter()
+            .any(|table| self.decides(table, name, given))
+        {
+            return K::Double;
+        }
+        if !self.told.contains(name) {
+            if self.lenient {
+                self.why(
+                    Whose::Unknown,
+                    format!("->{name}() of a double that wasn't told of it"),
+                );
+            } else {
+                self.why(Whose::Translator, format!("->{name}() of a double"));
+            }
+        }
+        K::Unknown
+    }
+
+    /// What a double is told: the methods that it answers, or to answer any.
+    fn tells(&mut self, name: &str, given: &[Kind]) {
+        match name {
+            "shouldReceive" | "shouldNotReceive" | "allows" | "expects" => {
+                for asked in given {
+                    let names: Vec<Option<String>> = match asked {
+                        K::Text(Some(name)) => vec![Some(name.clone())],
+                        // `['name' => $answer]`
+                        K::Array(entries, rest) if **rest == K::Null => {
+                            entries.iter().map(|(name, _)| Some(name.clone())).collect()
+                        }
+                        _ => vec![None],
+                    };
+                    self.lenient |= names.contains(&None);
+                    self.told.extend(names.into_iter().flatten());
+                }
+            }
+            "spy" | "partialMock" | "makePartial" | "shouldIgnoreMissing" => self.lenient = true,
+            _ => {}
         }
     }
 
@@ -3750,7 +4179,7 @@ impl<'a> Walk<'a> {
         });
         let path = path.split(['?', '#']).next().unwrap_or(path);
         let served = self.facts().port.has_route(verb, path);
-        if served != Served::Yes {
+        if served != Served::Yes && !self.facts().both_lack(verb, path) {
             let shape: Vec<&str> = path
                 .split('/')
                 .map(|part| {
@@ -3772,6 +4201,12 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// Whether it is an assertion of PHPUnit that the evaluator has: the translation asks `Assert` for it.
+    fn asserts(&self, name: &str, given: &[Kind]) -> bool {
+        (name.starts_with("assert") || name == "fail")
+            && self.decides("steps::assertion", name, given)
+    }
+
     fn of_case(&mut self, name: &str, given: Vec<Kind>, args: &[Expr]) -> Kind {
         let facts = self.facts();
         let mut at = self.class.clone();
@@ -3790,6 +4225,14 @@ impl<'a> Walk<'a> {
                 .parents
                 .first()
                 .and_then(|parent| self.written(parent));
+        }
+        // `uses(ATrait::class)`, of a trait that the file or another one of the tests declares.
+        for used in &self.file.uses.clone() {
+            if let Some(used) = self.written(used)
+                && let Some((_, _, method)) = used.methods.iter().find(|(own, ..)| own == name)
+            {
+                return self.method_written(&used, name, method, None, given);
+            }
         }
         let lineage = self.lineage.clone();
         if ["TestCase"]
@@ -3847,11 +4290,17 @@ impl<'a> Walk<'a> {
                 self.seeds(given.first());
                 return K::Case;
             }
-            "travelTo" | "travel" | "freezeTime" | "travelBack" | "freezeSecond" => {
+            "travel" => return K::Travel,
+            "travelTo" | "freezeTime" | "travelBack" | "freezeSecond" => {
                 self.run_functions(&given, K::Unknown);
-                return K::Foreign;
+                return if name.starts_with("freeze") {
+                    K::Date
+                } else {
+                    K::Foreign
+                };
             }
-            _ if name.starts_with("assert")
+            _ if self.asserts(name, &given)
+                || self.writes_check(name)
                 || self.known.natives.contains(name)
                 || matches!(
                     name,
@@ -3901,6 +4350,29 @@ impl<'a> Walk<'a> {
     }
 }
 
+/// What the translation counts for an assertion of a fake: `assertNotQueued` and `assertQueuedTimes` are of `queued()`.
+fn counted_as(facade: &str, name: &str) -> Option<&'static str> {
+    let rest = name.strip_prefix("assert")?;
+    let gives: &[(&str, &str)] = match facade {
+        "Mail" => &[("Sent", "sent"), ("Queued", "queued")],
+        "Queue" => &[("Pushed", "pushed")],
+        "Bus" => &[("Dispatched", "dispatched")],
+        _ => &[],
+    };
+    gives.iter().find_map(|(action, gives)| {
+        let asked = match rest.strip_prefix("Not") {
+            Some(rest) => rest == *action,
+            None => matches!(rest.strip_prefix(action), Some("" | "Once" | "Times")),
+        };
+        asked.then_some(*gives)
+    })
+}
+
+/// Whether an array says each of its items, and none comes from another list: `[...$rows]`.
+fn is_told(items: &[(Option<Expr>, Expr, bool)]) -> bool {
+    items.iter().all(|(.., spread)| !spread)
+}
+
 /// What a method of an object of Laravel gives, by its name.
 fn given_by_laravel(target: &Kind, name: &str) -> Kind {
     if ["assert", "expects", "with", "should"]
@@ -3928,6 +4400,11 @@ const OF_OTHERS: &[&str] = &[
     "facades::response",
     "facades::test_case",
 ];
+
+/// Whether an arm without a class is of any object, and not of another kind of value.
+fn is_of_object(table: &str, arm: &Arm) -> bool {
+    arm.on == Some("Object") || arm.on.is_none() && !OF_OTHERS.contains(&table)
+}
 
 fn takes(arm: &Arm, args: &[Kind]) -> bool {
     args.len() >= arm.least

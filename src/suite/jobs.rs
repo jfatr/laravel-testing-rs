@@ -108,18 +108,19 @@ fn documented_mailables(source: &str) -> Vec<(String, Vec<String>)> {
     found
 }
 
-/// What a line of the documentation writes as code, when it is a name: the last one of a path.
+/// What a line of the documentation writes as code, when it is a name: the last one of a path, and
+/// `InvoicePaid::toMail` of the mail that a notification makes.
 fn names_in(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split('`')
-        .skip(1)
-        .step_by(2)
-        .map(|word| word.rsplit(['\\', ':']).next().unwrap_or(word).to_owned())
-        .filter(|word| {
-            !word.is_empty()
-                && word
-                    .chars()
-                    .all(|letter| letter.is_alphanumeric() || letter == '_')
-        })
+    text.split('`').skip(1).step_by(2).filter_map(|word| {
+        let of_mail = word.strip_suffix("::toMail");
+        let path = of_mail.unwrap_or(word);
+        let name = path.rsplit(['\\', ':']).next().unwrap_or(path);
+        let is_name = !name.is_empty()
+            && name
+                .chars()
+                .all(|letter| letter.is_alphanumeric() || letter == '_');
+        is_name.then(|| of_mail.map_or_else(|| name.to_owned(), |_| format!("{name}::toMail")))
+    })
 }
 
 /// The crate of the application's jobs in `home`, and how the crate of the tests names it.
@@ -339,6 +340,11 @@ mod tests {
         assert_eq!(
             documented_mailables(alone),
             [("Notice".to_owned(), vec!["NoticeMail".to_owned()])]
+        );
+        let of_a_notification = alone.replace("NoticeMail", "App\\Notifications\\Noticed::toMail");
+        assert_eq!(
+            documented_mailables(&of_a_notification),
+            [("Notice".to_owned(), vec!["Noticed::toMail".to_owned()])]
         );
     }
 

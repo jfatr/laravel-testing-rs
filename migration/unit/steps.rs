@@ -400,7 +400,7 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             let (width, height) = (int_of(property(&size, "width"))?, int_of(property(&size, "height"))?);
             let bytes = if name == "imagepng" { png(width, height)? } else { jpeg(width, height)? };
             match rest.first() {
-                Some(path) if *path != Null => std::fs::write(string(path)?, bytes)?,
+                Some(path) if *path != Null => super::rust_backend::write_file(path, &bytes, &format!("{name}()"))?,
                 _ => STATE.with_borrow_mut(|state| state.buffers.last_mut().map(|buffer| buffer.extend(bytes))).ok_or("an image written outside of ob_start()")?,
             }
             Bool(true)
@@ -1071,6 +1071,8 @@ pub fn static_call_of(class: &str, name: &str, args: &[Value]) -> Result<Option<
         ("App", "setLocale" | "getLocale" | "currentLocale" | "isLocale", args) => return locale(name, args),
         ("App", "environment" | "runningUnitTests" | "isProduction" | "isLocal", args) => return method_of(&application(), APPLICATION, &[], name, args),
         ("Auth", name, args) => who(name, args)?,
+        // `Artisan::shouldReceive()`: what the double doesn't answer isn't run either.
+        ("Artisan", ..) if super::doubles::resolved(class).is_some_and(|one| super::doubles::is_double(&one)) => return Ok(None),
         ("Artisan", "call", [command, rest @ ..]) if rest.len() <= 1 => Int(run_command(command, rest.first().unwrap_or(&list![]), &[])?.0),
         ("Artisan", "output", []) if STATE.with_borrow(|state| state.hides_output) => {
             return Err("needs PHP (Artisan::output() of a command whose helper gives only its exit code)".into());
@@ -1260,12 +1262,16 @@ thread_local! {
 }
 
 /// `Http::sequence()`.
-pub fn sequence() -> Value {
+pub fn sequence(given: &[Value]) -> Result<Value> {
     let index = SEQUENCES.with_borrow_mut(|all| {
         all.push(Answers::default());
         all.len() - 1
     });
-    object(SEQUENCE, vec![("index".into(), Int(index as i64))])
+    let sequence = object(SEQUENCE, vec![("index".into(), Int(index as i64))]);
+    for answer in given {
+        sequence_method(&sequence, "pushResponse", std::slice::from_ref(answer))?;
+    }
+    Ok(sequence)
 }
 
 fn answers(sequence: &Value) -> Option<Answers> {

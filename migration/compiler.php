@@ -3191,7 +3191,10 @@ final class PestCompiler
         $result = $this->invoke("FixtureCertificates::run('$op',\$args)",$values);
         if (!$output) return $result;
         $local = '_export_'.count($this->lines);
-        $this->lines[] = "let $local = $result.get(&Int(1))?;";
+        // openssl_pkcs12_read() leaves the variable alone when it can't read the bundle.
+        $before = $op==='openssl_pkcs12_read' && isset($this->variables[$target->name]) ? $this->localValue($target->name) : null;
+        $this->lines[] = $before===null ? "let $local = $result.get(&Int(1))?;"
+            : "let $local = if $result.get(&Int(0))? == Bool(true) { $result.get(&Int(1))? } else { $before };";
         $this->assignLocal($target->name,$local);
         return $result.'.get(&Int(0))?';
     }

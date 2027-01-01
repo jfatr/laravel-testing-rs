@@ -132,6 +132,8 @@ pub struct Facts {
     pub test_cases: HashMap<String, Vec<String>>,
     pub test_properties: HashMap<String, Vec<(String, String)>>,
     pub test_classes: HashMap<String, String>,
+    /// The factories that the requests name themselves.
+    pub request_factories: HashMap<String, String>,
     pub test_functions: HashMap<String, String>,
     /// `Order::resolveRelationUsing('openLines', ...)`: the names of the relations that no class of a model writes.
     pub dynamic_relations: HashSet<String>,
@@ -148,9 +150,13 @@ pub struct Facts {
     pub mcp: HashSet<String>,
     pub mcp_servers: HashSet<String>,
     pub data_classes: HashSet<String>,
+    /// What the evaluator has of each of them.
+    pub data: HashMap<String, Data>,
     pub config: HashSet<String>,
     pub php_constants: Vec<(String, String)>,
     pub routes: HashMap<String, String>,
+    /// The verbs and the pattern of each route of the application in PHP; None where Rust can't read it.
+    paths: Vec<(HashSet<String>, Option<Regex>)>,
     pub helpers: BTreeSet<String>,
     /// The first part of `Service->method` and `Service::__construct`.
     pub served: HashSet<String>,
@@ -167,16 +173,69 @@ pub struct Facts {
 /// What the application in Rust has.
 #[derive(Default)]
 pub struct Port {
-    routes: Vec<(String, Vec<String>)>,
+    routes: Vec<Route>,
     /// The actions of the resources of JSON:API: `.resource::<Order>().action_with_id(Method::POST, "send", send)`.
     actions: Vec<Action>,
-    /// The name of a resource in the address, by its type in Rust.
-    types: HashMap<String, String>,
+    /// What can be written of the resources: `.resource::<Order>().store_with(create)`.
+    writes: HashSet<(String, Write)>,
+    /// The resources that a function takes to add what it writes: `with_relations(server.resource::<Order>())`.
+    handed: HashSet<String>,
+    /// The name of a resource in the address, by its type in Rust: more than one where two types have the same name.
+    types: HashMap<String, Vec<String>>,
     places: HashSet<String>,
     resources: HashSet<String>,
     pub commands: HashSet<String>,
+    /// Those that its packages in Rust bring.
+    pub commands_of_packages: HashSet<String>,
     /// Each job: its name and what its documentation names.
     pub jobs: Vec<(String, Vec<String>)>,
+}
+
+/// A route: its verb, its address, and whether the source tells for sure that the application has it.
+struct Route {
+    verb: String,
+    at: Vec<String>,
+    sure: bool,
+}
+
+impl Facts {
+    /// Whether the application in PHP has no route for a request either, and both refuse it in the same way: then the
+    /// answer is the one that the test expects, and a run doesn't take it for a route that the one in Rust lacks.
+    pub fn both_lack(&self, method: &str, path: &str) -> bool {
+        const IDS: [&str; 3] = ["7", "a", "00000000-0000-4000-8000-000000000000"];
+        let whole = format!("/{}", path.trim_matches('/'));
+        // Each part that only a run tells may be an id of another kind.
+        let mut paths = vec![String::new()];
+        for (at, part) in whole.split(super::walk::HOLE).enumerate() {
+            let ids = if at == 0 { &[""][..] } else { &IDS[..] };
+            paths = paths
+                .iter()
+                .flat_map(|path| ids.iter().map(move |id| format!("{path}{id}{part}")))
+                .collect();
+            if paths.len() > 100 {
+                return false;
+            }
+        }
+        let mut others = false;
+        for (verbs, pattern) in &self.paths {
+            // A run passes over the pattern that Rust can't read too.
+            let is_it = pattern
+                .as_ref()
+                .is_some_and(|pattern| paths.iter().any(|path| pattern.is_match(path)));
+            if is_it && verbs.contains(method) {
+                return false;
+            }
+            others |= is_it;
+        }
+        if others {
+            // 405: the address is there for another verb, which the one in Rust has to have as well.
+            return ["GET", "POST", "PUT", "PATCH", "DELETE"]
+                .iter()
+                .any(|verb| self.port.has_route(verb, path) == Served::Yes);
+        }
+        // 404, unless what isn't known is the name of something that has a route.
+        !self.paths.is_empty() && !path.contains(super::walk::HOLE)
+    }
 }
 
 fn sources(table: Option<&Fact>) -> Sources {
@@ -212,6 +271,8 @@ pub struct Places<'a> {
     pub helpers: Option<&'a Path>,
     pub root: &'a Path,
     pub krate: &'a Path,
+    /// The source of the packages in Rust that the application is made with and that may have commands.
+    pub packages: &'a [PathBuf],
     /// The table of the jobs in Rust, as jobs.rs writes it.
     pub jobs: &'a str,
 }
@@ -294,6 +355,7 @@ impl Facts {
                 .insert(class, pairs(Some(row.at(2))).collect());
         }
         facts.test_classes = pairs(own.get("TEST_CLASSES")).collect();
+        facts.request_factories = pairs(own.get("REQUEST_FACTORIES")).collect();
         facts.test_functions = pairs(own.get("TEST_FUNCTIONS")).collect();
         facts.listeners = sources(own.get("LISTENERS"));
         for row in own.get("OBSERVERS").map_or(&[][..], Fact::items) {
@@ -338,6 +400,29 @@ impl Facts {
                 row => row.at(0).text().into(),
             })
             .collect();
+        for row in own.get("DATA_CLASSES").map_or(&[][..], Fact::items) {
+            let property = |row: &Fact| {
+                let types = row.at(1).items().iter();
+                let of_items = row.at(5).at(2).text().to_owned();
+                let types = types.map(|kind| kind.text().trim_start_matches('?').to_owned());
+                (row.at(0).text().to_owned(), (types.collect(), of_items))
+            };
+            facts.data.insert(
+                row.field("name").text().to_owned(),
+                Data {
+                    lacks: !row.field("gap").text().is_empty()
+                        && !matches!(row.field("from_array"), Fact::True),
+                    own_array: !row.field("array").text().is_empty(),
+                    methods: pairs(Some(row.field("methods"))).collect(),
+                    properties: row
+                        .field("properties")
+                        .items()
+                        .iter()
+                        .map(property)
+                        .collect(),
+                },
+            );
+        }
         facts.roles = pairs(app.get("ROLES"))
             .flat_map(|(permission, role)| [permission, role])
             .collect();
@@ -352,6 +437,12 @@ impl Facts {
         facts.config = texts(app.get("CONFIG"));
         facts.php_constants = pairs(own.get("PHP_CONSTANTS")).collect();
         facts.routes = pairs(app.get("ROUTES")).collect();
+        facts.paths = pairs(app.get("PATHS"))
+            .map(|(verbs, path)| {
+                let verbs = verbs.split('|').map(str::to_owned).collect();
+                (verbs, Regex::new(&path).ok())
+            })
+            .collect();
         if let Some(helpers) = places.helpers {
             let mut files = vec![helpers.to_owned()];
             files.extend(under(&helpers.with_extension(""), "rs"));
@@ -387,6 +478,12 @@ impl Facts {
         facts.served.extend(served);
         facts.application(places.root)?;
         facts.port = Port::read(places.krate, places.jobs)?;
+        for package in places.packages {
+            for file in under(package, "rs") {
+                let code = fs::read_to_string(&file)?;
+                facts.port.commands_of_packages.extend(commands(&code));
+            }
+        }
         Ok(facts)
     }
 
@@ -583,7 +680,6 @@ fn segments(path: &str) -> Vec<String> {
 impl Port {
     fn read(krate: &Path, jobs: &str) -> Result<Self> {
         let mut port = Port::default();
-        let command = Regex::new(r#"#\[command\(\s*(?:name\s*=\s*)?"([^"\s]+)"#)?;
         let resource = Regex::new(r#"const TYPE: &(?:'static )?str = "([^"]+)""#)?;
         // `impl Schema for Order { ... const TYPE: &'static str = "orders";`, before another `impl`.
         let named = Regex::new(
@@ -592,8 +688,22 @@ impl Port {
         let server = Regex::new(r#"\.web\(\s*(?:"([^"]+)"|([A-Z_]+))"#)?;
         let constant = Regex::new(r#"const ([A-Z_]+): &(?:'static )?str = "([^"]*)""#)?;
         let mut files = Vec::new();
+        let action = Regex::new(
+            r"(?m)^\s*pub(?:\([^)]*\))? (?:async )?fn (index|create|store|show|edit|update|destroy)\b",
+        )?;
+        // The actions that each module has, for `resource!(photos)`.
+        let mut modules: HashMap<String, HashSet<String>> = HashMap::new();
         for file in under(&krate.join("src"), "rs") {
-            files.push(fs::read_to_string(&file)?);
+            let code = fs::read_to_string(&file)?;
+            let of = match file.file_stem() {
+                Some(stem) if stem == "mod" => file.parent().and_then(Path::file_name),
+                stem => stem,
+            };
+            if let Some(of) = of.and_then(|of| of.to_str()) {
+                let own = action.captures_iter(&code).map(|found| found[1].to_owned());
+                modules.entry(of.to_owned()).or_default().extend(own);
+            }
+            files.push(code);
         }
         let of = |code: &str| {
             constant
@@ -603,14 +713,11 @@ impl Port {
         };
         let all: HashMap<String, String> = files.iter().flat_map(|code| of(code)).collect();
         for found in files.iter().flat_map(|code| named.captures_iter(code)) {
-            port.types.insert(found[1].to_owned(), found[2].to_owned());
+            let types = port.types.entry(found[1].to_owned()).or_default();
+            types.push(found[2].to_owned());
         }
         for code in files {
-            port.commands.extend(
-                command
-                    .captures_iter(&code)
-                    .map(|found| found[1].to_owned()),
-            );
+            port.commands.extend(commands(&code));
             // `mcp.web(PATH, SupportServer)`
             for found in server.captures_iter(&code) {
                 let path = match found.get(1) {
@@ -619,8 +726,11 @@ impl Port {
                         .captures(&code)
                         .map(|found| found[1].to_owned()),
                 };
-                port.routes
-                    .extend(path.map(|path| ("ANY".to_owned(), segments(&path))));
+                port.routes.extend(path.map(|path| Route {
+                    verb: "ANY".to_owned(),
+                    at: segments(&path),
+                    sure: true,
+                }));
             }
             // `const TYPE: &'static str = "orders";` of a schema of laravel_json_api.
             port.resources.extend(
@@ -628,7 +738,10 @@ impl Port {
                     .captures_iter(&code)
                     .map(|found| found[1].to_owned()),
             );
-            if !code.contains("route") {
+            if !["route", "Router", "resource::<"]
+                .iter()
+                .any(|word| code.contains(word))
+            {
                 continue;
             }
             let Ok(file) = syn::parse_file(&code) else {
@@ -640,8 +753,11 @@ impl Port {
             let mut reader = Routes {
                 port: &mut port,
                 constants: &constants,
+                modules: &modules,
                 within: Vec::new(),
                 locals: HashMap::new(),
+                routers: HashSet::new(),
+                changed: false,
             };
             reader.visit_file(&file);
         }
@@ -680,12 +796,19 @@ impl Port {
     /// Whether a request finds a route. None where the source of the application doesn't tell.
     pub fn has_route(&self, method: &str, path: &str) -> Served {
         let asked = segments(path);
-        let mut served = if self.is_resource(&asked) {
+        let mut served = if !self.is_resource(&asked) {
+            Served::No
+        } else if matches!(method, "GET" | "HEAD") {
             Served::Yes
         } else {
-            Served::No
+            self.is_written(method, &asked)
         };
-        for (verb, route) in &self.routes {
+        for Route {
+            verb,
+            at: route,
+            sure,
+        } in &self.routes
+        {
             if served == Served::Yes {
                 break;
             }
@@ -698,6 +821,12 @@ impl Port {
             } else {
                 &route[..]
             };
+            // `/{_}/{id}`, of a start that isn't known, would be any address: it says nothing of this one.
+            if own.first().is_some_and(|part| part == UNTOLD)
+                && own.iter().all(|part| part.starts_with('{'))
+            {
+                continue;
+            }
             let most = asked.len().saturating_sub(own.len());
             if asked.len() < own.len() || own.is_empty() && !asked.is_empty() {
                 continue;
@@ -714,7 +843,7 @@ impl Port {
             if found {
                 // `/{order}` in a function that another file gives its prefix to.
                 let says = own.iter().any(|part| !part.starts_with('{'));
-                served = if own.iter().any(|part| part == UNTOLD) {
+                served = if !sure || own.iter().any(|part| part == UNTOLD) {
                     Served::Perhaps
                 } else if says || most == 0 {
                     Served::Yes
@@ -731,29 +860,84 @@ impl Port {
 
     /// `/v1/orders/7/-actions/send`, and `/v1/orders/-actions/send` of the resource as a whole.
     fn has_action(&self, method: &str, asked: &[String]) -> Served {
-        let Some(at) = asked.iter().position(|part| part == "-actions") else {
-            return Served::No;
-        };
-        let (before, name) = (&asked[..at], &asked[at + 1..]);
-        let found = self.actions.iter().filter(|action| {
-            action.verb == method
-                && action.name.len() == name.len()
-                && action.name.iter().zip(name).all(|(own, part)| {
-                    own.starts_with('{') || own == part || part.contains(super::walk::HOLE)
-                })
-        });
         let of = |action: &Action| {
-            let resource = before.iter().rev().nth(usize::from(action.with_id));
-            let Some(resource) = resource else {
+            let own = [action.prefix.as_slice(), &action.name].concat();
+            let Some(at) = asked.len().checked_sub(own.len()) else {
                 return Served::No;
             };
-            match action.of.as_ref().and_then(|of| self.types.get(of)) {
-                Some(own) if own == resource => Served::Yes,
-                Some(_) => Served::No,
-                None => Served::Perhaps,
+            let is_it = own.iter().zip(&asked[at..]).all(|(own, part)| {
+                own.starts_with('{') || own == part || part.contains(super::walk::HOLE)
+            });
+            let resource = asked[..at].iter().rev().nth(usize::from(action.with_id));
+            let Some(resource) = resource.filter(|_| is_it && action.verb == method) else {
+                return Served::No;
+            };
+            let Some(of) = &action.of else {
+                // Of a function that takes the resource.
+                return if self.may_have_more(resource) {
+                    Served::Perhaps
+                } else {
+                    Served::No
+                };
+            };
+            match self.types.get(of) {
+                Some(names) if !names.contains(resource) => Served::No,
+                Some(_) if !own.iter().any(|part| part == UNTOLD) => Served::Yes,
+                _ => Served::Perhaps,
             }
         };
-        found.map(of).max().unwrap_or(Served::No)
+        self.actions.iter().map(of).max().unwrap_or(Served::No)
+    }
+
+    /// Whether the resource with this name may have more than what is written next to its type.
+    fn may_have_more(&self, name: &String) -> bool {
+        let mut types = self.types.iter().filter(|(_, names)| names.contains(name));
+        let is_known = types.clone().next().is_some();
+        !is_known || types.any(|(own, _)| self.handed.contains(own))
+    }
+
+    /// Whether a resource has this write: it has those that its source asks for, and the reads always.
+    fn is_written(&self, method: &str, asked: &[String]) -> Served {
+        let of = |(at, name): (usize, &String)| {
+            // `/v1/{resource}/7/relationships/lines`, where only a run says of which one.
+            let is_untold = name.contains(super::walk::HOLE)
+                && !asked[..at].iter().any(|part| self.resources.contains(part));
+            if !is_untold && !self.resources.contains(name) {
+                return Served::No;
+            }
+            let write = match (method, &asked[at + 1..]) {
+                ("POST", []) => Write::Store,
+                ("PATCH", [_]) => Write::Update,
+                ("DELETE", [_]) => Write::Destroy,
+                ("POST" | "PATCH" | "DELETE", [_, part, _])
+                    if part == "relationships" || part.contains(super::walk::HOLE) =>
+                {
+                    Write::Relationships
+                }
+                _ => return Served::No,
+            };
+            if is_untold {
+                return Served::Perhaps;
+            }
+            let types = self.types.iter().filter(|(_, names)| names.contains(name));
+            let types: Vec<_> = types.map(|(own, _)| own).collect();
+            if self
+                .writes
+                .iter()
+                .any(|(own, other)| *other == write && types.contains(&own))
+            {
+                return Served::Yes;
+            }
+            // A type that isn't known may be this one.
+            let unknown =
+                |(own, other): &(String, Write)| *other == write && !self.types.contains_key(own);
+            if self.may_have_more(name) || self.writes.iter().any(unknown) {
+                Served::Perhaps
+            } else {
+                Served::No
+            }
+        };
+        asked.iter().enumerate().map(of).max().unwrap_or(Served::No)
     }
 
     /// `/v1/orders`, `/v1/orders/7`, `/v1/orders/7/lines`: a resource of JSON:API.
@@ -781,7 +965,84 @@ struct Routes<'a> {
     /// `route.prefix("/v1/orders").group(|route| ...)`: where the routes of a function are.
     within: Vec<String>,
     /// What the function gives to each name: `let path = |action: &str| format!("/v1/orders/{action}");`.
-    locals: HashMap<String, &'a Expr>,
+    locals: HashMap<String, Local<'a>>,
+    /// The actions that each module has a function for.
+    modules: &'a HashMap<String, HashSet<String>>,
+    /// The names that have a `Router`: the parameters of its functions and of its groups.
+    routers: HashSet<String>,
+    /// Within `route.resource(...).except(...)`, which changes what routes it has.
+    changed: bool,
+}
+
+/// What a `let` gives to the addresses after it.
+enum Local<'a> {
+    /// None when it isn't a text that the source tells.
+    Path(Option<String>),
+    /// `let path = |action: &str| format!("/v2/orders/{action}");`
+    Function(&'a syn::ExprClosure),
+}
+
+/// What a resource has: the action, its verbs and its address after that of the resource, or of one of them.
+const RESOURCE: &[(&str, &[&str], &[&str])] = &[
+    ("index", &["GET"], &[]),
+    ("create", &["GET"], &["create"]),
+    ("store", &["POST"], &[]),
+    ("show", &["GET"], &["{one}"]),
+    ("edit", &["GET"], &["{one}", "edit"]),
+    ("update", &["PUT", "PATCH"], &["{one}"]),
+    ("destroy", &["DELETE"], &["{one}"]),
+];
+
+/// The names of the commands of a file: `#[command("orders:send")]` and `#[command(about = "...", name = "orders:send")]`.
+fn commands(code: &str) -> BTreeSet<String> {
+    #[derive(Default)]
+    struct Commands(BTreeSet<String>);
+    impl<'a> Visit<'a> for Commands {
+        fn visit_item_mod(&mut self, item: &'a syn::ItemMod) {
+            let of_tests = item.attrs.iter().any(|attribute| {
+                attribute.path().is_ident("cfg")
+                    && matches!(&attribute.meta, syn::Meta::List(list) if list.tokens.to_string() == "test")
+            });
+            if !of_tests {
+                syn::visit::visit_item_mod(self, item);
+            }
+        }
+        fn visit_attribute(&mut self, attribute: &'a syn::Attribute) {
+            let path = attribute.path().segments.last();
+            if !path.is_some_and(|path| path.ident == "command") {
+                return;
+            }
+            let syn::Meta::List(list) = &attribute.meta else {
+                return;
+            };
+            let options = list.parse_args_with(
+                syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated,
+            );
+            for (at, option) in options.into_iter().flatten().enumerate() {
+                let name = match option {
+                    Expr::Lit(name) if at == 0 => name.lit,
+                    Expr::Assign(option) if matches!(&*option.left, Expr::Path(path) if path.path.is_ident("name")) => {
+                        match *option.right {
+                            Expr::Lit(name) => name.lit,
+                            _ => continue,
+                        }
+                    }
+                    _ => continue,
+                };
+                if let Lit::Str(name) = name {
+                    self.0
+                        .extend(name.value().split_whitespace().next().map(str::to_owned));
+                }
+            }
+        }
+    }
+    let mut found = Commands::default();
+    if code.contains("command(")
+        && let Ok(file) = syn::parse_file(code)
+    {
+        found.visit_file(&file);
+    }
+    found.0
 }
 
 /// A part of the path of a route that its source doesn't tell.
@@ -791,8 +1052,38 @@ struct Action {
     verb: String,
     /// The type of the resource, if the source says it there.
     of: Option<String>,
+    /// What its address has before its name.
+    prefix: Vec<String>,
     name: Vec<String>,
     with_id: bool,
+}
+
+/// What `laravel_json_api` registers of a resource only when it is asked to.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Write {
+    Store,
+    Update,
+    Destroy,
+    Relationships,
+}
+
+/// The type of the resource that a chain of calls is of: `Order` of `server.resource::<Order>().store_with(create)`.
+fn resource_of(mut of: &Expr) -> Option<String> {
+    loop {
+        let call = match of {
+            Expr::MethodCall(call) => call,
+            // `with_relations(server.resource::<Order>()).store_with(create)`
+            Expr::Call(call) => return call.args.iter().find_map(resource_of),
+            _ => return None,
+        };
+        if call.method == "resource" {
+            return match call.turbofish.as_ref()?.args.first()? {
+                syn::GenericArgument::Type(of) => type_name(of),
+                _ => None,
+            };
+        }
+        of = &call.receiver;
+    }
 }
 
 /// `Order` of `crate::Order` and of `Order<'_>`.
@@ -805,12 +1096,16 @@ fn type_name(of: &syn::Type) -> Option<String> {
 
 impl Routes<'_> {
     fn path(&self, of: &Expr) -> Option<String> {
-        self.path_with(of, &HashMap::new(), 4)
+        self.path_with(of, &HashMap::new(), &[])
     }
 
-    /// The path that an expression gives, with the arguments of the closure that it is in.
-    fn path_with(&self, of: &Expr, given: &HashMap<String, String>, deep: u8) -> Option<String> {
-        let deep = deep.checked_sub(1)?;
+    /// The path that an expression gives, with the arguments of the closures that it is in, which are `open`.
+    fn path_with(
+        &self,
+        of: &Expr,
+        given: &HashMap<String, String>,
+        open: &[&syn::ExprClosure],
+    ) -> Option<String> {
         match of {
             Expr::Lit(lit) => match &lit.lit {
                 Lit::Str(text) => Some(text.value()),
@@ -823,7 +1118,10 @@ impl Routes<'_> {
                         return Some(text.clone());
                     }
                     if let Some(local) = self.locals.get(&name) {
-                        return self.path_with(local, given, deep);
+                        return match local {
+                            Local::Path(path) => path.clone(),
+                            Local::Function(_) => None,
+                        };
                     }
                 }
                 // `Order::TYPE` is of that type, and `M::TYPE` of one that isn't known here.
@@ -831,24 +1129,28 @@ impl Routes<'_> {
                 match owner.map(|owner| owner.ident.to_string()) {
                     Some(owner) if owner.starts_with(char::is_uppercase) => {
                         let own = self.port.types.get(&owner).filter(|_| name == "TYPE");
-                        own.cloned()
+                        own.filter(|own| own.len() == 1).map(|own| own[0].clone())
                     }
                     _ => self.constants.get(&name).cloned(),
                 }
             }
-            Expr::Reference(inner) => self.path_with(&inner.expr, given, deep),
+            Expr::Reference(inner) => self.path_with(&inner.expr, given, open),
             Expr::Macro(call) if call.mac.path.is_ident("format") => {
-                self.formatted(&call.mac, given, deep)
+                self.formatted(&call.mac, given, open)
             }
             Expr::Call(call) => {
                 let Expr::Path(name) = &*call.func else {
                     return None;
                 };
-                let Expr::Closure(closure) =
+                let Local::Function(closure) =
                     self.locals.get(&name.path.get_ident()?.to_string())?
                 else {
                     return None;
                 };
+                // `let path = |at| path(at)` is of the one before it, which isn't kept.
+                if open.iter().any(|open| std::ptr::eq(*open, *closure)) {
+                    return None;
+                }
                 let mut own = HashMap::new();
                 for (input, value) in closure.inputs.iter().zip(&call.args) {
                     let name = match input {
@@ -856,14 +1158,14 @@ impl Routes<'_> {
                         input => input,
                     };
                     if let syn::Pat::Ident(name) = name {
-                        let value = self.path_with(value, given, deep);
+                        let value = self.path_with(value, given, open);
                         own.insert(
                             name.ident.to_string(),
                             value.unwrap_or_else(|| UNTOLD.to_owned()),
                         );
                     }
                 }
-                self.path_with(&closure.body, &own, deep)
+                self.path_with(&closure.body, &own, &[open, &[*closure]].concat())
             }
             _ => None,
         }
@@ -874,7 +1176,7 @@ impl Routes<'_> {
         &self,
         call: &syn::Macro,
         given: &HashMap<String, String>,
-        deep: u8,
+        open: &[&syn::ExprClosure],
     ) -> Option<String> {
         let args = call
             .parse_body_with(syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated)
@@ -900,11 +1202,11 @@ impl Routes<'_> {
                     let inside: String = letters.by_ref().take_while(|next| *next != '}').collect();
                     let value = if inside.is_empty() {
                         args.next()
-                            .and_then(|value| self.path_with(value, given, deep))
+                            .and_then(|value| self.path_with(value, given, open))
                     } else {
                         syn::parse_str::<Expr>(&inside)
                             .ok()
-                            .and_then(|name| self.path_with(&name, given, deep))
+                            .and_then(|name| self.path_with(&name, given, open))
                     };
                     out.push_str(value.as_deref().unwrap_or(UNTOLD));
                 }
@@ -937,6 +1239,12 @@ impl Routes<'_> {
 }
 
 impl Routes<'_> {
+    /// These resources go where more can be added to them.
+    fn hands<'e>(&mut self, given: impl IntoIterator<Item = &'e Expr>) {
+        let given = given.into_iter().filter_map(resource_of);
+        self.port.handed.extend(given);
+    }
+
     fn action(&mut self, call: &syn::ExprMethodCall, with_id: bool) {
         let mut args = call.args.iter();
         let (Some(Expr::Path(verb)), Some(name)) = (args.next(), args.next()) else {
@@ -945,31 +1253,135 @@ impl Routes<'_> {
         let (Some(verb), Some(name)) = (verb.path.segments.last(), self.path(name)) else {
             return;
         };
-        let mut of = None;
+        let mut prefix = vec!["-actions".to_owned()];
         let mut at = &*call.receiver;
         while let Expr::MethodCall(inner) = at {
-            if inner.method == "resource" {
-                of = inner
-                    .turbofish
-                    .as_ref()
-                    .and_then(|types| match types.args.first()? {
-                        syn::GenericArgument::Type(of) => type_name(of),
-                        _ => None,
-                    });
+            if inner.method == "actions_prefix" {
+                let own = inner.args.first().and_then(|own| self.path(own));
+                prefix = own.map_or_else(|| vec![UNTOLD.to_owned()], |own| segments(&own));
                 break;
             }
             at = &inner.receiver;
         }
         self.port.actions.push(Action {
             verb: verb.ident.to_string(),
-            of,
+            of: resource_of(&call.receiver),
+            prefix,
             name: segments(&name),
             with_id,
         });
     }
 }
 
+impl Routes<'_> {
+    fn adds(&mut self, verb: &str, within: &[String], at: &[&str], sure: bool) {
+        let at = at.iter().map(|part| (*part).to_owned());
+        self.port.routes.push(Route {
+            verb: verb.to_owned(),
+            at: within.iter().cloned().chain(at).collect(),
+            sure,
+        });
+    }
+
+    /// `photos.comments` is of `/photos/{photo}/comments`. `actions`: none when its source doesn't say which.
+    fn resource(&mut self, name: &str, before: &[String], actions: Option<&HashSet<String>>) {
+        let mut within = [self.within.as_slice(), before].concat();
+        let (outer, own) = name.rsplit_once('.').unwrap_or(("", name));
+        for outer in outer.split('.').filter(|outer| !outer.is_empty()) {
+            within.extend(segments(outer));
+            within.push("{one}".to_owned());
+        }
+        within.extend(segments(own));
+        for (action, verbs, at) in RESOURCE {
+            if actions.is_some_and(|actions| !actions.contains(*action)) {
+                continue;
+            }
+            for verb in *verbs {
+                self.adds(verb, &within, at, actions.is_some() && !self.changed);
+            }
+        }
+    }
+
+    /// Whether it is what `routes(route: &mut Router)` gets, with the attributes of a group or without them.
+    fn is_router(&self, of: &Expr) -> bool {
+        match of {
+            Expr::Path(path) => path
+                .path
+                .get_ident()
+                .is_some_and(|name| self.routers.contains(&name.to_string())),
+            Expr::MethodCall(call) => self.is_router(&call.receiver),
+            Expr::Reference(inner) => self.is_router(&inner.expr),
+            _ => false,
+        }
+    }
+}
+
+/// The name that a pattern gives.
+fn bound(pat: &syn::Pat) -> Option<String> {
+    match pat {
+        syn::Pat::Type(typed) => bound(&typed.pat),
+        syn::Pat::Ident(name) => Some(name.ident.to_string()),
+        _ => None,
+    }
+}
+
 impl<'a> Visit<'a> for Routes<'a> {
+    fn visit_signature(&mut self, sig: &'a syn::Signature) {
+        for input in &sig.inputs {
+            if let syn::FnArg::Typed(param) = input
+                && let syn::Type::Reference(of) = &*param.ty
+                && type_name(&of.elem).is_some_and(|name| name == "Router")
+            {
+                self.routers.extend(bound(&param.pat));
+            }
+        }
+        syn::visit::visit_signature(self, sig);
+    }
+
+    /// `resource!(photos)` and `resource!(handlers::photos::{index, show})`, which write `route.resource(...)`.
+    fn visit_macro(&mut self, call: &'a syn::Macro) {
+        let is_resource = call.path.segments.last();
+        if !is_resource.is_some_and(|name| name.ident == "resource") {
+            return;
+        }
+        let Ok(mut tree) = call.parse_body::<syn::UseTree>() else {
+            return;
+        };
+        let mut path = Vec::new();
+        let listed = loop {
+            match tree {
+                syn::UseTree::Path(part) => {
+                    path.push(part.ident.to_string());
+                    tree = *part.tree;
+                }
+                syn::UseTree::Name(name) => {
+                    path.push(name.ident.to_string());
+                    break None;
+                }
+                syn::UseTree::Group(group) => {
+                    let names = group.items.iter().filter_map(|item| match item {
+                        syn::UseTree::Name(name) => Some(name.ident.to_string()),
+                        _ => None,
+                    });
+                    break Some(names.collect::<HashSet<_>>());
+                }
+                _ => return,
+            }
+        };
+        let module = path.last().and_then(|name| self.modules.get(name));
+        let actions = listed.or_else(|| module.cloned());
+        let from = path
+            .iter()
+            .rposition(|part| part == "handlers")
+            .map_or(0, |at| at + 1);
+        let name: Vec<String> = path[from..]
+            .iter()
+            .skip_while(|part| matches!(part.as_str(), "crate" | "self" | "super"))
+            .map(|part| part.replace('_', "-"))
+            .collect();
+        self.resource(&name.join("."), &[], actions.as_ref());
+    }
+
     fn visit_item_fn(&mut self, item: &'a syn::ItemFn) {
         let outside = std::mem::take(&mut self.locals);
         syn::visit::visit_item_fn(self, item);
@@ -983,7 +1395,12 @@ impl<'a> Visit<'a> for Routes<'a> {
             name => name,
         };
         if let (syn::Pat::Ident(name), Some(init)) = (name, &local.init) {
-            self.locals.insert(name.ident.to_string(), &init.expr);
+            self.hands([&*init.expr]);
+            let local = match &*init.expr {
+                Expr::Closure(function) => Local::Function(function),
+                text => Local::Path(self.path(text)),
+            };
+            self.locals.insert(name.ident.to_string(), local);
         }
     }
 
@@ -992,32 +1409,70 @@ impl<'a> Visit<'a> for Routes<'a> {
         if matches!(name.as_str(), "action" | "action_with_id") {
             self.action(call, name == "action_with_id");
         }
+        let write = match name.as_str() {
+            "store" | "store_with" => Some(Write::Store),
+            "update" | "update_with" => Some(Write::Update),
+            "destroy" | "destroy_with" => Some(Write::Destroy),
+            "update_relationships" => Some(Write::Relationships),
+            _ => None,
+        };
+        if let Some(write) = write
+            && let Some(of) = resource_of(&call.receiver)
+        {
+            self.port.writes.insert((of, write));
+        }
+        self.hands(call.args.iter());
         let before = self.before(call);
         let path = if name == "on" {
             call.args.iter().nth(1)
         } else {
             call.args.first()
         };
+        let is_router = self.is_router(&call.receiver);
+        if is_router
+            && let Some(Expr::Closure(routes)) = call.args.last().filter(|_| name == "group")
+        {
+            self.routers.extend(routes.inputs.first().and_then(bound));
+        }
         if let Some(path) = path.and_then(|path| self.path(path)) {
             let verb = match name.as_str() {
                 "get" | "post" | "put" | "patch" | "delete" | "options" | "any" => {
                     name.to_uppercase()
                 }
                 "on" => "ANY".to_owned(),
+                "redirect" | "permanent_redirect" if is_router => "ANY".to_owned(),
                 _ => String::new(),
             };
-            if path.starts_with('/') && !verb.is_empty() {
-                self.port.routes.push((
-                    verb,
-                    [self.within.clone(), before.clone(), segments(&path)].concat(),
-                ));
+            // The address of a route may come without its first slash, as that of other things never does.
+            if (path.starts_with('/') || is_router) && !verb.is_empty() {
+                let within = [self.within.as_slice(), &before, &segments(&path)].concat();
+                self.adds(&verb, &within, &[], true);
+            }
+            if is_router && name == "resource" {
+                let mut actions = HashSet::new();
+                let mut at = call.args.iter().nth(1);
+                while let Some(Expr::MethodCall(action)) = at {
+                    actions.insert(action.method.to_string());
+                    at = Some(&action.receiver);
+                }
+                // `Resource::new().index(list)` says them here, and a function that gives it doesn't.
+                let is_told = matches!(at, Some(Expr::Call(new)) if matches!(&*new.func, Expr::Path(path) if path.path.segments.iter().any(|part| part.ident == "Resource")));
+                self.resource(&path, &before, is_told.then_some(&actions));
             }
         }
+        let changed = self.changed;
+        self.changed |= matches!(name.as_str(), "single" | "shallow" | "except");
         self.visit_expr(&call.receiver);
+        self.changed = changed;
         let own = self.within.len();
         self.within.extend(before);
         call.args.iter().for_each(|arg| self.visit_expr(arg));
         self.within.truncate(own);
+    }
+
+    fn visit_expr_call(&mut self, call: &'a syn::ExprCall) {
+        self.hands(call.args.iter());
+        syn::visit::visit_expr_call(self, call);
     }
 
     fn visit_lit_str(&mut self, text: &'a syn::LitStr) {
@@ -1095,6 +1550,19 @@ pub fn natives(sources: &[&str]) -> Result<BTreeSet<String>> {
     Ok(names.0)
 }
 
+/// A data class of the application, as the evaluator has it.
+#[derive(Default)]
+pub struct Data {
+    /// Whether `from()` needs PHP.
+    pub lacks: bool,
+    /// Whether its `toArray()` is its own.
+    pub own_array: bool,
+    /// The methods that its constructor calls, in PHP.
+    pub methods: HashMap<String, String>,
+    /// The types that each property takes, and the data class of its items.
+    pub properties: HashMap<String, (Vec<String>, String)>,
+}
+
 pub type Uses = BTreeMap<String, String>;
 
 #[cfg(test)]
@@ -1120,6 +1588,27 @@ fn routes(route: &mut Router) {
     route.patch(&lines, write);
     route.get(&format!("/v2/{}/{{id}}/history", Bill::TYPE), history);
 }
+fn chained<G: Guide>(route: &mut Router) {
+    let all = "/v2/guides";
+    let guide = format!("{all}/{}", G::SLUG);
+    let visit = format!("{guide}/{{visit}}");
+    let step = format!("{visit}/{{step}}");
+    let notes = format!("{step}/notes");
+    let note = format!("{notes}/{{note}}");
+    route.put(&note, write);
+    let note = format!("{note}/pages");
+    route.put(&note, write);
+    let other = written_elsewhere();
+    let other = format!("{other}/{{one}}/{{two}}");
+    route.put(&other, write);
+    let named = format!("{}/{{one}}/names", written_elsewhere());
+    route.put(&named, write);
+    let again = |at: &str| again(at);
+    route.put(&again("/v2/again"), write);
+}
+fn with_relations<M: Resource>(routes: ResourceRoutes<'_, M>) -> ResourceRoutes<'_, M> {
+    routes.action_with_id(Method::POST, "press", press)
+}
 fn others(route: &mut Router) {
     route.post(&path("close"), close);
     Server::new("/v2").routes(route, |server| {
@@ -1128,10 +1617,28 @@ fn others(route: &mut Router) {
             .store_with(create)
             .action_with_id(Method::POST, "pay", pay)
             .action(Method::GET, "totals/{year}", totals);
+        server
+            .resource::<Coin>()
+            .update()
+            .destroy_with(delete)
+            .update_relationships()
+            .actions_prefix("")
+            .action_with_id(Method::POST, "melt", melt);
+        with_relations(server.resource::<Mint>().store_with(create)).destroy();
+        server.resource::<Vault>();
     });
 }
 impl Schema for Bill {
     const TYPE: &'static str = "bills";
+}
+impl Schema for Coin {
+    const TYPE: &'static str = "coins";
+}
+impl Schema for Mint {
+    const TYPE: &'static str = "mints";
+}
+impl Schema for Vault {
+    const TYPE: &'static str = "vaults";
 }
 "#,
         )
@@ -1144,10 +1651,49 @@ impl Schema for Bill {
         assert!(served("PATCH", "/v2/things/7/lines") == Served::Perhaps);
         assert!(served("PATCH", "/v2/things/7/pages") == Served::No);
         assert!(served("GET", "/v2/bills/7/history") == Served::Yes);
+        // However long the chain of its variables is, and only for what it says.
+        assert!(served("PUT", "/v2/guides/first/7/2/notes/3") == Served::Perhaps);
+        assert!(served("PUT", "/v2/guides/first/7/2/notes/3/pages") == Served::Perhaps);
+        assert!(served("PUT", "/v2/orders/first/7/2/notes/3") == Served::No);
+        // One whose start isn't known is none of the others, unless it has something in common.
+        assert!(served("PUT", "/v2/orders/7") == Served::No);
+        assert!(served("PUT", "/v2/orders/7/names") == Served::Perhaps);
+        assert!(served("PUT", "/v2/again") == Served::No);
         assert!(served("POST", "/v2/bills/7/-actions/pay") == Served::Yes);
         assert!(served("POST", "/v2/bills/-actions/pay") == Served::No);
         assert!(served("GET", "/v2/bills/7/-actions/pay") == Served::No);
         assert!(served("POST", "/v2/orders/7/-actions/pay") == Served::No);
         assert!(served("GET", "/v2/bills/-actions/totals/2026") == Served::Yes);
+        // A resource has its reads, and only the writes that its source asks for.
+        for (name, writes) in [("bills", "S"), ("coins", "UDR"), ("vaults", "")] {
+            let one = format!("/v2/{name}/7");
+            let relation = format!("{one}/relationships/owner");
+            for (write, verb, path) in [
+                ('S', "POST", format!("/v2/{name}")),
+                ('U', "PATCH", one.clone()),
+                ('D', "DELETE", one),
+                ('R', "PATCH", relation.clone()),
+                ('R', "POST", relation),
+            ] {
+                let is_written = if writes.contains(write) {
+                    Served::Yes
+                } else {
+                    Served::No
+                };
+                assert!(served("GET", &path) == Served::Yes, "{path}");
+                assert!(served(verb, &path) == is_written, "{verb} {path}");
+            }
+        }
+        // What a function adds to it isn't told here.
+        assert!(served("POST", "/v2/mints") == Served::Yes);
+        assert!(served("DELETE", "/v2/mints/7") == Served::Yes);
+        assert!(served("PATCH", "/v2/mints/7/relationships/owner") == Served::Perhaps);
+        assert!(served("POST", "/v2/mints/7/-actions/press") == Served::Perhaps);
+        assert!(served("POST", "/v2/bills/7/-actions/press") == Served::No);
+        assert!(served("POST", "/v2/coins/7/melt") == Served::Yes);
+        assert!(served("POST", "/v2/coins/7/-actions/melt") == Served::No);
+        assert!(served("POST", "/v2/vaults/7/melt") == Served::No);
+        let untold = format!("/v2/{}/7/relationships/coins", super::super::walk::HOLE);
+        assert!(served("PATCH", &untold) == Served::Perhaps);
     }
 }

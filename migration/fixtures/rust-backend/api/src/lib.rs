@@ -18,6 +18,7 @@ use laravel::notification::ReceivesMail;
 use laravel::prelude::*;
 use laravel::queue::{self, JobId, Queueable, job};
 use laravel::routing::Router;
+use laravel::storage;
 use serde_json::{Value, json};
 
 #[model(table = "users")]
@@ -147,6 +148,26 @@ pub struct Left;
 impl Mailable for Left {
     fn build(&self) -> laravel::Result<Message> {
         Ok(Message::new().subject("Seat").text("Left"))
+    }
+}
+
+/// `AccountOpened::toMail`: the mail of a notification.
+pub struct OpenedLetter;
+
+impl Mailable for OpenedLetter {
+    fn build(&self) -> laravel::Result<Message> {
+        Ok(Message::new()
+            .subject("Opened")
+            .text("Your account is open."))
+    }
+}
+
+/// `SeatTaken::toMail`, which is a mailable in PHP.
+pub struct TakenLetter;
+
+impl Mailable for TakenLetter {
+    fn build(&self) -> laravel::Result<Message> {
+        Ok(Message::new().subject("Seat").text("Free"))
     }
 }
 
@@ -343,6 +364,12 @@ async fn said() -> laravel::Result<Json<Value>> {
     Ok(Json(json!({ "said": result.output() })))
 }
 
+async fn surroundings() -> laravel::Result<Json<Value>> {
+    let shown = "echo \"$APP_ENV ${DB_DATABASE%_test_*}\"";
+    let result = laravel::process::Process::shell(shown).run().await?;
+    Ok(Json(json!({ "said": result.output() })))
+}
+
 async fn free(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
     let user = User::find_or_fail(id).await?;
     mail::to(&user.email).send(Freed).await?;
@@ -357,8 +384,49 @@ async fn leave(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
     Ok(Json(json!({ "ok": true })))
 }
 
+async fn open(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
+    let user = User::find_or_fail(id).await?;
+    mail::to(&user.email).send(OpenedLetter).await?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn take(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
+    let user = User::find_or_fail(id).await?;
+    mail::to(&user.email).send(TakenLetter).await?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn rates() -> laravel::Result<Json<Value>> {
+    let mut known = Vec::new();
+    for day in ["yesterday", "today"] {
+        known.push(
+            client::get(format!("https://rates.test/{day}"))
+                .await
+                .is_ok(),
+        );
+    }
+    Ok(Json(json!(known)))
+}
+
 async fn rate() -> laravel::Result<Json<Value>> {
     Ok(Json(client::get("https://rates.test/today").await?.json()?))
+}
+
+async fn rename_later(Params(id): Params<i64>) -> laravel::Result<Json<Value>> {
+    jobs::RenameAccount { id, name: "renamed".into() }.dispatch().await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn upload_link() -> laravel::Result<Json<Value>> {
+    let link = storage::temporary_upload_url_with_type("notes/one two.txt", 1.hour(), "text/plain").await?;
+    let content_type = link.headers.get("content-type").and_then(|value| value.to_str().ok());
+    Ok(Json(json!({ "url": link.url, "headers": { "Content-Type": content_type } })))
+}
+
+async fn download_link() -> laravel::Result<Json<Value>> {
+    Ok(Json(json!({ "url": storage::temporary_url("notes/one two.txt", 1.hour()).await? })))
 }
 
 #[command("accounts:rename")]
@@ -388,7 +456,8 @@ async fn team(headers: HeaderMap) -> Json<Value> {
 async fn echo(uri: Uri, headers: HeaderMap, body: Bytes) -> Json<Value> {
     let query = percent_decoded(uri.query().unwrap_or_default());
     let header = headers.get("x-said").and_then(|value| value.to_str().ok());
-    Json(json!({ "query": query, "body": serde_json::from_slice::<Value>(&body).ok(), "header": header }))
+    let token = headers.get("authorization").and_then(|value| value.to_str().ok());
+    Json(json!({ "query": query, "body": serde_json::from_slice::<Value>(&body).ok(), "header": header, "token": token }))
 }
 
 /// As PHP's `rawurldecode()`.
@@ -427,12 +496,19 @@ pub fn configure() -> ApplicationBuilder {
             route.post("/accounts/{user}/audit", audit);
             route.post("/accounts/{user}/export", export);
             route.post("/accounts/{user}/close", close);
+            route.post("/accounts/{user}/rename", rename_later);
+            route.post("/links/upload", upload_link);
+            route.post("/links/download", download_link);
             route.get("/said", said);
+            route.get("/surroundings", surroundings);
             route.post("/accounts/{user}/free", free);
             route.post("/accounts/{user}/leave", leave);
             route.get("/echo", echo);
             route.post("/echo", echo);
+            route.post("/accounts/{user}/open", open);
+            route.post("/accounts/{user}/take", take);
             route.get("/rate", rate);
+            route.get("/rates", rates);
             route.get("/trace", trace);
             route.get("/ip", ip);
             route.post("/bytes", bytes);

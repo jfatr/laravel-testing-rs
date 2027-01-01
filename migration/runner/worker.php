@@ -87,6 +87,7 @@ $context = static function ($sandbox, string $case, string $directory) use ($wor
         $url = $app['url'];
         if ($url instanceof \Illuminate\Routing\UrlGenerator) $url->setRequest($url->getRequest());
         PaginationState::resolveUsing($app);
+        Suite::ownServices($worker->application(),$app);
     }
     // Collect unreachable applications before the next case builds routes and fixtures.
     if ($shared) collectBetweenCases(Suite::config()['reuse_postgres'] ? 8 : 4);

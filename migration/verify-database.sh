@@ -15,4 +15,6 @@ rustc --edition 2021 --test -D warnings "$dest/bad/tests.rs" -o "$dest/bad/run"
 if "$dest/bad/run" > "$dest/log" 2>&1; then exit 1; fi
 grep -q 'assertDatabaseCount at PHP line' "$dest/log"
 grep -q 'Expected 3 database queries, observed 2' "$dest/log"
+# The error lists the queries it counted.
+grep -A2 'observed 2' "$dest/log" | grep -c '^  select' | grep -qx 2
 grep -q '1 passed; 2 failed' "$dest/log"

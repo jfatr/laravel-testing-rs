@@ -124,8 +124,9 @@ fn answer(rules: &Shared, invocation: &Invocation) -> std::result::Result<FakeRe
 fn really(invocation: &Invocation) -> std::result::Result<FakeResult, String> {
     let mut command = std::process::Command::new(invocation.program());
     command.args(invocation.arguments()).current_dir(invocation.path());
-    if !invocation.inherits_env() {
-        command.env_clear();
+    command.env_clear();
+    if invocation.inherits_env() {
+        command.envs(super::environment::of_program().map_err(|error| error.to_string())?);
     }
     for name in variables(invocation).ok_or("needs PHP (a process that no fake answers: laravel-rust doesn't tell the variables that the application gives it)")? {
         match invocation.env(&name) {
@@ -134,7 +135,7 @@ fn really(invocation: &Invocation) -> std::result::Result<FakeResult, String> {
         };
     }
     let input = invocation.input().unwrap_or_default().to_vec();
-    Ok(match super::support::finish(&mut command, input, invocation.timeout().map(|timeout| *timeout)) {
+    Ok(match super::finish(&mut command, input, invocation.timeout().map(|timeout| *timeout)) {
         // One that a signal ended has no code, which a fake can't say.
         Ok(Some(output)) => process::result().output(output.stdout).error_output(output.stderr).exit_code(output.status.code().unwrap_or(137)),
         Ok(None) => process::result().timed_out(),

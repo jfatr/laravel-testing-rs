@@ -74,14 +74,17 @@ $environment = getenv();
 try {
     try {
         for ($i=0;$i<$pools;++$i) {
-            $process = proc_open([
+            $command = [
                 PHP_BINARY,'-d','memory_limit='.$config['memory'],'-d','opcache.enable_cli=1','-d','opcache.memory_consumption=384',
                 '-d','opcache.max_accelerated_files=32531','-d','opcache.record_warnings=1',
                 ...$ini,
                 '-d','disable_functions='.ltrim($disabled.',sys_get_temp_dir,uniqid',','),
                 '-d','auto_prepend_file='.__DIR__.'/temporary.php',
                 __DIR__.'/pool.php',(string)$width,(string)($width*$i),$queue,...$runs,
-            ],[],$pipes);
+            ];
+            // A pool may have to begin again: see WarmStart.
+            file_put_contents("$queue/pool-".$width*$i,serialize([$command,getenv()]));
+            $process = proc_open($command,[],$pipes);
             if (!$process) throw new \RuntimeException('Cannot start a worker pool');
             $children[] = $process;
         }

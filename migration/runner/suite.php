@@ -129,6 +129,30 @@ final class Suite
         return self::$hooks[$name] ?? null;
     }
 
+    /**
+     * Gives the application of a case to the services that came from the worker's with it: each case of Laravel boots them
+     * with its own. Octane does it for some of them, and not for the dispatchers of events and of jobs, whose listeners and
+     * jobs would not see what the case binds.
+     */
+    public static function ownServices(Application $worker, Application $app): void
+    {
+        static $properties = [];
+        foreach ((fn (): array => $this->instances)->call($app) as $service) {
+            if (!is_object($service) || $service instanceof Application) continue;
+            $class = new \ReflectionClass($service);
+            if ($class->isUninitializedLazyObject($service)) continue;
+            if (!isset($properties[$service::class])) {
+                $properties[$service::class] = [];
+                for ($parent = $class; $parent; $parent = $parent->getParentClass()) foreach ($parent->getProperties() as $property) {
+                    if (!$property->isStatic() && !$property->isReadOnly() && !$property->isVirtual() && $property->class === $parent->name) $properties[$service::class][] = $property;
+                }
+            }
+            foreach ($properties[$service::class] as $property) {
+                if ($property->isInitialized($service) && $property->getRawValue($service) === $worker) $property->setRawValue($service,$app);
+            }
+        }
+    }
+
     // For a boot hook: run $build only when the files under $paths (folders or files; default: the
     // project's database folder) or $key changed since the last build of the suite database. With null,
     // the files are the database folder, those PHP had loaded once $build ended and $also. The fingerprint is a
@@ -997,6 +1021,14 @@ final class Suite
         return hash('xxh128',serialize([$config,$app->databasePath(),$app['migrator']->paths()]));
     }
 
+    // A class or a trait of the project with an artisan() that is not Laravel's. Its types can be any, and PHP
+    // refuses a subclass whose own artisan() does not have them: UsesTemplateCopy is not for it.
+    public static function ownArtisan(string $type): bool
+    {
+        return method_exists($type,'artisan') &&
+            (new \ReflectionMethod($type,'artisan'))->getFileName()!==(new \ReflectionClass(InteractsWithConsole::class))->getFileName();
+    }
+
     // [template]: the class of a case that refreshes its database, with the trait that asks holdsTemplate().
     // A test case with its own artisan(), or with private members in its traits, stays as it is and migrates.
     public static function templateClass(string $class): string
@@ -1006,7 +1038,7 @@ final class Suite
         // It has the trait already.
         if (TestClass::has($class)) return $class;
         if (self::config()['template']===null || !self::$worker || !isset(class_uses_recursive($class)[RefreshDatabase::class]) ||
-            (new \ReflectionMethod($class,'artisan'))->getFileName()!==(new \ReflectionClass(InteractsWithConsole::class))->getFileName()) {
+            self::ownArtisan($class)) {
             return $classes[$class] = $class;
         }
         // Pest's hooks run with the scope of the test's class: in a subclass they do not reach its private
@@ -1444,11 +1476,17 @@ final class Suite
         require_once __DIR__.'/classes.php';
         require_once __DIR__.'/loose.php';
         require_once __DIR__.'/lifecycle.php';
+        require_once __DIR__.'/warm.php';
         self::hook('boot');
         $map = self::config()['contexts'] ?? null;
         $contexts = $map ? require $map : [];
         if (!is_array($contexts)) throw new \RuntimeException('The contexts map must return an array');
         return self::$contexts = $contexts;
+    }
+
+    public static function contexts(): array
+    {
+        return self::$contexts ?? throw new \LogicException('Suite not initialized');
     }
 
     // The context class of a test file, or null for a test that runs without Laravel.

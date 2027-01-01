@@ -145,6 +145,9 @@ test('a certificate bundle from elsewhere',function(){
     expect(openssl_pkcs12_read(base64_decode('$(base64 < "$dest/bundle.p12" | tr -d '\n')'),\$parts,'fixture'))->toBeTrue();
     expect(openssl_x509_parse(\$parts['cert'])['subject']['CN'])->toBe('bundle.invalid');
     expect(openssl_pkcs12_read('outside',\$none,'fixture'))->toBeFalse();
+    \$kept = ['x'];
+    expect(openssl_pkcs12_read('outside',\$kept,'fixture'))->toBeFalse();
+    expect(\$kept)->toBe(['x']);
 });
 PHP
 # A private key written in the test, and one that a function of the test returns.

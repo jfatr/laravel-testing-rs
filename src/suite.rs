@@ -3138,8 +3138,9 @@ fn failed_tests(
 fn untranslated(suite: &Suite, only: &[String]) -> Result<Vec<String>> {
     let excluded = suite.excluded()?;
     let mut found = Vec::new();
+    let includes = source::selection(only);
     for (path, row) in source::read_manifest(&suite.tests)? {
-        if !source::selected(only, &path) {
+        if !includes(&path) {
             continue;
         }
         let left_out = excluded.get(&path).map_or(&[][..], Vec::as_slice);
@@ -4280,37 +4281,40 @@ fn prepare(suite: &Suite, jobs: usize, files: &[String]) -> Result<()> {
 }
 
 // A partial translation rewrites the manifest without reordering the other rows.
-fn manifest_row(row: &Value) -> Result<String> {
+fn manifest_row(text: &mut Vec<u8>, row: &Value) -> Result<()> {
+    use serde::ser::SerializeMap;
     let row = row.as_object().context("manifest row")?;
-    let order = |key: &str| {
-        ["sha256", "cases", "inactive"]
-            .iter()
-            .position(|k| *k == key)
-            .unwrap_or(3)
-    };
-    let mut keys: Vec<&String> = row.keys().collect();
-    keys.sort_by_key(|key| order(key));
-    let fields = keys
-        .into_iter()
-        .map(|key| {
-            Ok(format!(
-                "{}:{}",
-                json!(key),
-                serde_json::to_string(&row[key])?
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(format!("{{{}}}", fields.join(",")))
+    let mut serializer = serde_json::Serializer::new(text);
+    let mut map = serde::Serializer::serialize_map(&mut serializer, Some(row.len()))?;
+    let first = ["sha256", "cases", "inactive"];
+    for key in first {
+        if let Some(value) = row.get(key) {
+            map.serialize_entry(key, value)?;
+        }
+    }
+    for (key, value) in row {
+        if !first.contains(&key.as_str()) {
+            map.serialize_entry(key, value)?;
+        }
+    }
+    map.end()?;
+    Ok(())
 }
 
-// One line per test file, as source.php writes them.
+// One line per test file, as source.php writes them. Write into the final buffer
+// so large manifests need no second copy for the rows or their fields.
 fn write_manifest(tests: &Path, manifest: &BTreeMap<String, Value>) -> Result<()> {
-    let rows = manifest
-        .iter()
-        .map(|(path, row)| Ok(format!("{}: {}", json!(path), manifest_row(row)?)))
-        .collect::<Result<Vec<_>>>()?;
-    let text = format!("{{\n{}\n}}\n", rows.join(",\n"));
-    write_changed(&[(tests.join("manifest.json"), text.into_bytes())])?;
+    let mut text = b"{\n".to_vec();
+    for (path, row) in manifest {
+        if text.len() > 2 {
+            text.extend_from_slice(b",\n");
+        }
+        serde_json::to_writer(&mut text, path)?;
+        text.extend_from_slice(b": ");
+        manifest_row(&mut text, row)?;
+    }
+    text.extend_from_slice(b"\n}\n");
+    write_changed(&[(tests.join("manifest.json"), text)])?;
     Ok(())
 }
 
@@ -4336,9 +4340,10 @@ fn lock(tests: &Path) -> Result<fs::File> {
 fn forget_deleted(root: &Path, tests: &Path, only: &[String]) -> Result<()> {
     let _lock = lock(tests)?;
     let mut manifest = manifest(tests)?;
+    let includes = source::selection(only);
     let deleted: Vec<String> = manifest
         .keys()
-        .filter(|path| source::selected(only, path) && !root.join(path).is_file())
+        .filter(|path| includes(path) && !root.join(path).is_file())
         .cloned()
         .collect();
     if deleted.is_empty() {
@@ -4465,10 +4470,11 @@ fn translate(suite: &Suite, jobs: usize, only: &[String]) -> Result<()> {
     if !only.is_empty() {
         source::merge(&suite.tests, stage.path())?;
     }
-    for path in kept.keys().filter(|path| source::selected(only, path)) {
+    let includes = source::selection(only);
+    for path in kept.keys().filter(|path| includes(path)) {
         let _ = fs::remove_file(source::rust_path(&suite.tests, path)?);
     }
-    kept.retain(|path, _| !source::selected(only, path));
+    kept.retain(|path, _| !includes(path));
     for path in source::shared_files(&suite.tests)
         .into_iter()
         .chain([suite.tests.join(source::ENUMS)])
@@ -4995,6 +5001,27 @@ mod tests {
         );
         assert_eq!(super::rejected(&source, &errors), ["tests/BTest.php"]);
         assert!(super::rejected(&source, "error: linking failed").is_empty());
+    }
+
+    #[test]
+    fn manifest_keeps_the_translators_field_order_and_escapes_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = BTreeMap::from([
+            (
+                "a\"b".to_string(),
+                json!({"other": 1, "inactive": [], "cases": [], "sha256": "x", "a": true}),
+            ),
+            ("c".to_string(), json!({"cases": []})),
+        ]);
+        super::write_manifest(dir.path(), &rows).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("manifest.json")).unwrap(),
+            r#"{
+"a\"b": {"sha256":"x","cases":[],"inactive":[],"other":1,"a":true},
+"c": {"cases":[]}
+}
+"#
+        );
     }
 
     #[test]

@@ -33,8 +33,6 @@ pub struct File {
     pub uses: Vec<String>,
     /// What Pest.php says for the files of some folders: these, the functions before each case, the classes.
     pub given: Vec<Given>,
-    pub before: Vec<Rc<Closure>>,
-    pub after: Vec<Rc<Closure>>,
     /// The names of `expect()->extend('name', ...)`: the translation writes what each one does where it is asked.
     pub expectations: HashSet<String>,
     /// What the file itself does when it is loaded.
@@ -170,8 +168,7 @@ impl<'a> Reader<'a> {
         };
         let mut inside = Inside::default();
         statements(&mut parser, &mut file, &mut inside, &space, false);
-        file.before = inside.before;
-        file.after = inside.after;
+        inside.give(&mut file, &BTreeSet::new());
         Ok(file)
     }
 }
@@ -300,11 +297,29 @@ fn imports(tokens: &[Token], uses: &mut Uses, functions: &mut Uses) {
     }
 }
 
-#[derive(Default, Clone)]
+/// The hooks of a file or of a `describe()`.
+#[derive(Default)]
 struct Inside {
     before: Vec<Rc<Closure>>,
     after: Vec<Rc<Closure>>,
+    /// Why the evaluator's parser doesn't read one of them.
+    unread: Option<String>,
     line: usize,
+}
+
+impl Inside {
+    /// To each case but these ones, when the level ends: Pest takes a hook that is written after the cases too.
+    fn give(self, file: &mut File, but: &BTreeSet<usize>) {
+        for (_, test) in file
+            .tests
+            .iter_mut()
+            .filter(|(line, _)| !but.contains(line))
+        {
+            test.before.splice(0..0, self.before.iter().cloned());
+            test.after.extend(self.after.iter().cloned());
+            test.unread = test.unread.take().or_else(|| self.unread.clone());
+        }
+    }
 }
 
 fn word_at(parser: &Parser, at: usize) -> &str {
@@ -491,9 +506,13 @@ fn statements(
                     parser.at += 1;
                 }
                 parser.at += 1;
-                let mut own = inside.clone();
+                let mut own = Inside {
+                    line: inside.line,
+                    ..Inside::default()
+                };
                 let before = file.tests.keys().copied().collect::<BTreeSet<_>>();
                 statements(parser, file, &mut own, space, true);
+                own.give(file, &before);
                 let end = parser.at;
                 skip(parser);
                 // `describe(...)->with(...)` gives its data to each one.
@@ -540,15 +559,15 @@ fn statements(
                             line,
                             Test {
                                 body: None,
-                                before: inside.before.clone(),
+                                before: Vec::new(),
                                 after: Vec::new(),
                                 data: Vec::new(),
                                 chain: None,
                                 unread: Some(error),
                             },
                         );
-                    } else if word == "beforeEach" {
-                        file.unread_functions.insert("beforeEach".into(), error);
+                    } else if matches!(word.as_str(), "beforeEach" | "afterEach") {
+                        inside.unread = Some(error);
                     }
                     skip(parser);
                     if parser.at == start {
@@ -645,15 +664,11 @@ fn top(statement: &Stmt, file: &mut File, inside: &mut Inside) {
                     .collect::<Vec<_>>()
             };
             let body = args.iter().find_map(closure);
-            let mut before = inside.before.clone();
-            before.extend(own("beforeEach"));
-            let mut after = own("after");
-            after.extend(inside.after.iter().cloned());
             let chained = body.is_none() || *first == "arch";
             let test = Test {
                 body,
-                before,
-                after,
+                before: own("beforeEach"),
+                after: own("after"),
                 data: with(expression),
                 chain: chained.then(|| expression.clone()),
                 unread: None,

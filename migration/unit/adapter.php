@@ -54,7 +54,17 @@ final class Registry
 
     public static function discard(object $value): void
     {
-        if (method_exists($value,'__destruct')) unset(self::$objects[self::handle($value)]);
+        if (self::releases($value)) unset(self::$objects[self::handle($value)]);
+    }
+
+    /** Whether the end of this object does something: it has a destructor or an open file, or an object of its own has. */
+    private static function releases(mixed $value, int $depth = 0): bool
+    {
+        if (is_resource($value)) return true;
+        if (is_object($value) && method_exists($value,'__destruct')) return true;
+        if ($depth>3 || !is_object($value) && !is_array($value) || $value instanceof \Illuminate\Contracts\Container\Container) return false;
+        foreach ((array)$value as $part) if (self::releases($part,$depth+1)) return true;
+        return false;
     }
 
     // Objects with a destructor, by handle, once the test body ended.
@@ -770,13 +780,14 @@ function watchQueries(mixed $expected, ?string $connection): void
             foreach (Registry::$queryCounts as $counter) {
                 if ($counter->dispatcher === $id && (!$counter->filter || $counter->db === $event->connection)) {
                     $counter->actual++;
+                    $counter->queries[] = $event->sql;
                 }
             }
         });
         $registered[$events] = true;
     }
     Registry::$queryCounts[] = (object)[
-        'expected'=>$expected, 'actual'=>0, 'db'=>$db,
+        'expected'=>$expected, 'actual'=>0, 'queries'=>[], 'db'=>$db,
         'dispatcher'=>spl_object_id($events), 'filter'=>$connection!==null,
     ];
 }
@@ -2169,6 +2180,9 @@ function responseJson(mixed $response, ?string $key): mixed
     return $response->json($key);
 }
 
+// The longest text that travels as its repeated part, as in runtime.rs.
+const MOST_REPEATED = 256<<20;
+
 // Compare in bounded chunks so a failed candidate never copies the entire fixture.
 function periodicString(string $value): ?string
 {
@@ -2201,14 +2215,14 @@ function token(array $words, int &$index, int $depth = 0): mixed
         return $data;
     }
     if ($word[0] === 'b') {
-        if (!preg_match('/^([a-f0-9]{2})([0-9]{4,8})$/D',$data,$run) || $run[2]<1024 || $run[2]>16777216) {
+        if (!preg_match('/^([a-f0-9]{2})([0-9]{4,9})$/D',$data,$run) || $run[2]<1024 || $run[2]>MOST_REPEATED) {
             throw new \RuntimeException('Invalid byte run');
         }
         return str_repeat(hex2bin($run[1]),(int)$run[2]);
     }
     if ($word[0] === 'p') {
-        if (!preg_match('/^([0-9]{5,8}):([a-f0-9]{0,1024}):([a-f0-9]{2,2048})$/D',$data,$m) ||
-            $m[1]<65536 || $m[1]>33554432 || strlen($m[2])%2 || strlen($m[3])%2) {
+        if (!preg_match('/^([0-9]{5,9}):([a-f0-9]{0,1024}):([a-f0-9]{2,2048})$/D',$data,$m) ||
+            $m[1]<65536 || $m[1]>MOST_REPEATED || strlen($m[2])%2 || strlen($m[3])%2) {
             throw new \RuntimeException('Invalid periodic string');
         }
         $head = hex2bin($m[2]);
@@ -2239,10 +2253,10 @@ function encode(mixed $value, int $depth = 0): string
     if (is_string($value) && strlen($value)<=512 && preg_match('/^[!-~]+$/D',$value)) {
         return 'u'.$value.' ';
     }
-    if (is_string($value) && ($size=strlen($value))>=1024 && $size<=16777216 && strspn($value,$value[0])===$size) {
+    if (is_string($value) && ($size=strlen($value))>=1024 && $size<=MOST_REPEATED && strspn($value,$value[0])===$size) {
         return 'b'.bin2hex($value[0]).$size.' ';
     }
-    if (is_string($value) && strlen($value)>=65536 && strlen($value)<=33554432) {
+    if (is_string($value) && strlen($value)>=65536 && strlen($value)<=MOST_REPEATED) {
         $compact = periodicString($value);
         if ($compact!==null) return $compact;
     }
@@ -3067,7 +3081,8 @@ function runSession(array $streams, mixed $context, bool $octane): void
         if ($octane && $line === false) throw new \Error('Incomplete Octane task');
         foreach (Registry::$queryCounts as $counter) {
             if ($counter->expected !== $counter->actual) {
-                throw new \RuntimeException("Expected {$counter->expected} database queries, observed {$counter->actual}");
+                throw new \RuntimeException("Expected {$counter->expected} database queries, observed {$counter->actual}".
+                    implode('',array_map(static fn(string $sql): string=>"\n  ".mb_strimwidth(preg_replace('/\s+/',' ',$sql) ?? $sql,0,300,'…'),$counter->queries)));
             }
         }
         if (class_exists(\Mockery::class,false)) {

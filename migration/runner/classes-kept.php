@@ -13,7 +13,7 @@ final class KeptClasses
     private const ROOTS = ['laravel/framework','laravel/octane','phpunit/phpunit','pestphp/pest','mockery/mockery','fakerphp/faker'];
     private static ?array $folders = null; // folder of a package => true
     private static string $of = ''; // the packages and the doubles that a list is of
-    private static array $doubled = []; // short name of a class => true
+    private static ?array $doubled = null; // short name of a class => true
     private static array $known = [];
     private static array $before = [];
 
@@ -60,6 +60,13 @@ final class KeptClasses
         $kept = json_encode(['of'=>self::$of,'classes'=>array_keys(self::$known)],JSON_THROW_ON_ERROR);
         if ($kept===@file_get_contents($file)) return;
         if (@file_put_contents("$file.".getmypid(),$kept)!==false) @rename("$file.".getmypid(),$file);
+    }
+
+    /** One of these classes that a test doubles, or null. */
+    public static function double(array $names, string $root, array $tests): ?string
+    {
+        self::$doubled ??= self::doubled($root,$tests);
+        return array_find($names,static fn(string $name): bool => isset(self::$doubled[substr((string)strrchr('\\'.$name,'\\'),1)]));
     }
 
     private static function load(array $names): void

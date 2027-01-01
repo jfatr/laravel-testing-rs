@@ -396,7 +396,15 @@ pub fn only_if_changed(condition: &str, columns: &str) -> bool {
     };
     let compared: Vec<String> = options.split(" or ").filter_map(other).collect();
     // A null is another value too, which `!=` does not say.
-    let is_change = |option: &str| other(option).is_some() || option.strip_suffix(" is null").is_some_and(|column| compared.iter().any(|known| known == column));
+    // `($7 and team_id is not null)` of one set as `case when $3 then null else team_id end`.
+    let is_emptied = |option: &str| {
+        let column = option.strip_prefix('(').and_then(|option| option.strip_suffix(" is not null)")?.split_once(" and ")).filter(|(asked, _)| is_number(asked));
+        column.is_some_and(|(_, column)| {
+            let emptied = |set: &str| set.strip_prefix(&format!("{column} = case when ")).and_then(|set| set.strip_suffix(&format!(" then null else {column} end"))).is_some_and(is_number);
+            columns.split(", ").any(emptied)
+        })
+    };
+    let is_change = |option: &str| other(option).is_some() || is_emptied(option) || option.strip_suffix(" is null").is_some_and(|column| compared.iter().any(|known| known == column));
     !compared.is_empty() && options.split(" or ").all(is_change) && compared.iter().all(|column| columns.split(", ").any(|set| set.split_once(" = ").is_some_and(|(name, _)| name == column)))
 }
 

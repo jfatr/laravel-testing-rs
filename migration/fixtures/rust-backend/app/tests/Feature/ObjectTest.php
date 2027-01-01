@@ -4,6 +4,7 @@ use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Notifications\AnonymousNotifiable;
 use Illuminate\Support\Facades\Facade;
+use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Fluent;
 use Laravel\Octane\Events\RequestHandled;
 use Laravel\Octane\Events\RequestReceived;
@@ -27,6 +28,35 @@ it('runs a program', function () {
         ->and(trim(Programs::output(['/bin/pwd'])))->toBe(getcwd())
         ->and(Programs::code('no-such-program-anywhere'))->toBe(127)
         ->and(Programs::shell('printf %s "$TWO" | tr a-z A-Z', ['TWO' => 'loud']))->toBe('LOUD');
+});
+
+it('gives a program the environment of the tests', function () {
+    $shown = 'printf "%s %s %s" "$APP_ENV" "${DB_DATABASE%_test_*}" "$FROM_THE_TEST"';
+
+    // The .env of the project names another database.
+    expect(Programs::shell($shown, []))->toBe('testing port_testing ')
+        ->and(Programs::shell($shown, ['APP_ENV' => 'other']))->toBe('other port_testing ')
+        ->and(Programs::output(['php', 'artisan', 'config:show', 'database.connections.pgsql.database'], base_path()))->toContain('port_testing')
+        ->and(Programs::output(['php', 'artisan', 'env'], base_path()))->toContain('[testing]');
+
+    // Symfony takes one of the process only when $_SERVER has it, and $_ENV goes first.
+    putenv('FROM_THE_TEST=process');
+    $process = Programs::shell($shown, []);
+    $_SERVER['FROM_THE_TEST'] = 'server';
+    $server = Programs::shell($shown, []);
+    $_ENV['FROM_THE_TEST'] = 'env';
+    $env = Programs::shell($shown, []);
+    putenv('FROM_THE_TEST');
+    unset($_SERVER['FROM_THE_TEST'], $_ENV['FROM_THE_TEST']);
+
+    expect([$process, $server, $env, Programs::shell($shown, [])])
+        ->toBe(['testing port_testing ', 'testing port_testing process', 'testing port_testing env', 'testing port_testing ']);
+});
+
+it('gives the programs of the application the environment of the tests', function () {
+    $this->getJson('/api/surroundings')->assertOk()->assertJsonPath('said', "testing port_testing\n");
+    Process::fake(['other*' => 'none']);
+    $this->getJson('/api/surroundings')->assertOk()->assertJsonPath('said', "testing port_testing\n");
 });
 
 it('gets the exception of a program that fails', function () {

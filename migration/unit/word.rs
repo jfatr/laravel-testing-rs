@@ -230,7 +230,7 @@ fn save(document: &Value, path: &Value) -> Result<()> {
     files.push(xml("word/numbering.xml", format!("<w:numbering {NAMES}/>")));
     files.push(xml("word/settings.xml", format!("<w:settings {word}><w:defaultTabStop w:val=\"708\"/><w:updateFields w:val=\"false\"/><w:zoom w:percent=\"100\"/></w:settings>")));
     let entries: Vec<(Vec<u8>, Vec<u8>)> = pictures.into_iter().chain(files.into_iter().map(|(name, content)| (name.into_bytes(), content.into_bytes()))).collect();
-    super::php("file_put_contents($path, $content)", vec![path.clone(), Text(super::spreadsheets::zipped(&entries)?)])?;
+    super::write_file(path, &super::spreadsheets::zipped(&entries)?, "->save()")?;
     Ok(())
 }
 

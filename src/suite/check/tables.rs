@@ -106,23 +106,42 @@ pub fn read(sources: &[(String, String)]) -> anyhow::Result<Tables> {
 }
 
 /// The constants with a text or a list of texts. Two files may give the same name to different ones: each has its own
-/// before those of the others.
+/// before those of the others, and a module within a file has its own before those of the file.
 #[derive(Default)]
 struct Words {
     all: HashMap<String, Vec<String>>,
     own: HashMap<(String, String), Vec<String>>,
+    /// The module or the file that each module is in.
+    outer: HashMap<String, String>,
     module: String,
 }
 
 impl Words {
     fn get(&self, module: &str, name: &syn::Ident) -> Option<&Vec<String>> {
         let name = name.to_string();
-        let own = self.own.get(&(module.to_owned(), name.clone()));
-        own.or_else(|| self.all.get(&name))
+        let mut module = Some(module.to_owned());
+        while let Some(within) = module {
+            module = self.outer.get(&within).cloned();
+            if let Some(own) = self.own.get(&(within, name.clone())) {
+                return Some(own);
+            }
+        }
+        self.all.get(&name)
     }
 }
 
 impl<'a> Visit<'a> for Words {
+    fn visit_item_mod(&mut self, item: &'a syn::ItemMod) {
+        let name = item.ident.to_string();
+        if name == "rust_backend" || name == self.module {
+            return visit::visit_item_mod(self, item);
+        }
+        let outer = std::mem::replace(&mut self.module, name.clone());
+        // Two files may have a module of the same name: the first one says where it is.
+        self.outer.entry(name).or_insert_with(|| outer.clone());
+        visit::visit_item_mod(self, item);
+        self.module = outer;
+    }
     fn visit_item_const(&mut self, item: &'a syn::ItemConst) {
         let mut found = Texts::default();
         found.visit_expr(&item.expr);
@@ -188,8 +207,11 @@ fn add(module: &str, sig: &syn::Signature, block: &syn::Block, words: &Words, ta
             ));
         }
     }
+    // Its name is that of the class.
+    let makes = sig.ident == "http_exception";
     let Some(name) = params.iter().position(|(name, kind)| {
-        kind.contains("str")
+        !makes
+            && kind.contains("str")
             && matches!(name.as_str(), "name" | "method" | "operation" | "formatter")
     }) else {
         return constructor(module, sig, block, words, &params, tables);
@@ -210,7 +232,9 @@ fn add(module: &str, sig: &syn::Signature, block: &syn::Block, words: &Words, ta
         .iter()
         .find(|(name, _)| *name == own)
         .map(|(_, on)| *on);
-    let sort = if owner.is_some() || params.iter().any(|(name, _)| name == "target") {
+    // `method(class, properties, name, args)` is of an object too, already open.
+    let of_object = |name: &str| matches!(name, "target" | "properties");
+    let sort = if owner.is_some() || params.iter().any(|(name, _)| of_object(name)) {
         Sort::Method
     } else if by_class {
         Sort::Static
@@ -421,7 +445,13 @@ fn constructor(
     let own = sig.ident.to_string();
     let makes = matches!(
         own.as_str(),
-        "construct" | "new_of_test" | "new_date" | "exception" | "thrown" | "reflection"
+        "construct"
+            | "new_of_test"
+            | "new_date"
+            | "exception"
+            | "http_exception"
+            | "thrown"
+            | "reflection"
     );
     if !makes || !params.iter().any(|(name, _)| name == "class") {
         return;
@@ -429,7 +459,13 @@ fn constructor(
     let mut reader = Reader {
         module,
         words,
-        name: "class".into(),
+        // That one gets the class without its namespace too.
+        name: if own == "http_exception" {
+            "name"
+        } else {
+            "class"
+        }
+        .into(),
         arms: Vec::new(),
         class: None,
         on: None,
@@ -537,12 +573,14 @@ impl Reader<'_> {
     // False for a pattern that takes any text.
     fn collect(&self, pat: &Pat, found: &mut BTreeSet<String>) -> bool {
         match pat {
-            Pat::Lit(lit) => {
-                if let Lit::Str(text) = &lit.lit {
+            Pat::Lit(lit) => match &lit.lit {
+                Lit::Str(text) => {
                     found.insert(text.value());
+                    true
                 }
-                true
-            }
+                // `true`, of what a function says of the class: it names none.
+                _ => false,
+            },
             Pat::Or(any) => any.cases.iter().all(|case| self.collect(case, found)),
             Pat::Paren(inner) => self.collect(&inner.pat, found),
             Pat::Reference(inner) => self.collect(&inner.pat, found),
@@ -834,7 +872,9 @@ impl Reader<'_> {
     /// What the value is, where the evaluator asks it before it looks for the method.
     fn receiver(&self, test: &Expr) -> Option<&'static str> {
         let code = test.to_token_stream().to_string();
-        if code.starts_with('!') || self.on.is_some_and(|on| on != "Object") {
+        // `if *key == text("__travel")`, among those of an array: it is that, and not a list.
+        let marked = self.on == Some("List") && code.contains("\"__");
+        if code.starts_with('!') || !marked && self.on.is_some_and(|on| on != "Object") {
             return self.on;
         }
         const SIGNS: &[(&str, &str)] = &[
@@ -1253,6 +1293,22 @@ pub fn removed(translation: &str) -> BTreeSet<String> {
     found
 }
 
+/// The checks that the translation writes itself, by the names that compiler.php compares: `'assertGuest'` and
+/// `'toMatchArray'`. It leaves to PHP, and says so, a case with a form of one that it doesn't write.
+pub fn written(compiler: &str) -> BTreeSet<String> {
+    let of_check = |name: &str| {
+        ["assert", "to"].iter().any(|start| {
+            name.strip_prefix(start)
+                .is_some_and(|rest| rest.starts_with(|first: char| first.is_ascii_uppercase()))
+        }) && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    };
+    compiler
+        .split('\'')
+        .filter(|name| of_check(name))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The names that a file of the project's helpers registers: the texts that begin a pair. And those of the methods that
 /// it gives to an object, as `toSql()`.
 pub fn helpers(code: &str) -> anyhow::Result<BTreeSet<String>> {
@@ -1481,6 +1537,52 @@ mod tests {
         }
     }
 
+    /// `may_be_thrown(&class)` is no class by its name.
+    #[test]
+    fn what_is_asked_of_a_class_is_no_name_of_it() {
+        let code = r#"
+            fn method(target: &Value, name: &str, args: &[Value]) -> Option<Value> {
+                if let ("getMessage" | "getCode", [], true) = (name, args, may_be_thrown(&class)) {
+                    return Some(Null);
+                }
+                None
+            }
+        "#;
+        let tables = read(&[("language".to_owned(), code.to_owned())]).unwrap();
+        let arms = &tables.all["language::method"].arms;
+        assert_eq!(named(arms, "getMessage").len(), 1);
+        assert!(arms.iter().all(|arm| arm.class.is_none()));
+    }
+
+    /// And a module within a file, whose method takes the class and what the object has.
+    #[test]
+    fn a_module_within_a_file_has_its_own_constants() {
+        let inner = r#"
+            const WAITS: &str = "Waits";
+            pub mod tools {
+                pub const RESPONSE: &str = "Mcp";
+                pub fn method(class: &str, properties: &[(String, Value)], name: &str, args: &[Value]) -> Option<Value> {
+                    match (class, name, args) {
+                        (RESPONSE, "isError", []) => Some(Null),
+                        (WAITS, "wait", []) => Some(Null),
+                        _ => None,
+                    }
+                }
+            }
+        "#;
+        let other = r#"const RESPONSE: &str = "Symfony"; const WAITS: &str = "Other";"#;
+        let sources = [
+            ("language".to_owned(), inner.to_owned()),
+            ("steps".to_owned(), other.to_owned()),
+        ];
+        let tables = read(&sources).unwrap();
+        let table = &tables.all["tools::method"];
+        assert!(table.sort == Sort::Method);
+        for (arm, class) in table.arms.iter().zip(["Mcp", "Waits"]) {
+            assert_eq!(arm.class, Some(BTreeSet::from([class.to_owned()])));
+        }
+    }
+
     #[test]
     fn the_names_that_a_macro_of_the_helpers_writes_are_read() {
         let found = helpers(
@@ -1582,10 +1684,17 @@ mod tests {
         ] {
             assert!(has("Text", name), "->{name}() of a date");
         }
+        for name in ["second", "minutes", "months"] {
+            assert!(has("Travel", name), "$this->travel()->{name}()");
+        }
         assert!(has("List", "crossJoin"));
         let of_text = &tables.all["language::in_php::Str"];
         assert!(of_text.sort == Sort::Static && !named(&of_text.arms, "kebab").is_empty());
         assert!(!has("Text", "addFortnight"));
+        let exceptions = &tables.all["language::http_exception"];
+        assert!(
+            exceptions.sort == Sort::New && !named(&exceptions.arms, "HttpException").is_empty()
+        );
     }
 
     #[test]

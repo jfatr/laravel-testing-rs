@@ -10,6 +10,26 @@ trait UnitSources
     public ?string $applicationRoot = null;
     private array $applicationMethods = [];
 
+    // The checks on calls use class kinds, parents, trait adaptations and parameter
+    // signatures. Keep those, without retaining every method body until translation ends.
+    private static function signatures(T\ClassLike $node): T\ClassLike
+    {
+        $methods = $node->getMethods();
+        $node = clone $node;
+        $node->stmts = $node->getTraitUses();
+        foreach ($methods as $method) {
+            $method = clone $method;
+            $method->stmts = null;
+            $method->attrGroups = [];
+            $method->returnType = null;
+            foreach ($method->params as $i=>$param) {
+                $method->params[$i] = new PhpParser\Node\Param($param->var, byRef:$param->byRef, variadic:$param->variadic);
+            }
+            $node->stmts[] = $method;
+        }
+        return $node;
+    }
+
     // By-reference parameters of an application method, read on demand through
     // its PSR-4 path. Calls that pass something other than a local stay as they are.
     private function applicationOutputs(string $owner,string $method): ?array
@@ -28,7 +48,7 @@ trait UnitSources
                 $tree=(new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\NameResolver))->traverse($this->sourceTree($source,$path));
                 $node=(new PhpParser\NodeFinder)->findFirst($tree,static fn($n)=>$n instanceof T\ClassLike &&
                     (string)($n->namespacedName ?? '')===$owner);
-                if ($node) $this->applicationMethods[$key]=[hash('sha256',$source),$node];
+                if ($node) $this->applicationMethods[$key]=[hash('sha256',$source),self::signatures($node)];
             }
         }
         if (!$entry=$this->applicationMethods[$key]) return null;

@@ -36,12 +36,16 @@ pub struct Input {
     pub assumed: Vec<String>,
     /// The folder with factories.rs and app.rs.
     pub facts: PathBuf,
+    /// The source of the packages in Rust that may bring commands.
+    pub packages: Vec<PathBuf>,
     pub jobs: String,
     /// The evaluator: each module of migration/unit with its code, and testing.rs and runtime.rs.
     pub evaluator: Vec<(String, String)>,
     pub natives: Vec<String>,
     /// migration/unit/project-methods.php, which takes out of the tests what Rust has none of.
     pub translation: String,
+    /// compiler.php, which writes the body of each case.
+    pub compiler: String,
     /// The class of the test case of each file and the traits that Pest.php gives it.
     pub bases: BTreeMap<String, Vec<String>>,
     /// The files in PHP that all the tests share.
@@ -114,11 +118,13 @@ pub fn check(input: &Input) -> Result<Vec<Checked>> {
     let natives: Vec<&str> = input.natives.iter().map(String::as_str).collect();
     let natives = facts::natives(&natives)?;
     let removed = tables::removed(&input.translation);
+    let written = tables::written(&input.compiler);
     let mut facts = facts::Facts::read(&facts::Places {
         facts: &input.facts,
         helpers: input.helpers.as_deref(),
         root: &input.root,
         krate: &input.krate,
+        packages: &input.packages,
         jobs: &input.jobs,
     })?;
     facts.helpers.extend(input.assumed.iter().cloned());
@@ -143,6 +149,7 @@ pub fn check(input: &Input) -> Result<Vec<Checked>> {
                             &reader.file,
                             &methods,
                             &removed,
+                            &written,
                         );
                         let mut found = Vec::new();
                         loop {
@@ -152,8 +159,7 @@ pub fn check(input: &Input) -> Result<Vec<Checked>> {
                             };
                             found.push((
                                 at,
-                                of_file(input, &known, path, cases)
-                                    .with_context(|| path.clone())?,
+                                whatever(path, cases, || of_file(input, &known, path, cases)),
                             ));
                         }
                     })
@@ -211,27 +217,59 @@ impl Shared {
     }
 }
 
-/// The line of PHP of each function of a file of tests in Rust, and the file that has it.
-fn lines_of(code: &str) -> HashMap<String, (String, usize)> {
+/// What a file of tests in Rust says of one of its functions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Place {
+    /// The line of its test in PHP.
+    Line(usize),
+    /// The translation has no form for it.
+    Left(Whose, &'static str),
+}
+
+/// What the translation writes in a case that it has no form for, or that isn't one of the application.
+const LEFT: &[(&str, Whose, &str)] = &[
+    (
+        "\"WholeTest::run(",
+        Whose::Translator,
+        "a case that the translation leaves whole to PHP",
+    ),
+    (
+        "Err(\"Untranslated: ",
+        Whose::Translator,
+        "a case that the translation has without its data",
+    ),
+    ("check_architecture(", Whose::Php, "arch()"),
+];
+
+/// The place of each function of a file of tests in Rust. The rows of a dataset come one after another below the line of
+/// their test, and a case that the translation leaves comes with no line at all, so its body tells it from a row.
+fn places_of(code: &str) -> HashMap<String, Place> {
     let mut found = HashMap::new();
     let mut last = None;
+    let mut function = None;
     for line in code.lines() {
         if let Some(comment) = line.strip_prefix("// ") {
             let place = comment
                 .rsplit_once(" (")
                 .and_then(|(_, place)| place.strip_suffix(')'));
-            if let Some((file, line)) = place.and_then(|place| place.rsplit_once(".php:"))
+            if let Some((_, line)) = place.and_then(|place| place.rsplit_once(".php:"))
                 && let Ok(line) = line.parse::<usize>()
             {
-                last = Some((file.to_owned(), line));
+                last = Some(line);
             }
         } else if let Some(rest) = line
             .strip_prefix("pub fn ")
             .or_else(|| line.strip_prefix("fn "))
             .or_else(|| line.strip_prefix("pub async fn "))
-            && let (Some(end), Some(place)) = (rest.find('('), &last)
         {
-            found.insert(rest[..end].to_owned(), place.clone());
+            function = rest.find('(').map(|end| &rest[..end]);
+            if let (Some(name), Some(line)) = (function, last) {
+                found.insert(name.to_owned(), Place::Line(line));
+            }
+        } else if let Some(name) = function
+            && let Some((_, whose, why)) = LEFT.iter().find(|(mark, ..)| line.contains(mark))
+        {
+            found.insert(name.to_owned(), Place::Left(*whose, why));
         }
     }
     found
@@ -239,26 +277,40 @@ fn lines_of(code: &str) -> HashMap<String, (String, usize)> {
 
 const UNPLACED: (Whose, &str) = (Whose::Unknown, "a case that isn't found in its file");
 
-/// What a case is that the translation gives without its line of PHP.
-fn unplaced(code: &str, function: &str) -> (Whose, &'static str) {
-    let Some((_, body)) = code.split_once(&format!("fn {function}(")) else {
-        return UNPLACED;
-    };
-    let body = body.split_once("\n}").map_or(body, |(body, _)| body);
-    if body.contains("\"WholeTest::run(") {
-        (
-            Whose::Translator,
-            "a case that the translation leaves whole to PHP",
-        )
-    } else if body.contains("check_architecture(") {
-        (Whose::Php, "arch()")
-    } else {
-        UNPLACED
-    }
-}
-
 /// The reasons of a case, and the helpers that it asks.
 type Found = (Reasons, BTreeSet<String>);
+
+/// What a file gives, or why the check stopped at it: one file never leaves the others without an answer.
+fn whatever(
+    path: &str,
+    cases: &[Case],
+    check: impl FnOnce() -> Result<Vec<Checked>>,
+) -> Vec<Checked> {
+    let why = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)) {
+        Ok(Ok(found)) => return found,
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(said) => said
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| said.downcast_ref::<&str>().map(|said| (*said).to_owned()))
+            .unwrap_or_default(),
+    };
+    eprintln!("The check stopped at {path}: {why}");
+    let why = (
+        Whose::Unknown,
+        "a file at which the check stopped".to_owned(),
+    );
+    cases
+        .iter()
+        .map(|case| Checked {
+            file: path.to_owned(),
+            test: case.test.clone(),
+            name: case.name.clone(),
+            reasons: Reasons::from([(why.clone(), When::Sure)]),
+            asked: BTreeSet::new(),
+        })
+        .collect()
+}
 
 fn of_file(input: &Input, known: &walk::Known, path: &str, cases: &[Case]) -> Result<Vec<Checked>> {
     let checked = |case: &Case, (reasons, asked): Found| Checked {
@@ -282,10 +334,17 @@ fn of_file(input: &Input, known: &walk::Known, path: &str, cases: &[Case]) -> Re
                 .unwrap_or(Path::new(path)),
         )
         .with_extension("rs");
-    let translated = fs::read_to_string(&rust).ok();
-    let places = translated.as_deref().map(lines_of).unwrap_or_default();
+    let places = fs::read_to_string(&rust)
+        .map(|code| places_of(&code))
+        .unwrap_or_default();
     let code = fs::read_to_string(input.root.join(path)).with_context(|| format!("read {path}"))?;
-    let lines: BTreeSet<usize> = places.values().map(|(_, line)| *line).collect();
+    let lines: BTreeSet<usize> = places
+        .values()
+        .filter_map(|place| match place {
+            Place::Line(line) => Some(*line),
+            Place::Left(..) => None,
+        })
+        .collect();
     let is_known = known_classes(known.facts);
     let reader = files::Reader::new(&is_known);
     let file = match reader.read(
@@ -354,12 +413,16 @@ fn of_file(input: &Input, known: &walk::Known, path: &str, cases: &[Case]) -> Re
     let mut done: HashMap<usize, Found> = HashMap::new();
     let mut all = Vec::with_capacity(cases.len());
     for case in cases {
-        let Some((_, line)) = places.get(&case.function) else {
-            let (whose, why) = translated
-                .as_deref()
-                .map_or(UNPLACED, |code| unplaced(code, &case.function));
-            all.push(checked(case, alone(whose, why)));
-            continue;
+        let line = match places.get(&case.function) {
+            Some(Place::Line(line)) => line,
+            left => {
+                let (whose, why) = match left {
+                    Some(Place::Left(whose, why)) => (*whose, *why),
+                    _ => UNPLACED,
+                };
+                all.push(checked(case, alone(whose, why)));
+                continue;
+            }
         };
         let reasons = done.entry(*line).or_insert_with(|| {
             let mut walk = walk::Walk::new(known, &file, lineage.clone());

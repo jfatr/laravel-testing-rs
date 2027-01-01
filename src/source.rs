@@ -51,6 +51,22 @@ pub fn selected(paths: &[String], file: &str) -> bool {
         })
 }
 
+/// A cold run can select every file by name. Index those names once per manifest
+/// scan instead of comparing every row with the entire list.
+pub fn selection(paths: &[String]) -> impl Fn(&str) -> bool {
+    let index =
+        (paths.len() > 8).then(|| paths.iter().map(String::as_str).collect::<BTreeSet<_>>());
+    move |file| match &index {
+        None => selected(paths, file),
+        Some(index) => {
+            index.contains(file)
+                || file
+                    .match_indices('/')
+                    .any(|(end, _)| index.contains(&file[..end]))
+        }
+    }
+}
+
 /// `cases`: the only cases to run of the files it has; the other files run whole.
 /// `excluded`: the tests of each file whose group phpunit.xml leaves out of the suite.
 /// `fresh`: the files whose cases each run in a new PHP process.
@@ -66,8 +82,9 @@ pub fn generate(
     // A folder's tests share binaries. Cases that need their own PHP process keep
     // a binary from sharing the pool's boot, so their files go apart.
     let mut groups: BTreeMap<(String, bool), Vec<TestFile>> = BTreeMap::new();
+    let includes = selection(only);
     for (path, mut row) in read_manifest(dir)? {
-        if !selected(only, &path) {
+        if !includes(&path) {
             continue;
         }
         if let Some(left_out) = excluded.get(&path)
@@ -1738,6 +1755,26 @@ fn aligned(code: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn indexed_selection_matches_files_and_whole_folders() {
+        let mut paths: Vec<_> = (0..20).map(|i| format!("tests/{i}Test.php")).collect();
+        paths.extend(["tests/Feature".into(), "tests/Feature/One".into()]);
+        for list in [&paths[..], &paths[..1], &[]] {
+            let includes = super::selection(list);
+            for file in [
+                "tests/0Test.php",
+                "tests/11Test.php",
+                "tests/Feature/Two/Test.php",
+                "tests/Features/One.php",
+                "tests/Feature",
+                "tests/1Test.php.bak",
+                "tests",
+            ] {
+                assert_eq!(includes(file), super::selected(list, file), "{file}");
+            }
+        }
+    }
+
     #[test]
     fn shared_helper_closures_keep_generated_locations() -> Result<()> {
         let dir = tempfile::tempdir()?;

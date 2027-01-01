@@ -48,8 +48,30 @@ DB_USERNAME=suite
 DB_PASSWORD=
 ENV
 cp app/.env app/.env.testing
+# The database that no test and no program of theirs may use.
+echo 'DB_DATABASE=of_development' >> app/.env
 
 suite() { "$bin" laravel-test suite "$@"; }
+php "$fixtures/../casts.php" app "$fixtures/../../runner/factories.php"
+# A command that only its run can build, and that no test uses.
+mkdir -p app/app/Console/Commands
+cat > app/app/Console/Commands/Unbuilt.php <<'PHP'
+<?php
+
+namespace App\Console\Commands;
+
+use Illuminate\Console\Command;
+use Symfony\Component\Console\Attribute\AsCommand;
+
+#[AsCommand(name: 'unbuilt')]
+class Unbuilt extends Command
+{
+    public function __construct()
+    {
+        throw new \RuntimeException('UNBUILT_TOKEN is not set');
+    }
+}
+PHP
 # SQLite executes the SQL Rust prepared on the case's PDO, including databases in memory.
 cp data/SqliteRowsTest.php app/tests/Feature/
 sqlite_case=tests/Feature/SqliteRowsTest.php
@@ -75,7 +97,7 @@ done
 rm app/tests/Feature/SqliteRowsTest.php
 
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=325 rows=333
+cases=344 rows=352
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
@@ -140,7 +162,7 @@ cp fakes/*.php app/tests/Feature/
 suite translate
 suite contexts
 if suite pipeline --output fakes-out tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php > php-fakes.log 2>&1; then cat php-fakes.log; exit 1; fi
-grep -q '86 passed, 0 skipped, 30 failed of 116 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
+grep -q '89 passed, 0 skipped, 30 failed of 119 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
 
 # An application in Rust that keeps the language it answers in elsewhere leaves APP_LOCALE as it was: nobody chose that one.
 cp language/LanguageTest.php app/tests/Feature/
@@ -157,10 +179,12 @@ rm app/tests/Feature/LanguageTest.php
 cp lost/ClosedConnectionTest.php app/tests/Feature/
 suite translate
 export PGHOST=127.0.0.1 PGPORT=$port PGUSER=suite
+# Without the place that the project has for a double of the commands.
+sed '/"Artisan::double"/d' helpers.rs > helpers.new && mv helpers.new helpers.rs
 # In one run, which compiles the four files once.
 if rust tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
 found() { [[ $(grep -cE "$2" fails.log) == "$1" ]] || { cat fails.log; echo "Expected $1 of: $2"; exit 1; }; }
-found 1 'test result: FAILED\. 0 passed; 117 failed; 0 ignored'
+found 1 'test result: FAILED\. 0 passed; 120 failed; 0 ignored'
 found 1 "^it .*: the PostgreSQL server closed the case's connection"
 found 25 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
 # What the page answered takes lines of its own between the name of the case and this.
@@ -168,14 +192,15 @@ found 1 '\[last request: GET /api/rate -> 500: .+\]$'
 found 1 '^it .*: Method critical\(\) should be called exactly 1 times but called 0 times'
 found 1 "^it .*: the application in Rust lacks the class App.Support.Counter: register it in the project's helpers \(resolve\(Counter\)\)"
 found 1 "^it .*: the application in Rust lacks the method Till->total\(\): register it in the project's helpers"
-found 1 '^Of 117 that failed, [0-9]+ need PHP, 2 lack a class of the application in Rust and [0-9]+ fail for another reason'
+found 1 "^it expects no command .*: the application in Rust lacks the method Artisan::double: register it in the project's helpers \(Artisan::shouldReceive\)"
+found 1 '^Of 120 that failed, [0-9]+ need PHP, 3 lack a class of the application in Rust and [0-9]+ fail for another reason'
 found 1 '^it fails in what it leaves for the end: .*It ends badly'
 found 4 '^it .*: needs PHP \(.* with a callback'
 found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
 found 2 "^it .*: needs PHP \(.* doesn't tell the PHP class of"
 found 2 '^it .*: needs PHP \(.*Bus::fake\(\).* after the application dispatched'
 found 3 '^it .*: needs PHP \((Check|Tidy)Account is unique'
-found 6 "^it .*: needs PHP \(.*(which have one short name|their names don't tell)"
+found 7 "^it .*: needs PHP \(.*(which have one short name|their names don't tell)"
 found 1 '^it runs a command .*: the application in Rust has no command `inspire`, which'
 found 3 '^it .*: needs PHP \(.* reads a binding of a query'
 found 3 '^it .*: needs PHP \(->(cursor|lazy)\(\) that is kept'
@@ -192,6 +217,7 @@ found 2 '^it .*: needs PHP \(.*whether two queries, or two requests, are equal'
 found 1 '^it .*: needs PHP \(a loose comparison\): .*clone'
 found 1 '^it .*: needs PHP \(.*what the test keeps in Context'
 found 1 '^it .*: needs PHP \(.*after the application ran'
+found 1 '^it .*: needs PHP \(the headers of an upload that the function of buildTemporaryUploadUrlsUsing\(\) gives'
 found 1 '^it .*: needs PHP \(.*a clone of \$this->jsonApi\(\)'
 found 1 '^it .*: needs PHP \(.*seal\(\)'
 found 1 '^it .*: needs PHP \(.*->named\(\) of a double that expects none'

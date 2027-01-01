@@ -45,8 +45,12 @@ pub fn app_job(class: &str) -> Option<&'static AppJob> {
         let mut found = crate::app_jobs::JOBS.iter().filter(|job| is(job));
         found.next().filter(|_| found.next().is_none())
     };
-    // The first name of the documentation is whose port it is; the others may be of jobs that it only mentions.
-    only(&|job| job.says.first() == Some(&class)).or_else(|| only(&|job| plain(job.name) == plain(class)))
+    // The first name of the documentation is whose port it is; the others may be of jobs that it only mentions, unless the
+    // project has a helper that says how the fields of this class are in the job.
+    let is_told = || ["fields", "params"].iter().any(|of| helper(&format!("{class}::{of}")).is_some());
+    only(&|job| job.says.first() == Some(&class))
+        .or_else(|| only(&|job| plain(job.name) == plain(class)))
+        .or_else(|| only(&|job| job.says.contains(&class)).filter(|_| is_told()))
 }
 
 /// The class in PHP of a job that the queue names, when it is one.
@@ -345,7 +349,7 @@ fn errors() -> Option<&'static Errors> {
 /// What a job threw, as the exception that PHP throws.
 pub fn exception(error: &laravel::Error) -> Box<dyn std::error::Error> {
     let message = text(&error.to_string());
-    let class = errors().and_then(|errors| (errors.class_of)(error));
+    let class = errors().and_then(|errors| (errors.class_of)(error)).map(super::language::whole_name);
     // One of the test itself, that a listener or a double threw into the application, has in PHP the class that it had.
     #[cfg(rust_data)]
     if let Some(thrown) = class.is_none().then(|| super::thrown_by_the_test(&error.to_string())).flatten() {

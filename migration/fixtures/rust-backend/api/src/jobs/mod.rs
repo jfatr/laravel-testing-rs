@@ -4,6 +4,18 @@ use laravel::model::update;
 use laravel::prelude::*;
 use laravel::queue::{Queueable, job};
 
+/// What `App\Exceptions\NotEnoughSeats` is in PHP.
+#[derive(Debug)]
+pub struct NotEnoughSeats;
+
+impl std::fmt::Display for NotEnoughSeats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Nobody is called so.")
+    }
+}
+
+impl std::error::Error for NotEnoughSeats {}
+
 #[derive(Queueable)]
 pub struct RenameAccount {
     pub id: i64,
@@ -13,6 +25,9 @@ pub struct RenameAccount {
 #[job]
 impl RenameAccount {
     async fn handle(self) -> laravel::Result<()> {
+        if self.name.is_empty() {
+            return Err(NotEnoughSeats.into());
+        }
         let mut user = User::find_or_fail(self.id).await?;
         update!(user { name: self.name }).await?;
         Ok(())
@@ -54,4 +69,21 @@ pub struct RefreshAccount {
 #[job]
 impl RefreshAccount {
     async fn handle(self) {}
+}
+
+/// `WarnAccount`, and `WarnAccountAgain` when it is not the first time.
+#[derive(Queueable)]
+pub struct WarnAccount {
+    pub id: i64,
+    pub again: bool,
+}
+
+#[job]
+impl WarnAccount {
+    async fn handle(self) -> laravel::Result<()> {
+        let mut user = User::find_or_fail(self.id).await?;
+        let name = if self.again { "warned again" } else { "warned" };
+        update!(user { name: name }).await?;
+        Ok(())
+    }
 }

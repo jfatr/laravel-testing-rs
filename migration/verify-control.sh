@@ -51,9 +51,18 @@ final class Restore {
     public function __destruct() { Ledger::$log[] = 'restored'; }
 }
 PHP
-cat "$dest/sample/app/Ledger.php" <(tail -n +3 "$dest/sample/app/Restore.php") > "$dest/ledger.php"
+cat > "$dest/sample/app/Holder.php" <<'PHP'
+<?php
+namespace App;
+final class Holder {
+    private array $held;
+    public function __construct() { $this->held = [new Restore]; }
+}
+PHP
+cat "$dest/sample/app/Ledger.php" <(tail -n +3 "$dest/sample/app/Restore.php") <(tail -n +3 "$dest/sample/app/Holder.php") > "$dest/ledger.php"
 cat > "$dest/sample/tests/Unit/LedgerTest.php" <<'PHP'
 <?php
+use App\Holder;
 use App\Ledger;
 use App\Restore;
 function fillLedger(Ledger $ledger): array {
@@ -80,6 +89,9 @@ test('an exception leaves and closes a generator',function(){
 test('unset runs a fixture destructor',function(){
     $restore=new Restore;
     unset($restore);
+    expect(Ledger::take())->toBe(['restored']);
+    $holder=new Holder;
+    unset($holder);
     expect(Ledger::take())->toBe(['restored']);
 });
 PHP

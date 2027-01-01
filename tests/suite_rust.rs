@@ -12,8 +12,8 @@ while [ "$1" = -d ]; do shift 2; done
 [ -n "$CALLS" ] && echo "${1##*/}" >> "$CALLS"
 case "$1" in
     -r) printf "$IDENTITY" ;;
-    *factories.php) : > "$last" ;;
-    *browser-app.php) mkdir -p "$last" && : > "$last/app.rs" && : > "$last/typed.rs" ;;
+    *factories.php) printf '%s' "$FACTS" > "$last" ;;
+    *browser-app.php) mkdir -p "$last" && printf '%s' "$APP_FACTS" > "$last/app.rs" && : > "$last/typed.rs" ;;
     *models.php) mkdir -p "$last" ;;
     *databases.php) printf "$DATABASES" ;;
     *browser-schema.php)
@@ -28,6 +28,7 @@ esac
 /// Stands for `cargo test --exact NAMES`: says that it started, waits up to 3 s for the file
 /// $WAIT_FOR, as a build of the dependencies does, and only then reads the tests, as rustc does.
 const CARGO: &str = r#"#!/bin/sh
+[ "$1" = metadata ] && { printf '%s' "$METADATA"; exit 0; }
 [ -n "$STARTED" ] && : > "$STARTED"
 if [ -n "$WAIT_FOR" ]; then
     tries=0
@@ -40,6 +41,8 @@ for name; do
     echo "ran $name"
     if [ -n "$SKIP" ]; then
         printf 'skip\t%s\t%s\n' "$name" "$SKIP" >> "$LARAVEL_TESTING_RS_RUST_FAILURES"
+    else
+        echo pass >> "$LARAVEL_TESTING_RS_RUST_FAILURES"
     fi
     echo "test $name ... ok"
     if [ -n "$LEFT" ]; then sleep 20 2> /dev/null & fi
@@ -96,6 +99,9 @@ fn suite_rust(base: &Path, file: &str) -> Command {
         .env_remove("STARTED")
         .env_remove("WAIT_FOR")
         .env_remove("CALLS")
+        .env_remove("FACTS")
+        .env_remove("APP_FACTS")
+        .env_remove("METADATA")
         .env_remove("DATABASES")
         .env_remove("IDENTITY")
         .env_remove("REFUSED")
@@ -206,6 +212,15 @@ it('lacks a class', function () {
     expect(resolve(App\Pricing::class)->of(7))->toBe(70);
 });
 
+it('lacks an object of a package', function () {
+    expect(resolve(Acme\Maps\Atlas::class))->not->toBeNull();
+});
+
+it('lacks a method of an object with a name', function () {
+    app('invoice-import')->process();
+    app('invoice-import')->postProcess();
+});
+
 it('has a function that the evaluator lacks', function () {
     $this->getJson('/v1/invoices')->assertOk();
     expect(no_such_function('a'))->toBe('b');
@@ -233,15 +248,25 @@ it('has the rows of a generator', function (string $word) {
     );
     write(
         &base.join("translated/Alpha.rs"),
-        "// has every step (Alpha.php:3)\npub fn ready() {}\n// waits for the port (Alpha.php:8)\npub fn port() {}\n// lacks a class (Alpha.php:13)\npub fn class() {}\n// has a function that the evaluator lacks (Alpha.php:17)\npub fn translator() {}\n// is about the source (Alpha.php:22)\npub fn php() {}\n// depends on a value (Alpha.php:26)\npub fn unknown() {}\n// has the rows of a generator (Alpha.php:31)\npub fn yielded() {}\n",
+        "// has every step (Alpha.php:3)\npub fn ready() {}\n// waits for the port (Alpha.php:8)\npub fn port() {}\n// lacks a class (Alpha.php:13)\npub fn class() {}\n// lacks an object of a package (Alpha.php:17)\npub fn package() {}\n// lacks a method of an object with a name (Alpha.php:21)\npub fn named() {}\n// has a function that the evaluator lacks (Alpha.php:26)\npub fn translator() {}\n// is about the source (Alpha.php:31)\npub fn php() {}\n// depends on a value (Alpha.php:35)\npub fn unknown() {}\n// has the rows of a generator (Alpha.php:40)\npub fn yielded() {}\n",
     );
     write(
         &base.join("translated/manifest.json"),
-        r#"{"tests/Alpha.php": {"cases": [["ready", "has every step"], ["port", "waits for the port"], ["class", "lacks a class"], ["translator", "has a function"], ["php", "is about the source"], ["unknown", "depends on a value"], ["yielded", "has the rows of a generator"]]}}"#,
+        r#"{"tests/Alpha.php": {"cases": [["ready", "has every step"], ["port", "waits for the port"], ["class", "lacks a class"], ["package", "lacks an object of a package"], ["named", "lacks a method of an object with a name"], ["translator", "has a function"], ["php", "is about the source"], ["unknown", "depends on a value"], ["yielded", "has the rows of a generator"]]}}"#,
     );
     write(
         &base.join("api/src/routes.rs"),
         "pub fn routes(route: &mut Router) {\n    route.prefix(\"/v1/orders\").group(|route| {\n        route.get(\"/\", index);\n        route.get(\"/{order}\", show);\n    });\n}\n",
+    );
+
+    write(
+        &base.join("helpers.rs"),
+        "pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)> {\n    vec![(\"invoice-import->process\", process)]\n}\n",
+    );
+    let config = std::fs::read_to_string(base.join("laravel-testing.toml")).unwrap();
+    write(
+        &base.join("laravel-testing.toml"),
+        &format!("{config}helpers = \"helpers.rs\"\n"),
     );
 
     let output = suite_rust(base, "tests/Alpha.php")
@@ -283,6 +308,8 @@ it('has the rows of a generator', function (string $word) {
             "class",
             "Pricing->of(); the service Pricing",
         ),
+        ("Alpha__package", "class", "the service Atlas"),
+        ("Alpha__named", "class", "invoice-import->postProcess()"),
         (
             "Alpha__translator",
             "translator",
@@ -301,11 +328,647 @@ it('has the rows of a generator', function (string $word) {
         expected.map(|(test, verdict, reasons)| (test.into(), verdict.into(), reasons.into()))
     );
     assert!(
-        stdout.contains("7 cases")
-            && stdout.contains("Ready: 2 cases, and 3 with those that lack only a class"),
+        stdout.contains("9 cases")
+            && stdout.contains("Ready: 2 cases, and 5 with those that lack only a class"),
         "{stdout}"
     );
     assert!(!base.join(".laravel-test/rust/tests/suite.rs").exists());
+}
+
+/// A file of tests of `--check`: the code before its cases, and each one with what it is and why.
+type Checked<'a> = (&'a str, &'a [(&'a str, &'a str, &'a str)]);
+
+/// Writes the files as the translation would, checks them, and compares what is said of each case.
+fn checked(base: &Path, files: &[Checked], run: impl Fn(&mut Command)) {
+    let mut manifest = serde_json::Map::new();
+    let mut expected = Vec::new();
+    for (name, (head, cases)) in ["Alpha", "Beta", "Gamma"].iter().zip(files) {
+        let mut php = format!("<?php\n\n{head}\n");
+        let mut rust = String::new();
+        let mut rows = Vec::new();
+        for (at, (code, verdict, reasons)) in cases.iter().enumerate() {
+            let line = php.lines().count() + 1;
+            if let Some(body) = code.strip_prefix("// left: ") {
+                rust += &format!(
+                    "\n// case {at}\npub fn case_{at}() -> Result<()> {{\n    {body}\n}}\n"
+                );
+            } else {
+                php += &format!("it('is case {at}', {code};\n");
+                rust += &format!(
+                    "\n// is case {at} ({name}.php:{line})\npub fn case_{at}() -> Result<()> {{\n}}\n"
+                );
+            }
+            rows.push(serde_json::json!([
+                format!("case_{at}"),
+                format!("is case {at}")
+            ]));
+            let mut reasons: Vec<&str> = reasons.split("; ").collect();
+            reasons.sort();
+            expected.push(format!("{name} {code}: {verdict} [{}]", reasons.join("; ")));
+        }
+        write(&base.join(format!("app/tests/{name}.php")), &php);
+        write(&base.join(format!("translated/{name}.rs")), &rust);
+        manifest.insert(
+            format!("tests/{name}.php"),
+            serde_json::json!({"cases": rows}),
+        );
+    }
+    write(
+        &base.join("translated/manifest.json"),
+        &serde_json::Value::Object(manifest).to_string(),
+    );
+    let mut command = suite_rust(base, "tests");
+    command.args(["--check", "--report", "check.jsonl"]);
+    run(&mut command);
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let codes = files
+        .iter()
+        .flat_map(|(_, cases)| cases.iter().map(|(code, ..)| code));
+    let rows = std::fs::read_to_string(base.join("check.jsonl")).unwrap();
+    let found: Vec<String> = rows
+        .lines()
+        .zip(codes)
+        .map(|(row, code)| {
+            let row: serde_json::Value = serde_json::from_str(row).unwrap();
+            let reasons = row["reasons"].as_array().unwrap().iter();
+            let mut reasons: Vec<&str> = reasons.map(|one| one["what"].as_str().unwrap()).collect();
+            reasons.sort();
+            format!(
+                "{} {code}: {} [{}]",
+                row["test"].as_str().unwrap().split_once("__").unwrap().0,
+                row["verdict"].as_str().unwrap(),
+                reasons.join("; ")
+            )
+        })
+        .collect();
+    let wrong: Vec<_> = found
+        .iter()
+        .zip(&expected)
+        .filter(|(one, other)| one != other)
+        .collect();
+    assert!(
+        wrong.is_empty() && found.len() == expected.len(),
+        "{wrong:#?}"
+    );
+}
+
+/// A case is ready only when each of its steps is one that the evaluator answers: what the check can't follow is unknown.
+#[test]
+fn check_says_of_no_case_that_it_is_ready_without_following_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    write(
+        &base.join("translated/contexts.answers.json"),
+        r#"{"files": {"tests/Alpha.php": {"base": "Tests\\TestCase", "traits": []}, "tests/Beta.php": {"base": "Tests\\TestCase", "traits": []}}}"#,
+    );
+    let facts = r#"
+pub static TEST_METHODS: &[(&str, &str, &str)] = &[
+    ("Tests\\TestCase", "setUp", "function ($case) {\n    $case->boot();\n}"),
+    ("Tests\\TestCase", "boot", "function ($case) {\n    no_such_boot();\n}"),
+    ("Tests\\TestCase", "guest", "function ($case) {\n    $case->assertGuest();\n}"),
+    ("Tests\\Concerns\\Boots", "setUpBoots", "function ($case) {\n    no_such_trait();\n}"),
+];
+pub static TEST_CLASSES: &[(&str, &str)] = &[
+    ("Tests\\Requests\\NoteRequestFactory", "extends \\Worksome\\RequestFactories\\RequestFactory { public function definition(): array { return ['name' => $this->faker->word()]; } }"),
+    ("Tests\\Requests\\PageRequestFactory", "{ public function definition(): array { return []; } }"),
+    ("Tests\\Requests\\App\\NamedFactory", "extends \\Worksome\\RequestFactories\\RequestFactory { public function definition(): array { return ['name' => no_such_definition()]; } }"),
+];
+pub static DATA_CLASSES: &[laravel_data::DataClass] = &[
+    laravel_data::DataClass { name: "App\\Data\\Page", gap: "", from_array: false, array: "", constructor: "", methods: &[], new: "", properties: &[
+        ("size", &["App\\Data\\Size"], false, true, None, ["", "", ""]),
+        ("either", &["App\\Data\\Size", "string"], false, true, None, ["", "", ""])
+    ], before: &[] },
+    laravel_data::DataClass { name: "App\\Data\\Size", gap: "", from_array: false, array: "", constructor: "", methods: &[], new: "", properties: &[
+        ("width", &["int"], false, true, None, ["", "", ""])
+    ], before: &[] },
+    laravel_data::DataClass { name: "App\\Data\\Cast", gap: "", from_array: false, array: "", constructor: "", methods: &[], new: "", properties: &[
+        ("at", &["string", "!cast"], false, true, None, ["", "", ""])
+    ], before: &[] },
+    laravel_data::DataClass { name: "App\\Data\\Own", gap: "a constructor that does more", from_array: false, array: "its own toArray()", constructor: "", methods: &[], new: "", properties: &[], before: &[] },
+];
+pub static REQUEST_FACTORIES: &[(&str, &str)] = &[
+    ("App\\BillRequest", "Tests\\Requests\\App\\NamedFactory"),
+];
+"#;
+    let untranslated = "// left: Err(\"Untranslated: unavailable data set\".into())";
+    let whole = "// left: let result = php!(app, \"WholeTest::run($test, $row, 0)\")?;";
+    let alpha: &[(&str, &str, &str)] = &[
+        // setUp() goes on without what stops there, and the case that asks for the same stops.
+        ("fn () => expect(1)->toBe(1))", "ready", "no_such_boot()"),
+        ("fn () => $this->boot())", "translator", "no_such_boot()"),
+        // What a branch may reach, and then the case itself.
+        (
+            "function () { if (time() > 1) { lacking(); } lacking(); })",
+            "translator",
+            "no_such_boot(); no_such_function()",
+        ),
+        // Deeper than the check goes, and one that calls itself.
+        (
+            "fn () => deep1())",
+            "unknown",
+            "no_such_boot(); calls deeper than the check follows",
+        ),
+        ("fn () => again(3))", "ready", "no_such_boot()"),
+        // Two calls to itself in each call, every one with functions of its own.
+        (
+            "fn () => fork(fn () => 1))",
+            "unknown",
+            "no_such_boot(); calls deeper than the check follows; more calls than the check follows",
+        ),
+        // The checks that the translation writes itself, which the evaluator lacks in a method of the tests.
+        (
+            "function () { $this->assertGuest(); expect(['a' => 1])->toMatchArray(['a' => 1]); })",
+            "ready",
+            "no_such_boot()",
+        ),
+        (
+            "fn () => $this->guest())",
+            "translator",
+            "$this->assertGuest(); no_such_boot()",
+        ),
+        // The package of JSON:API gives the same response.
+        (
+            "function () { $read = fn () => $this->get('/'); LaravelJsonApi\\Testing\\TestResponse::cast($read())->willSeeResourceType('notes'); })",
+            "port",
+            "no_such_boot(); the route GET /",
+        ),
+        // The faker is the same one by its own name, and another class's isn't.
+        (
+            "function () { $faker = Faker\\Factory::create('es_ES'); $faker->regexify('[A-Z]{2}'); $faker->dateTimeBetween('-1 year', 'now'); })",
+            "ready",
+            "no_such_boot()",
+        ),
+        (
+            "fn () => Faker\\Factory::create()->no_such_word())",
+            "translator",
+            "->no_such_word() of the faker; no_such_boot()",
+        ),
+        (
+            "fn () => Acme\\Factory::create()->regexify('[A-Z]{2}'))",
+            "translator",
+            "->regexify(), which the evaluator has, of a value that only a run says; Factory::create(); no_such_boot()",
+        ),
+        // A method by a name that the function has when the call leaves it out.
+        ("fn () => asked())", "ready", "no_such_boot()"),
+        (
+            "fn () => lacks())",
+            "translator",
+            "->no_such_word() of the faker; no_such_boot()",
+        ),
+        (
+            "fn () => lacks(word: 'x'))",
+            "translator",
+            "->no_such_word() of the faker; no_such_boot()",
+        ),
+        ("fn () => lacks('x', 'word'))", "ready", "no_such_boot()"),
+        (
+            "fn () => lacks(...array_reverse(['word', 'x'])))",
+            "unknown",
+            "a method whose name only a run says; no_such_boot()",
+        ),
+        (
+            "fn () => asked(getenv('NAMED')))",
+            "unknown",
+            "a method whose name only a run says; no_such_boot()",
+        ),
+        // Each turn of a list that is written whole, and those that may not come.
+        (
+            "function () { foreach (['word', 'no_such_word'] as $name) { fake()->{$name}(); } })",
+            "translator",
+            "->no_such_word() of the faker; no_such_boot()",
+        ),
+        (
+            "function () { foreach (['word', 'no_such_word'] as $name) { fake()->{$name}(); if (time() > 1) { break; } } })",
+            "unknown",
+            "->no_such_word() of the faker; no_such_boot()",
+        ),
+        (
+            "function () { foreach (['faker', 'word'] as $name) { $this->{$name}; } $name = 'faker'; $this->{$name}->no_such_word(); })",
+            "translator",
+            "->no_such_word() of the faker; no_such_boot()",
+        ),
+        // What a property of a data object holds, and the array that the evaluator makes of one.
+        (
+            "function () { $page = App\\Data\\Page::from([]); $name = 'size'; $page->{$name}?->toArray(); $page->toArray(); })",
+            "ready",
+            "no_such_boot()",
+        ),
+        (
+            "fn () => App\\Data\\Page::from([])->either->toArray())",
+            "unknown",
+            "->toArray(), which the evaluator has, of a value that only a run says; no_such_boot()",
+        ),
+        (
+            "fn () => App\\Data\\Cast::from([])->toArray())",
+            "unknown",
+            "->toArray() of Cast, which has more than data; no_such_boot()",
+        ),
+        (
+            "fn () => App\\Data\\Own::from([])->toArray())",
+            "class",
+            "Own->toArray(); Own::from(); no_such_boot()",
+        ),
+        (
+            "fn () => fake()->dateTimeBetween('-1 year', 'now')->format('Y'))",
+            "ready",
+            "no_such_boot()",
+        ),
+        (
+            "fn () => fake()->word()->format('Y'))",
+            "unknown",
+            "->format(), which the evaluator has, of a value that only a run says; no_such_boot()",
+        ),
+        // The factory of a request is that of the tests with its name, or the one that it names.
+        (
+            "fn () => App\\Http\\Requests\\NoteRequest::factory()->state(['name' => 'a'])->create())",
+            "ready",
+            "no_such_boot()",
+        ),
+        (
+            "fn () => App\\BillRequest::factory()->create())",
+            "translator",
+            "no_such_boot(); no_such_definition()",
+        ),
+        (
+            "fn () => App\\Http\\Requests\\PageRequest::factory())",
+            "class",
+            "PageRequest::factory(); no_such_boot()",
+        ),
+        (
+            "fn () => App\\Http\\Requests\\NoteRequest::factory(2))",
+            "class",
+            "NoteRequest::factory(); no_such_boot()",
+        ),
+        // The clock: what waits for its unit, and the date that it stops at.
+        (
+            "function () { $this->travel(5)->minutes(); $this->freezeTime()->addMinutes(2); })",
+            "ready",
+            "no_such_boot()",
+        ),
+        (
+            "fn () => $this->travel(5)->fortnights())",
+            "translator",
+            "$this->travel()->fortnights(); no_such_boot()",
+        ),
+        // Assertions by names that nothing has, and by those that the translation counts.
+        (
+            "fn () => Illuminate\\Support\\Facades\\Bus::assertBatched(fn ($batch) => true))",
+            "translator",
+            "no_such_boot(); Bus::assertBatched()",
+        ),
+        (
+            "fn () => Illuminate\\Support\\Facades\\Http::assertSequencesAreEmpty())",
+            "translator",
+            "no_such_boot(); Http::assertSequencesAreEmpty()",
+        ),
+        (
+            "fn () => Illuminate\\Support\\Facades\\Queue::assertClosurePushed())",
+            "translator",
+            "no_such_boot(); Queue::assertClosurePushed()",
+        ),
+        (
+            "fn () => Illuminate\\Support\\Facades\\Exceptions::bogus())",
+            "translator",
+            "no_such_boot(); Exceptions::bogus()",
+        ),
+        (
+            "function () { Illuminate\\Support\\Facades\\Exceptions::fake(); Illuminate\\Support\\Facades\\Exceptions::assertNothingReported(); })",
+            "ready",
+            "no_such_boot()",
+        ),
+        (
+            "function () { Illuminate\\Support\\Facades\\Mail::fake(); Illuminate\\Support\\Facades\\Mail::assertQueued('App\\Mail\\Bill', fn ($mail) => true); Illuminate\\Support\\Facades\\Mail::assertQueuedTimes('App\\Mail\\Bill', 2); })",
+            "ready",
+            "no_such_boot()",
+        ),
+        (
+            "fn () => $this->assertBogus(1))",
+            "translator",
+            "no_such_boot(); $this->assertBogus()",
+        ),
+        (
+            "fn () => $this->assertSame(1, 1))",
+            "ready",
+            "no_such_boot()",
+        ),
+        (
+            "fn () => expect(1)->toBogus(1))",
+            "translator",
+            "no_such_boot(); expect()->toBogus()",
+        ),
+        // Doubles: what Mockery has, what the test told them, and nothing else.
+        (
+            "fn () => Mockery::mock('Acme\\X')->shouldReceive('a')->bogus())",
+            "translator",
+            "no_such_boot(); ->bogus() of a double",
+        ),
+        (
+            "function () { $it = Mockery::mock('Acme\\X'); $it->shouldReceive('send')->once()->andReturn(1); expect($it->send())->toBe(1); })",
+            "ready",
+            "no_such_boot()",
+        ),
+        // A method that the evaluator has of another kind of value.
+        (
+            "fn () => request()->merge(['a' => 1]))",
+            "unknown",
+            "no_such_boot(); ->merge() of an object of Laravel, which the evaluator has of other values",
+        ),
+        // Functions by their names.
+        (
+            "fn () => array_map('no_such_callback', [1]))",
+            "translator",
+            "no_such_boot(); no_such_callback()",
+        ),
+        (
+            "fn () => call_user_func('no_such_callback', 1))",
+            "translator",
+            "no_such_boot(); no_such_callback()",
+        ),
+        (
+            "fn () => array_map(no_such_callback(...), [1]))",
+            "unknown",
+            "no_such_boot(); no_such_callback()",
+        ),
+        (
+            "fn () => array_map('lacking', [1]))",
+            "translator",
+            "no_such_boot(); no_such_function()",
+        ),
+        (
+            "fn () => expect(array_map('strtoupper', ['a']))->toBe(['A']))",
+            "ready",
+            "no_such_boot()",
+        ),
+        // PHP throws there, and the other cases have their answer.
+        (
+            "fn () => with(...[]))",
+            "translator",
+            "no_such_boot(); with() without arguments",
+        ),
+        // A dataset that only a run reads says nothing of the parameters after it.
+        (
+            "function (string $word, $date) { $date->addDay(); })->with(fn () => [['x']])->with([[now()]])",
+            "unknown",
+            "no_such_boot(); ->addDay(), which the evaluator has, of a value that only a run says",
+        ),
+        // What the translation leaves is not the case before it.
+        (
+            whole,
+            "translator",
+            "a case that the translation leaves whole to PHP",
+        ),
+        (
+            untranslated,
+            "translator",
+            "a case that the translation has without its data",
+        ),
+    ];
+    let head = {
+        let deep: String = (1..60)
+            .map(|at| format!("function deep{at}() {{ return deep{}(); }}\n", at + 1))
+            .collect();
+        format!(
+            "{deep}function deep60() {{ no_such_end(); }}\nfunction again($n) {{ return $n > 0 ? again($n - 1) : 0; }}\nfunction lacking() {{ no_such_function(); }}\nfunction asked(string $named = 'word') {{ return fake()->{{$named}}(); }}\nfunction lacks($word = null, string $named = 'no_such_word') {{ return fake()->{{$named}}(); }}\nfunction fork($f) {{ fork(fn () => $f); fork(fn () => $f); }}\n"
+        )
+    };
+    let beta = [(
+        "fn () => expect(1)->toBe(1))",
+        "translator",
+        "no_such_boot(); no_such_trait()",
+    )];
+    // The hooks of a file and of a group count wherever they are.
+    let gamma = [
+        (
+            "fn () => expect(1)->toBe(1)); beforeEach(function () { no_such_before(); })",
+            "translator",
+            "no_such_after(); no_such_before()",
+        ),
+        (
+            "fn () => expect(1)->toBe(1)); afterEach(fn () => no_such_after())",
+            "translator",
+            "no_such_after(); no_such_before()",
+        ),
+    ];
+    checked(
+        base,
+        &[
+            (&head, alpha),
+            ("use Tests\\Concerns\\Boots;\nuses(Boots::class);\n", &beta),
+            ("", &gamma),
+        ],
+        |command| {
+            command.env("FACTS", facts);
+        },
+    );
+}
+
+/// The application in Rust has the routes and the commands that its source says in any of its ways.
+#[test]
+fn check_reads_each_way_to_write_a_route_and_a_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    write(
+        &base.join("api/src/routes.rs"),
+        r#"
+pub fn routes(route: &mut Router) {
+    route.resource("photos", Resource::new().index(list).show(view));
+    route.resource("photos.notes", Resource::new().store(add));
+    route.resource("drafts", Resource::new().index(list)).except(Action::Index);
+    resource!(handlers::albums);
+    resource!(labels::{index});
+    route.redirect("/old", "/new");
+    route.prefix("admin").group(|route| {
+        route.get("plain", plain);
+    });
+    cache.put("kept", value);
+}
+"#,
+    );
+    write(
+        &base.join("api/src/handlers/albums.rs"),
+        "pub async fn index() {}\npub async fn destroy() {}\n",
+    );
+    write(
+        &base.join("api/src/commands.rs"),
+        "#[command(description = \"x\", name = \"later:named\")]\nfn a() {}\n#[command(\"first:named\")]\nfn b() {}\n// #[command(name = \"commented:out\")]\n#[cfg(test)]\nmod tests {\n    #[command(\"of:tests\")]\n    fn c() {}\n}\n",
+    );
+    write(
+        &base.join("package/src/lib.rs"),
+        "#[command(name = \"cache:clear\")]\nstruct Clear;\n",
+    );
+    let metadata = serde_json::json!({"packages": [{
+        "name": "laravel-rust",
+        "manifest_path": base.join("package/Cargo.toml"),
+        "dependencies": [],
+    }]});
+    let get = |path: &str| format!("fn () => $this->get('{path}'))");
+    let runs = |name: &str| format!("fn () => $this->artisan('{name}'))");
+    let asked = [
+        (get("/photos"), "ready", ""),
+        (get("/photos/7"), "ready", ""),
+        (
+            get("/photos/7/edit"),
+            "port",
+            "the route GET /photos/{id}/edit",
+        ),
+        (
+            "fn () => $this->post('/photos/7/notes'))".to_owned(),
+            "ready",
+            "",
+        ),
+        (get("/drafts"), "unknown", "the route GET /drafts"),
+        (get("/albums"), "ready", ""),
+        (
+            "fn () => $this->delete('/albums/7'))".to_owned(),
+            "ready",
+            "",
+        ),
+        (get("/albums/7"), "port", "the route GET /albums/{id}"),
+        (get("/labels"), "ready", ""),
+        (get("/old"), "ready", ""),
+        (get("/admin/plain"), "ready", ""),
+        (
+            "fn () => $this->put('/kept'))".to_owned(),
+            "port",
+            "the route PUT /kept",
+        ),
+        (runs("later:named"), "ready", ""),
+        (runs("first:named"), "ready", ""),
+        (runs("cache:clear"), "ready", ""),
+        (runs("commented:out"), "port", "the command commented:out"),
+        (runs("of:tests"), "port", "the command of:tests"),
+    ];
+    let asked: Vec<_> = asked
+        .iter()
+        .map(|(code, verdict, why)| (code.as_str(), *verdict, *why))
+        .collect();
+    checked(base, &[("", &asked)], |command| {
+        command.env("METADATA", metadata.to_string());
+    });
+}
+
+/// A resource of JSON:API has the writes that its source asks for. One that the application in PHP lacks too isn't
+/// missing: the refusal is what the test expects.
+#[test]
+fn check_knows_what_a_resource_lets_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    write(
+        &base.join("api/src/resources.rs"),
+        r#"
+impl Resource for Coin {
+    const TYPE: &'static str = "coins";
+}
+impl Resource for Mint {
+    const TYPE: &'static str = "mints";
+}
+pub fn resources(server: &mut Resources<'_>) {
+    server.resource::<Coin>().store_with(create).update();
+    server.resource::<Mint>();
+}
+"#,
+    );
+    let facts = r#"
+pub static PATHS: &[(&str, &str, &[&str])] = &[
+    ("GET|HEAD", "^/v1/coins/(?P<coin>[^/]++)$", &[]),
+    ("POST", "^/v1/coins$", &[]),
+    ("PATCH", "^/v1/coins/(?P<coin>[^/]++)$", &[]),
+    ("GET|HEAD", "^/v1/mints/(?P<mint>[^/]++)$", &[]),
+    ("POST", "^/v1/mints$", &[]),
+    ("PATCH", "^/v1/mints/(?P<mint>[0-9]+)$", &[]),
+    ("GET|HEAD", "^/v1/notes$", &[]),
+    ("PUT", "^/v1/mints/(?P<mint>[0-9]+)/keys/(?P<key>[a-z]+)$", &[]),
+];
+"#;
+    let asked = [
+        ("fn () => $this->post('/v1/coins'))", "ready", ""),
+        ("fn () => $this->patch('/v1/coins/7'))", "ready", ""),
+        ("fn () => $this->get('/v1/mints/7'))", "ready", ""),
+        (
+            "fn () => $this->post('/v1/mints'))",
+            "port",
+            "the route POST /v1/mints",
+        ),
+        (
+            "fn () => $this->patch('/v1/mints/' . random_int(1, 9)))",
+            "port",
+            "the route PATCH /v1/mints/{id}",
+        ),
+        // Neither of them has it.
+        ("fn () => $this->delete('/v1/mints/7'))", "ready", ""),
+        (
+            "fn () => $this->delete('/v1/mints/' . random_int(1, 9)))",
+            "ready",
+            "",
+        ),
+        ("fn () => $this->post('/v1/nowhere'))", "ready", ""),
+        // PHP says 405 of it, and the one in Rust 404.
+        (
+            "fn () => $this->post('/v1/notes'))",
+            "port",
+            "the route POST /v1/notes",
+        ),
+        (
+            "fn () => $this->put('/v1/mints/' . random_int(1, 9) . '/keys/' . Str::random(3)))",
+            "port",
+            "the route PUT /v1/mints/{id}/keys/{id}",
+        ),
+        // Nothing says that what isn't known is an id.
+        (
+            "fn () => $this->delete('/v1/mints/7/' . random_int(1, 9)))",
+            "port",
+            "the route DELETE /v1/mints/{id}/{id}",
+        ),
+    ];
+    checked(base, &[("", &asked)], |command| {
+        command.env("APP_FACTS", facts);
+    });
+}
+
+/// `--check` takes [[rust.not_applicable]] as a run does: it says how many it leaves out, and refuses an old entry.
+#[test]
+fn check_says_what_does_not_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    project(base);
+    let config = base.join("laravel-testing.toml");
+    let whole = std::fs::read_to_string(&config).unwrap();
+    let apart = |name: &str| {
+        format!(
+            "{whole}\n[[rust.not_applicable]]\ntests = \"tests/Beta.php\"\nname = \"{name}\"\nreason = \"it reads the PHP\"\n"
+        )
+    };
+    let check = || suite_rust(base, "tests").arg("--check").output().unwrap();
+
+    write(&config, &apart("it works"));
+    let output = check();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout.contains("1 cases")
+            && stdout.contains("1 don't apply to the application in Rust")
+            && stdout.contains("it reads the PHP"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    write(&config, &apart("it is gone"));
+    let output = check();
+    assert!(
+        !output.status.success()
+            && String::from_utf8_lossy(&output.stderr).contains("matches no case"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// The facts of the application come from its tests and languages too, so a change of one reads them again.

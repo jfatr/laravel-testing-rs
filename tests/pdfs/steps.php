@@ -26,6 +26,16 @@ $long = static function (): string {
 
     return $pdf->Output('S');
 };
+$again = static function (): string {
+    $pdf = new FPDF;
+    $pdf->SetCompression(false);
+    $pdf->AddPage();
+    foreach ([['Arial', 12], ['ARIAL', 12], ['Helvetica', 12], ['helvetica', 0], ['Courier', 0], ['Courier', 12]] as [$font, $size]) {
+        $pdf->SetFont($font, '', $size);
+    }
+
+    return $pdf->Output('S');
+};
 $pages = static fn (string $pdf): int => (new \setasign\Fpdi\Fpdi)->setSourceFile(\setasign\Fpdi\PdfParser\StreamReader::createByString($pdf));
 $why = static function (callable $made): string {
     try {
@@ -56,5 +66,5 @@ return json_encode([
     }),
     'nothing' => $why(static fn () => $pages("%PDF-1.7\nnot really a pdf")),
     'newer' => $why(static fn () => $pages("%PDF-1.5\n{$object}startxref\n9\n%%EOF")),
-    'files' => array_map(static fn (string $pdf) => preg_replace('/CreationDate .*/', 'CreationDate', $pdf), [$twice(), $long()]),
+    'files' => array_map(static fn (string $pdf) => preg_replace('/CreationDate .*/', 'CreationDate', $pdf), [$twice(), $long(), $again()]),
 ]);

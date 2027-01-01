@@ -228,6 +228,49 @@ pub fn static_call(name: &str, args: &[Value]) -> Result<Option<Value>> {
     }))
 }
 
+/// The variables that PHP has once it starts a test: `$_ENV`, those of the process and the names of `$_SERVER`.
+struct Started {
+    env: std::collections::BTreeMap<String, String>,
+    process: std::collections::BTreeMap<String, String>,
+    server: std::collections::BTreeSet<String>,
+}
+
+/// The environment of a program that the test starts, whole: what Symfony's Process takes from `$_ENV`, and else from
+/// the process when `$_SERVER` has the name. What `suite rust` runs in has neither APP_ENV nor the database of the
+/// tests: with that one, an artisan would use the database of the project's .env.
+pub fn of_program() -> Result<Vec<(String, String)>> {
+    static STARTED: std::sync::OnceLock<Option<Started>> = std::sync::OnceLock::new();
+    let started = STARTED.get_or_init(|| {
+        let said: serde_json::Value = serde_json::from_str(&std::env::var("LARAVEL_TESTING_RS_PROGRAM_ENV").ok()?).ok()?;
+        let values = |place: &str| said[place].as_object()?.iter().map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned()))).collect::<Option<std::collections::BTreeMap<_, _>>>();
+        let server = said["server"].as_array()?.iter().map(|name| Some(name.as_str()?.to_owned())).collect::<Option<_>>()?;
+        Some(Started { env: values("env")?, process: values("process")?, server })
+    });
+    let started = started.as_ref().ok_or("needs PHP (a program, whose environment only the tests in PHP have here)")?;
+    // An URL goes before the name of the database.
+    let value = |name: &str| started.env.get(name).or_else(|| started.process.get(name)).filter(|value| !value.is_empty());
+    let database = value("DB_DATABASE").filter(|_| value("APP_ENV").is_some_and(|name| name == "testing")).ok_or("needs PHP (a program without the APP_ENV and the database of the tests)")?;
+    for name in ["DB_URL", "DATABASE_URL"] {
+        let is_of_tests = |url: &String| url.split(['?', '#']).next().and_then(|url| url.rsplit_once('/')).is_some_and(|(_, named)| named == database);
+        if value(name).is_some_and(|url| !is_of_tests(url)) {
+            return Err(format!("needs PHP (a program with a {name} that doesn't name the database of the tests)").into());
+        }
+    }
+    bags(|bags| {
+        let [server, env, process] = &bags.0;
+        let changed = |changes: &Changes, name: &str| changes.iter().find(|(other, _)| other == name).map(|(_, value)| value.clone());
+        let names: std::collections::BTreeSet<&String> = started.env.keys().chain(started.process.keys()).chain(env.iter().chain(process).map(|(name, _)| name)).collect();
+        let value = |name: &String| {
+            let own = changed(env, name).unwrap_or_else(|| started.env.get(name).cloned());
+            own.or_else(|| {
+                let is_named = changed(server, name).map_or_else(|| started.server.contains(name), |value| value.is_some());
+                changed(process, name).unwrap_or_else(|| started.process.get(name).cloned()).filter(|_| is_named)
+            })
+        };
+        Ok(names.into_iter().filter_map(|name| Some((name.clone(), value(name)?))).collect())
+    })
+}
+
 /// `putenv('NAME=value')`, and `putenv('NAME')`, which takes the variable away.
 pub fn put(setting: &str) -> Value {
     match setting.split_once('=') {

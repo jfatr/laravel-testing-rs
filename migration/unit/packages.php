@@ -111,16 +111,18 @@ trait UnitPackages
             foreach ($namespaces[$prefix.'\\'] ?? [] as [$folder,$laravel]) {
                 $path = $folder.'/'.str_replace('\\','/',substr($class,$end+1)).'.php';
                 if (!is_file($path)) continue;
-                if (!isset($this->packageFiles[$path])) {
+                // Non-Laravel packages need the whole tree for the direct effect scan.
+                $key = (int)$laravel.'|'.$path;
+                if (!isset($this->packageFiles[$key])) {
                     global $parser;
                     $source = $this->readSource($path,$path);
                     $nodes = [];
                     $tree = (new PhpParser\NodeTraverser(new PhpParser\NodeVisitor\NameResolver))->traverse($parser->parse($source) ?? []);
                     foreach ((new PhpParser\NodeFinder)->findInstanceOf($tree,T\ClassLike::class) as $node)
-                        if (isset($node->namespacedName)) $nodes[(string)$node->namespacedName] = $node;
-                    $this->packageFiles[$path] = [hash('sha256',$source),$nodes];
+                        if (isset($node->namespacedName)) $nodes[(string)$node->namespacedName] = $laravel ? self::signatures($node) : $node;
+                    $this->packageFiles[$key] = [hash('sha256',$source),$nodes];
                 }
-                [$hash,$nodes] = $this->packageFiles[$path];
+                [$hash,$nodes] = $this->packageFiles[$key];
                 if (isset($nodes[$class])) return [$hash,$nodes[$class],$laravel];
             }
         }

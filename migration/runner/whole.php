@@ -113,12 +113,16 @@ final class WholeTest
         if (array_key_exists($file,self::$classes)) return self::$classes[$file];
         $path = Suite::root().'/'.$file;
         // One with Tests\CreatesApplication boots by itself: PHP does not take the method from two traits.
-        $own = false;
+        $own = $artisan = false;
         $tests = \Pest\TestSuite::getInstance()->tests;
         foreach ((new \ReflectionProperty($tests,'uses'))->getValue($tests) as $folder=>[$types])
-            if ($path===$folder || str_starts_with($path,$folder.'/')) $own = $own || array_any($types,static fn($type)=>trait_exists($type) && method_exists($type,'createApplication'));
+            if ($path===$folder || str_starts_with($path,$folder.'/')) {
+                $own = $own || array_any($types,static fn($type)=>trait_exists($type) && method_exists($type,'createApplication'));
+                $artisan = $artisan || array_any($types,Suite::ownArtisan(...));
+            }
         // Pest keeps it when the object goes, and makes the class of the file later.
-        (new \Pest\PendingCalls\UsesCall($path,$own ? [UsesTemplateCopy::class] : [BootsFromSuite::class,UsesTemplateCopy::class]))->in($path);
+        $traits = [...($own ? [] : [BootsFromSuite::class]),...($artisan ? [] : [UsesTemplateCopy::class])];
+        if ($traits) (new \Pest\PendingCalls\UsesCall($path,$traits))->in($path);
         if ($own) self::$alone[$file] = true;
         return self::$classes[$file] = PestRows::load(Suite::root(),$file);
     }

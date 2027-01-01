@@ -410,7 +410,7 @@ batch's `run` is a hard link to its binary, which runs the batch named by its fo
 | `databases` | `[database]` | The databases that each worker gets a copy of. With `[template]`, each name must end with `testing` or `test`. |
 | `contexts` | `contexts.php` in `tests` | The map with the PHP class that each test file runs in. The runner writes it. |
 | `workers` | CPU cores | PHP processes that run cases at the same time, at most. The runner estimates case time from `--timings`. With in-memory SQLite, automatic selection also respects the CPU capacity available to the process and keeps the smallest pool near its fastest estimate. Each extra worker needs its own heap and database. `--workers` sets the number directly. |
-| `pools` | 1 | Parent processes. `workers` must be a multiple of it. A run has no more of them than batches, and one when `workers` is not a multiple. |
+| `pools` | 1 | Parent processes. `workers` must be a multiple of it. Each one has an OPcache of its own, some 150 MB or more in a large application. A run has no more of them than batches, and one when `workers` is not a multiple. |
 | `shared` | `["tests/"]` | Folders whose cases reuse one PHP process for each batch. |
 | `isolated` | `fork` | A case that needs its own process starts PHP (`process`) or forks the booted slot (`fork`). |
 | `cached_boot` | `true` | Cases boot from configuration, routes, event listeners, commands and `blade-icons` sets read once. A folder of the application, but not `storage/`, that a package lists while it boots is listed once for each process. Laravel does not load the route files then: when they register anything else, such as a `Route::bind()` or a middleware, the run says so and each case loads them. |
@@ -724,6 +724,12 @@ file = "tests/Feature/ConstantsTest.php"
 The pools boot while the `prepare` hook copies the worker databases, and each slot starts once its
 own database is ready. The environment variables that the hook sets reach the cases, but not the
 pools' own boot.
+
+In a run of 30 seconds of cases or more, with its databases ready by `[template]` or the `prepare` hook, each pool first
+opens and closes an empty case of the test cases that the run uses most. The slots inherit what the suite works out once
+for each process, such as its compiled routes, and the plain data in the static properties of its own classes. When that
+setup fails, writes outside a transaction, leaves a connection open or loads a class that a test doubles with `overload:`
+or `alias:`, the pool begins again without it, and a `NOTE` says why. `UNIT_WARM=0` leaves it out.
 
 When a binary has no more cases to start, it gives its PHP processes back and the next binary
 starts on them. A case's duration does not include the time that it waits for a process.
@@ -1095,12 +1101,16 @@ evaluator, in the `helpers` of the project and in the source of the `[rust]` cra
   helper of the project too are counted apart.
 - **translator**: it has a form of PHP or of Laravel that the evaluator lacks.
 - **php**: it is about the source in PHP, such as an architecture test or a migration that the test runs by its file.
-- **unknown**: it depends on a value that only a run tells, or a missing step is in a branch that may not run.
+- **unknown**: it depends on a value that only a run tells, a missing step is in a branch that may not run, or the check
+  couldn't follow the case to its end.
 
 It prints the totals, how many are ready with and without the cases of **class**, and the reasons, first those that hold back most cases alone. `.laravel-test/rust/check.jsonl`, or
 the file of `--report`, has each case with all of its reasons. It reads the PHP of the tests, so they have to be there.
 A ready case may still fail: `--check` doesn't know the values, so it can't see that the evaluator, a helper or the
 application in Rust refuses one of them. The ready cases that ask a helper of the project are counted apart.
+
+The cases of `[[rust.not_applicable]]` are left out and counted apart, and an entry without a case is an error, as in a
+run.
 
 A hook that all the tests share can hold back all of them. `--assume 'Catalog::load'`, once for each, counts as if the
 project had that helper, to see what is left behind it.
@@ -1276,6 +1286,9 @@ test application (`laravel::Application::scope`): a request step goes through
   When what is missing is only that place, `Mailer::lacks` says so: it gets the object and gives what the application
   would need, or null when the application already does what the object does. A case that fails with it then says "the
   application in Rust lacks ...", and needs no PHP.
+  `Artisan::shouldReceive('call')` is such a double too: laravel-rust runs no command by its name, so `Artisan::double`
+  puts it where the application begins its commands. What the test runs with `Artisan::call()` goes to it as well.
+  Without that helper the case says that the application in Rust lacks it.
   `Mailer::takes` lists the methods of a facade that the application has a place for, where it doesn't have one for
   all of them. A double of `Bus`, or of its dispatcher, answers `dispatch()` and `chain()` as the queue connection of
   the application, without a helper. `app()->bind()`, `singleton()` and `scoped()` with a closure put there the double
@@ -1413,14 +1426,19 @@ test application (`laravel::Application::scope`): a request step goes through
   the application in Rust registers, with the helper `Server::resources`: it gets the name of the server and gives, by
   type, how many resources a request without `page` gets, false when it gets them all unless it asks for a page, or null
   when the type has no pages. It has to read them from the server of the application, not from a list of its own.
-- **Pictures of Imagick.** One of a plain `gray`, `gray90`, `white`, `black` or `transparent`, made by `newPseudoImage()` or
-  `newImage()`, is the JPEG (of one grey channel, progressive or not) or the TIFF that ImageMagick 7 writes, byte for byte.
+- **Pictures of Imagick.** One of a plain `gray`, `grey`, `gray90`, `white`, `black` or `transparent`, made by `newPseudoImage()` or
+  `newImage()`, is the JPEG (of one grey channel, progressive or not) that ImageMagick 7 writes, byte for byte, and so is the
+  TIFF of one made by `newPseudoImage()`.
   With `addNoiseImage()`, uniform or random, it is a JPEG of about the same size. The rest of Imagick needs PHP.
 - **Documents of Word.** `new PhpWord` with its sections, headers, footers, tables and texts without a style, the pictures of
   its sections and what `getDocInfo()` keeps, saved by `IOFactory::createWriter()` or `save()`, is a file whose text,
   headers and footers are those of PHPWord; it has no theme and no fonts. `(new TemplateProcessor($path))->getVariables()` reads the variables of one. The rest of PHPWord needs PHP.
+- **Files that a package writes.** A spreadsheet, a PDF, a document of Word, a ZIP file, a picture or a signature is written in
+  the temporary folder of the case (`sys_get_temp_dir()`, `tempnam()`). One that goes anywhere else, such as
+  `storage_path()`, needs PHP. So does a number that PhpSpreadsheet shows in one way or another by its version, such as
+  1234.56, and a function for `export()` of FastExcel that takes more than the row.
 - **Programs and small objects.** `Process` of Symfony runs the program, with its folder, environment, input and time limit,
-  and `mustRun()` throws the exceptions of Symfony with their texts. `Fluent`, `AnonymousNotifiable` and a class of a package
+  and `mustRun()` throws the exceptions of Symfony with their texts. What the program leaves in the background isn't waited for. `Fluent`, `AnonymousNotifiable` and a class of a package
   that only keeps what its constructor takes need no PHP. Nothing of the application in Rust stays from one request to the
   next as in Octane, so its events and `Model::clearBootedModels()` do nothing. `hasGlobalScope()` knows the scopes that the
   model declares; whether PHP adds another one while it runs needs PHP.

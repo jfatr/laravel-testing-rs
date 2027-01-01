@@ -2,6 +2,15 @@
 use super::*;
 
 pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)> {
+    // Without its namespace, which the tests know.
+    rust_backend::jobs::name_errors(rust_backend::jobs::Errors {
+        class_of: |error| {
+            error
+                .is::<::app::jobs::NotEnoughSeats>()
+                .then_some("NotEnoughSeats")
+        },
+        made: |_, _| None,
+    });
     vec![
         // The cast `App\Casts\Abroad`: a moment kept as a clock in Tokyo tells it.
         ("Abroad::set", |args| {
@@ -22,8 +31,29 @@ pub fn helpers() -> Vec<(&'static str, rust_backend::Helper)> {
         ("closeConnection", close_connection),
         // A command that the application has otherwise.
         ("artisan accounts:greet", |_| Ok(Int(0))),
+        // One job in Rust for two of PHP.
+        ("WarnAccount::fields", |_| {
+            Ok(array!["again" => Bool(false)])
+        }),
+        ("WarnAccountAgain::fields", |_| {
+            Ok(array!["again" => Bool(true)])
+        }),
+        ("WarnAccount::params", |args| {
+            let is_first = rust_backend::php("! $job['again']", vec![args[0].clone()])?;
+            Ok(if is_first.truthy() { list![] } else { Null })
+        }),
+        ("WarnAccountAgain::params", |args| {
+            let is_first = rust_backend::php("! $job['again']", vec![args[0].clone()])?;
+            Ok(if is_first.truthy() { Null } else { list![] })
+        }),
         ("RefreshAccount->uniqueId", |args| {
             rust_backend::php("(string) $job->id", vec![args[0].clone()])
+        }),
+        // The service begins its command through what the test has for it.
+        ("Artisan::double", |_| Ok(Null)),
+        ("Renamer->rename", |args| {
+            let call = r"\Illuminate\Support\Facades\Artisan::call('accounts:rename', ['id' => $id, 'name' => $name]) === 0";
+            rust_backend::php(&format!("{call}\0id\0name"), args[1..].to_vec())
         }),
         // The service has laravel-rust's client, which the one of the test answers for.
         ("Exchange::__construct", |args| {

@@ -469,6 +469,7 @@ mod factories {
     ];
     pub static QUEUED_LISTENERS: &[&str] = &[];
     pub static BATCHED: &[(&str, bool)] = &[];
+    pub static MAIL_MESSAGES: &[&str] = &[];
     pub static RETURNS: &[(&str, &str, &str)] = &[];
     pub static SERVICE_RETURNS: &[(&str, &str, &str)] = &[
         ("App\\Services\\Desk", "::stage", "App\\Enums\\Status"),
@@ -6976,7 +6977,7 @@ fn spreadsheets_are_written_and_read_as_their_packages_do() {
     let dir = std::env::temp_dir().join(format!("steps_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // The last ones read what the first ones wrote.
-    for step in ["cells", "saved", "fast", "csv", "formulas", "spout"] {
+    for step in ["cells", "saved", "fast", "csv", "formulas", "spout", "more"] {
         let code = std::fs::read_to_string(format!("{steps}/{step}.php")).unwrap();
         let code = format!(
             "(function (string $dir, string $book) {{ {} }})($dir, $book)\0dir\0book",
@@ -7016,6 +7017,237 @@ fn a_json_schema_takes_what_opis_takes() {
     answers_as_its_package("schemas");
 }
 
+/// What the packages refuse, and what depends on which version of them is installed.
+#[test]
+fn what_a_package_refuses_needs_php() {
+    let book = "$b = new \\PhpOffice\\PhpSpreadsheet\\Spreadsheet; $s = $b->getActiveSheet();";
+    let spout = "$w = new \\OpenSpout\\Writer\\XLSX\\Writer; $file = $dir.'/refused.xlsx';";
+    let fast = "$fast = new \\Rap2hpoutre\\FastExcel\\FastExcel([['a' => 1], ['a' => 2]]);";
+    let image = "$i = new \\Imagick; $i->newImage(90, 70, 'white');";
+    let schema = "$t = new \\Illuminate\\JsonSchema\\JsonSchemaTypeFactory;";
+    let xml = "$x = simplexml_load_string('<a><b>1</b><b>2</b></a>');";
+    let opis = |schema: &str, value: &str| {
+        format!(
+            "(new \\Opis\\JsonSchema\\Validator)->validate({value}, json_decode('{schema}'))->isValid();"
+        )
+    };
+    let dir = std::env::temp_dir().join(format!("refused_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut taken = Vec::new();
+    for (made, step, why) in [
+        (
+            book,
+            "$s->setCellValue('A1', 1234.56)->toArray();",
+            "its version",
+        ),
+        (
+            book,
+            "$s->setCellValue('A1', -1000.1)->getCell('A1')->getFormattedValue();",
+            "its version",
+        ),
+        (
+            book,
+            "$s->setCellValue('A1', 1234567.89)->getCell('A1')->getValueString();",
+            "its version",
+        ),
+        (book, "$s->setCellValue('ZZZ1', 1);", "the cell"),
+        (book, "$s->setCellValue('XFE1', 1);", "the cell"),
+        (book, "$s->setCellValue('A1048577', 1);", "the cell"),
+        (book, "$s->setCellValue([16385, 1], 1);", "the cell"),
+        (book, "$s->setCellValue('A01', 1);", "the cell"),
+        (book, "clone $b;", "a clone of"),
+        (book, "clone $s;", "a clone of"),
+        (
+            book,
+            "(new \\PhpOffice\\PhpSpreadsheet\\Writer\\Xlsx($b))->save('/usr/local/refused.xlsx');",
+            "not a file of the test",
+        ),
+        (
+            book,
+            "(new \\PhpOffice\\PhpSpreadsheet\\Writer\\Xlsx($b))->save($dir.'/../refused.xlsx');",
+            "not a file of the test",
+        ),
+        (
+            spout,
+            "$w->openToFile($dir.'/no such folder/a.xlsx');",
+            "isn't there",
+        ),
+        (
+            spout,
+            "$w->openToFile('/usr/local/refused.xlsx');",
+            "not a file of the test",
+        ),
+        (
+            spout,
+            "$w->openToFile($file); $w->getCurrentSheet()->setName('One'); $w->addNewSheetAndMakeItCurrent()->setName('One');",
+            "two sheets",
+        ),
+        (
+            spout,
+            "$w->openToFile($file); $w->getCurrentSheet()->setName('Sheet2'); $w->addNewSheetAndMakeItCurrent();",
+            "two sheets",
+        ),
+        (
+            fast,
+            "$fast->export($dir.'/refused.xlsx', fn ($row, $key = 'none') => ['k' => $key]);",
+            "version of FastExcel",
+        ),
+        (
+            fast,
+            "$fast->export($dir.'/refused.xlsx', fn ($row) => $row['a'] > 1 ? $row : null);",
+            "version of FastExcel",
+        ),
+        ("$p = new \\FPDF;", "clone $p;", "a clone of"),
+        (
+            "$p = new \\FPDF;",
+            "$p->Output('F', '/usr/local/refused.pdf');",
+            "not a file of the test",
+        ),
+        (image, "$i->setImageFormat('nope');", "setImageFormat"),
+        (
+            image,
+            "$i->setImageFormat('tiff'); $i->getImageBlob();",
+            "getImageBlob",
+        ),
+        (schema, "$t->string()->default(5);", "needs PHP"),
+        (schema, "$t->number()->default('7');", "needs PHP"),
+        (schema, "$t->integer()->min(1.5);", "needs PHP"),
+        (schema, "$t->integer()->default('abc');", "needs PHP"),
+        (schema, "$t->array()->default('x');", "needs PHP"),
+        (schema, "$t->boolean()->default(null);", "needs PHP"),
+        (xml, "collect($x->b)->count();", "SimpleXMLElement"),
+        (xml, "count([...$x->b]);", "SimpleXMLElement"),
+        (xml, "max(...$x->b);", "SimpleXMLElement"),
+        (
+            "",
+            &opis(r#"{"properties":{"b":7}}"#, "(object) []"),
+            "JSON schema",
+        ),
+        (
+            "",
+            &opis(r#"{"if":{"type":"string"},"then":5}"#, "1"),
+            "JSON schema",
+        ),
+        (
+            "",
+            &opis(r#"{"if":{"type":"string"},"else":5}"#, "'x'"),
+            "JSON schema",
+        ),
+        (
+            "$e = new \\RuntimeException('x');",
+            "clone $e;",
+            "a clone of",
+        ),
+    ] {
+        let (before, last) = step
+            .trim_end_matches(';')
+            .rsplit_once("; ")
+            .unwrap_or(("", step.trim_end_matches(';')));
+        let code =
+            format!("(function (string $dir) {{ {made} {before}; return {last}; }})($dir)\0dir");
+        let given = format!(
+            "{:?}",
+            rust_backend::php(&code, vec![text(dir.to_str().unwrap())])
+        );
+        if !given.contains("needs PHP") || !given.contains(why) {
+            taken.push(format!("{step}: {given}"));
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(taken.is_empty(), "{}", taken.join("\n"));
+}
+
+/// A copy has the same properties and is another object, which changes alone.
+#[test]
+fn a_clone_is_another_object() {
+    let code = r#"json_encode((function () {
+        $one = (object) ['a' => 1, 'in' => (object) ['b' => 1]];
+        $two = clone $one;
+        $two->a = 2;
+        $two->in->b = 3;
+        $list = new ArrayObject([1]);
+        $more = clone $list;
+        $more[] = 2;
+        $type = (new \Illuminate\JsonSchema\JsonSchemaTypeFactory)->string();
+        $named = (clone $type)->title('x');
+
+        return [$one, $two, $one === $two, $two->in === $one->in, $one == clone $one, count($list), count($more), $type->toArray(), $named->toArray(), $type instanceof \Illuminate\JsonSchema\Types\Type, $type instanceof \Illuminate\JsonSchema\Types\IntegerType];
+    })())"#;
+    assert_eq!(
+        rust_backend::php(code, vec![]).unwrap(),
+        text(
+            r#"[{"a":1,"in":{"b":3}},{"a":2,"in":{"b":3}},false,true,true,1,2,{"type":"string"},{"title":"x","type":"string"},true,false]"#
+        )
+    );
+}
+
+/// What a program leaves running keeps its output open, and PHP doesn't wait for it.
+#[test]
+fn a_program_ends_without_what_it_leaves_in_the_background() {
+    let run = |line: &str, limit: Option<u64>| {
+        let began = std::time::Instant::now();
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", line]);
+        let limit = limit.map(std::time::Duration::from_secs);
+        let ended = rust_backend::finish(&mut command, b"in".to_vec(), limit).unwrap();
+        (
+            ended.map(|ended| (ended.stdout, ended.stderr)),
+            began.elapsed(),
+        )
+    };
+    for limit in [None, Some(5)] {
+        let (said, took) = run("sleep 20 & cat; echo no >&2", limit);
+        assert_eq!(said, Some((b"in".to_vec(), b"no\n".to_vec())));
+        assert!(took.as_secs() < 10, "{took:?}");
+    }
+    // More than a pipe holds, all of it before the end.
+    let (said, _) = run("sleep 20 & head -c 3000000 /dev/zero", None);
+    assert_eq!(said.unwrap().0.len(), 3_000_000);
+    // One that doesn't stop, silent or not, has its time limit.
+    for line in ["exec sleep 20", "exec yes"] {
+        let (said, took) = run(line, Some(1));
+        assert!(said.is_none() && took.as_secs() < 10, "{line}: {took:?}");
+    }
+}
+
+/// The checksum is that of ImageMagick 7.1, and the sizes are those that PHP reads.
+#[test]
+fn a_picture_has_the_grey_and_the_size_of_php() {
+    let code = r#"(function () {
+        $made = function (string $format, string $colour) {
+            $image = new \Imagick;
+            $image->newPseudoImage(90, 70, "xc:$colour");
+            $image->setImageFormat($format);
+            $image->setImageCompressionQuality(85);
+
+            return $image->getImageBlob();
+        };
+
+        return json_encode([md5($made('jpeg', 'grey')), strlen($made('tiff', 'gray'))]);
+    })()"#;
+    assert_eq!(
+        rust_backend::php(code, vec![]).unwrap(),
+        text(r#"["70590fc06260b5cc14ce96dbf8b54f58",12770]"#)
+    );
+    let little = b"II*\0\x08\0\0\0\x02\0\0\x01\x03\0\x01\0\0\0\x5a\0\0\0\x01\x01\x04\0\x01\0\0\0\x46\0\0\0\0\0\0\0";
+    let big = b"MM\0*\0\0\0\x08\0\x02\x01\0\0\x03\0\0\0\x01\0\x5a\0\0\x01\x01\0\x01\0\0\0\x01\x46\0\0\0\0\0\0\0";
+    for (file, php) in [
+        (
+            &little[..],
+            r#"{"0":90,"1":70,"2":7,"3":"width=\"90\" height=\"70\"","mime":"image/tiff"}"#,
+        ),
+        (
+            &big[..],
+            r#"{"0":90,"1":70,"2":8,"3":"width=\"90\" height=\"70\"","mime":"image/tiff"}"#,
+        ),
+        (&little[..8], "false"),
+        (b"MM\0*", "false"),
+    ] {
+        let size = rust_backend::images::image_size(file).unwrap();
+        assert_eq!(rust_backend::json_text(&size).unwrap(), php);
+    }
+}
+
 #[test]
 fn a_seed_gives_the_random_numbers_of_php() {
     let code = "(function () {
@@ -7024,8 +7256,7 @@ fn a_seed_gives_the_random_numbers_of_php() {
         $list = range(1, 12);
         shuffle($list);
         $all[] = implode(',', $list);
-        $named = ['a' => 1, 'b' => 2, 'c' => 3];
-        $all[] = array_rand($named);
+        $all[] = 'abc'[array_rand([1, 2, 3])];
         for ($turn = 0; $turn < 700; $turn++) {
             $last = mt_rand(0, 99);
         }
@@ -7041,6 +7272,41 @@ fn a_seed_gives_the_random_numbers_of_php() {
             r#"[1645087191,3,1,3,650438,5314731394149148704,399856493609,5,"6,11,9,5,1,8,2,4,3,12,10,7","c",73,1182829493]"#
         )
     );
+}
+
+#[test]
+fn what_a_seed_does_not_say_is_no_value_of_php() {
+    let said = |code: &str| {
+        rust_backend::php(
+            &format!("(function () {{ mt_srand(5); {code} }})()"),
+            vec![],
+        )
+    };
+    // Laravel shuffles without mt_rand(): the number is the first one of the seed.
+    for shuffled in [
+        "collect([1, 2, 3, 4, 5])->shuffle()",
+        "Arr::shuffle([1, 2, 3, 4, 5])",
+    ] {
+        let code = format!(
+            "$all = collect({shuffled})->sort()->values()->all(); return [$all, mt_rand()];"
+        );
+        assert_eq!(
+            said(&code).unwrap(),
+            list![list![1, 2, 3, 4, 5], 476726705],
+            "{shuffled}"
+        );
+    }
+    // Faker and an array that may have lost items draw other numbers than ours.
+    for code in [
+        "return fake()->numberBetween(1, 1000);",
+        "return fake()->uuid();",
+        "return fake()->unique()->word();",
+        "$all = [1, 2, 3, 4, 5, 6, 7]; unset($all[2], $all[4]); return array_rand($all);",
+        "return array_rand(['a' => 1, 'b' => 2]);",
+    ] {
+        let error = said(code).expect_err(code).to_string();
+        assert!(error.contains("needs PHP"), "{code}: {error}");
+    }
 }
 
 #[test]
@@ -7593,6 +7859,18 @@ fn a_test_signs_a_file() {
         rust_backend::php(&format!("{code}\0at"), vec![at]).unwrap(),
         list![true, true, true, true, false, false]
     );
+    // Outside of the files of the test nothing is written.
+    let read = |name: &str| text(&std::fs::read_to_string(folder.join(name)).unwrap());
+    for step in [
+        "openssl_x509_export_to_file($cert, '/usr/local/refused.pem')",
+        "openssl_cms_sign(\"$at/content\", '/usr/local/refused.p7s', $cert, $key, [], OPENSSL_CMS_BINARY, OPENSSL_ENCODING_DER)",
+        "(new \\PhpOffice\\PhpWord\\PhpWord)->save('/usr/local/refused.docx')",
+    ] {
+        let given = vec![text(&folder.to_string_lossy()), read("cert"), read("key")];
+        let made = rust_backend::php(&format!("{step}\0at\0cert\0key"), given);
+        let said = format!("{made:?}");
+        assert!(said.contains("not a file of the test"), "{step}: {said}");
+    }
     let php = std::process::Command::new("php")
         .args(["-d", "display_errors=0", "-r", r#"
             $at = $argv[1];

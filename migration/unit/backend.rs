@@ -259,7 +259,7 @@ pub mod rust_backend {
         #[cfg(rust_data)]
         settings::MAKES.set(Some(application));
         match outcome(name, &application, uses, &case) {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => count_case("pass\n"),
             Ok(Err(error)) if error.is::<Skipped>() => {
                 println!("{name}: {error}");
                 let reason = error.to_string().replace(['\n', '\r', '\t'], " ");
@@ -681,14 +681,26 @@ pub mod rust_backend {
     /// A request with its response, which one that failed hasn't. None when nobody tells which of several failed.
     type Exchange = (laravel::http::client::Request, Option<Option<laravel::http::client::Response>>);
 
-    /// What a fake had: laravel-rust lists the requests in one place and those with a response in another.
+    /// What a fake had: laravel-rust lists the requests in one place and those with a response in another, in one order.
     fn exchanges(fake: &laravel::http::client::HttpFake) -> Vec<Exchange> {
         let (sent, recorded) = (fake.sent(), fake.recorded());
         if recorded.len() == sent.len() {
             return recorded.into_iter().map(|(request, response)| (request, Some(Some(response)))).collect();
         }
-        let response = recorded.is_empty().then_some(None);
-        sent.into_iter().map(|request| (request, response.clone())).collect()
+        // Of some that are equal, either all got a response or none did: else nobody tells which.
+        let same = |one: &laravel::http::client::Request, other: &laravel::http::client::Request| {
+            one.method() == other.method() && one.url() == other.url() && one.headers() == other.headers() && one.body() == other.body()
+        };
+        let response = |at: usize| {
+            let request = &sent[at];
+            let mut answered = recorded.iter().filter(|(other, _)| same(request, other)).map(|(_, response)| response.clone());
+            match answered.clone().count() {
+                0 => Some(None),
+                all if all == sent.iter().filter(|other| same(request, other)).count() => Some(answered.nth(sent[..at].iter().filter(|other| same(request, other)).count())),
+                _ => None,
+            }
+        };
+        (0..sent.len()).map(|at| (sent[at].clone(), response(at))).collect()
     }
 
     /// The same as the values of a step.
@@ -741,6 +753,13 @@ pub mod rust_backend {
                 Array(headers)
             ]
         ]
+    }
+
+    /// Whether a function of the test takes one argument and no more. None for a function of something else.
+    pub(crate) fn takes_one(function: &Value) -> Option<bool> {
+        let Callback(id) = function else { return None };
+        let index = id.checked_sub(CLOSURES)?;
+        STATE.with_borrow(|state| state.closures.get(index).map(|closure| closure.params.len() <= 1 && !closure.params.iter().any(|param| param.variadic)))
     }
 
     /// `Http::assertSent(fn)`, `Http::assertNotSent(fn)` and `Http::recorded(fn)`.
@@ -3855,12 +3874,6 @@ pub mod rust_backend {
         if matches!(name, "attach" | "detach" | "sync" | "syncWithoutDetaching" | "updateExistingPivot") && is_many_to_many(info, &relation) {
             return pivot(&parent, &relation, name, &args);
         }
-        #[cfg(rust_data)]
-        if args.is_empty() {
-            if let Some(value) = data::of_relation(info, &relation, name)? {
-                return Ok(value);
-            }
-        }
         method(&related(target.clone())?, source, name, args)
     }
 
@@ -5079,6 +5092,11 @@ pub mod rust_backend {
         }
     }
 
+    /// What `...$value` gives.
+    fn spread_items(value: Value) -> Result<Vec<(Value, Value)>> {
+        if xml::is_simple(&value) { Err("needs PHP (...$xml of a SimpleXMLElement)".into()) } else { Ok(array_items(value)) }
+    }
+
     /// The JSON of a value as a text of its own.
     pub fn json_text(value: &Value) -> Result<String> {
         let mut json = String::new();
@@ -5764,8 +5782,14 @@ pub mod rust_backend {
             Ok(made)
         }
 
+        /// PHP's Faker draws from `mt_rand()`: after `mt_srand()` its values are always the same ones, which ours aren't.
+        fn unseeded() -> Result<()> {
+            if STATE.with_borrow(|state| state.twister.is_some()) { Err("needs PHP (fake() after mt_srand())".into()) } else { Ok(()) }
+        }
+
         /// `fake()->$formatter(...$args)`, or `fake()->unique()->$formatter(...)` when `unique`.
         pub fn value(&mut self, formatter: &str, args: &[Value], unique: bool) -> Result<Value> {
+            Self::unseeded()?;
             for attempt in 0..10_000 {
                 let mut value = self.format(formatter, args)?;
                 if !unique {
@@ -6221,6 +6245,11 @@ pub mod rust_backend {
             return None;
         }
         Some(format!("{LACKS_A_CLASS}{class}: {REGISTER}{asked})"))
+    }
+
+    /// The same for the place of a double of a facade: `Artisan::double`.
+    pub fn lacks_place(facade: &str, asked: &str) -> String {
+        format!("{LACKS_A_METHOD}{facade}::double: {REGISTER}{facade}::{asked})")
     }
 
     /// The same for one of its methods: the class may be there without it.
@@ -8386,7 +8415,7 @@ pub mod rust_backend {
             for arg in args {
                 match arg {
                     Expr::Call(name, inner) if name == "..." => {
-                        for (key, item) in array_items(self.eval(&inner[0])?) {
+                        for (key, item) in spread_items(self.eval(&inner[0])?)? {
                             // In PHP it goes to the parameter of that name, or keeps it in a variadic one.
                             if !matches!(key, Int(_)) {
                                 return Err("needs PHP (...$array with names, which are named arguments)".into());
@@ -9757,7 +9786,7 @@ pub mod rust_backend {
                         match (key, spread) {
                             (Some(key), _) => put_key(&mut array, self.eval(key)?, value)?,
                             (None, true) => {
-                                for (key, item) in array_items(value) {
+                                for (key, item) in spread_items(value)? {
                                     if let Int(_) = key { append(&mut array, item)? } else { put_key(&mut array, key, item)? }
                                 }
                             }
@@ -10631,7 +10660,7 @@ pub mod rust_backend {
                             Expr::Named(name, value) => given.push((Some(name.clone()), self.eval(value)?)),
                             // The keys of `...$given` are names.
                             Expr::Call(name, inner) if name == "..." => {
-                                for (key, value) in array_items(self.eval(&inner[0])?) {
+                                for (key, value) in spread_items(self.eval(&inner[0])?)? {
                                     given.push((if let Text(_) = key { Some(string(&key)?) } else { None }, value));
                                 }
                             }
@@ -11778,6 +11807,8 @@ pub mod rust_backend {
             }
             #[cfg(rust_data)]
             ("resolve" | "app", [Text(class)]) if class.as_slice() == b"router" || String::from_utf8_lossy(class).trim_start_matches('\\') == support::ROUTER => object(support::ROUTER, Vec::new()),
+            #[cfg(all(rust_data, not(php_application)))]
+            ("resolve" | "app", [Text(class)]) if String::from_utf8_lossy(class).trim_start_matches('\\') == BUS => object(BUS, Vec::new()),
             // The [rust] helpers say which services of the application in PHP they have, by resolve().
             ("app", [Text(_)]) if helper("resolve").is_some() => helper("resolve").ok_or("a helper")?(args)?,
             #[cfg(rust_data)]
@@ -12243,6 +12274,8 @@ pub mod rust_backend {
                 }
                 merged
             }
+            // Its elements of one name have one key there, and one stays of them.
+            ("collect", [value]) if xml::is_simple(value) => return Err("needs PHP (collect() of a SimpleXMLElement)".into()),
             ("collect", [value]) => match value {
                 Null => list![],
                 Bool(_) | Int(_) | Float(_) | Text(_) => list![value.clone()],
@@ -12265,7 +12298,10 @@ pub mod rust_backend {
             ("__clone", [query]) if is_query(query) => as_object(copied_query(query)?),
             // Its copy has the same query and the same headers, until one of them gets others.
             ("__clone", [builder]) if is_changing(builder) => return Err("needs PHP (a clone of $this->jsonApi())".into()),
-            ("__clone", [value]) => model(value).map_or_else(|| value.clone(), remember),
+            ("__clone", [value]) => match model(value) {
+                Some(found) => remember(found),
+                None => language::copy(value)?,
+            },
             #[cfg(rust_data)]
             ("mcpResponse" | "mcpList" | "httpResponse" | "mailable", [value @ Object(_)]) => value.clone(),
             #[cfg(rust_data)]
@@ -12573,6 +12609,103 @@ pub mod rust_backend {
         u32::try_from(mode & 0o7777).is_ok_and(|mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).is_ok())
     }
 
+    /// The program with its input, until it ends. None when its time is over before.
+    pub fn finish(command: &mut std::process::Command, input: Vec<u8>, timeout: Option<std::time::Duration>) -> std::io::Result<Option<std::process::Output>> {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        // What it leaves in the background may keep its ends of these open: they are read without waiting, and are over with it.
+        let (mut stdout, mut stderr) = (Said::of(child.stdout.take())?, Said::of(child.stderr.take())?);
+        let stdin = child.stdin.take();
+        // One that ends without reading all of it is no error.
+        std::thread::spawn(move || stdin.map(|mut stdin| stdin.write_all(&input)));
+        let ends = timeout.map(|timeout| std::time::Instant::now() + timeout);
+        let status = loop {
+            let ended = child.try_wait()?;
+            // After it ended, all that it said is there.
+            let more = stdout.read()? | stderr.read()?;
+            if let Some(status) = ended {
+                break status;
+            }
+            if ends.is_some_and(|ends| std::time::Instant::now() > ends) {
+                child.kill()?;
+                child.wait()?;
+                return Ok(None);
+            }
+            if !more {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        Ok(Some(std::process::Output { status, stdout: stdout.1, stderr: stderr.1 }))
+    }
+
+    /// One end of a pipe that is read without waiting, and what came by it.
+    struct Said(Option<std::fs::File>, Vec<u8>);
+
+    impl Said {
+        fn of(pipe: Option<impl Into<std::os::fd::OwnedFd>>) -> std::io::Result<Self> {
+            let Some(pipe) = pipe else { return Ok(Self(None, Vec::new())) };
+            // Only the type of a socket has the option in the standard library, which is one of any descriptor.
+            let socket = std::os::unix::net::UnixStream::from(pipe.into());
+            socket.set_nonblocking(true)?;
+            Ok(Self(Some(std::os::fd::OwnedFd::from(socket).into()), Vec::new()))
+        }
+
+        /// Takes what there is now, up to 16 MB: whether there was something.
+        fn read(&mut self) -> std::io::Result<bool> {
+            use std::io::Read;
+            let (before, mut part) = (self.1.len(), vec![0; 1 << 16]);
+            while let Some(pipe) = &mut self.0 {
+                match pipe.read(&mut part) {
+                    Ok(0) => self.0 = None,
+                    Ok(count) => self.1.extend(&part[..count]),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+                // One that never stops still has its time limit.
+                if self.1.len() - before >= 1 << 24 {
+                    break;
+                }
+            }
+            Ok(self.1.len() > before)
+        }
+    }
+
+    /// The folder of the files of the case, which goes with it.
+    #[cfg(rust_data)]
+    fn case_folder() -> Result<std::path::PathBuf> {
+        STATE.with_borrow_mut(|state| {
+            if state.files.is_none() {
+                // By the name of the case: one that starts again to give the application a path of it has the same.
+                let case = answers::hex(&answers::sha1(CASE.get().as_bytes()));
+                state.files = Some(Folder(std::env::temp_dir().canonicalize()?.join(format!("laravel-test-{}-{}", std::process::id(), &case[..16]))));
+                std::fs::create_dir_all(&state.files.as_ref().ok_or("a folder")?.0)?;
+            }
+            Ok(state.files.as_ref().ok_or("a folder")?.0.clone())
+        })
+    }
+
+    #[cfg(not(rust_data))]
+    fn case_folder() -> Result<std::path::PathBuf> {
+        Ok(std::env::temp_dir())
+    }
+
+    /// A path that the test may write at: nothing outside of that folder is written.
+    pub(crate) fn case_path(path: &Value, of: &str) -> Result<std::path::PathBuf> {
+        let path = std::path::PathBuf::from(string(path)?);
+        if !path.starts_with(case_folder()?) || path.components().any(|part| part == std::path::Component::ParentDir) {
+            return Err(format!("needs PHP ({of} of {}, which is not a file of the test)", path.display()).into());
+        }
+        Ok(path)
+    }
+
+    /// The file that a class of a package writes for the test.
+    pub(crate) fn write_file(path: &Value, bytes: &[u8], of: &str) -> Result<()> {
+        let path = case_path(path, of)?;
+        std::fs::write(&path, bytes).map_err(|error| format!("needs PHP ({of} of {}: {error})", path.display()).into())
+    }
+
     /// The files that a test makes to send them: in a folder of the case, which goes with it.
     #[cfg(rust_data)]
     fn case_files(class: &str, name: &str, args: &[Value]) -> Result<Option<Value>> {
@@ -12580,25 +12713,8 @@ pub mod rust_backend {
         if !matches!(class, "File" | "TemporaryFiles" | "FixtureStreams") || helper(&format!("{class}::{name}")).is_some() {
             return Ok(None);
         }
-        let folder = || -> Result<std::path::PathBuf> {
-            STATE.with_borrow_mut(|state| {
-                if state.files.is_none() {
-                    // By the name of the case: one that starts again to give the application a path of it has the same.
-                    let case = answers::hex(&answers::sha1(CASE.get().as_bytes()));
-                    state.files = Some(Folder(std::env::temp_dir().canonicalize()?.join(format!("laravel-test-{}-{}", std::process::id(), &case[..16]))));
-                    std::fs::create_dir_all(&state.files.as_ref().ok_or("a folder")?.0)?;
-                }
-                Ok(state.files.as_ref().ok_or("a folder")?.0.clone())
-            })
-        };
-        // Nothing outside of that folder is written.
-        let own = |path: &Value| -> Result<std::path::PathBuf> {
-            let path = std::path::PathBuf::from(string(path)?);
-            if !path.starts_with(folder()?) || path.components().any(|part| part == std::path::Component::ParentDir) {
-                return Err(format!("needs PHP ({class}::{name}() of {}, which is not a file of the test)", path.display()).into());
-            }
-            Ok(path)
-        };
+        let folder = case_folder;
+        let own = |path: &Value| case_path(path, &format!("{class}::{name}()"));
         // In memory, a file that is there to read, or one of the case to write.
         let opened = |path: &Value, mode: &Value| -> Result<Value> {
             if string(path)?.starts_with("php://") {
@@ -12895,7 +13011,9 @@ pub mod rust_backend {
                 }
                 Null
             }
-            #[cfg(rust_data)]
+            #[cfg(all(rust_data, not(php_application)))]
+            ("Storage", "disk", []) => array!["__disk" => disks::name_of(None)?.as_str()],
+            #[cfg(all(rust_data, php_application))]
             ("Storage", "disk", []) if read_config("filesystems.default", None).is_ok_and(|name| matches!(name, Text(_))) => array!["__disk" => read_config("filesystems.default", None)?],
             #[cfg(rust_data)]
             ("Storage", "disk", [disk]) => array!["__disk" => disk.clone()],
@@ -12935,10 +13053,13 @@ pub mod rust_backend {
             }
             // The answers that the test gives one after the other, also after the fake has them.
             #[cfg(rust_data)]
-            ("Http", "sequence", []) => steps::sequence(),
+            ("Http", "sequence", [] | [Array(_)]) => {
+                let given = args.first().map(|given| array_items(given.clone())).unwrap_or_default();
+                steps::sequence(&given.into_iter().map(|(_, answer)| answer).collect::<Vec<_>>())?
+            }
             #[cfg(rust_data)]
             ("Http", "fakeSequence", rest) if rest.len() <= 1 => {
-                let answers = steps::sequence();
+                let answers = steps::sequence(&[])?;
                 let handler = http_handler(&answers)?;
                 let pattern = rest.first().map_or_else(|| Ok("*".to_owned()), string).unwrap_or_default();
                 http_fake(move |fake| fake.with(&pattern, handler.clone()))?;
@@ -14034,6 +14155,23 @@ pub mod rust_backend {
         says.first().copied().filter(|name| crate::factories::ANCESTORS.iter().any(|(class, _)| names_class(name, class)))
     }
 
+    /// Whether the documentation of a mailable says first that it is the mail of a notification, `InvoicePaid::toMail`, which
+    /// in PHP is no mailable: Mail::fake() has none of it.
+    fn is_message_of_a_notification(rust: &str) -> bool {
+        #[cfg(rust_data)]
+        {
+            let says = rust.split_once("::").and_then(|(_, inside)| crate::app_jobs::MAILS.iter().find(|(name, _)| *name == inside)).and_then(|(_, says)| says.first());
+            let Some(notification) = says.and_then(|says| says.strip_suffix("::toMail")) else { return false };
+            let classes = classes_of(notification, Kind::Notification);
+            !classes.is_empty() && classes.iter().all(|(class, _)| crate::factories::MAIL_MESSAGES.contains(class))
+        }
+        #[cfg(not(rust_data))]
+        {
+            let _ = rust;
+            false
+        }
+    }
+
     #[cfg(not(rust_data))]
     fn port_of(_: &str, _: Kind) -> Option<&'static str> {
         None
@@ -14077,7 +14215,7 @@ pub mod rust_backend {
             let named = names_class(&rust.to_ascii_lowercase(), &class.to_ascii_lowercase());
             let known = classes.iter().any(|(name, _)| same(name)) && !classes.iter().any(|(_, ancestors)| ancestors.iter().any(|ancestor| same(ancestor)));
             // A mail may have another name in Rust than the class it comes from: only its documentation tells that it is of none asked for.
-            let is_told = kind != Kind::Mailable || port_of(rust, kind).is_some();
+            let is_told = kind != Kind::Mailable || port_of(rust, kind).is_some() || is_message_of_a_notification(rust);
             return if named { Some(true) } else { (known && is_told).then_some(false) };
         }
         // The classes the name may be of: several for a short name, and the answer is the one they
@@ -14318,6 +14456,9 @@ pub mod rust_backend {
     }
 
     const QUEUE_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\QueueFake";
+    /// The bus itself, which Bus::fake() leaves in the container.
+    #[cfg(all(rust_data, not(php_application)))]
+    const BUS: &str = "Illuminate\\Bus\\Dispatcher";
     const BUS_FAKE: &str = "Illuminate\\Support\\Testing\\Fakes\\BusFake";
 
     /// Mail::, Notification::, Queue:: and Bus::: the fake, then what it recorded. Bus and Queue
@@ -14391,6 +14532,26 @@ pub mod rust_backend {
                 };
                 let every = had.into_iter().chain(classes(Some(excepted))?).enumerate().map(|(index, class)| (Int(index as i64), text(&class)));
                 return fake_call(facade, "fakeExcept", &[Array(every.collect())]);
+            }
+            // `Bus::swap(app(Dispatcher::class))`: from now on the jobs run, and what the fake had is forgotten.
+            #[cfg(all(rust_data, not(php_application)))]
+            ("Bus", "swap", [bus]) if plain_object(bus).is_some_and(|(class, _)| class == BUS) => {
+                if doubles::resolved(BUS).is_some() {
+                    return Err("needs PHP (Bus::swap() after a double of the bus)".into());
+                }
+                let (fakes_bus, fakes_more) = FAKES.with_borrow(|fakes| (fakes.bus.is_some(), fakes.pushed.is_some() || fakes.notices.is_some()));
+                if fakes_bus && fakes_more {
+                    return Err("needs PHP (Bus::swap() after another fake of the jobs: laravel-rust's fake records for both)".into());
+                }
+                if fakes_bus {
+                    FAKES.with_borrow(|fakes| fakes.goes_on(true))?;
+                    FAKES.with_borrow_mut(|fakes| {
+                        fakes.keep_carried()?;
+                        (fakes.queue, fakes.bus) = (None, None);
+                        fakes.carry()
+                    })?;
+                }
+                return Ok(Null);
             }
             _ => {}
         }
@@ -15695,6 +15856,13 @@ pub mod rust_backend {
                     app()?.travel_to(parse_time(&string(time)?)?);
                     Null
                 }
+                // The clock goes back when the function ends, and not when it throws.
+                ("travelTo", [time, function @ Callback(_)]) => {
+                    app()?.travel_to(parse_time(&string(time)?)?);
+                    let answer = invoke(function, vec![time.clone()])?;
+                    method(target, source, "travelBack", Vec::new())?;
+                    answer
+                }
                 // The application in Rust has its own middleware: this holds while it refuses no request for it.
                 #[cfg(rust_data)]
                 ("withoutMiddleware", [Text(class)]) if short(&String::from_utf8_lossy(class)) == "ThrottleRequests" => {
@@ -15747,6 +15915,10 @@ pub mod rust_backend {
                 }
                 ("withoutHeaders", [Array(names)]) => {
                     STATE.with_borrow_mut(|state| state.headers.retain(|(name, _)| !names.iter().any(|(_, header)| name == header)));
+                    Object(u64::MAX)
+                }
+                ("withoutToken", []) => {
+                    STATE.with_borrow_mut(|state| state.headers.retain(|(name, _)| *name != text("Authorization")));
                     Object(u64::MAX)
                 }
                 ("withToken", [token, rest @ ..]) if rest.len() <= 1 => {
@@ -15888,6 +16060,7 @@ pub mod rust_backend {
             }
             // fake()->uuid(), ->word()...: the values Faker makes, random.
             if items.len() == 1 && items[0].0 == text("__faker") {
+                Faker::unseeded()?;
                 return match (name, args.as_slice()) {
                     ("uuid", []) => Ok(text(&uuid4())),
                     ("word", []) if items[0].1 != text("unique") => Ok(text(&random_text(8).to_lowercase())),

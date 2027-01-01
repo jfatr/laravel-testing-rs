@@ -1124,6 +1124,8 @@ $rust .= "/// The application's backed enums and public class constants: class, 
 foreach ($enums as [$class, $case, $value]) $rust .= '    '.rustTuple($class, $case, $value).",\n";
 $rust .= "];\n\n/// The application's mailables, notifications and jobs: each class, with its parents and interfaces.\npub static ANCESTORS: &[(&str, &[&str])] = &[\n";
 foreach ($ancestors as $class => $of) $rust .= '    ('.rustString($class).', &['.implode(', ', array_map(rustString(...), $of))."]),\n";
+$rust .= "];\n\n/// The notifications whose toMail() says that it gives a message of Laravel, which is no mailable.\npub static MAIL_MESSAGES: &[&str] = &[\n";
+foreach (array_keys($ancestors) as $class) if (method_exists($class, 'toMail') && ltrim((string) (new ReflectionMethod($class, 'toMail'))->getReturnType(), '\\') === Illuminate\Notifications\Messages\MailMessage::class) $rust .= '    '.rustString($class).",\n";
 $rust .= "];\n\n/// What the methods of the enums that the tests call answer: class, method, and each case with its answer, as JSON.\npub static ENUM_METHODS: &[(&str, &str, &[(&str, &str)])] = &[\n";
 foreach ($enumMethods as [$class, $method, $answers]) $rust .= '    ('.rustString($class).', '.rustString($method).', &['.implode(', ', array_map(static fn ($answer) => rustTuple($answer[0], $answer[1]), $answers))."]),\n";
 $rust .= "];\n\n/// The states that take arguments: class, state and the function of their columns, in PHP.\npub static STATE_FUNCTIONS: &[(&str, &str, &str)] = &[\n$stateFunctions";
@@ -1161,7 +1163,7 @@ foreach (array_keys($composer['autoload']['psr-4'] ?? []) ?: ['App\\'] as $names
 $rust .= "];\n\n/// The MCP servers of the application and the address of each one.\npub static MCP_SERVERS: &[(&str, &str)] = &[\n";
 foreach ($servers as $class => $uri) $rust .= '    '.rustTuple($class, $uri).",\n";
 $rust .= "];\n\n/// The name of each command that the tests run by its class.\npub static COMMANDS: &[(&str, &str)] = &[\n";
-foreach (app(Illuminate\Contracts\Console\Kernel::class)->all() as $command) if (isset($words[substr((string) strrchr('\\'.$command::class, '\\'), 1)])) $commandNames[$command::class] = (string) $command->getName();
+foreach (commandNames() as $name => $class) if (isset($words[substr((string) strrchr('\\'.$class, '\\'), 1)])) $commandNames[$class] ??= (string) $name;
 foreach ($commandNames ?? [] as $class => $name) $rust .= '    '.rustTuple((string) $class, $name).",\n";
 $rust .= "];\n\n/// The resources of JSON:API that the servers have for the models, which a parent may give: server, model, type, class of the resource and column of its id (none: the key of the routes).\npub static RESOURCES_OF_MODELS: &[(&str, &str, &str, &str, &str)] = &[\n";
 if (isset($words['JsonApi'])) foreach (resourcesOfModels(array_keys($models)) as $row) $rust .= '    '.rustTuple(...$row).",\n";
@@ -2271,7 +2273,19 @@ function ofProcess(Node $statement): bool
     return $kept && !$calls && !array_filter($kept, static fn (E\StaticPropertyFetch $one) => !$one->class instanceof Node\Name || !str_starts_with(ltrim($one->class->toString(), '\\'), 'Illuminate\\'));
 }
 
-/** @return array{array<string, string>, array<string, array{string, string}>} the MCP servers with their addresses, and what they serve. */
+/** @return array<string, class-string> the class of each command, by its name. None is built: one that the tests don't use may not be able to. */
+function commandNames(): array
+{
+    $kernel = app(Illuminate\Contracts\Console\Kernel::class);
+    $kernel->bootstrap();
+    $artisan = (fn () => $this->getArtisan())->call($kernel);
+    $built = Closure::bind(fn (): array => $this->commands, $artisan, Symfony\Component\Console\Application::class)();
+    $lazy = Closure::bind(fn (): array => $this->commandMap, $artisan, Illuminate\Console\Application::class)();
+    $names = [];
+    foreach ($built as $command) $names[(string) $command->getName()] = $command::class;
+    return $names + array_map(static fn (string|object $command): string => is_object($command) ? $command::class : $command, $lazy);
+}
+
 /**
  * What `JsonApi::server($name)->schemas()->schemaForModel($model)` gives, by the container of each server.
  *
@@ -2302,6 +2316,7 @@ function resourcesOfModels(array $models): array
     return $rows;
 }
 
+/** @return array{array<string, string>, array<string, array{string, string}>} the MCP servers with their addresses, and what they serve. */
 function mcpServers(string $root): array
 {
     $servers = $primitives = [];
@@ -2975,14 +2990,79 @@ function serviceProperties(string $class): array
     return $found;
 }
 
-/** Whether get() of this cast of the application may give something for null: unless it is written that it gives null. */
+/** Whether get() of this cast of the application may give something for null: unless its code is sure to give null. */
 function readsNull(string $class): bool
 {
     if (!class_exists($class) || !method_exists($class, 'get')) return false;
     $get = new ReflectionMethod($class, 'get');
     if (!str_starts_with((string) $get->getFileName(), app_path().'/')) return false;
     if ($get->hasReturnType() && !$get->getReturnType()->allowsNull()) return true;
-    return !preg_match('/return null;|[?:]\s*null\b|\?->/', sourceOf($get));
+    $value = ($get->getParameters()[2] ?? null)?->getName();
+    try {
+        $code = (new ParserFactory())->createForHostVersion()->parse('<?php class Cast { '.sourceOf($get).' }');
+    } catch (PhpParser\Error) {
+        return true;
+    }
+    return $value === null || !givesNull($code[0]->stmts[0]->stmts ?? [], $value);
+}
+
+/** Whether these statements are sure to return null when the variable is null. @param list<T> $statements */
+function givesNull(array $statements, string $value): bool
+{
+    foreach ($statements as $statement) {
+        if ($statement instanceof T\Nop) continue;
+        if ($statement instanceof T\Return_) return !$statement->expr || isNull($statement->expr, $value);
+        if (!$statement instanceof T\If_ || $statement->elseifs || $statement->else) return false;
+        $holds = holdsForNull($statement->cond, $value);
+        if ($holds === false) continue;
+        return $holds === true && givesNull($statement->stmts, $value);
+    }
+    return true;
+}
+
+/** Whether this expression is sure to be null when the variable is. */
+function isNull(E $expr, string $value): bool
+{
+    if ($expr instanceof E\Variable) return $expr->name === $value;
+    if ($expr instanceof E\ConstFetch) return $expr->name->toLowerString() === 'null';
+    if ($expr instanceof E\BinaryOp\Coalesce) return isNull($expr->left, $value) && isNull($expr->right, $value);
+    if ($expr instanceof E\Ternary) {
+        $holds = holdsForNull($expr->cond, $value);
+        $then = $expr->if ? isNull($expr->if, $value) : $holds === false;
+        return ($holds === false || $then) && ($holds === true || isNull($expr->else, $value));
+    }
+    if ($expr instanceof E\NullsafeMethodCall || $expr instanceof E\NullsafePropertyFetch) return isNull($expr->var, $value);
+    // What follows a ?-> in the same chain isn't run either.
+    for ($from = $expr; $from instanceof E\MethodCall || $from instanceof E\PropertyFetch || $from instanceof E\ArrayDimFetch;) $from = $from->var;
+    return $from !== $expr && ($from instanceof E\NullsafeMethodCall || $from instanceof E\NullsafePropertyFetch) && isNull($from, $value);
+}
+
+/** What a condition gives when the variable is null, or null when that isn't known. */
+function holdsForNull(E $condition, string $value): ?bool
+{
+    $itself = static fn (?Node $node): bool => $node instanceof E\Variable && $node->name === $value;
+    if ($itself($condition)) return false;
+    if ($condition instanceof E\BooleanNot) return ($holds = holdsForNull($condition->expr, $value)) === null ? null : !$holds;
+    if ($condition instanceof E\Instanceof_ && $itself($condition->expr)) return false;
+    if ($condition instanceof E\Empty_ && $itself($condition->expr)) return true;
+    if ($condition instanceof E\Isset_) return array_filter($condition->vars, $itself) ? false : null;
+    if ($condition instanceof E\FuncCall && $condition->name instanceof Node\Name && count($condition->args) === 1 && $condition->args[0] instanceof Node\Arg && $itself($condition->args[0]->value)) return match ($condition->name->toLowerString()) {
+        'is_null', 'blank' => true,
+        'filled', 'is_string', 'is_array', 'is_int', 'is_float', 'is_bool', 'is_numeric', 'is_object', 'is_scalar' => false,
+        default => null,
+    };
+    if ($condition instanceof E\BinaryOp\BooleanOr || $condition instanceof E\BinaryOp\BooleanAnd) {
+        $sides = [holdsForNull($condition->left, $value), holdsForNull($condition->right, $value)];
+        $decides = $condition instanceof E\BinaryOp\BooleanOr;
+        return in_array($decides, $sides, true) ? $decides : (in_array(null, $sides, true) ? null : !$decides);
+    }
+    if ($condition instanceof E\BinaryOp\Identical || $condition instanceof E\BinaryOp\NotIdentical) {
+        $other = $itself($condition->left) ? $condition->right : ($itself($condition->right) ? $condition->left : null);
+        $null = $other instanceof E\ConstFetch && $other->name->toLowerString() === 'null';
+        if (!$null && !$other instanceof Node\Scalar && !$other instanceof E\Array_ && !$other instanceof E\UnaryMinus) return null;
+        return $null === $condition instanceof E\BinaryOp\Identical;
+    }
+    return null;
 }
 
 /** @return array<string, string> what the application declares in its model that Eloquent has no use for: empty for one that its own setAttribute() changes, which doesn't run here. */

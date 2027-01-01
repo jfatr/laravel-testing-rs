@@ -218,6 +218,9 @@ fn keep(name: &str, key: &Value, value: &Value, ttl: Option<&Value>) -> Result<V
         if seconds == 0 || !of_store(name, laravel::cache::add(&key, raw, span(seconds)))? {
             return Ok(Bool(false));
         }
+    } else if seconds == 0 {
+        // Laravel only forgets it, and says whether it was there.
+        return of_store(name, laravel::cache::forget(&key)).map(Bool);
     } else {
         of_store(name, laravel::cache::put(&key, raw, span(seconds)))?;
     }

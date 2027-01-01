@@ -177,8 +177,8 @@ fn run(target: &Value, properties: &[(String, Value)], more: &[(Value, Value)]) 
         return Err(thrown("Symfony\\Component\\Process\\Exception\\RuntimeException", &format!("The provided cwd \"{folder}\" does not exist."))?);
     }
     let mut command = std::process::Command::new(program);
-    command.args(rest).current_dir(&folder);
-    // Its own over those of this process. `false` leaves one out, and the ones of run() come last.
+    command.args(rest).current_dir(&folder).env_clear().envs(super::environment::of_program()?);
+    // Its own over those of the tests. `false` leaves one out, and the ones of run() come last.
     for (name, value) in array_items(property(properties, "env").clone()).iter().chain(more) {
         match value {
             Bool(false) => command.env_remove(string(name)?),
@@ -204,37 +204,6 @@ fn run(target: &Value, properties: &[(String, Value)], more: &[(Value, Value)]) 
         set_property(target, name, value);
     }
     Ok(code)
-}
-
-/// The program with its input, until it ends. None when its time is over before.
-pub fn finish(command: &mut std::process::Command, input: Vec<u8>, timeout: Option<std::time::Duration>) -> std::io::Result<Option<std::process::Output>> {
-    use std::io::{Read, Write};
-    use std::process::Stdio;
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let stdin = child.stdin.take();
-    // One that ends without reading all of it is no error.
-    std::thread::spawn(move || stdin.map(|mut stdin| stdin.write_all(&input)));
-    fn read(from: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || {
-            let mut read = Vec::new();
-            let _ = from.map(|mut from| from.read_to_end(&mut read));
-            read
-        })
-    }
-    let (stdout, stderr) = (read(child.stdout.take()), read(child.stderr.take()));
-    let ends = timeout.map(|timeout| std::time::Instant::now() + timeout);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if ends.is_some_and(|ends| std::time::Instant::now() > ends) {
-            child.kill()?;
-            child.wait()?;
-            return Ok(None);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    };
-    Ok(Some(std::process::Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() }))
 }
 
 fn process_method(target: &Value, properties: &[(String, Value)], name: &str, args: &[Value]) -> Result<Value> {

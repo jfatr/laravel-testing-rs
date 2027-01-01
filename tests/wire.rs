@@ -413,6 +413,19 @@ fn an_update_may_ask_whether_the_row_changes_but_no_other_condition() {
         sets
     ));
     assert!(only_if_changed("(name != $5 or name is null)", sets));
+    let empties = "name = $1, team_id = case when $2 then null else team_id end";
+    let asks = "(name != $5 or ($6 and team_id is not null))";
+    assert!(only_if_changed(asks, empties));
+    assert!(!only_if_changed(asks, sets));
+    assert!(!only_if_changed(asks, "name = $1, team_id = $2"));
+    assert!(!only_if_changed(
+        "(name != $5 or ($6 and name is not null))",
+        empties
+    ));
+    assert!(!only_if_changed(
+        "(name != $5 or (status = $6 and team_id is not null))",
+        empties
+    ));
     // What Eloquent writes through a query, which fires no event.
     assert!(!only_if_changed("status = $5", sets));
     assert!(!only_if_changed("(status != $5)", sets));

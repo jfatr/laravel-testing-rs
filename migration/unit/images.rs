@@ -35,6 +35,7 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
             }
             set("width", width.clone());
             set("height", height.clone());
+            set("new", Bool(name == "newImage"));
             set("colour", text(colour))
         }
         // `Imagick::NOISE_UNIFORM` and `Imagick::NOISE_RANDOM`.
@@ -44,7 +45,8 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
             set("seed", Int(seed));
             set("noise", args[0].clone())
         }
-        (IMAGE, "setImageFormat", [Text(format)]) if !is_empty => set("format", text(&String::from_utf8_lossy(format).to_lowercase())),
+        // Which others there are depends on how ImageMagick was built.
+        (IMAGE, "setImageFormat", [Text(format)]) if !is_empty && matches!(format.to_ascii_lowercase().as_slice(), b"jpeg" | b"jpg" | b"tiff" | b"tif" | b"png" | b"gif") => set("format", text(&String::from_utf8_lossy(format).to_lowercase())),
         (IMAGE, "setImageCompressionQuality", [Int(1..=100)]) if !is_empty => set("quality", args[0].clone()),
         // `Imagick::INTERLACE_PLANE`.
         (IMAGE, "setInterlaceScheme", [Int(3)]) if !is_empty => set("progressive", Bool(true)),
@@ -66,7 +68,7 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
                     let blocks = noisy(width, height, grey, int_of(of("noise"))? == 7, int_of(of("seed"))? as u64, &steps);
                     Jpeg { width, height, steps, blocks: Blocks::Own(blocks) }.baseline()
                 }
-                (b"tiff" | b"tif", shade) if is_plain && !progressive => tiff(width, height, &shade)?,
+                (b"tiff" | b"tif", shade) if is_plain && !progressive && *of("new") == Bool(false) => tiff(width, height, &shade)?,
                 _ => return Err(unknown()),
             })
         }
@@ -81,8 +83,8 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
     }))
 }
 
-/// The size of a PNG or of a JPEG and its kind, as `getimagesizefromstring()` begins; `false` of what is neither.
-pub(super) fn image_size(bytes: &[u8]) -> Result<Value> {
+/// The size of a PNG, of a JPEG or of a TIFF and its kind, as `getimagesizefromstring()` begins; `false` of what is neither.
+pub(crate) fn image_size(bytes: &[u8]) -> Result<Value> {
     const JPEG: i64 = 2;
     const PNG: i64 = 3;
     let size = |width: i64, height: i64, kind: i64, mime: &str| {
@@ -91,6 +93,9 @@ pub(super) fn image_size(bytes: &[u8]) -> Result<Value> {
     if let Some(header) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n").and_then(|chunks| chunks.get(8..16)) {
         let side = |at: usize| i64::from(u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]));
         return Ok(size(side(0), side(4), PNG, "image/png"));
+    }
+    if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        return Ok(tiff_size(bytes).map_or(Bool(false), |(width, height, kind)| size(width, height, kind, "image/tiff")));
     }
     let Some(mut rest) = bytes.strip_prefix(b"\xFF\xD8") else {
         return if bytes.starts_with(b"GIF8") || bytes.starts_with(b"RIFF") { Err("the size of an image that is no PNG or JPEG".into()) } else { Ok(Bool(false)) };
@@ -108,15 +113,44 @@ pub(super) fn image_size(bytes: &[u8]) -> Result<Value> {
     Ok(Bool(false))
 }
 
+/// The width and the height that the first list of a TIFF has, and its kind in PHP by the order of its bytes.
+fn tiff_size(bytes: &[u8]) -> Option<(i64, i64, i64)> {
+    let is_little = bytes.starts_with(b"II");
+    let number = |at: usize, size: usize| -> Option<i64> {
+        let digits = bytes.get(at..at.checked_add(size)?)?.iter();
+        let join = |all: i64, byte: &u8| all << 8 | i64::from(*byte);
+        Some(if is_little { digits.rev().fold(0, join) } else { digits.fold(0, join) })
+    };
+    let list = usize::try_from(number(4, 4)?).ok()?;
+    let (mut width, mut height) = (0, 0);
+    for entry in 0..usize::try_from(number(list, 2)?).ok()? {
+        let at = list + 2 + entry * 12;
+        let side = match number(at, 2)? {
+            0x100 => &mut width,
+            0x101 => &mut height,
+            _ => continue,
+        };
+        // One byte, two or four; PHP skips any other.
+        match number(at + 2, 2)? {
+            1 => *side = number(at + 8, 1)?,
+            3 => *side = number(at + 8, 2)?,
+            4 => *side = number(at + 8, 4)?,
+            _ => {}
+        }
+    }
+    (width > 0 && height > 0).then_some((width, height, if is_little { 7 } else { 8 }))
+}
+
 enum Shade {
     Grey(u8),
     Nothing,
 }
 
-/// The names of colours that ImageMagick keeps in one channel. Its grey is the one of its own table, not that of CSS.
+/// The names of colours that ImageMagick keeps in one channel. Its `gray` is the one of its own table, not that of CSS.
 fn shade(name: &str) -> Option<Shade> {
     Some(Shade::Grey(match name {
-        "gray" | "grey" => 126,
+        "gray" => 126,
+        "grey" => 190,
         "gray90" | "grey90" => 229,
         "white" => 255,
         "black" => 0,

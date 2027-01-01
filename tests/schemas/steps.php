@@ -50,5 +50,13 @@ $ask('reference', [
     '$ref' => '#/$defs/tree',
 ], [['name' => 'x', 'sons' => [['name' => 'y', 'sons' => []]]], ['name' => 'x', 'sons' => [['name' => 'y', 'sons' => [['nobody' => 1]]]]]]);
 $ask('a property that is not allowed', ['properties' => ['no' => false, 'yes' => true]], [['yes' => 1], ['no' => 1]]);
+$refused = static function (string $schema, mixed $value): string {
+    try {
+        return (new \Opis\JsonSchema\Validator)->validate($value, json_decode($schema))->isValid() ? 'valid' : 'invalid';
+    } catch (\Throwable) {
+        return 'refused';
+    }
+};
+$answers['parts without use'] = array_map($refused, ['{"then":5}', '{"properties":{"b":{"type":7}}}'], [1, (object) []]);
 
 return json_encode($answers);

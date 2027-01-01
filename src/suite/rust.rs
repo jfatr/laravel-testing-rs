@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
@@ -337,7 +337,10 @@ pub(super) fn check(
                     .is_some_and(|cases| !cases.is_empty())
         })
         .collect();
-    let plan = plan(&files, &suite.excluded()?, &apart, only, &backend.cases)?;
+    let excluded = suite.excluded()?;
+    check_apart(&apart, &files, &excluded, only)?;
+    let plan = plan(&files, &excluded, &apart, only, &backend.cases)?;
+    let (_, left_out) = not_applicable(&apart, &plan);
     let mut cases = Vec::new();
     for file in &plan {
         let chosen: std::collections::HashSet<&String> = file.chosen.iter().collect();
@@ -378,11 +381,13 @@ pub(super) fn check(
         helpers: backend.helpers.as_ref().map(|path| suite.resolve(path)),
         assumed: assumed.to_vec(),
         jobs: super::jobs::table(suite, Some(&krate))?,
+        packages: packages(&krate),
         krate,
         facts: home.clone(),
         evaluator,
         natives: vec![read("testing.rs")?, read("runtime.rs")?],
         translation: read("project-methods.php")?,
+        compiler: fs::read_to_string(suite.asset("compiler.php"))?,
         bases: bases(suite),
         shared: shared_files(suite)?,
         cases,
@@ -391,11 +396,40 @@ pub(super) fn check(
     fs::write(&rows, super::check::rows(&checked))
         .with_context(|| format!("write {}", rows.display()))?;
     println!(
-        "{}\nEach case with all its reasons: {}",
+        "{}\n{left_out}Each case with all its reasons: {}",
         super::check::report(&checked, 40),
         rows.display()
     );
     Ok(())
+}
+
+/// Where the source is of the packages of the application in Rust that are made with laravel-rust, or are it: they bring
+/// commands of their own. None when Cargo doesn't say, as without network the first time.
+fn packages(krate: &Path) -> Vec<PathBuf> {
+    let found = Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--offline"])
+        .arg("--manifest-path")
+        .arg(krate.join("Cargo.toml"))
+        .answer_with(Stdio::null());
+    let known: serde_json::Value = found
+        .ok()
+        .and_then(|found| serde_json::from_slice(&found.stdout).ok())
+        .unwrap_or_default();
+    let own = krate.join("Cargo.toml");
+    let of_laravel = |name: &serde_json::Value| {
+        name.as_str()
+            .is_some_and(|name| name.starts_with("laravel"))
+    };
+    let packages = known["packages"].as_array().into_iter().flatten();
+    packages
+        .filter(|package| {
+            let mut asks = package["dependencies"].as_array().into_iter().flatten();
+            of_laravel(&package["name"]) || asks.any(|of| of_laravel(&of["name"]))
+        })
+        .filter_map(|package| package["manifest_path"].as_str().map(PathBuf::from))
+        .filter(|manifest| *manifest != own)
+        .filter_map(|manifest| Some(manifest.parent()?.join("src")))
+        .collect()
 }
 
 /// How long the phases of a run took.
@@ -736,6 +770,19 @@ pub(super) fn run(
     let failures = home.join("failures.txt");
     write_if_changed(&failures, b"")?;
     command.env("LARAVEL_TESTING_RS_RUST_FAILURES", &failures);
+    // For the programs that the application starts itself, which inherit this. The ones of the tests have it whole.
+    for (name, value) in php_env(suite) {
+        if ["DB_HOST", "DB_PORT", "DB_USERNAME", "DB_PASSWORD"].contains(&name.as_str()) {
+            command.env(name, value);
+        }
+    }
+    command
+        .env("APP_ENV", "testing")
+        .env("DB_DATABASE", &suite.config.database);
+    match program_env(suite) {
+        Some(environment) => command.env("LARAVEL_TESTING_RS_PROGRAM_ENV", environment),
+        None => command.env_remove("LARAVEL_TESTING_RS_PROGRAM_ENV"),
+    };
     let ran = super::skips::run(command, &failures)?;
     times.ran = lap(&mut clock);
     let mut names: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
@@ -745,25 +792,10 @@ pub(super) fn run(
         }
     }
     print!("{}", ran.summary(chosen.len(), times.ran, &names));
-    print!("{}", failed(&fs::read_to_string(&failures)?));
+    print!("{}", ran.failures());
     print!("{reasons}");
     println!("{times}");
     Ok(ran.success)
-}
-
-/// Why the cases of a run failed: those that need PHP, and apart those that lack only a class that the project has to
-/// register. Both totals are said, as which of them counts is the project's to decide.
-fn failed(lines: &str) -> String {
-    let count = |kind: &str| lines.lines().filter(|line| *line == kind).count();
-    let (php, class, own) = (count("php"), count("class"), count("own"));
-    if php + class + own == 0 {
-        return String::new();
-    }
-    format!(
-        "Of {} that failed, {php} need PHP, {class} lack a class of the application in Rust and {own} fail for another reason.\nNeed PHP: {php}, or {} with those that lack a class.\n",
-        php + class + own,
-        php + class
-    )
 }
 
 /// The Rust helpers of the project, or none, and their file: the queries that they make are no query of the application.
@@ -1835,6 +1867,25 @@ fn quotes(line: &str, open: &mut Option<String>) {
     }
 }
 
+/// What a program that a test starts has in its environment, as PHP says it when the suite starts it. Without an answer
+/// the evaluator starts none. It goes in a variable and not in a file: some are secrets.
+fn program_env(suite: &Suite) -> Option<String> {
+    let output = Command::new("php")
+        .current_dir(&suite.root)
+        .envs(suite.variables())
+        .envs(&suite.config.env)
+        .env("APP_ENV", "testing")
+        .env("PULSE_ENABLED", "false")
+        .env("DB_DATABASE", &suite.config.database)
+        .arg(suite.asset("runner/program-env.php"))
+        .stdin(std::process::Stdio::null())
+        .answer_with(std::process::Stdio::null())
+        .ok()?;
+    let said = String::from_utf8(output.stdout).ok()?;
+    let said = said.lines().next_back()?;
+    (output.status.success() && said.starts_with("{\"env\"")).then(|| said.to_owned())
+}
+
 // The database connection of the PHP tests: the application's .env, its .env.testing, this
 // process's environment, the <env> of phpunit.xml and the suite's [env], each over the one
 // before, as the PHP tests get them (the suite's [env] is set last when it starts PHP).
@@ -2099,15 +2150,6 @@ mod tests {
         assert_eq!(
             facts,
             "#[export_name = \"laravel_test_app_NAMES\"]\npub static APP_NAMES: &[(&str, &[&str])] = &[(\"a; b\", &[\"pub static X: &str = \"])];\n"
-        );
-    }
-
-    #[test]
-    fn a_run_counts_what_lacks_a_class_apart_from_what_needs_php() {
-        assert_eq!(failed(""), "");
-        assert_eq!(
-            failed("php\nclass\nown\nphp\nclass\nphp\n"),
-            "Of 6 that failed, 3 need PHP, 2 lack a class of the application in Rust and 1 fail for another reason.\nNeed PHP: 3, or 5 with those that lack a class.\n"
         );
     }
 
