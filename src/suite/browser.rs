@@ -80,6 +80,7 @@ pub(super) const EVALUATOR: &[&str] = &[
     "pdfs.rs",
     "validators.rs",
     "xml.rs",
+    "generators.rs",
     "openssl.rs",
     "processes.rs",
     "events.rs",

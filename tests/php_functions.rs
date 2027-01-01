@@ -234,7 +234,6 @@ mod factories {
         },
         DataClass {
             name: "App\\Data\\Told",
-            gap: "a fromArray() of its own",
             properties: &[(
                 "wordsOf",
                 &["string"],
@@ -243,7 +242,7 @@ mod factories {
                 Some("null"),
                 ["", "", ""],
             )],
-            from_array: true,
+            own: &[("fromArray", &["array"], "")],
             ..DataClass::NONE
         },
         DataClass {
@@ -376,6 +375,11 @@ mod factories {
     pub static CONSTANTS: &[&str] = &[];
     pub static CASTS_OF_NULL: &[&str] = &[];
     pub static EAGER: &[(&str, &str)] = &[];
+    pub static CAST_METHODS: &[(&str, &str, &str)] = &[];
+    pub static OUTLINES: &[(&str, &str, &str, &[&str], &[&str])] = &[];
+    pub static UNIT_ENUMS: &[&str] = &[];
+    pub static STRICT_TYPES: Option<bool> = Some(false);
+    pub static METHODS: &[(&str, &[&str])] = &[];
     pub static CASE_CONSTANTS: &[(&str, &str, &str, &str)] = &[];
     pub static SEEDERS: &[(&str, &str)] = &[];
     pub static PHP_CONSTANTS: &[(&str, &str)] = &[
@@ -2230,10 +2234,9 @@ const RECORDED: &[(&str, Option<&str>)] = &[
     ("(fn (?int $a) => $a)(null)", Some("null")),
     ("(fn (int|string $a) => $a)('9')", Some(r#""9""#)),
     ("(fn (int $a = null) => $a)(null)", Some("null")),
-    ("(fn (int $a) => $a)('9')", None),
-    ("(fn (string $a) => $a)(9)", None),
-    ("(fn (string ...$a) => $a)(9)", None),
-    ("(fn (array $a) => $a)('x')", None),
+    ("(fn (int $a) => $a)('9')", Some("9")),
+    ("(fn (string $a) => $a)(9)", Some(r#""9""#)),
+    ("(fn (string ...$a) => $a)(9)", Some(r#"["9"]"#)),
     // An array with names, spread into the arguments of a call.
     (
         "(fn (...$a) => $a)(...[3 => 'x', 1 => 'y'])",
@@ -5725,10 +5728,12 @@ fn a_null_for_a_parameter_that_takes_none_is_a_type_error() {
         run("(fn (?string $key) => $key)(null)").unwrap(),
         Value::Null
     );
-    let error = run("(fn (string $key) => $key)(3)")
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("needs PHP"), "{error}");
+    assert_eq!(
+        run("(fn (string $key) => $key)(3)").unwrap(),
+        Value::from("3")
+    );
+    let error = run("(fn (array $key) => $key)('x')").unwrap_err();
+    assert!(error.to_string().contains("TypeError"), "{error}");
 }
 
 #[test]
@@ -7635,9 +7640,9 @@ fn a_data_class_makes_itself_of_an_array_in_its_own_way() {
         let made = evaluated_json(&format!("\\App\\Data\\Told::from({given})->toArray()"));
         assert_eq!(made.as_deref(), Ok(want), "{given}");
     }
-    // The package gives it an array of a column, and reads a text that the test gives in another way.
-    let why = evaluated_json(r#"\App\Data\Told::from('{"words_of":"late"}')"#).unwrap_err();
-    assert!(why.contains("needs PHP"), "{why}");
+    // The package gives it an array of a column, and reads a text that the test gives in its own way.
+    let made = evaluated_json(r#"\App\Data\Told::from('{"words_of":"late"}')->toArray()"#);
+    assert_eq!(made.as_deref(), Ok(r#"{"wordsOf":null}"#));
     let column =
         rust_backend::laravel_data::read("App\\Data\\Told", &text(r#"{"words_of":"late"}"#));
     let given = rust_backend::php("\\App\\Data\\Told::from(['words_of' => 'late'])", vec![]);

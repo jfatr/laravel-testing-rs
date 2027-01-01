@@ -24,7 +24,7 @@ skeleton() (
     rm -rf tests/Unit/* tests/Feature/*
     composer remove --dev phpunit/phpunit --no-interaction --quiet
     composer config allow-plugins.pestphp/pest-plugin true
-    composer require laravel/octane:^2 staudenmeir/eloquent-json-relations franzose/closure-table spatie/laravel-translatable --no-interaction --quiet
+    composer require laravel/octane:^2 staudenmeir/eloquent-json-relations franzose/closure-table spatie/laravel-translatable spatie/laravel-data --no-interaction --quiet
     composer require --dev pestphp/pest:^5 pestphp/pest-plugin-laravel:^5 laravel-json-api/testing -W --no-interaction --quiet
 )
 skeleton &
@@ -97,7 +97,7 @@ done
 rm app/tests/Feature/SqliteRowsTest.php
 
 # The cases that run on both, and the ones with their rows in Rust: the only place to change for a new one.
-cases=344 rows=352
+cases=429 rows=437
 suite translate
 suite contexts
 suite pipeline --output out | tee php.log
@@ -162,7 +162,7 @@ cp fakes/*.php app/tests/Feature/
 suite translate
 suite contexts
 if suite pipeline --output fakes-out tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php > php-fakes.log 2>&1; then cat php-fakes.log; exit 1; fi
-grep -q '89 passed, 0 skipped, 30 failed of 119 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
+grep -q '112 passed, 0 skipped, 30 failed of 142 cases' php-fakes.log || { cat php-fakes.log; exit 1; }
 
 # An application in Rust that keeps the language it answers in elsewhere leaves APP_LOCALE as it was: nobody chose that one.
 cp language/LanguageTest.php app/tests/Feature/
@@ -184,7 +184,7 @@ sed '/"Artisan::double"/d' helpers.rs > helpers.new && mv helpers.new helpers.rs
 # In one run, which compiles the four files once.
 if rust tests/Feature/FailingFakesTest.php tests/Feature/ImportedNamesTest.php tests/Feature/NeedsPhpTest.php tests/Feature/ClosedConnectionTest.php > fails.log 2>&1; then cat fails.log; exit 1; fi
 found() { [[ $(grep -cE "$2" fails.log) == "$1" ]] || { cat fails.log; echo "Expected $1 of: $2"; exit 1; }; }
-found 1 'test result: FAILED\. 0 passed; 120 failed; 0 ignored'
+found 1 'test result: FAILED\. 0 passed; 143 failed; 0 ignored'
 found 1 "^it .*: the PostgreSQL server closed the case's connection"
 found 25 '^it .*: (assertion .* failed: )?(Notification::)?assert[A-Za-z]+(\(\):| at PHP line)'
 # What the page answered takes lines of its own between the name of the case and this.
@@ -193,7 +193,7 @@ found 1 '^it .*: Method critical\(\) should be called exactly 1 times but called
 found 1 "^it .*: the application in Rust lacks the class App.Support.Counter: register it in the project's helpers \(resolve\(Counter\)\)"
 found 1 "^it .*: the application in Rust lacks the method Till->total\(\): register it in the project's helpers"
 found 1 "^it expects no command .*: the application in Rust lacks the method Artisan::double: register it in the project's helpers \(Artisan::shouldReceive\)"
-found 1 '^Of 120 that failed, [0-9]+ need PHP, 3 lack a class of the application in Rust and [0-9]+ fail for another reason'
+found 1 '^Of 143 that failed, [0-9]+ need PHP, 3 lack a class of the application in Rust and [0-9]+ fail for another reason'
 found 1 '^it fails in what it leaves for the end: .*It ends badly'
 found 4 '^it .*: needs PHP \(.* with a callback'
 found 8 '^it .*: needs PHP \(the application dispatched .* may let run'
@@ -231,7 +231,8 @@ found 1 '^it .*: needs PHP \(->expectsQuestion\(\) of the command accounts:greet
 found 1 '^it .*: needs PHP \(->getOriginal\(\) of email, which has an accessor'
 found 2 '^it .*: .*needs a text that is not empty'
 found 1 '^it asks a relation .*: needs PHP \(->ownVisits\(\)'
-found 2 '^it .*: needs PHP \(.*Ticket->notes has the cast Labels'
+found 1 '^it .*: needs PHP \(Ticket->notes has the cast Labels, whose set\(\) gives the null of JSON: a helper .Labels::set. gets'
+found 1 '^it .*: needs PHP \(Ribbon->notes has the cast Signed, which has no Rust helper .Signed::get., which gets the value, the column and the row'
 found 2 '^it .*: needs PHP \(whether Parcel has its relation owner loaded'
 found 2 '^it reads a collection .*: needs PHP \(an array or a collection that the application wrote in the cache'
 found 1 '^it reads a case .*: needs PHP \(a text, a date or a case of an enum that the application wrote in the cache'
@@ -246,6 +247,23 @@ found 1 '^it .*: needs PHP \(->forceDelete\(\) of Keeper, which has a delete\(\)
 found 1 '^it .*: needs PHP \(Log::critical\(\) of the application, which'
 found 1 '^it .*: needs PHP \(Queue::push\(\) with Bus::fake\(\)'
 found 1 '^it .*: needs PHP \(the type that PHP reads in the content of card\.txt'
+found 3 "^it .*: needs PHP \(->total\(\) of Till, which class@anonymous#[0-9]+ doesn't write: a helper .Till->total., and .Till::extended. to say"
+found 1 '^it .*: needs PHP \(the constructor of BusyTeller, which does more than keep what it gets: a helper .BusyTeller::extended. gets the object'
+found 2 '^it .*: needs PHP \(Drawer->sum with a class@anonymous#[0-9]+ of the test, which writes methods of Till: a helper .Till::double. or .Till::extended.'
+found 2 '^it computes a row with an object .*: needs PHP \(the row .*, which has an object of stdClass'
+found 1 '^it .*: needs PHP \(.* of type int: PHP warns of what it loses'
+found 1 '^it .*: needs PHP \(whether "free" is a UnitEnum'
+found 1 '^it .*: needs PHP \(ReflectionProperty->setValue\(\) of \$name of .*, which is readonly'
+found 1 '^it .*: needs PHP \(ReflectionEnum->getConstants\(\) of App.Enums.Plan'
+found 1 '^it .*: needs PHP \(get_object_vars\(\) of a Till, whose properties only PHP has'
+found 2 '^it makes data .*: needs PHP \((Place|Spot)::from\(\) of a Collection, which has a from(Owner|Array)\(\) of its own'
+found 1 '^it makes data .*: needs PHP \(whether .* is a Collection'
+found 1 '^it makes data .*: needs PHP \(Place::from\(\) of 3'
+found 2 '^it .*: needs PHP \(a foreach over a generator that does more than make its values'
+found 1 '^it .*: needs PHP \(a generator that reads what is sent to it'
+found 1 '^it .*: needs PHP \(->current\(\) of a generator'
+found 1 "^it .*: needs PHP \(config\('coded\.a'\)"
+found 1 '^it tells an array of cases .*: needs PHP \(toBe of arrays that differ in what may be a case'
 
 # What a case leaves of its lost connection is not of the next one, and one that skips itself is told from one that passed.
 mv app/tests/Feature/ClosedConnectionTest.php .

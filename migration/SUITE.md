@@ -1178,7 +1178,14 @@ test application (`laravel::Application::scope`): a request step goes through
   tests: `suite rust` reads them from `[env]`, then phpunit.xml's `<env>`/`<server>`, then
   `.env.testing` (never `.env`), into `signatures.rs`, so what Rust writes PHP decrypts and the other way round. A cast
   class of the application is the helpers `Class::set` and `Class::get` (given the value, the
-  column, what the row has so far and the parameters of the cast); without them, writing or reading that column needs PHP.
+  column, what the row has so far and the parameters of the cast). Without them, a cast whose `get()` or `set()` says that it
+  gives a text, a number, a boolean or an array, and reads no more than the value, the column and the row, runs as its PHP.
+  One that reads its model, has parameters or a constructor, or gives an object needs PHP, and so does the JSON `null`.
+- **Data classes** of spatie/laravel-data. `from()` gives the value to the first `from…()` of the class whose parameter
+  takes it, as the package does, and runs its PHP: `fromUser(User $user)` a model, `fromArray(array $row)` an array,
+  `fromText(string $text)` a text. A helper `<Data>::fromUser` takes its place: it gets the same and gives the data object.
+  A collection, and an array or a text that may be a collection, a date or a case, need PHP there: `from()` takes
+  each of them in another way.
 - **Model events.** `factories.php` lists, for each model, the listeners of its events that are
   the application's code (observers, closures of its models; vendor listeners are left out) with
   their PHP, and its global scopes (the application's and SoftDeletes). A row that a step writes
@@ -1270,6 +1277,20 @@ test application (`laravel::Application::scope`): a request step goes through
   application in Rust; asserting what slept needs PHP. `Storage::fake('disk')` fakes that disk of
   the application in Rust, which must define it. One that comes after the application has used a disk
   runs the case again with the disk faked from the start, and only empties it.
+- **Types.** No file of `tests/` declares `strict_types`, or all of them do: with that the evaluator turns a value into the
+  type of the parameter or of what a function or a method gives, as PHP does (`7` for a `string` is `'7'`), or throws its
+  `TypeError`. It needs PHP when the files of `tests/` don't say the same, and for a number that loses its fraction, of
+  which PHP warns. What a closure gives is not turned.
+- **Reflection.** `ReflectionEnum` and its cases, `ReflectionNamedType`, and `ReflectionProperty->getValue()` and `setValue()`
+  of an object of the tests, a `readonly` property aside. `get_object_vars()` gives what the place that asks can see, and
+  `method_exists()` knows the classes that the tests name. The same of an object whose properties only PHP has needs PHP.
+- **Generators** of the tests (`yield`, `yield from`) run when something walks them: `foreach`, `iterator_to_array()`,
+  `iterator_count()`, `collect()` and `[...$rows]`. A `foreach` over one that does more than make its values (it writes a
+  property, or calls something) needs PHP, which runs it between the rounds; so do `send()`, `current()` and the like.
+- **Rows that PHP computes.** A data set whose rows only PHP can make is asked of PHP once before the cases, and each case gets
+  the values of its own row. A row with an object, other than a case of an enum, needs PHP.
+- **Files of PHP.** `require` of a file that only returns data, such as those of `config/` and `lang/`, gives that data. One that
+  calls something is read as a configuration, and needs the helper that the message names.
 - **Doubles.** `Mockery::mock()` and `spy()` make a double that answers and counts its calls as Mockery
   does: `shouldReceive()`, `expects()`, `with()`, `andReturn()`, `andThrow()`, `once()`, `never()`,
   `byDefault()`, and the checks of `Mockery::close()`. It takes part when the project says where the
@@ -1281,6 +1302,12 @@ test application (`laravel::Application::scope`): a request step goes through
   that it gets no call needs PHP, and so does one that fails with it. The classes that a file declares exist
   only in PHP, and so does an MCP server (`Server::actingAs()`), which the application in Rust may
   not have; `resolve(Service::class)` needs a helper for the service.
+  A class of the tests that extends one of the application (`new class extends Mailer {...}`) is such a double as well.
+  What it writes itself runs, with the properties and the constructor of its parent when that one only keeps what it gets, and
+  the methods of the parent that read no more than the evaluator knows. Another method of the parent needs the helper
+  `Mailer->send`, which gets the object first, and `Mailer::extended` to say that it takes one. A constructor that does more
+  needs `Mailer::extended`. The application gets the double through `Mailer::double`, as with Mockery's. Given to a helper that
+  doesn't know it, the case needs PHP: the helper would answer as the class of the application.
   `DB::shouldReceive('commit')`, on a partial double of the connection, fails the commit of the application with what the
   double throws; other methods of the connection need PHP.
   When what is missing is only that place, `Mailer::lacks` says so: it gets the object and gives what the application

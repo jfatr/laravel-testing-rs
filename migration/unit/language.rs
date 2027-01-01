@@ -100,7 +100,48 @@ pub(super) fn escape(chars: &[char], at: usize) -> Result<Option<(Vec<u8>, usize
     Ok(Some((vec![(number & 0xff) as u8], end)))
 }
 
-/// The values of a row that only PHP can compute, when the name that Pest gives it has them whole: `('a', 7)`.
+/// The values of a row that only PHP can compute, as it gave them before the cases ran (runner/datasets.php). Without
+/// them, those of the name that Pest gives to the row, when it has them whole.
+pub fn computed_row(test: &[u8], label: &[u8], count: i64) -> Result<Value> {
+    type Tests = HashMap<String, Vec<(String, serde_json::Value, serde_json::Value)>>;
+    static KNOWN: std::sync::OnceLock<Option<Tests>> = std::sync::OnceLock::new();
+    let known = KNOWN.get_or_init(|| serde_json::from_slice(&std::fs::read(std::env::var_os("LARAVEL_TESTING_RS_ROWS")?).ok()?).ok());
+    let (test, bytes, label) = (String::from_utf8_lossy(test), label, String::from_utf8_lossy(label));
+    let file = STATE.with_borrow(|state| state.uses.iter().find_map(|class| class.strip_prefix("$file ")));
+    let tests = known.as_ref().zip(file).and_then(|(known, file)| known.get(file));
+    let rows = tests.and_then(|tests| tests.iter().find(|(name, ..)| *name == test)).and_then(|(_, rows, _)| rows.as_object());
+    let Some(rows) = rows else {
+        return row(&label).ok_or_else(|| format!("needs PHP (the rows of the data set of \"{test}\", which PHP didn't give before the cases)").into());
+    };
+    let of_it = rows.get(&super::rust_backend::answers::hex(bytes)).filter(|_| rows.len() as i64 == count);
+    let found = of_it.ok_or_else(|| format!("The data set of \"{test}\" is not the one that was translated: run suite translate {}", file.unwrap_or_default()))?;
+    match (&found[0], found[1].as_str()) {
+        (_, Some(why)) => row(&label).ok_or_else(|| format!("needs PHP (the row {label} of \"{test}\", which has {why})").into()),
+        (value, None) => plain_value(value).ok_or_else(|| "a row of a data set".into()),
+    }
+}
+
+fn plain_value(value: &serde_json::Value) -> Option<Value> {
+    Some(match value {
+        serde_json::Value::Array(items) => Array(items.iter().map(|pair| Some((plain_value(&pair[0])?, plain_value(&pair[1])?))).collect::<Option<_>>()?),
+        serde_json::Value::Object(given) if given.contains_key("f") => Float(given["f"].as_str()?.parse().ok()?),
+        serde_json::Value::Object(given) if given.contains_key("e") => {
+            let (class, value) = (given["e"][0].as_str()?, plain_value(&given["e"][1])?);
+            #[cfg(rust_data)]
+            let value = super::data::objects::enum_object(class, value);
+            #[cfg(not(rust_data))]
+            let _ = class;
+            value
+        }
+        serde_json::Value::Object(given) => {
+            let hex = given.get("x")?.as_str()?;
+            Text((0..hex.len()).step_by(2).map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok()).collect::<Option<_>>()?)
+        }
+        plain => parse_json(plain.to_string().as_bytes())?,
+    })
+}
+
+/// The values of a row by the name that Pest gives to it: `('a', 7)`.
 pub fn row(name: &str) -> Option<Value> {
     let mut left = name.strip_prefix('(')?.strip_suffix(')')?;
     let mut values = Vec::new();
@@ -717,6 +758,47 @@ pub(super) struct Class {
     /// Traits of the application, whose methods are the project's helpers: `Trait->method`.
     pub(super) traits: Vec<String>,
     pub(super) methods: Vec<(String, bool, Closure)>,
+    /// Its properties that are not static, in the order of its PHP.
+    pub(super) declared: Vec<Member>,
+}
+
+/// What a class says of a property of its objects.
+#[derive(Clone, Default)]
+pub(super) struct Member {
+    pub(super) name: String,
+    /// `protected` or `private`: everybody reads another one.
+    pub(super) hidden: &'static str,
+    pub(super) readonly: bool,
+    /// The type as its PHP has it, without spaces.
+    pub(super) kind: String,
+}
+
+/// Who reads a property whose PHP only says who writes it, in the words that are kept of it.
+const UNSAID: &str = "unsaid";
+
+impl Member {
+    /// Takes one word of what its PHP has before its name.
+    pub(super) fn says(&mut self, token: &Token) {
+        match token {
+            Token::Name(word) => match word.to_ascii_lowercase().as_str() {
+                "protected" if self.hidden.is_empty() => self.hidden = "protected",
+                "private" if self.hidden.is_empty() => self.hidden = "private",
+                "readonly" => self.readonly = true,
+                "public" => self.hidden = "public",
+                "protected" | "private" | "var" | "static" | "final" | "abstract" => {}
+                // `private(set)`, which says who writes it.
+                "set" if self.kind == "(" => {
+                    self.kind.clear();
+                    self.readonly = true;
+                    self.hidden = if self.hidden == "public" { "public" } else { UNSAID };
+                }
+                _ => self.kind.push_str(word),
+            },
+            Token::Symbol(")") if self.kind.is_empty() => {}
+            Token::Symbol(symbol) => self.kind.push_str(symbol),
+            _ => {}
+        }
+    }
 }
 
 impl Class {
@@ -847,7 +929,10 @@ pub(super) fn instance(class: &Arc<Class>, args: Vec<Value>, _outside: &[(String
             if let Some(helper) = helper(&format!("{}::__construct", short(&class.name))) {
                 return helper(args);
             }
-            return Err(format!("a class of the test that is a {}: a PHP class", short(parent)).into());
+            let Some(outline) = outline(parent)? else {
+                return Err(format!("needs PHP (a class of the test that is a {0}, without a helper: `{0}::extended` gets each object of it, `{0}::double` the one that the test gives to the container)", short(parent)).into());
+            };
+            return of_outline(&lineage, &outline, args, false);
         }
         if let Some(extended) = extended {
             let own = lineage.iter().find(|class| class.method("__construct").is_some());
@@ -860,6 +945,10 @@ pub(super) fn instance(class: &Arc<Class>, args: Vec<Value>, _outside: &[(String
             extended(vec![this.clone()])?;
             return Ok(this);
         }
+        let is_made = |outline: &Outline| outline.more.is_empty() || lineage.iter().any(|class| class.method("__construct").is_some());
+        if let Some(outline) = outline(parent)?.filter(is_made) {
+            return of_outline(&lineage, &outline, args, true);
+        }
     }
     let this = object(&class.name, property_values(class)?);
     if let Some(class) = lineage.iter().find(|class| class.method("__construct").is_some()) {
@@ -868,12 +957,113 @@ pub(super) fn instance(class: &Arc<Class>, args: Vec<Value>, _outside: &[(String
     Ok(this)
 }
 
+/// What an object of a class of the tests has from the class of the application that it extends. Its methods are not in
+/// it: the application in Rust has them, and no PHP of the application runs here.
+struct Outline {
+    class: Arc<Class>,
+    /// What its constructor does, when it does more than keep what it gets.
+    more: &'static str,
+    line: &'static [&'static str],
+    members: &'static [&'static str],
+}
+
+fn outline(name: &str) -> Result<Option<Outline>> {
+    let name = name.trim_start_matches('\\');
+    let Some((name, source, more, line, members)) = crate::factories::OUTLINES.iter().find(|(class, ..)| *class == name).copied() else { return Ok(None) };
+    let mut parser = Parser { tokens: tokens(source)?, at: 0, depth: 0, returns: String::new() };
+    let class = parser.class_body(name).map_err(|error| format!("needs PHP (the class {}: {error})", short(name)))?;
+    Ok(Some(Outline { class: Arc::new(class), more, line, members }))
+}
+
+/// The class of the application that the class of this object extends, when only its outline is here.
+fn outline_of(class: &str) -> Result<Option<Outline>> {
+    let Some(class) = class_of(class)? else { return Ok(None) };
+    match lineage(&class)?.last().and_then(|last| last.parents.first()) {
+        Some(parent) if extended(parent).is_none() => outline(parent),
+        _ => Ok(None),
+    }
+}
+
+/// An object of a class of the tests that extends one of the application without a helper for it. What the test writes
+/// of it runs. Only the one of a class that the project has a place for goes to the application: see `unplaced()`.
+fn of_outline(lineage: &[Arc<Class>], outline: &Outline, args: Vec<Value>, placed: bool) -> Result<Value> {
+    let class = &lineage[0];
+    let mut values = own_values(&outline.class)?;
+    for (name, value) in property_values(class)? {
+        set_entry(&mut values, name, value);
+    }
+    let this = object(&class.name, values);
+    if !placed {
+        UNPLACED.with_borrow_mut(|unplaced| unplaced.push(class.name.clone()));
+    }
+    match lineage.iter().find(|class| class.method("__construct").is_some()) {
+        Some(own) => construct(own, &this, args)?,
+        None => of_outlined_constructor(outline, &this, args)?,
+    };
+    Ok(this)
+}
+
+fn of_outlined_constructor(outline: &Outline, this: &Value, args: Vec<Value>) -> Result<Value> {
+    let name = short(&outline.class.name);
+    if !outline.more.is_empty() {
+        return Err(format!("needs PHP (the constructor of {name}, which {}: a helper `{name}::extended` gets the object of the test in its place)", outline.more).into());
+    }
+    if outline.class.method("__construct").is_some() { construct(&outline.class, this, args) } else { Ok(Null) }
+}
+
+/// Why an object of a class of the tests has no such method or `$property`: the class of the application that it extends
+/// has it.
+pub(super) fn of_outlined(class: &str, member: &str) -> Result<Option<String>> {
+    let Some(outline) = outline_of(class)? else { return Ok(None) };
+    let is_it = |known: &&&str| if member.starts_with('$') { **known == member } else { known.trim_start_matches("::").eq_ignore_ascii_case(member) };
+    let Some(known) = outline.members.iter().find(is_it) else { return Ok(None) };
+    let (class, parent) = (short(class), short(&outline.class.name));
+    Ok(Some(match known.strip_prefix("::") {
+        _ if known.starts_with('$') => format!("needs PHP (->{} of a {class}, which {parent} gives a value: a helper `{parent}::extended` gets the object and can set it)", &known[1..]),
+        Some(known) => format!("needs PHP ({parent}::{known}(), which {class} doesn't write: a helper `{parent}::{known}`)"),
+        None => format!("needs PHP (->{known}() of {parent}, which {class} doesn't write: a helper `{parent}->{known}`, and `{parent}::extended` to say that it takes such an object)"),
+    }))
+}
+
+thread_local! {
+    /// The classes of the tests whose objects this case made with no more than the outline of their parent.
+    static UNPLACED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Why a helper of the project can't get these values, or run with what the test gave to the container: one of them is,
+/// or has, an object of the tests over a class of the application, and nothing says that the helper looks at what the
+/// test writes instead. It would answer for a method that the test replaced.
+pub(super) fn unplaced(helper: &str, args: &[Value]) -> Option<String> {
+    let classes = UNPLACED.with_borrow(Clone::clone);
+    if classes.is_empty() {
+        return None;
+    }
+    fn found(value: &Value, classes: &[String], seen: &mut Vec<Value>) -> Option<String> {
+        if let Array(items) = value {
+            return items.iter().find_map(|(_, item)| found(item, classes, seen));
+        }
+        let (class, properties) = plain_object(value)?;
+        if classes.contains(&class) {
+            return Some(class);
+        }
+        if seen.contains(value) {
+            return None;
+        }
+        seen.push(value.clone());
+        properties.iter().find_map(|(_, item)| found(item, classes, seen))
+    }
+    let bound: Vec<Value> = STATE.with_borrow(|state| state.bound.iter().map(|(_, value)| value.clone()).collect());
+    let class = args.iter().chain(&bound).find_map(|value| found(value, &classes, &mut Vec::new()))?;
+    let parent = outline_of(&class).ok().flatten().map_or_else(String::new, |outline| short(&outline.class.name).to_owned());
+    Some(format!("needs PHP ({helper} with a {} of the test, which writes methods of {parent}: a helper `{parent}::double` or `{parent}::extended` says that the application in Rust takes it)", short(&class)))
+}
+
 /// The helper `Scoring::extended` of a project, which gets each object of a class of the tests that extends its
 /// Scoring. The methods that the class writes are the ones of the test, and the rest is answered by the helpers of
 /// Scoring. The project has to say it: a helper that calls the application in Rust and doesn't look at what the class
 /// writes instead (`overrides()`) would answer for a method that the test replaced.
 fn extended(parent: &str) -> Option<super::rust_backend::Helper> {
-    helper(&format!("{}::extended", short(parent)))
+    super::rust_backend::place_of(&format!("{}::extended", short(parent)))
 }
 
 /// Whether the class of this object, one of the tests, writes the method itself.
@@ -912,7 +1102,12 @@ fn construct(class: &Class, this: &Value, args: Vec<Value>) -> Result<Value> {
         };
         set_property(this, &param.name, value);
     }
-    bound(function, this, args)
+    bound(class, function, this, args)
+}
+
+/// The class that one of the tests extends.
+pub(super) fn parent_of(class: &str) -> Option<String> {
+    class_of(class).ok()??.parents.first().cloned()
 }
 
 /// `Parent::method()`, as `parent::method()` is written, in a method of an object: on that object.
@@ -923,7 +1118,12 @@ pub(super) fn of_parent(this: &Value, class: &str, name: &str, args: &[Value]) -
     }
     let Some(class) = class_of(class)? else {
         if extended(class).is_none() {
-            return Ok(None);
+            let is_construct = name.eq_ignore_ascii_case("__construct");
+            return match outline(class)? {
+                Some(outline) if is_construct => of_outlined_constructor(&outline, this, args.to_vec()).map(Some),
+                _ if helper(&format!("{}->{name}", short(class))).is_some() => Ok(None),
+                _ => of_outlined(&actual, name)?.map_or(Ok(None), |why| Err(why.into())),
+            };
         }
         if name.eq_ignore_ascii_case("__construct") {
             set_property(this, "arguments", list_of(args.iter().cloned()));
@@ -936,7 +1136,7 @@ pub(super) fn of_parent(this: &Value, class: &str, name: &str, args: &[Value]) -
             return match (shared, name.eq_ignore_ascii_case("__construct")) {
                 (true, _) => Ok(None),
                 (_, true) => construct(&class, this, args.to_vec()).map(Some),
-                _ => bound(function.clone(), this, args.to_vec()).map(Some),
+                _ => bound(&class, function.clone(), this, args.to_vec()).map(Some),
             };
         }
     }
@@ -951,8 +1151,11 @@ fn of_extended(this: &Value, parent: &str, name: &str, args: &[Value]) -> Result
     }
 }
 
-fn bound(mut function: Closure, this: &Value, args: Vec<Value>) -> Result<Value> {
-    function.captured = vec![("this".to_owned(), this.clone())];
+/// The variable of a method, and of the closures in it, that says whose code it is.
+pub(super) const WITHIN: &str = "\0within";
+
+fn bound(class: &Class, mut function: Closure, this: &Value, args: Vec<Value>) -> Result<Value> {
+    function.captured = vec![("this".to_owned(), this.clone()), (WITHIN.to_owned(), text(&class.name))];
     invoke(&kept(function), args)
 }
 
@@ -1045,6 +1248,79 @@ fn of_container(kind: &str) -> Result<Option<Value>> {
     }))
 }
 
+/// The classes that say what an object of the tests has, from the first parent to its own, when they are all here.
+fn whole_lineage(class: &str) -> Result<Option<Vec<Arc<Class>>>> {
+    let Some(class) = class_of(class)? else { return Ok(None) };
+    let mut classes = lineage(&class)?;
+    if classes.last().is_some_and(|last| !last.parents.is_empty()) {
+        match outline_of(&class.name)? {
+            Some(outline) => classes.push(outline.class),
+            None => return Ok(None),
+        }
+    }
+    // A trait that is not in the class has properties and methods that nobody wrote down here.
+    if classes.iter().any(|class| !class.traits.is_empty()) {
+        return Ok(None);
+    }
+    classes.reverse();
+    Ok(Some(classes))
+}
+
+/// `get_object_vars($object)` of a class of the tests: the properties that the code of `within` reads, in the order that
+/// PHP gives them in. None for another object.
+pub(super) fn object_vars(value: &Value, within: Option<&str>) -> Result<Option<Value>> {
+    let Some((name, properties)) = plain_object(value) else { return Ok(None) };
+    let Some(classes) = whole_lineage(&name)? else { return Ok(None) };
+    // A parent's own property and one of its child with the same name are two, and the object has one here.
+    let is_twice = |at: usize, member: &Member| member.hidden == "private" && classes.iter().enumerate().any(|(other, class)| other != at && class.declared.iter().any(|one| one.name == member.name));
+    let mut order: Vec<(&str, &Member)> = Vec::new();
+    for (at, class) in classes.iter().enumerate() {
+        for member in &class.declared {
+            if is_twice(at, member) || member.hidden == UNSAID {
+                let why = if member.hidden == UNSAID { "whose readers its class doesn't say" } else { "which a parent has too" };
+                return Err(format!("needs PHP (get_object_vars() of a {}: the property ${}, {why})", short(&name), member.name).into());
+            }
+            match order.iter_mut().find(|(_, known)| known.name == member.name) {
+                Some(known) => *known = (&class.name, member),
+                None => order.push((&class.name, member)),
+            }
+        }
+    }
+    let related = |class: &str| within.is_some_and(|within| within == class || is_kind(within, class) || is_kind(class, within));
+    let is_seen = |class: &str, member: &Member| match member.hidden {
+        "private" => within == Some(class),
+        "protected" => related(class),
+        _ => true,
+    };
+    let mut found = Vec::new();
+    for (class, member) in &order {
+        if let Some((_, value)) = properties.iter().find(|(name, _)| *name == member.name).filter(|_| is_seen(class, member)) {
+            #[cfg(rust_data)]
+            super::data::objects::read(Some(&format!("enum:{}", member.kind.trim_start_matches(['?', '\\']))).filter(|_| super::data::objects::is_enum(&member.kind)).map(String::as_str), value);
+            found.push((text(&member.name), value.clone()));
+        }
+    }
+    // One that the object got without a declaration.
+    let others = properties.iter().filter(|(name, _)| !order.iter().any(|(_, member)| member.name == *name));
+    for (name, value) in others {
+        found.push((array_key(&text(name))?, value.clone()));
+    }
+    Ok(Some(Array(found)))
+}
+
+/// Whether a class of the tests has a method, its parents' with it. None when a part of it is not here.
+pub(super) fn has_method(class: &str, name: &str) -> Result<Option<bool>> {
+    let Some(found) = class_of(class)? else { return Ok(None) };
+    let classes = lineage(&found)?;
+    let above = outline_of(&found.name)?;
+    let of_outline = above.as_ref().is_some_and(|outline| outline.members.iter().any(|known| !known.contains('$') && known.trim_start_matches("::").eq_ignore_ascii_case(name)));
+    if of_outline || classes.iter().any(|class| class.method(name).is_some()) {
+        return Ok(Some(true));
+    }
+    let is_whole = classes.iter().all(|class| class.traits.is_empty()) && (above.is_some() || classes.last().is_some_and(|last| last.parents.is_empty()));
+    Ok(is_whole.then_some(false))
+}
+
 /// The class of an exception that the test made or caught.
 fn thrown_class(value: &Value) -> Option<Value> {
     let (class, properties) = plain_object(value)?;
@@ -1071,6 +1347,9 @@ pub(super) fn kind_of(actual: &str, class: &str) -> Option<bool> {
         || (actual, class) == (tools::STRUCTURED, tools::TEXT) {
         return Some(true);
     }
+    if actual == generators::GENERATOR {
+        return Some(matches!(class, "Generator" | "Iterator" | "Traversable"));
+    }
     let known = known_parents(actual);
     if known.as_ref().is_some_and(|parents| parents.iter().any(|parent| parent == class)) {
         return Some(true);
@@ -1079,6 +1358,9 @@ pub(super) fn kind_of(actual: &str, class: &str) -> Option<bool> {
         return Some(true);
     }
     let Ok(Some(found)) = class_of(actual) else {
+        if let Some((.., line, _)) = crate::factories::OUTLINES.iter().find(|(known, ..)| *known == actual) {
+            return Some(line.contains(&class));
+        }
         #[cfg(rust_data)]
         if let Some(line) = super::data::class_line(actual).filter(|line| !line.is_empty()) {
             return Some(line.iter().any(|one| one.trim_start_matches('\\') == class));
@@ -1127,6 +1409,9 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
     }
     if let Some(answer) = tools::method(&class, &properties, name, args)? {
         return Ok(Some(answer));
+    }
+    if class == generators::GENERATOR {
+        return Err(format!("needs PHP (->{name}() of a generator: it is walked here, in a foreach or with iterator_to_array())").into());
     }
     if class == CURSOR {
         let [(_, Array(parameters)), (_, next)] = properties.as_slice() else { return Ok(None) };
@@ -1184,7 +1469,7 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
             if shared {
                 return static_method(&class.name, name, args);
             }
-            let value = bound(function.clone(), target, args.to_vec())?;
+            let value = bound(class, function.clone(), target, args.to_vec())?;
             #[cfg(rust_data)]
             super::data::objects::declares(name, &function.returns, &value);
             return Ok(Some(value));
@@ -1196,6 +1481,9 @@ pub(super) fn method(target: &Value, name: &str, args: &[Value]) -> Result<Optio
     if let Some(parent) = lineage.last().and_then(|last| last.parents.first()) {
         if let Some(value) = of_extended(target, parent, name, args)? {
             return Ok(Some(value));
+        }
+        if let Some(why) = of_outlined(&class.name, name)? {
+            return Err(why.into());
         }
     }
     if makes_requests(&class) {
@@ -1233,8 +1521,8 @@ pub(super) fn static_method(class: &str, name: &str, args: &[Value]) -> Result<O
         }
         return Ok(None);
     };
-    if let Some((_, function)) = lineage(&found)?.iter().find_map(|class| class.method(name).filter(|(shared, _)| *shared)) {
-        let value = invoke(&kept(function.clone()), args.to_vec())?;
+    if let Some((class, function)) = lineage(&found)?.iter().find_map(|class| class.method(name).filter(|(shared, _)| *shared).map(|(_, function)| (class.name.clone(), function.clone()))) {
+        let value = invoke(&kept(Closure { captured: vec![(WITHIN.to_owned(), text(&class))], ..function.clone() }), args.to_vec())?;
         #[cfg(rust_data)]
         super::data::objects::declares(name, &function.returns, &value);
         return Ok(Some(value));
@@ -1384,13 +1672,15 @@ pub(super) fn forgotten(value: &Value, path: &str) -> Result<Value> {
 /// The parameters of a method of a class of the tests, for its named arguments.
 pub(super) fn parameters(class: &str, method: &str) -> Option<Closure> {
     let class = class_of(class).ok()??;
-    lineage(&class).ok()?.iter().find_map(|class| class.method(method)).map(|(_, function)| function.clone())
+    let above = outline_of(&class.name).ok().flatten().map(|outline| outline.class);
+    lineage(&class).ok()?.iter().chain(&above).find_map(|class| class.method(method)).map(|(_, function)| function.clone())
 }
 
 /// `Class::NAME` and the first value of `Class::$name`.
 pub(super) fn class_constant(class: &str, name: &str) -> Result<Option<Value>> {
     let Some(class) = class_of(class)? else { return Ok(None) };
-    lineage(&class)?.iter().flat_map(|class| &class.constants).find(|(constant, _)| constant == name).map(|(_, value)| Scope { locals: Vec::new() }.eval(value)).transpose()
+    let above = outline_of(&class.name)?.map(|outline| outline.class);
+    lineage(&class)?.iter().chain(&above).flat_map(|class| &class.constants).find(|(constant, _)| constant == name).map(|(_, value)| Scope { locals: Vec::new() }.eval(value)).transpose()
 }
 
 /// The name that a static property has whoever asks for it: that of the class that declares it, for a child shares the
@@ -4141,7 +4431,7 @@ pub(super) fn stringable(value: &Value) -> Option<Value> {
     if let Some(text) = super::xml::simple_text(value) {
         return Some(text);
     }
-    plain_object(value).filter(|(class, _)| class == STRINGABLE || class == HTML || class == tools::TEXT || class == tools::STRUCTURED).map(|(_, parts)| parts[0].1.clone())
+    plain_object(value).filter(|(class, _)| class == STRINGABLE || class == HTML || class == REFLECTED_TYPE || class == tools::TEXT || class == tools::STRUCTURED).map(|(_, parts)| parts[0].1.clone())
 }
 
 pub(super) fn is_html(value: &Value) -> bool {
@@ -5169,11 +5459,20 @@ pub(super) fn of_collection(items: &[(Value, Value)], name: &str, args: &[Value]
 
 const REFLECTED_OBJECT: &str = "ReflectionClass";
 const REFLECTED_PROPERTY: &str = "ReflectionProperty";
+const REFLECTED_ENUM: &str = "ReflectionEnum";
+const REFLECTED_CASE: &str = "ReflectionEnumBackedCase";
+const REFLECTED_TYPE: &str = "ReflectionNamedType";
 
 /// `new ReflectionProperty($job, 'event')`, `new ReflectionClass($job)`: a way to a private property of an object that the
 /// test holds. About a class by its name they ask for its declaration, which is PHP.
 pub fn reflection(class: &str, args: &[Value]) -> Option<Value> {
     match (class.trim_start_matches('\\'), args) {
+        (REFLECTED_ENUM, [name @ Text(_)]) if !cases_of(name).is_empty() => Some(object(REFLECTED_ENUM, vec![("name".into(), text(string(name).ok()?.trim_start_matches('\\')))])),
+        (REFLECTED_CASE | "ReflectionEnumUnitCase", [class @ Text(_), name @ Text(_)]) => reflected_case(class, name),
+        (REFLECTED_PROPERTY, [class @ Text(_), name @ Text(_)]) if declares(class, name) => {
+            let class = text(string(class).ok()?.trim_start_matches('\\'));
+            Some(object(REFLECTED_PROPERTY, vec![("name".into(), name.clone()), ("class".into(), class)]))
+        }
         (REFLECTED_OBJECT, [target]) if plain_object(target).is_some() => Some(object(REFLECTED_OBJECT, vec![("object".into(), target.clone())])),
         (REFLECTED_PROPERTY, [target, name @ Text(_)]) if plain_object(target).is_some() => {
             Some(object(REFLECTED_PROPERTY, vec![("name".into(), name.clone())]))
@@ -5182,17 +5481,140 @@ pub fn reflection(class: &str, args: &[Value]) -> Option<Value> {
     }
 }
 
+/// Whether a class is known to have a property: PHP throws for one that it doesn't have.
+fn declares(class: &Value, name: &Value) -> bool {
+    let (Ok(class), Ok(name)) = (string(class), string(name)) else { return false };
+    let class = class.trim_start_matches('\\');
+    let own = |found: &Arc<Class>| found.properties.iter().any(|(known, ..)| *known == name) || found.declared.iter().any(|member| member.name == name);
+    crate::factories::METHODS.iter().any(|(known, members)| *known == class && members.iter().any(|member| member.strip_prefix('$') == Some(&*name)))
+        || class_of(class).ok().flatten().and_then(|class| lineage(&class).ok()).is_some_and(|classes| classes.iter().any(own))
+}
+
+/// The cases of an enum of the application: the name and the value of each one, in their order.
+fn cases_of(class: &Value) -> Vec<(&'static str, Value)> {
+    let Ok(class) = string(class) else { return Vec::new() };
+    let class = class.trim_start_matches('\\');
+    if crate::factories::CONSTANTS.contains(&class) {
+        return Vec::new();
+    }
+    crate::factories::ENUMS.iter().filter(|(owner, ..)| *owner == class).filter_map(|(_, case, value)| Some((*case, parse_json(value.as_bytes())?))).collect()
+}
+
+fn reflected_case(class: &Value, name: &Value) -> Option<Value> {
+    let (case, _) = cases_of(class).into_iter().find(|(case, _)| text(case) == *name)?;
+    Some(object(REFLECTED_CASE, vec![("name".into(), text(case)), ("class".into(), text(string(class).ok()?.trim_start_matches('\\')))]))
+}
+
+/// What `new ReflectionEnum(Status::class)` and its cases say. A case without a value has its name as its value here.
+fn reflected_enum(class: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let cases = cases_of(class);
+    let is_backed = crate::factories::UNIT_ENUMS.iter().all(|known| text(known) != *class);
+    let whole = string(class)?;
+    Ok(Some(match (name, args) {
+        ("getName", []) => class.clone(),
+        ("getShortName", []) => text(short(&whole)),
+        ("getNamespaceName", []) => text(whole.rsplit_once('\\').map_or("", |(space, _)| space)),
+        ("inNamespace", []) => Bool(whole.contains('\\')),
+        ("isEnum" | "isFinal" | "isUserDefined", []) => Bool(true),
+        ("isInterface" | "isTrait" | "isAbstract" | "isAnonymous" | "isInstantiable" | "isInternal" | "isCloneable", []) => Bool(false),
+        ("isBacked", []) => Bool(is_backed),
+        ("getBackingType", []) if !is_backed => Null,
+        ("getBackingType", []) => object(REFLECTED_TYPE, vec![("name".into(), text(if matches!(cases.first(), Some((_, Int(_)))) { "int" } else { "string" }))]),
+        ("hasCase" | "isCase", [case @ Text(_)]) => Bool(cases.iter().any(|(known, _)| text(known) == *case)),
+        ("getCase", [case @ Text(_)]) => match reflected_case(class, case) {
+            Some(case) => case,
+            None => return Err(super::rust_backend::exception_of("ReflectionException", &format!("Case {whole}::{} does not exist", string(case)?))),
+        },
+        ("getCases", []) => list_of(cases.iter().filter_map(|(case, _)| reflected_case(class, &text(case)))),
+        ("implementsInterface", [interface @ Text(_)]) if matches!(string(interface)?.trim_start_matches('\\'), "UnitEnum") => Bool(true),
+        ("implementsInterface", [interface @ Text(_)]) if matches!(string(interface)?.trim_start_matches('\\'), "BackedEnum") => Bool(is_backed),
+        _ => return Err(format!("needs PHP (ReflectionEnum->{name}() of {whole})").into()),
+    }))
+}
+
+/// `$property->setValue($object, $value)` of a class of the tests. The state of an object of the application is in the
+/// application in Rust, which no name of a property of PHP reaches.
+fn set_reflected(name: &str, of: &Value, value: &Value) -> Result<Value> {
+    let Some((class, _)) = plain_object(of) else { return Err(format!("needs PHP (ReflectionProperty->setValue() of {})", shown(of)).into()) };
+    if class == "stdClass" {
+        set_property(of, name, value.clone());
+        return Ok(Null);
+    }
+    let Some(found) = class_of(&class)? else {
+        return Err(format!("needs PHP (ReflectionProperty->setValue() of the property ${name} of a {}, whose state the application in Rust keeps)", short(&class)).into());
+    };
+    let above = outline_of(&found.name)?.map(|outline| outline.class);
+    let classes = lineage(&found)?;
+    let member = classes.iter().chain(&above).find_map(|class| class.declared.iter().find(|member| member.name == name));
+    let Some(member) = member.filter(|member| !member.readonly) else {
+        return Err(format!("needs PHP (ReflectionProperty->setValue() of ${name} of a {}, which {})", short(&class), if member.is_some() { "is readonly" } else { "its PHP here doesn't have" }).into());
+    };
+    let value = super::rust_backend::of_type(name, &member.kind, value.clone())?;
+    set_property(of, name, value);
+    Ok(Null)
+}
+
 pub fn reflected(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
     let Some((class, properties)) = plain_object(target) else { return Ok(None) };
+    if class == REFLECTED_ENUM {
+        return reflected_enum(&property(&properties, "name").clone(), name, args);
+    }
+    if class == REFLECTED_CASE {
+        let (of, case) = (property(&properties, "class").clone(), property(&properties, "name").clone());
+        let value = cases_of(&of).into_iter().find(|(known, _)| text(known) == case).map(|(_, value)| value).ok_or("a case of an enum")?;
+        return Ok(Some(match (name, args) {
+            ("getName", []) => case,
+            ("isCase" | "isPublic", []) => Bool(true),
+            ("getEnum" | "getDeclaringClass", []) => object(REFLECTED_ENUM, vec![("name".into(), of)]),
+            ("getBackingValue", []) if crate::factories::UNIT_ENUMS.iter().all(|known| text(known) != of) => value,
+            ("getValue", []) => {
+                #[cfg(rust_data)]
+                super::data::objects::declares(name, &string(&of)?, &value);
+                value
+            }
+            _ => return Err(format!("needs PHP (ReflectionEnumBackedCase->{name}())").into()),
+        }));
+    }
+    if let (REFLECTED_TYPE, "getName" | "__toString" | "(string)", []) = (class.as_str(), name, args) {
+        return Ok(Some(property(&properties, "name").clone()));
+    }
     let held = |wanted: &str| property(&properties, wanted).clone();
     Ok(match (class.as_str(), name, args) {
         (REFLECTED_OBJECT, "getProperty", [property @ Text(_)]) => Some(object(REFLECTED_PROPERTY, vec![("name".into(), property.clone())])),
         (REFLECTED_PROPERTY, "setAccessible", [_]) => Some(Null),
+        (REFLECTED_PROPERTY, "getName", []) => Some(held("name")),
+        (REFLECTED_PROPERTY, "setValue", [of @ Object(_), value]) => Some(set_reflected(&string(&held("name"))?, of, value)?),
+        // By the name of the class, which only asks what its objects have.
+        (REFLECTED_OBJECT, "getProperty", [property @ Text(_)]) => Some(object(REFLECTED_PROPERTY, vec![("name".into(), property.clone()), ("class".into(), held("name"))])),
+        (REFLECTED_OBJECT, "hasMethod", [method]) if plain_object(&held("object")).is_some() => {
+            let class = plain_object(&held("object")).map_or_else(String::new, |(class, _)| class);
+            Some(Bool(has_method(&class, &string(method)?)?.ok_or_else(|| format!("needs PHP (whether {} has the method {})", short(&class), shown(method)))?))
+        }
+        (REFLECTED_OBJECT, "hasProperty", [property @ Text(_)]) if plain_object(&held("object")).is_some() => {
+            let class = plain_object(&held("object")).map_or_else(String::new, |(class, _)| class);
+            let classes = whole_lineage(&class)?.ok_or_else(|| format!("needs PHP (the properties of a {})", short(&class)))?;
+            let has = classes.iter().any(|class| class.properties.iter().map(|(name, ..)| name).chain(class.declared.iter().map(|member| &member.name)).any(|name| text(name) == *property));
+            Some(Bool(has || plain_object(&held("object")).is_some_and(|(_, properties)| properties.iter().any(|(name, _)| text(name) == *property))))
+        }
+        (REFLECTED_OBJECT, "getName" | "getShortName", []) if plain_object(&held("object")).is_some_and(|(class, _)| !class.contains('#')) => {
+            let class = plain_object(&held("object")).map_or_else(String::new, |(class, _)| class);
+            Some(text(if name == "getName" { class.trim_start_matches('\\') } else { short(&class) }))
+        }
         (REFLECTED_PROPERTY, "getValue", [of]) => {
             let property = string(&held("name"))?;
-            let (class, properties) = plain_object(of).ok_or("ReflectionProperty->getValue() of what isn't an object of the test")?;
+            let (class, properties) = plain_object(of).ok_or_else(|| format!("needs PHP (ReflectionProperty->getValue() of {}, which is no object of the test)", shown(of)))?;
             let value = properties.into_iter().find(|(name, _)| *name == property).map(|(_, value)| value);
-            Some(value.ok_or_else(|| format!("->{property} of {} is not set", short(&class)))?)
+            match value {
+                Some(value) => {
+                    // An array in PHP too, and no collection.
+                    #[cfg(rust_data)]
+                    if class_of(&class)?.is_some_and(|found| lineage(&found).is_ok_and(|classes| classes.iter().flat_map(|class| &class.declared).any(|member| member.name == property && matches!(member.kind.as_str(), "array" | "?array")))) {
+                        super::data::objects::listed_by_helper(&value);
+                    }
+                    Some(value)
+                }
+                None => return Err(of_outlined(&class, &format!("${property}"))?.unwrap_or_else(|| format!("needs PHP (ReflectionProperty->getValue() of ${property} of a {}, which the object doesn't have here)", short(&class))).into()),
+            }
         }
         // One about a class by its name, or a method of it: steps::method_of has them.
         (REFLECTED_OBJECT, ..) if held("object") == Null || name == "getMethod" => None,

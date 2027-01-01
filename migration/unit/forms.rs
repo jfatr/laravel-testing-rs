@@ -48,6 +48,14 @@ pub fn construct(class: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         _ => {}
     }
+    if let (ERRORS, [] | [Array(_)]) = (class, args) {
+        let given = args.first().map(|given| array_items(given.clone())).unwrap_or_default();
+        let given = given.into_iter().map(|(key, messages)| {
+            let messages = if let Array(_) = messages { messages } else { list![messages] };
+            Ok((key, super::rust_backend::function("array_unique", vec![messages])?))
+        });
+        return Ok(Some(object(class, vec![("errors".into(), Array(given.collect::<Result<_>>()?))])));
+    }
     // What the evaluator makes itself, before an object that only keeps its arguments: the objects of Laravel stay the
     // ones of the steps, though a project has helpers for some of their methods.
     if let Some(value) = steps::construct(class, args)? {
@@ -63,7 +71,8 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
             if class.trim_start_matches('\\') == jobs::CHANNELS {
                 return Ok(Some(object(jobs::CHANNELS, Vec::new())));
             }
-            Ok(if class.contains('\\') && has_helpers(&class) && helper(&format!("{}::resolve", short(&class))).is_none() { construct(&class, &[])? } else { None })
+            let is_bound = super::doubles::resolved(&class).is_some();
+            Ok(if !is_bound && class.contains('\\') && has_helpers(&class) && helper(&format!("{}::resolve", short(&class))).is_none() { construct(&class, &[])? } else { None })
         }
         // The one that the test put in the container.
         ("request", []) => Ok(super::doubles::resolved("request")),
@@ -186,14 +195,86 @@ pub fn method(target: &Value, name: &str, args: &[Value]) -> Result<Option<Value
         (VALIDATOR, "fails", []) => Some(Bool(!array_items(property(&properties, "errors").clone()).is_empty())),
         (VALIDATOR, "passes", []) => Some(Bool(array_items(property(&properties, "errors").clone()).is_empty())),
         (VALIDATOR, "errors" | "messages" | "getMessageBag", []) => Some(object(ERRORS, vec![("errors".into(), property(&properties, "errors").clone())])),
-        (ERRORS, "first", [key]) => Some(property(&properties, "errors").plain_entry(key).and_then(|of| of.plain_entry(&Int(0))).cloned().unwrap_or_else(|| text(""))),
-        (ERRORS, "get", [key]) => Some(property(&properties, "errors").plain_entry(key).cloned().unwrap_or(list![])),
-        (ERRORS, "has", [key]) => Some(Bool(property(&properties, "errors").plain_entry(key).is_some())),
-        (ERRORS, "keys", []) => Some(list_of(array_items(property(&properties, "errors").clone()).into_iter().map(|(key, _)| key))),
-        (ERRORS, "toArray" | "messages" | "getMessages", []) => Some(property(&properties, "errors").clone()),
-        (ERRORS, "isEmpty", []) => Some(Bool(array_items(property(&properties, "errors").clone()).is_empty())),
+        (ERRORS, ..) => {
+            let value = messages(target, property(&properties, "errors"), name, args)?;
+            // Its lists are arrays in PHP, and no collections.
+            #[cfg(rust_data)]
+            value.iter().for_each(data::objects::listed_by_helper);
+            return Ok(value);
+        }
         _ => None,
     })
+}
+
+/// A method of a MessageBag, whose messages are in `errors` by their keys.
+fn messages(target: &Value, errors: &Value, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let all = || array_items(errors.clone());
+    let is_pattern = |key: &Value| matches!(key, Text(key) if key.contains(&b'*'));
+    let of = |key: &Value| array_key(key).map(|key| errors.plain_entry(&key).cloned().unwrap_or(list![]));
+    let first = |list: Value| array_items(list).into_iter().next().map_or_else(|| text(""), |(_, message)| message);
+    let every = || list_of(all().into_iter().flat_map(|(_, messages)| array_items(messages)).map(|(_, message)| message));
+    // Each key has a message that is not empty.
+    let has = |keys: &[Value], any: bool| -> Result<bool> {
+        let mut found = keys.iter().map(|key| Ok::<_, Box<dyn std::error::Error>>(first(of(key)?) != text("")));
+        let found: Vec<bool> = found.by_ref().collect::<Result<_>>()?;
+        Ok(!all().is_empty() && if any { found.contains(&true) } else { !found.contains(&false) })
+    };
+    let keys: Vec<Value> = match args {
+        [Array(keys)] => keys.iter().map(|(_, key)| key.clone()).collect(),
+        args => args.to_vec(),
+    };
+    let is_plain = !keys.is_empty() && keys.iter().all(|key| matches!(key, Int(_) | Text(_)) && !is_pattern(key));
+    Ok(Some(match (name, args) {
+        ("add", [key, message @ (Text(_) | Int(_))]) => {
+            let (key, mut known) = (array_key(key)?, array_items(of(key)?));
+            if !super::rust_backend::function("in_array", vec![message.clone(), Array(known.clone())])?.truthy() {
+                let next = known.iter().filter_map(|(at, _)| if let Int(at) = at { Some(at + 1) } else { None }).max().unwrap_or(0);
+                known.push((Int(next), message.clone()));
+                let mut errors = all();
+                match errors.iter_mut().find(|(one, _)| *one == key) {
+                    Some((_, messages)) => *messages = Array(known),
+                    None => errors.push((key, Array(known))),
+                }
+                set_property(target, "errors", Array(errors));
+            }
+            target.clone()
+        }
+        ("addIf", [is, key, message]) if !is.truthy() || matches!(message, Text(_)) => {
+            if is.truthy() {
+                return messages(target, errors, "add", &[key.clone(), message.clone()]);
+            }
+            target.clone()
+        }
+        // `--check` has no kind for a bag, and would take the merge() of every object of Laravel for this one.
+        (other, [more]) if other == "merge" => {
+            let more = match plain_object(more) {
+                Some((class, properties)) if class == ERRORS => property(&properties, "errors").clone(),
+                None if matches!(more, Array(_)) => more.clone(),
+                _ => return Ok(None),
+            };
+            set_property(target, "errors", super::rust_backend::function("array_merge_recursive", vec![errors.clone(), more])?);
+            target.clone()
+        }
+        ("forget", [key]) => {
+            let key = array_key(key)?;
+            set_property(target, "errors", Array(all().into_iter().filter(|(one, _)| *one != key).collect()));
+            target.clone()
+        }
+        ("first", [] | [Null]) => first(every()),
+        ("first", [key]) if !is_pattern(key) => first(of(key)?),
+        ("get", [key]) if !is_pattern(key) => of(key)?,
+        ("has", [Null]) | ("any" | "isNotEmpty", []) => Bool(!array_items(every()).is_empty()),
+        ("isEmpty", []) => Bool(array_items(every()).is_empty()),
+        ("has", _) if is_plain => Bool(has(&keys, false)?),
+        ("hasAny", _) if is_plain => Bool(has(&keys, true)?),
+        ("missing", _) if is_plain => Bool(!has(&keys, true)?),
+        ("keys", []) => list_of(all().into_iter().map(|(key, _)| key)),
+        ("all", []) => every(),
+        ("count", []) => Int(array_items(every()).len() as i64),
+        ("toArray" | "messages" | "getMessages" | "jsonSerialize", []) => errors.clone(),
+        ("getMessageBag", []) => target.clone(),
+        _ => return Ok(None),
+    }))
 }
 
 const MESSAGE: &str = "Illuminate\\Mail\\Message";

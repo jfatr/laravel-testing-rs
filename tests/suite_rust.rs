@@ -441,17 +441,17 @@ pub static TEST_CLASSES: &[(&str, &str)] = &[
     ("Tests\\Requests\\App\\NamedFactory", "extends \\Worksome\\RequestFactories\\RequestFactory { public function definition(): array { return ['name' => no_such_definition()]; } }"),
 ];
 pub static DATA_CLASSES: &[laravel_data::DataClass] = &[
-    laravel_data::DataClass { name: "App\\Data\\Page", gap: "", from_array: false, array: "", constructor: "", methods: &[], new: "", properties: &[
+    laravel_data::DataClass { name: "App\\Data\\Page", gap: "", own: &[], array: "", constructor: "", methods: &[], new: "", properties: &[
         ("size", &["App\\Data\\Size"], false, true, None, ["", "", ""]),
         ("either", &["App\\Data\\Size", "string"], false, true, None, ["", "", ""])
     ], before: &[] },
-    laravel_data::DataClass { name: "App\\Data\\Size", gap: "", from_array: false, array: "", constructor: "", methods: &[], new: "", properties: &[
+    laravel_data::DataClass { name: "App\\Data\\Size", gap: "", own: &[], array: "", constructor: "", methods: &[], new: "", properties: &[
         ("width", &["int"], false, true, None, ["", "", ""])
     ], before: &[] },
-    laravel_data::DataClass { name: "App\\Data\\Cast", gap: "", from_array: false, array: "", constructor: "", methods: &[], new: "", properties: &[
+    laravel_data::DataClass { name: "App\\Data\\Cast", gap: "", own: &[], array: "", constructor: "", methods: &[], new: "", properties: &[
         ("at", &["string", "!cast"], false, true, None, ["", "", ""])
     ], before: &[] },
-    laravel_data::DataClass { name: "App\\Data\\Own", gap: "a constructor that does more", from_array: false, array: "its own toArray()", constructor: "", methods: &[], new: "", properties: &[], before: &[] },
+    laravel_data::DataClass { name: "App\\Data\\Own", gap: "a constructor that does more", own: &[], array: "its own toArray()", constructor: "", methods: &[], new: "", properties: &[], before: &[] },
 ];
 pub static REQUEST_FACTORIES: &[(&str, &str)] = &[
     ("App\\BillRequest", "Tests\\Requests\\App\\NamedFactory"),

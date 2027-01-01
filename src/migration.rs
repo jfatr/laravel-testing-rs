@@ -197,6 +197,7 @@ const FILES: &[(&str, &[u8])] = assets![
     "unit/workbooks.rs",
     "unit/pdfs.rs",
     "unit/validators.rs",
+    "unit/generators.rs",
     "unit/xml.rs",
     "unit/openssl.rs",
     "unit/processes.rs",

@@ -4972,7 +4972,7 @@ pub fn give_properties() -> Result<()> {
 }
 
 /// The helper of the project for a method of the test case: by its class, by one of its parents or by `TestCase`.
-pub fn case_helper(method: &str) -> Option<Helper> {
+pub fn case_helper(method: &str) -> Option<impl Fn(Vec<Value>) -> Result<Value> + Copy + use<>> {
     lineage().iter().map(|class| short(class)).chain(["TestCase"]).find_map(|class| helper(&format!("{class}::{method}")))
 }
 
@@ -5992,6 +5992,11 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         // The class that the adapter gives the test in PHP, which the step here names itself.
         ("requireContext", [_]) => Null,
         ("today", []) => text(&format!("{} 00:00:00", &now()[..10])),
+        ("lang_path", rest @ ([] | [_])) => {
+            let folder = if std::path::Path::new(crate::app_facts::ROOT).join("resources/lang").is_dir() { "resources/lang" } else { "lang" };
+            let below = rest.first().filter(|path| path.truthy()).map(|path| Ok::<_, Box<dyn std::error::Error>>(format!("/{}", string(path)?.trim_start_matches('/')))).transpose()?;
+            text(&format!("{}/{folder}{}", crate::app_facts::ROOT, below.unwrap_or_default()))
+        }
         ("base_path" | "app_path" | "database_path" | "resource_path" | "public_path" | "config_path", rest @ ([] | [_])) => {
             let folder = match name { "base_path" => "", "app_path" => "/app", "database_path" => "/database", "resource_path" => "/resources", "public_path" => "/public", _ => "/config" };
             let path = rest.first().map(string).transpose()?.unwrap_or_default();
@@ -6355,6 +6360,81 @@ pub mod objects {
         static READ: std::cell::RefCell<Vec<(Value, Option<Value>)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// The variables of the step that no part of it writes, as the test has them.
         static NAMES: std::cell::RefCell<Vec<(String, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The parameters of the function that runs whose call says what they are, as the test would have them.
+        static PARAMS: std::cell::RefCell<Vec<(String, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// The variables that the function that runs, or one that it calls, wrote.
+        static WRITTEN_TO: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// What the arguments of the next call are, as far as their expressions say it.
+        static PASSED: std::cell::RefCell<Vec<Option<Value>>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// What the test gave to the `from()` of a data class.
+        static WRITTEN: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Notes what the arguments of a call are, for the function of the tests that gets them: a text that is written there
+    /// and no case of an enum, or the case. What a column or a helper gave stays unknown.
+    pub(in crate::rust_backend) fn passing(sources: &[super::super::Expr], args: &[Value], is_text: impl Fn(&super::super::Expr) -> bool) {
+        use super::super::Expr;
+        let known = |(source, value): (&Expr, &Value)| match source {
+            _ if !matches!(value, Text(_) | Int(_)) => None,
+            Expr::Literal(_) => Some(value.clone()),
+            Expr::Variable(name) => parameter(name, value).or_else(|| is_text(source).then(|| value.clone())).or_else(|| variable(name, value).filter(|was| held(was).is_some())),
+            Expr::Constant(..) | Expr::Static(..) => match kind_of(source, value) {
+                Some(Kind::Case(class)) => Some(hold(Held::Case(class, value.clone()))),
+                _ => None,
+            },
+            _ => is_text(source).then(|| value.clone()),
+        };
+        PASSED.set(if sources.len() == args.len() { sources.iter().zip(args).map(known).collect() } else { Vec::new() });
+    }
+
+    pub fn passed() -> Vec<Option<Value>> {
+        PASSED.take()
+    }
+
+    fn parameter(name: &str, value: &Value) -> Option<Value> {
+        PARAMS.with_borrow(|params| params.iter().find(|(known, arg)| known == name && opened(arg) == *value).map(|(_, arg)| arg.clone()))
+    }
+
+    /// What a variable of the step, a parameter or one of their entries got, as the test has it. None for any other value.
+    fn got(expression: &super::super::Expr, value: &Value) -> Option<Value> {
+        use super::super::Expr;
+        let found = match expression {
+            Expr::Variable(name) => parameter(name, value).or_else(|| {
+                let written = WRITTEN_TO.with_borrow(|written| written.contains(name));
+                NAMES.with_borrow(|names| names.iter().find(|(known, _)| known == name && !written).map(|(_, arg)| arg.clone()))
+            })?,
+            Expr::Index(of, key) => {
+                let Expr::Literal(key) = &**key else { return None };
+                let all = match &**of {
+                    Expr::Variable(name) => PARAMS.with_borrow(|params| params.iter().find(|(known, _)| known == name).map(|(_, arg)| arg.clone()))?,
+                    _ => return None,
+                };
+                all.plain_entry(key)?.clone()
+            }
+            _ => return None,
+        };
+        Some(found).filter(|found| opened(found) == *value)
+    }
+
+    /// Whether the test itself wrote the value, which is then no object. The next `passing_written` tells it to a function.
+    pub fn is_written(expression: &super::super::Expr, value: &Value) -> bool {
+        WRITTEN.set(got(expression, value).filter(|got| held(got).is_none()));
+        WRITTEN.with_borrow(Option::is_some)
+    }
+
+    pub fn passing_written(value: &Value) {
+        PASSED.set(WRITTEN.take().filter(|written| opened(written) == *value).map(Some).into_iter().collect());
+    }
+
+    /// Whether the step got a collection with these items.
+    pub fn is_given_collection(items: &Value) -> bool {
+        GIVEN.with_borrow(|given| given.iter().any(|(open, held)| matches!(held, Held::Collection(_)) && open == items))
+    }
+
+    /// Notes that a function wrote one of its variables, which is no more what its call gave.
+    pub fn wrote(name: &str) {
+        PARAMS.with_borrow_mut(|params| params.retain(|(known, _)| known != name));
+        WRITTEN_TO.with_borrow_mut(|written| if !written.iter().any(|known| known == name) { written.push(name.to_owned()) });
     }
 
     /// The columns that `$model->only()` gives, as it reads them, keeping what each one is.
@@ -6422,6 +6502,9 @@ pub mod objects {
         LISTS.take();
         PARTS.take();
         READ.take();
+        PARAMS.take();
+        PASSED.take();
+        WRITTEN_TO.take();
     }
 
     /// The PHP of a helper, which leaves what the step read as it was.
@@ -6594,6 +6677,14 @@ pub mod objects {
                 None => {}
             }
         }
+        if let super::super::Expr::Variable(name) = expression {
+            if let Some(was) = parameter(name, value) {
+                return Ok(held(&was).map(|found| of(&found, class)).or(Some(false).filter(|_| is_a_kind(class))));
+            }
+        }
+        if let (super::super::Expr::Literal(_), true) = (expression, is_a_kind(class)) {
+            return Ok(Some(false));
+        }
         if let Some(found) = GIVEN.with_borrow(|given| given.iter().find(|(open, _)| open == value).map(|(_, found)| found.clone())) {
             return Ok(Some(of(&found, class)));
         }
@@ -6621,9 +6712,22 @@ pub mod objects {
         let own = matches!(value, Array(items) if matches!(items.as_slice(), [(Text(key), _)] if key.starts_with(b"__")));
         let could = match value {
             Array(_) => !own && matches!(short(class), "Collection" | "Enumerable" | "Arrayable"),
-            _ => is_date || is_enum(class) || matches!(short(class), "BackedEnum" | "UnitEnum"),
+            // A value that no case has is no case.
+            _ => is_date || (is_enum(class) || matches!(short(class), "BackedEnum" | "UnitEnum")) && is_value_of_a_case(value),
         };
+        if !could && is_a_kind(class) && !is_date && !matches!(value, Array(_)) {
+            return Ok(Some(false));
+        }
         if could { Err(Box::new(Unsure(format!("needs PHP (whether {} is a {})", shown(value), short(class))))) } else { Ok(None) }
+    }
+
+    /// Whether the class is an enum or what every enum is: a text and a number are none.
+    fn is_a_kind(class: &str) -> bool {
+        is_enum(class) || matches!(class, "BackedEnum" | "UnitEnum")
+    }
+
+    fn is_value_of_a_case(value: &Value) -> bool {
+        crate::factories::ENUMS.iter().any(|(owner, _, case)| !crate::factories::CONSTANTS.contains(owner) && parse_json(case.as_bytes()).as_ref() == Some(value))
     }
 
     /// A value that is the same in the evaluator whether PHP has the object or what is in it.
@@ -6782,7 +6886,10 @@ pub mod objects {
 
     /// Whether the object is of a type that a parameter has: an enum, a date or a collection.
     pub fn is_of(value: &Value, kind: &str) -> bool {
-        let Some(held) = held(value) else { return false };
+        fn has_objects(value: &Value) -> bool {
+            matches!(value, Array(items) if items.iter().any(|(_, item)| held(item).is_some() || has_objects(item)))
+        }
+        let Some(held) = held(value) else { return kind.trim_start_matches('?') == "array" && has_objects(value) };
         kind.trim_start_matches('?').split('|').any(|kind| of(&held, kind.trim_start_matches('\\')))
     }
 
@@ -6833,6 +6940,12 @@ pub mod objects {
         use super::super::{Expr, Stmt};
         // They order the rows, or leave some out, and change none.
         const KEEP: [&str; 12] = ["all", "values", "sortKeys", "sortKeysDesc", "sortBy", "sortByDesc", "reverse", "filter", "reject", "take", "skip", "keyBy"];
+        if let Some(class) = cases_in(expression) {
+            for (_, item) in rows.iter_mut().filter(|(_, item)| matches!(item, Text(_) | Int(_))) {
+                *item = enum_object(&class, item.clone());
+            }
+            return;
+        }
         match expression {
             Expr::Method(list, name, ..) if KEEP.contains(&name.as_str()) => with_cases(list, rows),
             Expr::Method(_, name, args, _) if matches!(name.as_str(), "map" | "mapWithKeys") => {
@@ -6877,6 +6990,43 @@ pub mod objects {
         }
     }
 
+    /// The enum whose cases are all the items of a list: `Status::cases()` with some left out, or what a function gives
+    /// for each item, `fn (Status $status) => $status` or `fn ($value) => Status::from($value)`.
+    fn cases_in(expression: &super::super::Expr) -> Option<String> {
+        use super::super::Expr;
+        const KEEP: [&str; 9] = ["all", "values", "toArray", "filter", "reject", "reverse", "take", "skip", "unique"];
+        const KEPT_BY: [&str; 5] = ["array_filter", "array_values", "array_reverse", "array_slice", "collect"];
+        let given = |function: &Expr| {
+            let Expr::Lambda(params, body) = function else { return None };
+            match (&**body, params.first()) {
+                (Expr::Variable(name), Some(param)) if *name == param.name && is_enum(&param.kind) => Some(param.kind.trim_start_matches(['?', '\\']).to_owned()),
+                (Expr::Static(class, from, _), _) if matches!(from.as_str(), "from" | "tryFrom") && is_enum(class) => Some(class.trim_start_matches('\\').to_owned()),
+                _ => None,
+            }
+        };
+        match expression {
+            Expr::Static(class, name, args) if name == "cases" && args.is_empty() && is_enum(class) => Some(class.trim_start_matches('\\').to_owned()),
+            Expr::Variable(name) => {
+                let known = NAMES.with_borrow(|names| names.iter().find(|(known, _)| known == name).map(|(_, value)| value.clone()))?;
+                let Array(items) = known else { return None };
+                let mut classes = items.iter().map(|(_, item)| match held(item) {
+                    Some(Held::Case(class, _)) => Some(class),
+                    _ => None,
+                });
+                let first = classes.next()??;
+                classes.all(|class| class.as_ref() == Some(&first)).then_some(first)
+            }
+            Expr::Call(name, args) => match (name.trim_start_matches('\\'), args.as_slice()) {
+                ("array_map", [function, _]) => given(function),
+                (name, [list, ..]) if KEPT_BY.contains(&name) => cases_in(list),
+                _ => None,
+            },
+            Expr::Method(_, name, args, _) if name == "map" => given(args.first()?),
+            Expr::Method(list, name, ..) if KEEP.contains(&name.as_str()) => cases_in(list),
+            _ => None,
+        }
+    }
+
     fn enum_case(class: &str, case: &str) -> Option<String> {
         let class = class.trim_start_matches('\\');
         // A name alone is that of the only enum that is called so.
@@ -6884,7 +7034,7 @@ pub mod objects {
         crate::factories::ENUMS.iter().find(|(known, name, _)| *name == case && *known == owner).map(|(owner, ..)| (*owner).to_owned()).filter(|owner| !crate::factories::CONSTANTS.contains(&owner.as_str()))
     }
 
-    fn is_enum(class: &str) -> bool {
+    pub fn is_enum(class: &str) -> bool {
         let class = class.trim_start_matches(['?', '\\']);
         crate::factories::ENUMS.iter().any(|(owner, ..)| *owner == class) && !crate::factories::CONSTANTS.contains(&class)
     }
@@ -7026,6 +7176,8 @@ pub mod objects {
             Expr::Constant(class, case) => enum_case(class, case).map_or(Kind::Plain, Kind::Case),
             // `Payment::ENGINES['card']`
             Expr::Index(all, _) if !is_array && *value != Null && constant_cases(all).is_some() => Kind::Case(constant_cases(all)?.to_owned()),
+            // The arguments of a row of a data set, whose cases are in it as the test has them.
+            Expr::Static(class, name, _) if name == "row" && class.trim_start_matches('\\') == "PestRustUnit\\Suite" => Kind::Plain,
             Expr::Static(class, name, _) if *value != Null && case_of(class, name).is_some() => Kind::Case(case_of(class, name)?),
             Expr::Static(class, name, _) if fits(of_service(Some(class), name)) => of_service(Some(class), name)?,
             Expr::Property(_, name, _) if matches!(name.as_str(), "value" | "name" | "timestamp") && last() != Kind::Plain && !is_array => Kind::Plain,
@@ -7198,11 +7350,13 @@ pub mod objects {
     }
 
     /// Runs the body of a function, which has only the variables that it takes from around it.
-    pub fn in_function<T>(has: impl Fn(&str) -> bool, work: impl FnOnce() -> T) -> T {
-        let names = NAMES.take();
+    pub fn in_function<T>(has: impl Fn(&str) -> bool, params: Vec<(String, Value)>, work: impl FnOnce() -> T) -> T {
+        let (names, outside) = (NAMES.take(), PARAMS.take());
         NAMES.set(names.iter().filter(|(name, _)| has(name)).cloned().collect());
+        PARAMS.set(outside.iter().filter(|(name, _)| has(name)).cloned().chain(params).collect());
         let done = work();
         NAMES.set(names);
+        WRITTEN_TO.with_borrow(|written| PARAMS.set(outside.into_iter().filter(|(name, _)| !written.contains(name)).collect()));
         done
     }
 
@@ -7213,7 +7367,7 @@ pub mod objects {
     /// Whether PHP could have an object where the evaluator has this text or number: a date, or a case of an enum.
     fn could_be_object(value: &Value) -> bool {
         let is_moment = matches!(value, Text(date) if date.len() >= 16 && is_day(&Text(date[..10].to_vec())) && matches!(date[10], b' ' | b'T'));
-        is_moment || matches!(value, Text(_) | Int(_)) && crate::factories::ENUMS.iter().any(|(owner, _, case)| !crate::factories::CONSTANTS.contains(owner) && parse_json(case.as_bytes()).as_ref() == Some(value))
+        is_moment || matches!(value, Text(_) | Int(_)) && is_value_of_a_case(value)
     }
 
     fn unsaid(what: &Value) -> Box<dyn std::error::Error> {
@@ -7292,7 +7446,7 @@ pub mod objects {
             },
             body => body,
         };
-        in_function(has, || as_test_has(body, value))
+        in_function(has, Vec::new(), || as_test_has(body, value))
     }
 
     /// The same value with objects of its own, as what goes to the cache and comes back from it.
@@ -7443,6 +7597,24 @@ pub mod objects {
         if is_object_or_unsure(value) || holds_objects(value) { Err(format!("needs PHP ({what} of what was in the cache, which may be an object)").into()) } else { Ok(()) }
     }
 
+    /// `$row[2]['plan']` of an array that the test gave to the step: the objects in it are the ones of the test.
+    fn of_an_array(expression: &super::super::Expr) -> Option<Value> {
+        use super::super::Expr;
+        let given = |name: &str| NAMES.with_borrow(|names| names.iter().find(|(known, _)| known == name).map(|(_, arg)| arg.clone()));
+        match expression {
+            Expr::Variable(name) => given(name).filter(|arg| matches!(arg, Array(_))),
+            Expr::Index(of, key) => {
+                let key = match &**key {
+                    Expr::Literal(key) => key.clone(),
+                    Expr::Variable(name) => given(name)?,
+                    _ => return None,
+                };
+                of_an_array(of)?.plain_entry(&key).cloned()
+            }
+            _ => None,
+        }
+    }
+
     /// What the step gives to the test. Where a date or a case could pass for its text, it needs PHP.
     pub fn sealed(expression: &super::super::Expr, value: Value) -> Result<Value> {
         // The evaluator's own: a query, a factory, a response.
@@ -7451,6 +7623,9 @@ pub mod objects {
             return Ok(value);
         }
         if let Some(found) = of_the_cache(expression, &value)? {
+            return Ok(found);
+        }
+        if let Some(found) = of_an_array(expression).filter(|found| matches!(expression, super::super::Expr::Index(..)) && *found != value && opened(found) == value) {
             return Ok(found);
         }
         let seen = |value: &Value| SEEN.with_borrow(|seen| seen.contains(value));

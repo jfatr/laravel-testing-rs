@@ -258,6 +258,9 @@ pub fn function(name: &str, args: &[Value]) -> Result<Option<Value>> {
         ("method_exists", [object, method]) if model(object).is_some_and(|found| data::class_has_method(&found.class, &string(method).unwrap_or_default())) => Bool(true),
         // `$migration->{$direction}()`, and the class of an object whose methods the [rust] helpers have.
         ("enumCaseMethod", [target, method]) => super::rust_backend::call_method(target, &string(method)?, Vec::new())?,
+        ("method_exists", [target, Text(method)]) if class_named(target).is_some_and(|class| has_method(&class, &String::from_utf8_lossy(method)).is_some()) => {
+            Bool(class_named(target).and_then(|class| has_method(&class, &String::from_utf8_lossy(method))).ok_or("a method of a class")?)
+        }
         ("method_exists", [target @ Object(_), method]) if plain_object(target).is_some_and(|(class, _)| string(method).is_ok_and(|method| helper(&format!("{}->{method}", short(&class))).is_some())) => Bool(true),
         ("dirname", [path]) => text(&path_parts(&string(path)?)[0].clone().unwrap_or_default()),
         ("sys_get_temp_dir", []) => static_call("TemporaryFiles", "directory", Vec::new())?,
@@ -1313,6 +1316,24 @@ fn sequence_method(target: &Value, name: &str, args: &[Value]) -> Result<Value> 
     };
     locked(&answers).0.push_back(next);
     Ok(target.clone())
+}
+
+/// The class that `method_exists()` asks about: of an object, or by its name.
+fn class_named(target: &Value) -> Option<String> {
+    match target {
+        Text(name) => Some(String::from_utf8_lossy(name).trim_start_matches('\\').to_owned()),
+        other => plain_object(other).map(|(class, _)| class),
+    }
+}
+
+/// Whether PHP has a method in this class: one of the tests, or one of the application that the tests name in
+/// `method_exists()`. None when nothing here says it.
+fn has_method(class: &str, name: &str) -> Option<bool> {
+    if let Ok(Some(has)) = language::has_method(class, name) {
+        return Some(has);
+    }
+    let (_, methods) = crate::factories::METHODS.iter().find(|(known, _)| *known == class)?;
+    Some(methods.iter().any(|known| known.eq_ignore_ascii_case(name)))
 }
 
 const REFLECTED: &str = "ReflectionClass";

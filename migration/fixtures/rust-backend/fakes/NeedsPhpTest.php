@@ -2,6 +2,11 @@
 
 // What laravel-rust's fakes don't tell, such as the PHP object that a closure reads: all of them pass
 // on PHP and need it on Rust.
+use App\Data\Place;
+use App\Data\Spot;
+use App\Enums\Plan;
+use App\Support\Drawer;
+use App\Support\BusyTeller;
 use App\Enums\Mood;
 use App\Exceptions\SeatTaken;
 use App\Http\Requests\RenameRequest;
@@ -18,6 +23,7 @@ use App\Mail\Archive\Goodbye;
 use App\Mail\OldWelcome;
 use App\Mail\Welcome;
 use App\Models\Alias;
+use App\Models\Ribbon;
 use App\Models\Chapter;
 use App\Models\Dial;
 use App\Models\Draft;
@@ -483,12 +489,12 @@ it('writes the array of a model with $with', function () {
     expect(Parcel::find($made->id)->toArray())->toHaveKey('owner');
 });
 
-it('reads a column without a value through a cast', function () {
-    expect(Ticket::find(Ticket::create(['name' => 'one'])->id)->notes)->toBe([]);
+it('reads a column through a cast that reads its model', function () {
+    expect(Ribbon::find(Ribbon::create(['name' => 'one', 'notes' => ['a']])->id)->notes)->toBe(['one', 'a']);
 });
 
-it('reads a column that is not there through a cast', function () {
-    expect((new Ticket)->notes)->toBe([]);
+it('writes the null of JSON through a cast', function () {
+    expect(Ticket::create(['name' => 'one', 'notes' => null])->getRawOriginal('notes'))->toBe('null');
 });
 
 it('compares a query with its copy', function () {
@@ -603,4 +609,148 @@ it('sends the email of a notification, which is a mailable', function () {
     $user = User::factory()->create();
     $this->postJson('/api/accounts/'.$user->id.'/take')->assertOk();
     Mail::assertNotSent(Welcome::class);
+});
+
+it('calls what the double of a class of the application leaves to it', function () {
+    $till = new class extends Till { public function other(): int { return 3; } };
+    expect($till->other())->toBe(3)->and($till->total([1, 2]))->toBe(3);
+});
+
+it('calls the parent of a double of the application', function () {
+    $till = new class extends Till { public function both(array $coins): int { return parent::total($coins) + 1; } };
+    expect($till->both([1, 2]))->toBe(4);
+});
+
+it('makes a double whose parent does more than keep what it gets', function () {
+    $teller = new class('x') extends BusyTeller { public function open(): string { return 'mine'; } };
+    expect($teller->open())->toBe('mine');
+});
+
+it('gives a double to the application', function () {
+    $till = new class extends Till { public function total(array $coins): int { return 7; } };
+    expect((new Drawer($till))->sum([1]))->toBe(7);
+});
+
+it('binds a double for the application', function () {
+    app()->instance(Till::class, new class extends Till { public function total(array $coins): int { return 7; } });
+    expect(app(Drawer::class)->sum([1]))->toBe(7);
+});
+
+it('computes a row with an object', function (object $thing, int $n) {
+    expect($thing->a)->toBe($n);
+})->with(array_map(fn ($n) => [(object) ['a' => $n], $n], range(1, 2)));
+
+it('loses the fraction of a number', function () {
+    $whole = fn (int $number) => $number;
+    expect($whole('1.5'))->toBe(1);
+});
+
+it('asks whether the value of a case is one', function () {
+    $is = fn ($value) => $value instanceof UnitEnum;
+    expect($is(Plan::Free))->toBeTrue()->and($is('free'))->toBeFalse();
+});
+
+it('writes a property that is readonly', function () {
+    $thing = new class { public function __construct(public readonly string $name = 'n') {} };
+    expect(fn () => (new ReflectionProperty($thing, 'name'))->setValue($thing, 'm'))->toThrow(Error::class);
+});
+
+it('reads the constants of an enum', function () {
+    expect((new ReflectionEnum(Plan::class))->getConstants())->toHaveKey('Free');
+});
+
+it('reads the properties of an object of the application', function () {
+    expect(get_object_vars(new Till))->toBe([]);
+});
+
+it('makes data of a collection with the method that takes it', function () {
+    expect(Place::from(collect(['a', 'b']))->name)->toBe('a+b');
+});
+
+it('makes data of a collection, which is no array', function () {
+    expect(fn () => Spot::from(collect(['title' => 'here'])))->toThrow(Exception::class);
+});
+
+it('makes data of a collection in an array', function () {
+    expect(Spot::from(['title' => 't', 'at' => collect(['x', 'y'])])->place->name)->toBe('x+y');
+});
+
+it('makes data of a number that no method takes', function () {
+    expect(fn () => Place::from(3))->toThrow(Exception::class);
+});
+
+final class Steps
+{
+    public array $log = [];
+
+    public function loud(): Generator
+    {
+        $this->log[] = 'a';
+        yield 1;
+        $this->log[] = 'b';
+        yield 2;
+    }
+
+    public static function endless(): Generator
+    {
+        $i = 0;
+        while (true) {
+            yield $i++;
+        }
+    }
+
+    public static function sent(): Generator
+    {
+        $got = yield 1;
+        yield $got;
+    }
+}
+
+it('leaves a generator that does more between the rounds', function () {
+    $steps = new Steps;
+    foreach ($steps->loud() as $step) {
+        break;
+    }
+    expect($steps->log)->toBe(['a']);
+});
+
+it('leaves a generator without an end', function () {
+    $seen = [];
+    foreach (Steps::endless() as $n) {
+        $seen[] = $n;
+        if ($n === 3) {
+            break;
+        }
+    }
+    expect($seen)->toBe([0, 1, 2, 3]);
+});
+
+it('walks a generator that reads what it is sent', function () {
+    expect(iterator_to_array(Steps::sent()))->toBe([1, null]);
+});
+
+it('calls a method of a generator', function () {
+    expect(Steps::sent()->current())->toBe(1);
+});
+
+it('reads a file of PHP that runs code', function () {
+    $read = fn () => require base_path('config/coded.php');
+
+    expect($read()['a'])->toBe(2);
+});
+
+it('calls the parent of a double without a name, which only PHP has', function () {
+    $till = new class extends Till
+    {
+        public function both(array $coins): int
+        {
+            return parent::total($coins) + 1;
+        }
+    };
+
+    expect($till->both([1, 2]))->toBe(4);
+});
+
+it('tells an array of cases from one of their values', function () {
+    expect([Plan::Free])->not->toBe(['free']);
 });
