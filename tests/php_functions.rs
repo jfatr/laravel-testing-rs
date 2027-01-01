@@ -234,7 +234,6 @@ mod factories {
         },
         DataClass {
             name: "App\\Data\\Told",
-            gap: "a fromArray() of its own",
             properties: &[(
                 "wordsOf",
                 &["string"],
@@ -243,7 +242,7 @@ mod factories {
                 Some("null"),
                 ["", "", ""],
             )],
-            from_array: true,
+            own: &[("fromArray", &["array"], "")],
             ..DataClass::NONE
         },
         DataClass {
@@ -7641,9 +7640,9 @@ fn a_data_class_makes_itself_of_an_array_in_its_own_way() {
         let made = evaluated_json(&format!("\\App\\Data\\Told::from({given})->toArray()"));
         assert_eq!(made.as_deref(), Ok(want), "{given}");
     }
-    // The package gives it an array of a column, and reads a text that the test gives in another way.
-    let why = evaluated_json(r#"\App\Data\Told::from('{"words_of":"late"}')"#).unwrap_err();
-    assert!(why.contains("needs PHP"), "{why}");
+    // The package gives it an array of a column, and reads a text that the test gives in its own way.
+    let made = evaluated_json(r#"\App\Data\Told::from('{"words_of":"late"}')->toArray()"#);
+    assert_eq!(made.as_deref(), Ok(r#"{"wordsOf":null}"#));
     let column =
         rust_backend::laravel_data::read("App\\Data\\Told", &text(r#"{"words_of":"late"}"#));
     let given = rust_backend::php("\\App\\Data\\Told::from(['words_of' => 'late'])", vec![]);

@@ -11,9 +11,11 @@ pub type Property = (&'static str, &'static [&'static str], bool, bool, Option<&
 /// A data class.
 pub struct DataClass {
     pub name: &'static str,
-    /// What of it has no Rust form, and whether that is only a fromArray() of its own.
+    /// What of it has no Rust form.
     pub gap: &'static str,
-    pub from_array: bool,
+    /// Its `fromUser(User $user)` and the like, in order: the name, the types that it takes and its PHP, or nothing for
+    /// one that has no Rust form.
+    pub own: &'static [(&'static str, &'static [&'static str], &'static str)],
     /// Why its toArray() has none.
     pub array: &'static str,
     /// What its constructor does with the object, in PHP, and the methods that it calls.
@@ -28,7 +30,7 @@ pub struct DataClass {
 }
 
 impl DataClass {
-    pub const NONE: Self = Self { name: "", gap: "", from_array: false, array: "", constructor: "", methods: &[], new: "", properties: &[], before: &[] };
+    pub const NONE: Self = Self { name: "", gap: "", own: &[], array: "", constructor: "", methods: &[], new: "", properties: &[], before: &[] };
 }
 
 pub fn class_of(name: &str) -> Option<&'static DataClass> {
@@ -75,6 +77,10 @@ fn taken(class: &str, (name, types, optional, nullable, _, [.., items]): &Proper
     }
     for kind in types.iter().filter(|kind| class_of(kind).is_some()) {
         if matches!(value, Array(_)) || plain_object(value).is_some_and(|(given, _)| given == *kind) {
+            #[cfg(rust_data)]
+            if class_of(kind).is_some_and(|class| !class.own.is_empty()) && data::objects::is_given_collection(value) {
+                return Err(format!("needs PHP ({}::from() of a Collection, which has a {}() of its own)", short(kind), class_of(kind).map_or("", |class| class.own[0].0)).into());
+            }
             return from(kind, value);
         }
     }
@@ -154,12 +160,93 @@ fn value_of_default(default: &str) -> Result<Value> {
     }
 }
 
+/// Whether a parameter of these types takes a value as the package says it, which turns none into another. A text, a number
+/// and an array are what they look like: `is_plain` says so before. None for an object whose parents nobody wrote down.
+fn accepts(types: &[&str], value: &Value) -> Option<bool> {
+    let own = match value {
+        _ if types.contains(&"mixed") => return Some(true),
+        Null => "null",
+        Bool(_) => "bool",
+        Int(_) => "int",
+        Float(_) => "float",
+        Text(_) => "string",
+        Array(_) => "array",
+        other => {
+            let is = |kind: &&str| match (model(other), plain_object(other)) {
+                (Some(found), _) => Some(found.class == **kind || info(&found.class).ok()?.ancestors.contains(kind)),
+                (_, Some((class, _))) if class == **kind => Some(true),
+                // No data object is a model or a collection.
+                (_, Some((class, _))) if class_of(&class).is_some() && (info(kind).is_ok() || kind.starts_with("Illuminate\\")) => Some(false),
+                (_, Some((class, _))) => super::language::kind_of(&class, kind),
+                _ => None,
+            };
+            let known: Vec<Option<bool>> = types.iter().filter(|kind| kind.starts_with(|first: char| first.is_ascii_uppercase())).map(is).collect();
+            return if known.contains(&Some(true)) { Some(true) } else { (!known.contains(&None)).then_some(false) };
+        }
+    };
+    Some(types.contains(&own))
+}
+
+/// Whether what goes to the `from()` of a class with a `fromArray()` of its own is what it looks like here: PHP gives
+/// that one no collection, and no case or date to one that takes a text.
+#[cfg(rust_data)]
+pub(super) fn is_plain(class: &str, given: &Expr, value: &Value, is_collection: bool) -> Result<()> {
+    let Some(found) = class_of(class).filter(|class| !class.own.is_empty()) else { return Ok(()) };
+    if matches!(given, Expr::Array(_)) || data::objects::is_written(given, value) {
+        return Ok(());
+    }
+    let is_dated = matches!(value, Text(date) if date.len() >= 10 && date[..4].iter().all(u8::is_ascii_digit) && date[4] == b'-');
+    let kinds: &[&str] = match value {
+        Array(_) => &["Illuminate\\Support\\Collection"],
+        Text(_) if is_dated => &["UnitEnum", "DateTimeInterface"],
+        Text(_) | Int(_) => &["UnitEnum"],
+        _ => &[],
+    };
+    for kind in kinds {
+        if is_collection || data::objects::instance(given, value, kind)? == Some(true) {
+            return Err(format!("needs PHP ({}::from() of a {}, which has a {}() of its own)", short(found.name), short(kind), found.own[0].0).into());
+        }
+    }
+    Ok(())
+}
+
+/// What a `fromUser()` of the class makes: as the helper of the project says it, or its PHP.
+fn made_by(class: &str, name: &str, code: &str, args: &[Value]) -> Result<Value> {
+    if let Some(helper) = helper(&format!("{}::{name}", short(class))) {
+        return helper(args.to_vec());
+    }
+    // A class that the data of the tests has whole.
+    if code.is_empty() {
+        if let Some(made) = super::language::static_method(class, name, args)? {
+            return Ok(made);
+        }
+    }
+    let refused = |why: &str| format!("needs PHP ({}::{name}() of {}{why}: a helper `{}::{name}` gets the same and gives the data object)", short(class), args.iter().map(shown).collect::<Vec<_>>().join(", "), short(class));
+    if code.is_empty() {
+        return Err(refused("").into());
+    }
+    let function = php(code, Vec::new())?;
+    #[cfg(rust_data)]
+    if let [value] = args {
+        data::objects::passing_written(value);
+    }
+    let made = invoke(&function, args.to_vec());
+    match made.map_err(|error| if is_refusal(&error.to_string()) || error.is::<ServiceException>() || error.is::<Failed>() { error } else { refused(&format!(": {error}")).into() })? {
+        made if plain_object(&made).is_some_and(|(made, _)| class_of(&made).is_some()) => Ok(made),
+        other => Err(refused(&format!(", which gives {}", shown(&other))).into()),
+    }
+}
+
 /// `SomeData::from([...])`.
 pub fn from(class: &str, value: &Value) -> Result<Value> {
-    let &DataClass { name: class, gap, from_array, constructor, properties, before, .. } = class_of(class).ok_or_else(|| format!("needs PHP ({}: no data class of the application)", short(class)))?;
-    // The package hands an array to the fromArray() of the class. Any other thing that the class has stays with PHP.
-    let own = from_array && matches!(value, Array(_));
-    if !gap.is_empty() && !own {
+    let &DataClass { name: class, gap, own, constructor, properties, before, .. } = class_of(class).ok_or_else(|| format!("needs PHP ({}: no data class of the application)", short(class)))?;
+    // The package hands the value to the first of them that takes it.
+    for &(name, types, code) in own {
+        if accepts(types, value).ok_or_else(|| format!("needs PHP (whether {}::from() gives {} to its {name}())", short(class), shown(value)))? {
+            return made_by(class, name, code, std::slice::from_ref(value));
+        }
+    }
+    if !gap.is_empty() {
         return Err(format!("needs PHP (the data class {} has {gap})", short(class)).into());
     }
     let mut items = match value {
@@ -174,10 +261,6 @@ pub fn from(class: &str, value: &Value) -> Result<Value> {
             _ => return Err(format!("needs PHP ({}::from() of {})", short(class), shown(other)).into()),
         },
     };
-    if own {
-        let made = super::language::static_method(class, "fromArray", &[Array(items)])?;
-        return made.ok_or_else(|| format!("needs PHP (the data class {} has {gap})", short(class)).into());
-    }
     for first in before {
         let named = |property: &Property| object("stdClass", vec![("name".into(), text(property.0)), ("inputMappedName".into(), if property.5[0].is_empty() { Null } else { text(property.5[0]) })]);
         let of = object("stdClass", vec![("name".into(), text(class)), ("properties".into(), make_list(properties.iter().map(named).collect()))]);
@@ -355,8 +438,12 @@ pub fn static_call(class: &str, name: &str, args: &[Value]) -> Result<Option<Val
     if class.trim_start_matches('\\') == OPTIONAL && name == "create" {
         return Ok(Some(object(OPTIONAL, Vec::new())));
     }
-    let Some(&DataClass { name: class, .. }) = class_of(class) else { return Ok(None) };
+    let Some(&DataClass { name: class, own, .. }) = class_of(class) else { return Ok(None) };
+    if let Some((_, _, code)) = own.iter().find(|(known, ..)| *known == name) {
+        return made_by(class, name, code, args).map(Some);
+    }
     match (name, args) {
+        ("from", []) if !own.is_empty() => Err(format!("needs PHP ({}::from() of nothing, which has a {}() of its own)", short(class), own[0].0).into()),
         ("from", []) => from(class, &list![]).map(Some),
         ("from", [value]) => from(class, value).map(Some),
         ("optional", [Null]) => Ok(Some(Null)),

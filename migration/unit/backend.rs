@@ -3500,6 +3500,47 @@ pub mod rust_backend {
         (matches!(class, "AsEnumCollection" | "AsEnumArrayObject") && !of.contains(',')).then_some(of)
     }
 
+    /// What the get() or the set() of a cast of the application says, whose PHP reads no more than the value and the row.
+    /// None for another one, and for one that the project has a helper for.
+    fn cast_in_php(info: &ModelInfo, cast: &str, method: &str, column: &str, value: &Value, row: &[(String, Value)]) -> Result<Option<Value>> {
+        let named = format!("{}::{method}", short(cast));
+        let Some((_, kind, code)) = crate::factories::CAST_METHODS.iter().find(|(name, ..)| name.strip_suffix(method).and_then(|name| name.strip_suffix("::")) == Some(cast)) else { return Ok(None) };
+        if helper(&named).is_some() {
+            return Ok(None);
+        }
+        let refused = |why: &str| format!("needs PHP ({}->{column} has the cast {}, {why}: a helper `{named}` gets the value, the column and the row)", short(info.class), short(cast));
+        // A column of JSON comes as its value, and PHP gets a text, whose spaces are the database's.
+        let mut args = cast_args(cast, column, value.clone(), row);
+        if method == "get" && matches!(value, Array(_)) {
+            let name = code.split_once('$').map_or("", |(_, rest)| rest.split(|letter: char| !letter.is_alphanumeric() && letter != '_').next().unwrap_or_default());
+            let reads = code.matches(&format!("${name}")).count().saturating_sub(1);
+            let only = [format!("json_decode(${name}"), format!("${name} === null"), format!("is_null(${name})")].iter().map(|read| code.matches(read.as_str()).count()).sum::<usize>();
+            if reads != only {
+                return Err(refused("whose get() reads the text of a column of JSON").into());
+            }
+            args[0] = text(&json_text(value)?);
+        }
+        if method == "get" && code.split_once(") ").is_some_and(|(_, body)| body.contains("$attributes")) && row.iter().any(|(_, value)| matches!(value, Array(_))) {
+            return Err(refused("whose get() reads the row, which has a column of JSON").into());
+        }
+        let given = php(code, Vec::new()).and_then(|function| invoke(&function, args));
+        let given = given.map_err(|error| if speaks_for_itself(&*error) { error } else { refused(&format!("whose {method}() fails here, {error}")).into() })?;
+        let fits = match &given {
+            Null => kind.starts_with('?'),
+            Bool(_) => kind.ends_with("bool"),
+            Int(_) => kind.ends_with("int"),
+            Float(_) => kind.ends_with("float"),
+            Text(_) => kind.ends_with("string"),
+            // An array that set() gives has the values of several columns.
+            Array(_) => kind.ends_with("array") && method == "get",
+            _ => false,
+        };
+        if method == "set" && given == text("null") {
+            return Err(refused("whose set() gives the null of JSON").into());
+        }
+        if fits { Ok(Some(given)) } else { Err(refused(&format!("whose {method}() gives {} and says {kind}", shown(&given))).into()) }
+    }
+
     /// The value a column with a cast of PHP stores: `encrypted` and `encrypted:array` (JSON) are
     /// Laravel's; a cast class is the helper `Class::set`, given what `cast_args` says.
     fn cast_set(info: &ModelInfo, column: &str, value: Value, row: &[(String, Value)]) -> Result<Value> {
@@ -3508,6 +3549,9 @@ pub mod rust_backend {
             return data::cast_set(info, column, value, row);
         }
         let Some(&(_, cast)) = info.php_casts.iter().find(|(name, _)| *name == column) else { return Ok(value) };
+        if let Some(stored) = cast_in_php(info, cast, "set", column, &value, row)? {
+            return Ok(stored);
+        }
         if value == Null {
             return Ok(Null);
         }
@@ -3526,7 +3570,7 @@ pub mod rust_backend {
             _ if enums_of(cast).is_some() => Ok(text(&json_text(&data::cases_in(enums_of(cast).unwrap_or_default(), value)?)?)),
             class => match helper(&format!("{}::set", short(class))) {
                 Some(set) => set(cast_args(cast, column, value, row)),
-                None => laravel_data::stored(cast, &value)?.ok_or_else(|| format!("needs PHP ({}->{column} has the cast {}, which has no Rust helper `{}::set`)", short(info.class), short(class), short(class)).into()),
+                None => laravel_data::stored(cast, &value)?.ok_or_else(|| format!("needs PHP ({}->{column} has the cast {}, which has no Rust helper `{}::set`, which gets the value, the column and the row)", short(info.class), short(class), short(class)).into()),
             },
         }
     }
@@ -3561,7 +3605,8 @@ pub mod rust_backend {
             },
             class => match helper(&format!("{}::get", short(class))) {
                 Some(get) => get(cast_args(cast, column, value, row)),
-                None => laravel_data::read(cast, &value)?.ok_or_else(|| format!("needs PHP ({}->{column} has the cast {}, which has no Rust helper `{}::get`)", short(info.class), short(class), short(class)).into()),
+                None if cast_in_php(info, cast, "get", column, &value, row)?.is_some() => Ok(cast_in_php(info, cast, "get", column, &value, row)?.unwrap_or(Null)),
+                None => laravel_data::read(cast, &value)?.ok_or_else(|| format!("needs PHP ({}->{column} has the cast {}, which has no Rust helper `{}::get`, which gets the value, the column and the row)", short(info.class), short(class), short(class)).into()),
             },
         }
     }
@@ -10436,6 +10481,10 @@ pub mod rust_backend {
                         None if facade(class) == "Cache" => self.eval_for_cache(args, name)?,
                         None => self.eval_named(args, &format!("{}::{name}", short(class)))?,
                     };
+                    #[cfg(rust_data)]
+                    if let ([given], [value], "from" | "optional") = (written.as_slice(), args.as_slice(), name.as_str()) {
+                        laravel_data::is_plain(class, given, value, self.made(given) == Some(Made::Collection))?;
+                    }
                     // The last moment of a unit, with its fraction.
                     let args = match args.as_slice() {
                         [date] if name == "uuid7" && written.len() == 1 => vec![self.to_the_end(&written[0], date.clone())],

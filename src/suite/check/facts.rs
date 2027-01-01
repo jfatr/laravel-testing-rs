@@ -410,8 +410,7 @@ impl Facts {
             facts.data.insert(
                 row.field("name").text().to_owned(),
                 Data {
-                    lacks: !row.field("gap").text().is_empty()
-                        && !matches!(row.field("from_array"), Fact::True),
+                    lacks: !row.field("gap").text().is_empty(),
                     own_array: !row.field("array").text().is_empty(),
                     methods: pairs(Some(row.field("methods"))).collect(),
                     properties: row

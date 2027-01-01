@@ -62,7 +62,6 @@ function rustString(string $value): string
 }
 
 /** What a data class has when its fromArray() is all that the package doesn't do for it. */
-const OWN_FROM_ARRAY = 'a fromArray() of its own';
 const PLAIN_JSON = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRESERVE_ZERO_FRACTION;
 /** The writes of Eloquent that a model may do in its own way. */
 const OVERRIDDEN = ['save', 'update', 'delete'];
@@ -1108,8 +1107,8 @@ $seeders = seeders($root, $testSources, array_keys($makers), $parser, $translato
 preg_match_all('/\\\\((?:\w+\\\\)+\w+)/', implode("\n", $seeders), $seeded);
 $dataCasts = array_merge(...array_values(array_map(static fn (array $info) => array_map(static fn (string $cast) => explode(':', $cast)[0], array_values($info['php_casts'])), $models)));
 $rust .= "/// The data classes of spatie/laravel-data: see laravel_data.rs.\npub static DATA_CLASSES: &[laravel_data::DataClass] = &[\n";
-foreach (dataClasses(array_values(array_unique([...$dataCasts, ...$imported[1], ...array_unique($seeded[1])])), $parser, $translator) as $class => [$gaps, $array, $constructor, $properties, $new, $before, $methods]) {
-    $rust .= '    laravel_data::DataClass { name: '.rustString($class).', gap: '.rustString(implode(', ', $gaps)).', from_array: '.($gaps === [OWN_FROM_ARRAY] ? 'true' : 'false').', array: '.rustString($array).', constructor: '.rustString($constructor).
+foreach (dataClasses(array_values(array_unique([...$dataCasts, ...$imported[1], ...array_unique($seeded[1])])), $parser, $translator) as $class => [$gaps, $array, $constructor, $properties, $new, $before, $methods, $own]) {
+    $rust .= '    laravel_data::DataClass { name: '.rustString($class).', gap: '.rustString(implode(', ', $gaps)).', own: &['.implode(', ', array_map(static fn (array $made): string => '('.rustString($made[0]).', &['.implode(', ', array_map(rustString(...), $made[1])).'], '.rustString($made[2]).')', $own)).'], array: '.rustString($array).', constructor: '.rustString($constructor).
         ', methods: &['.implode(', ', array_map(fn ($method, $source) => rustTuple($method, $source), array_keys($methods), $methods)).'], new: '.rustString($new).", properties: &[\n        ".implode(",\n        ", $properties)."\n    ], before: &[".implode(', ', array_map(rustString(...), $before))."] },\n";
 }
 $rust .= "];\n\n";
@@ -1266,6 +1265,9 @@ foreach (array_keys($models) as $class) foreach (modelProperties($class) as $nam
 $rust .= "];\n\n/// The casts of the application that may give something for a column without a value.\npub static CASTS_OF_NULL: &[&str] = &[\n";
 foreach (array_unique(array_merge(...array_map(static fn (array $model): array => array_values($model['php_casts']), array_values($models)))) as $cast)
     if (readsNull($class = explode(':', $cast)[0])) $rust .= '    '.rustString($class).",\n";
+$rust .= "];\n\n/// What the casts of the application do with the value, the column and the row: `Class::get` or `Class::set`, the type that\n/// it gives and its PHP.\npub static CAST_METHODS: &[(&str, &str, &str)] = &[\n";
+foreach (array_unique(array_merge(...array_map(static fn (array $model): array => array_values($model['php_casts']), array_values($models)))) as $cast)
+    foreach (castMethods($cast, $parser, $translator) as $name => [$type, $source]) $rust .= '    '.rustTuple("$cast::$name", $type, $source).",\n";
 $rust .= "];\n\n/// What a model's `\$with` loads with every query of it: class and relation.\npub static EAGER: &[(&str, &str)] = &[\n";
 foreach (array_keys($models) as $class) foreach ((new ReflectionClass($class))->getDefaultProperties()['with'] ?? [] as $name => $relation)
     $rust .= '    '.rustTuple($class, preg_split('/[.:]/', is_string($name) ? $name : (string) $relation)[0]).",\n";
@@ -1407,7 +1409,11 @@ function dataClasses(array $names, PhpParser\Parser $parser, FactoryTranslator $
         foreach (['normalizers', 'transform', 'toJson', 'jsonSerialize', 'with', 'from', 'getDataContext', 'defaultWrap', 'rules', 'includeProperties', 'excludeProperties', 'onlyProperties', 'exceptProperties'] as $method) {
             if ($method !== 'rules' && $type->hasMethod($method) && !str_starts_with((string) $type->getMethod($method)->getFileName(), $package.'/')) $gaps[] = "a $method() of its own";
         }
-        foreach ($class->methods as $method) if (str_starts_with($method->name, 'from')) $gaps[] = $method->name === 'fromArray' ? OWN_FROM_ARRAY : "a $method->name() of its own";
+        $froms = [];
+        foreach ($class->methods as $method) if (str_starts_with($method->name, 'from')) {
+            if (($made = madeFrom($name, $method, $parser, $translator)) === null) $gaps[] = "a $method->name() of its own";
+            else $froms[] = $made;
+        }
         foreach ($class->properties as $property) {
             $cast = $property->cast;
             $types = [];
@@ -1469,7 +1475,7 @@ function dataClasses(array $names, PhpParser\Parser $parser, FactoryTranslator $
             }
         }
         // The data that they make in turn.
-        preg_match_all('/\\\\((?:\w+\\\\)+\w+)/', implode("\n", [$constructor, ...$before ?? [], ...$methods]), $made);
+        preg_match_all('/\\\\((?:\w+\\\\)+\w+)/', implode("\n", [$constructor, ...$before ?? [], ...$methods, ...array_column($froms, 2)]), $made);
         array_push($names, ...$made[1]);
         // A toArray() of the class that keeps the answer or writes it another way: PHP says whether it is the package's.
         $array = '';
@@ -1495,9 +1501,62 @@ function dataClasses(array $names, PhpParser\Parser $parser, FactoryTranslator $
                 $array = 'its own toArray()';
             }
         }
-        $found[$name] = [array_values(array_unique($gaps)), $array, $constructor, $properties, implode(', ', $new), $before ?? [], $methods];
+        $found[$name] = [array_values(array_unique($gaps)), $array, $constructor, $properties, implode(', ', $new), $before ?? [], $methods, $froms];
     }
     ksort($found);
+    return $found;
+}
+
+/**
+ * A `fromUser(User $user)` of a data class, that the package calls in `from()` for what its parameter takes: its name, the
+ * types and the code, which is empty without a Rust form. One that takes more than `from()` gives has no types, and null is
+ * for another form.
+ *
+ * @return array{string, list<string>, string}|null
+ */
+function madeFrom(string $class, Spatie\LaravelData\Support\DataMethod $method, PhpParser\Parser $parser, FactoryTranslator $translator): ?array
+{
+    $reflection = new ReflectionMethod($class, $method->name);
+    $isContext = static fn (ReflectionParameter $param): bool => ($type = $param->getType()) instanceof ReflectionNamedType && is_a($type->getName(), Spatie\LaravelData\Support\Creation\CreationContext::class, true);
+    $params = $reflection->getParameters();
+    $code = static fn (): string => !array_filter($params, $isContext) && ($node = methodNode($reflection, $parser)) ? $translator->portable('case', $node->params, $node->stmts ?? [], $class, true) ?? '' : '';
+    if (!$params || array_filter(array_slice($params, 1), static fn (ReflectionParameter $param): bool => !$isContext($param) && !$param->isDefaultValueAvailable())) return [$method->name, [], $code()];
+    if ($isContext($params[0]) || $params[0]->isVariadic() || $params[0]->isPassedByReference()) return null;
+    $type = $params[0]->getType();
+    if ($type !== null && !$type instanceof ReflectionNamedType && !$type instanceof ReflectionUnionType) return null;
+    $types = [];
+    foreach ($type instanceof ReflectionUnionType ? $type->getTypes() : [$type] as $one) {
+        if ($one !== null && !$one instanceof ReflectionNamedType) return null;
+        $types[] = match ($one?->getName()) { null => 'mixed', 'self', 'static' => $class, default => $one->getName() };
+        if ($one?->allowsNull()) $types[] = 'null';
+    }
+    // The package asks a request for its rules first.
+    foreach ($types as $one) if (is_a($one, Illuminate\Http\Request::class, true)) return [$method->name, array_values(array_unique($types)), ''];
+    return [$method->name, array_values(array_unique($types)), $code()];
+}
+
+/**
+ * The get() and the set() of a cast of the application, as functions of the value, the column and the row: those that
+ * read neither the model nor the cast, and say that they give a text, a number or an array.
+ *
+ * @return array<string, array{string, string}> the type that each one gives, and its code
+ */
+function castMethods(string $class, PhpParser\Parser $parser, FactoryTranslator $translator): array
+{
+    $found = [];
+    // `Money:EUR` gives the constructor what the code reads.
+    if (str_contains($class, ':') || !class_exists($class) || (new ReflectionClass($class))->getConstructor()) return [];
+    foreach (['get', 'set'] as $name) {
+        if (!is_subclass_of($class, Illuminate\Contracts\Database\Eloquent\CastsAttributes::class)) continue;
+        $method = new ReflectionMethod($class, $name);
+        $type = $method->getReturnType();
+        if (!str_starts_with((string) $method->getFileName(), app_path().'/') || !$type instanceof ReflectionNamedType ||
+            !in_array($type->getName(), ['array', 'string', 'int', 'float', 'bool'], true) || !($node = methodNode($method, $parser)) || count($node->params) !== 4) continue;
+        $names = [$node->params[0]->var->name, 'this'];
+        foreach ((new PhpParser\NodeFinder)->findInstanceOf($node->stmts ?? [], E\Variable::class) as $variable) if (in_array($variable->name, $names, true)) continue 2;
+        $source = $translator->portable('case', [$node->params[2], $node->params[1], $node->params[3]], $node->stmts ?? [], $class, true);
+        if ($source !== null) $found[$name] = [(string) $type, $source];
+    }
     return $found;
 }
 
