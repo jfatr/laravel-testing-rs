@@ -80,7 +80,8 @@ OPcache available, Laravel 13.50.0, PHP-Parser 5.10.0, SQLite.
 One translation job, one application reader at a time. The CLI still
 starts separate formatters for chunks of up to 1,000 files. Three series
 per revision, alternating in pairs with order reversed between rounds.
-Vue started with main, the synthetic workload with #63. The other verification queues were paused. The sampler can perturb
+Vue started with main, the synthetic workload with #63. The other verification
+queues were paused. The sampler can perturb
 timings, especially short calls. Use the order of magnitude
 of the ceiling, not small differences between runs. For each revision
 and app, group the rows in runs.jsonl by series to replay summary.py.
@@ -120,11 +121,11 @@ Even that residual includes unrelated allocations. No subtraction of RSS,
 no summing peaks of sequential stages. Medians are taken after combining
 stages per run, including for percentages.
 
-## Exactness stops the experiment
+## Exactness
 
 Mago **1.74.1**, released `mago-syntax` and `mago-names`, default settings,
 against PHP-Parser's newest supported version (8.5) and NameResolver.
-The isolated Rust reader is the experiment's prototype. Its dependency
+The Rust reader runs in isolation. Its dependency
 graph is outside the product workspace. The two crates offer MIT or
 Apache-2.0 and require Rust 1.100, above the application's 1.99 minimum.
 
@@ -193,14 +194,213 @@ big-endian IEEE 754 hex. Document strings can appear as multiple pieces.
 Unmatched rows describe a conversion workload, not a count of bugs. This
 is a differential test, not a proof of equivalent trees or a full converter.
 
-**Don't adopt.** Directly trusting the exposed values can silently change a
-test, even on a file accepted without errors. A fallback only on parse
-failure cannot cover it. A safe adapter would also have to interpret raw
-numeric tokens with PHP's overflow rules, validate escapes and imports,
-and preserve the AST conventions consumed by the translator. This settles
-the direct replacement at the exactness gate. No standalone race, build
-cost extrapolation, adoption designs or production integration benchmark
-were used to claim a speedup. No draft PR.
+Directly trusting the exposed values can silently change a test, even
+on a file accepted without errors. A fallback only on parse failure
+cannot cover it. A safe adapter would also have to interpret raw numeric
+tokens with PHP's overflow rules, validate escapes and imports, and
+preserve the AST conventions consumed by the translator.
+
+## Isolated reading
+
+The same 5,411 jointly accepted PHP files, 25,114,261 bytes in the
+fixtures and four clones. Exclude the two files with a refusal and
+all standalone probes. Five alternating pairs per worker count, warmed
+filesystem, no translation, Laravel, IPC for trees, or output formatting.
+Time includes startup, file reads, parsing, name resolution and release of
+the result on each file. One Rust thread or four, one PHP process or four
+using pcntl. Identical sorted manifest and round-robin assignment. PHP
+reuses a parser per worker. Rust uses a fresh arena per file. Measurements
+here and below use the same host and Linux process-tree meter as above,
+without PHP instrumentation or concurrent verification jobs.
+
+[Measurements](readings.jsonl). Each cell gives wall seconds / CPU
+seconds / peak summed PSS MiB. The sampler also consumes CPU outside
+the timed tree, which can affect four workers under a four-CPU quota.
+
+| Workers | PHP-Parser | Mago | Elapsed ratio |
+|---:|---:|---:|---:|
+| 1 | 15.576 / 15.529 / 82.4 | 0.794 / 0.786 / 29.1 | 19.6× |
+| 4 | 6.636 / 20.460 / 192.3 | 0.308 / 0.946 / 51.5 | 21.5× |
+
+This compares the work each front end implements. The differences
+above remain. It does not time the cost of making them equivalent.
+
+## What adopting it would require
+
+### A. Send compact facts to PHP
+
+The useful boundary is the return value of `said()` in #63. It reduces
+test-file references to names, constant declarations, a list of reads
+and a function flag. Laravel and reflection still have to decide what
+the names mean. The original implementation on main also stores PHP nodes
+in that result. #63's representation makes the handoff smaller.
+
+[Prototype](prototype.py) and [reader](src/bin/facts.rs). The harness
+makes a fresh app with #63's small model set, 1,000 test files and 5,000
+Pest cases. Its only inputs are that generator's output and the same app
+after a comment edit to Region1Test.php. It runs the whole factory step,
+including a Rust scan, JSON via a temporary file, PHP startup, Laravel,
+normal cache lookup, generation and writes. One reader, all six orders
+of main, #63 and #63 plus the reader. These are **step** costs. Do not
+apply the observed ratio to the three-stage workload above.
+
+Before timing, an oracle checks all 950 exported records on each snapshot
+against the PHP implementation with strict array equality. It checks every
+path was exercised. The other 50 files declare a class and take the normal
+PHP path. A separate disposable copy uses exported facts only inside #63's
+cache-miss closure. All runs reuse the same absolute output path because it is embedded
+in generated Rust. Generated factories and seeders must match the reference
+by relative name and SHA-256 on every run. The private cache itself includes
+the script's hash and is excluded. No application vendor or repository
+translator is patched for this trial.
+
+[Measurements and hashes](prototype-runs.jsonl). Wall seconds / CPU
+seconds / peak summed PSS MiB. The JSON file was 251,647 bytes. Decode
+it once per PHP process on a miss, outside the per-file record storage.
+
+| Factory step | main | #63 | #63 with Mago |
+|---|---:|---:|---:|
+| First | 3.143 / 3.116 / 110.7 | 3.003 / 2.972 / 70.9 | 0.913 / 0.891 / 71.3 |
+| Edit | 1.089 / 1.046 / 118.4 | 0.345 / 0.335 / 67.5 | 0.505 / 0.483 / 69.5 |
+
+The prototype matched #63 byte for byte in all twelve trials. The seeder
+also matched main. Main's generated Rust already differs from #63's,
+including the set of static tables the generator writes. The handoff
+targets #63's compact representation. It cannot replace main's reader
+unchanged.
+
+Against #63, the first pass saves 2.09 seconds (70%) on this narrow
+workload. Each of the six first passes won. After a single edit the
+median increases by 0.16 seconds (46%). Five of six edits lost. Rust
+still scans all the files before PHP can use its cache. This is a more
+favorable workload for cold reading than a full application with
+hundreds of models and factories to inspect.
+
+The oracle is an experimental control only.
+The Rust extractor implements this workload's syntax, including class
+constant reads and method argument labels. It does not cover arbitrary
+PHP such as container-resolved receivers, aliases in other contexts,
+dynamic calls or namespace fallbacks. A deployable reader would need
+explicit rejection of unproved syntax, parser-version and content keys,
+and a miss list from PHP or another way to avoid rescanning warm files.
+Running the oracle in production would pay for both readers.
+
+### B. Rebuild PHP-Parser nodes
+
+Price the receiving end independently on the first 1,000 test files of
+#63's full generator (five cases per file). PHP-Parser supplies real
+resolved trees, including positions. This gives the producer an ideal
+schema to target. One cache file per source, one tree live at a time,
+five runs in alternating order. Encoding includes PHP parsing and writing.
+Decoding includes reading, reconstructing objects and dropping the tree.
+The PHP serialization trial consumes only the harness's own temporary data.
+
+| Operation | Wall s / CPU s / peak PSS MiB | Bytes read or produced |
+|---|---:|---:|
+| Read and resolve PHP | 1.998 / 1.992 / 24.5 | 2,441,603 |
+| Read, resolve and serialize | 3.736 / 3.684 / 24.6 | 123,623,569 |
+| Unserialize | 0.923 / 0.912 / 22.5 | 123,623,569 |
+| Read, resolve and encode JSON | 3.853 / 3.813 / 24.6 | 85,954,429 |
+| JsonDecoder | 2.403 / 2.370 / 22.5 | 85,954,429 |
+
+JSON decoding alone exceeds local reading. Native decoding leaves
+about 1.08 seconds for the entire producer and handoff, at 51 times
+the input size. These are resolved trees from this specific batch,
+so do not substitute the byte count from a different 1,000-file sample.
+
+Rust would also have to produce the exact schema, including doc comments,
+token offsets, attributes and PHP scalar semantics. A Mago CST serialized
+directly cannot be passed to PHP-Parser's JsonDecoder. The comparator
+exports observations, not that converter. JSON also needs a representation
+for non-UTF-8 bytes. Native object serialization couples the writer to
+PHP classes and is unsafe to accept from an untrusted cache. Neither
+receiver time includes conversion in Rust.
+
+### C. Move the translator
+
+[Counted scope](scope.py) on b2ad17b, physical lines including comments
+and blanks. The file groups are an estimate of the surface to audit, not a
+prediction of Rust LOC.
+
+| Responsibility | Files | PHP lines | Disposition |
+|---|---:|---:|---|
+| Entry points, common compiler, lowering | 8 | 8,620 | Port test analysis and code generation |
+| Unit analysis and lowering | 26 | 15,692 | Port control flow, names, aliases, hooks, datasets, package recognition and refusals |
+| Browser translation | 14 | 6,358 | Port selectors, navigation, setup and page analysis if covering all modes |
+| models.php and runner/factories.php | 2 | 7,188 | Split syntax, generation and cache logic from inspection |
+| Contexts and datasets | 2 | 272 | Keep Pest discovery in PHP |
+| Selected runtime files | 5 | 3,888 | Keep PHP execution and fallback separate |
+
+Roughly 24,300 lines of common and unit code, 30,670 including browser,
+plus part of the 7,188 mixed lines. This excludes many helpers, tests and
+the Rust evaluator already in place. The inspection protocol must preserve
+the booted container, route and observer registration, reflection, casts,
+trait ownership, schema queries, dynamic defaults, clocks, application
+configuration and the lifetime of each case. See ModelWriter::relations,
+ModelWriter::factory, testUses and runner/contexts.php. PHP still has to
+execute dynamic Pest registration, datasets, untranslatable expressions
+and application code. A thin inspector alone cannot replace that runtime.
+
+Highest risk of the three. A port must independently justify removing the
+PHP analysis layer and maintain byte ranges, per-case verdicts, isolation,
+doubles, Sleep::fake(), static state and each `needs PHP (reason)`.
+Require differential tests with failures as well as passes before any
+cutover. No rewrite or speculative estimate of its performance.
+
+### Dependencies and builds
+
+All three reuse the same pinned front end. Five direct Mago crates plus
+serde_json in the isolated study. On Linux x86-64, Cargo metadata with
+`--filter-platform x86_64-unknown-linux-gnu` gives 92 registry packages
+including 11 Mago crates. Compared by package name with the tool's locked
+workspace, 41 names are new. Different resolutions of shared packages
+make the count by name and version 59. Adding the dependencies together
+could unify versions. All 11 Mago crates declare MIT OR Apache-2.0 and
+Rust 1.100.0. Linking would raise the tool's declared 1.99 minimum.
+A separate executable moves this requirement to its own build.
+
+The signatures for `parse_file_content`, `ResolvedNames::iter` and `ResolvedNames::all`
+match in released 1.60.0, 1.70.0, 1.73.0, 1.74.0 and 1.74.1 sources.
+The cst directory is unchanged from 1.73.0 to 1.74.1, with differences
+in 55 files from 1.60.0. This source comparison is limited to these
+interfaces. Pin the graph and rerun the corpus on upgrades because a
+stable API does not guarantee identical parsing or diagnostics.
+
+[Measurements](build-runs.jsonl). Offline release builds with four jobs,
+three alternating pairs on fresh targets. The control builds a small
+serde_json program. The study's clean build selects just the facts binary.
+Local rebuilds edit a comment in the binary's source with dependencies
+already built. Cargo release defaults apply, with no incremental codegen.
+Sizes are individual, unstripped Linux executables as produced by Cargo.
+
+| Target | Build | Wall s / CPU s / peak PSS MiB | Bytes |
+|---|---|---:|---:|
+| JSON control, 5 packages | Clean | 6.405 / 11.668 / 303.7 | 498,288 |
+| JSON control | Local edit | 0.292 / 0.310 / 167.1 | 498,288 |
+| A, facts | Clean | 86.189 / 249.902 / 745.3 | 1,389,680 |
+| A, facts | Local edit | 12.269 / 17.782 / 326.8 | 1,389,680 |
+| Front end only | Local edit | 9.376 / 13.995 / 313.5 | 1,308,256 |
+| Comparison exporter | Local edit | 10.027 / 14.782 / 325.5 | 1,436,864 |
+
+A could ship the separate executable for this measured cost. B and C
+would pay for the same parser graph. The exporter exercises traversal
+and JSON output, the reader just parsing and resolution. Neither includes
+a PHP-Parser converter or a port. Their final sizes, build times, possible
+extra dependencies and the size delta if linked into the existing CLI
+are unknown. The control is not a build of that CLI. No production
+dependencies, toolchain requirements or generated files changed.
+
+## Verdict
+
+**Don't adopt.** The cold factory result makes compact facts worth
+remembering, but the prototype regresses after one edit and only proves
+equivalence on the guarded generator. The isolated reading ratio does
+not account for transport, PHP semantics, Laravel or #63's existing
+reuse. A broader integration needs a way to send only misses, an
+independent reason to maintain another implementation of the analysis
+and a differential gate on real workloads. A rewrite is not justified
+by this ceiling. Branch only, no draft PR.
+
 
 ## Reproduce
 
@@ -258,9 +458,16 @@ checkout pestphp/pest pest 0adb5f71e25d9a16390d503351e0d68fa33f0a56
 cargo build --manifest-path ci/mago/Cargo.toml --release --locked
 python3 ci/mago/compare.py "$d/kit/vendor/autoload.php" migration/fixtures \
   "$d/folio" "$d/framework" "$d/livewire" "$d/pest" > "$d/diff.jsonl"
+mkdir "$d/public"
+mv "$d"/{framework,livewire,pest,folio} "$d/public/"
+python3 "$d/facts/migration/bench-facts.py" "$d/kit/vendor/autoload.php" "$d/full"
+python3 ci/mago/bench.py "$d/kit/vendor/autoload.php" "$d/public" "$d/full" > "$d/readings.jsonl"
+python3 ci/mago/prototype.py "$d/main" "$d/facts" "$d/kit/vendor/autoload.php" > "$d/prototype.jsonl"
+python3 ci/mago/build.py > "$d/build.jsonl"
+python3 ci/mago/scope.py
 ```
 
-The last file is the exhaustive difference list, about 264 MiB. Each row
+`$d/diff.jsonl` is the exhaustive difference list, about 264 MiB. Each row
 holds a path, reader and unmatched `[category, start, end, value]` entries.
 An `errors` row instead gives the two diagnostics, with null for acceptance.
 The five probes run even with no corpus directories. No public project or
@@ -278,5 +485,5 @@ had one failure, `a_pending_image_does_not_delay_completed_negative_reads`.
 The browser group and then all library tests passed separately with
 `--test-threads=1` (53 passed, one ignored in the library). The Playwright
 download returned HTTP 403, so these checks used system Chromium 156
-with Playwright 1.65.1. The other migration verification scripts were
-not run. The experiment changes only files under `ci/mago`.
+with Playwright 1.65.1. Further checks are in progress. The experiment
+changes only files under `ci/mago`.
