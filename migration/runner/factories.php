@@ -1291,7 +1291,7 @@ $rust .= "];\n\n/// What the listeners and the observers ask of the other classe
 foreach (listenerMethods($heard, array_keys($observers), array_keys($models), $parser, $translator) as [$class, $name, $source]) $rust .= '    '.rustTuple($class, $name, $source).",\n";
 foreach (array_keys($observers) as $class) {
     $said = said((string) (new ReflectionClass($class))->getFileName(), $parser, $kept);
-    foreach ($said['reads'] ?? [] as $node) $used['signatures'] += signatures($node, $said['names'], array_keys($models));
+    foreach ($said['reads'] ?? [] as $read) $used['signatures'] += signatures($read, $said['names'], array_keys($models));
 }
 ksort($used['signatures']);
 $rust .= "];\n\n/// The parameters, with their defaults in PHP, of what the tests and the observers call with a named argument.\npub static PHP_SIGNATURES: &[(&str, &[(&str, &str)])] = &[\n";
@@ -1612,55 +1612,77 @@ function tree(string $file, PhpParser\Parser $parser): array
  * What a file names, without what any of it is: its names, its constants, and what it reads or calls that testUses()
  * looks for, each once. Null for one that PHP can't read.
  *
- * @return ?array{names: list<string>, constants: list<T\Const_>, reads: list<Node>, functions: bool}
+ * @return ?array{names: list<string>, constants: list<T\Const_>, reads: list<array>, functions: bool}
  */
 function said(string $file, PhpParser\Parser $parser, Kept $kept): ?array
 {
     return $kept->of('said', $file, static function () use ($file, $parser): ?array {
+        // Collect in traversal order while resolving. Inspect calls afterwards,
+        // once the resolver has also visited the receiver and arguments.
+        $finder = new NodeVisitor\FindingVisitor(static fn (Node $node) => $node instanceof Node\Name || $node instanceof T\Const_ || $node instanceof T\Function_ ||
+            $node instanceof E\ConstFetch || $node instanceof E\ClassConstFetch || $node instanceof E\PropertyFetch && $node->var instanceof E\FuncCall ||
+            $node instanceof E\CallLike || $node instanceof T\Catch_);
         try {
-            $tree = tree($file, $parser);
+            (new NodeTraverser(new NameResolver, $finder))->traverse($parser->parse((string) file_get_contents($file)) ?? []);
         } catch (PhpParser\Error) {
             return null;
         }
-        $finder = new PhpParser\NodeFinder;
-        $dumper = new PhpParser\NodeDumper;
         $names = $constants = $reads = [];
         $functions = false;
-        foreach ($finder->find($tree, static fn (Node $node) => $node instanceof Node\Name || $node instanceof T\Const_ || $node instanceof T\Function_ ||
-            $node instanceof E\ConstFetch || $node instanceof E\ClassConstFetch || $node instanceof E\PropertyFetch && $node->var instanceof E\FuncCall ||
-            $node instanceof E\CallLike || $node instanceof T\Catch_) as $node) {
+        foreach ($finder->getFoundNodes() as $node) {
             if ($node instanceof Node\Name) {
                 // Of two classes with one short name, calledOnNamed() takes the last.
                 $name = $node->toString();
                 unset($names[$name]);
                 $names[$name] = true;
-                continue;
-            }
-            if ($node instanceof T\Function_) {
+            } elseif ($node instanceof T\Function_) {
                 $functions = true;
-                continue;
-            }
-            if ($node instanceof T\Const_) {
+            } elseif ($node instanceof T\Const_) {
                 $constants[] = $node;
-                continue;
+            } elseif ($read = testRead($node)) {
+                $reads[serialize($read)] ??= $read;
             }
-            $node = match (true) {
-                $node instanceof T\Catch_ => new T\Catch_($node->types),
-                !$node instanceof E\CallLike || namedArguments($node) => $node,
-                // Without a named argument only the class of `new` is asked for.
-                $node instanceof E\New_ && $node->class instanceof Node\Name => new E\New_($node->class),
-                default => null,
-            };
-            if ($node) $reads[$dumper->dump($node)] ??= $node;
         }
         return ['names' => array_map(strval(...), array_keys($names)), 'constants' => $constants, 'reads' => array_values($reads), 'functions' => $functions];
     });
 }
 
-/** @return list<string> */
-function namedArguments(E\CallLike $node): array
+/** Only the names are needed for reflection. In particular a named argument
+ * doesn't require keeping its value, which may be an entire closure.
+ * @return ?array{string, ?string, string, 3?: list<string>} kind, class, member, argument names
+ */
+function testRead(Node $node): ?array
 {
-    return array_map(static fn (Node\Arg $arg) => $arg->name->toString(), array_values(array_filter($node->getRawArgs(), static fn ($arg) => $arg instanceof Node\Arg && $arg->name !== null)));
+    if ($node instanceof T\Catch_) return ['catch', null, '', array_map(strval(...), $node->types)];
+    if ($node instanceof E\ConstFetch) {
+        $name = $node->name->toString();
+        return in_array(strtolower($name), ['true', 'false', 'null'], true) ? null : ['constant', null, $name];
+    }
+    if ($node instanceof E\ClassConstFetch) {
+        return $node->class instanceof Node\Name && $node->name instanceof Node\Identifier
+            ? ['member', $node->class->toString(), $node->name->toString()] : null;
+    }
+    if ($node instanceof E\PropertyFetch) {
+        $made = $node->var;
+        if (!$node->name instanceof Node\Identifier || !$made->name instanceof Node\Name || !in_array($made->name->getLast(), ['app', 'resolve'], true) || count($made->args) !== 1) return null;
+        $class = $made->args[0] instanceof Node\Arg ? $made->args[0]->value : null;
+        return $class instanceof E\ClassConstFetch && $class->class instanceof Node\Name && $class->name instanceof Node\Identifier && $class->name->toString() === 'class'
+            ? ['property', $class->class->toString(), $node->name->toString()] : null;
+    }
+    if (!$node instanceof E\CallLike) return null;
+    $named = [];
+    foreach ($node->getRawArgs() as $arg) if ($arg instanceof Node\Arg && $arg->name !== null) $named[] = $arg->name->toString();
+    if ($node instanceof E\New_ && $node->class instanceof Node\Name) return ['new', $node->class->toString(), '', $named];
+    if (!$named) return null;
+    if ($node instanceof E\FuncCall && $node->name instanceof Node\Name) return ['function', null, $node->name->toString(), $named];
+    if ($node instanceof E\New_ || !$node->name instanceof Node\Identifier) return null;
+    $method = $node->name->toString();
+    if ($node instanceof E\StaticCall && $node->class instanceof Node\Name) return ['static', $node->class->toString(), $method, $named];
+    if (!$node instanceof E\MethodCall && !$node instanceof E\NullsafeMethodCall) return null;
+    // resolve(Search::class)->find(term: 'x')
+    $made = $node->var instanceof E\FuncCall && $node->var->name instanceof Node\Name && in_array($node->var->name->getLast(), ['resolve', 'app'], true) ? ($node->var->args[0]->value ?? null) : null;
+    $class = $made instanceof E\ClassConstFetch && $made->class instanceof Node\Name ? $made->class->toString() : null;
+    return ['method', $class, $method, $named];
 }
 
 /** Keep a short window for consecutive lookups of methods, traits and scopes.
@@ -1985,13 +2007,8 @@ function dataMakers(string $root, PhpParser\Parser $parser, Kept $kept): array
  *
  * @return array{string, mixed}|null
  */
-function declaredProperty(E\PropertyFetch $node): ?array
+function declaredProperty(string $class, string $name): ?array
 {
-    $made = $node->var;
-    if (!$node->name instanceof Node\Identifier || !$made instanceof E\FuncCall || !$made->name instanceof Node\Name || !in_array($made->name->getLast(), ['app', 'resolve'], true) || count($made->args) !== 1) return null;
-    $class = $made->args[0] instanceof Node\Arg ? $made->args[0]->value : null;
-    if (!$class instanceof E\ClassConstFetch || !$class->class instanceof Node\Name || !$class->name instanceof Node\Identifier || $class->name->toString() !== 'class') return null;
-    [$class, $name] = [$class->class->toString(), $node->name->toString()];
     if (!class_exists($class) || app()->bound($class) || !($reflection = new ReflectionClass($class))->isInstantiable() || !$reflection->hasProperty($name)) return null;
     $property = $reflection->getProperty($name);
     if (!$property->isPublic() || $property->isStatic() || !$property->hasDefaultValue()) return null;
@@ -2073,42 +2090,39 @@ function testUses(string $root, array $testClasses, array $possibleClasses, arra
             if (!defined($name)) define($name, $value);
             if (($value = $json($value)) !== false) $found['constants'][$constant->name->toString()] ??= $value;
         }
-        foreach ($said['reads'] as $node) {
-            if ($node instanceof T\Catch_) {
-                foreach ($node->types as $type) $exception($type->toString());
+        foreach ($said['reads'] as $read) {
+            [$kind, $class, $name] = $read;
+            if ($kind === 'catch') {
+                foreach ($read[3] as $type) $exception($type);
                 continue;
             }
-            if ($node instanceof E\ConstFetch) {
-                $name = $node->name->toString();
-                if (in_array(strtolower($name), ['true', 'false', 'null'], true) || !defined($name) || ($value = $json(constant($name))) === false) continue;
-                $found['constants'][$name] ??= $value;
+            if ($kind === 'constant') {
+                if (defined($name) && ($value = $json(constant($name))) !== false) $found['constants'][$name] ??= $value;
                 continue;
             }
-            if ($node instanceof E\PropertyFetch) {
-                [$name, $value] = declaredProperty($node) ?? [null, null];
-                if ($name !== null && ($value = $json($value)) !== false) $found['constants'][$name] ??= $value;
+            if ($kind === 'property') {
+                [$key, $value] = declaredProperty($class, $name) ?? [null, null];
+                if ($key !== null && ($value = $json($value)) !== false) $found['constants'][$key] ??= $value;
                 continue;
             }
-            if ($node instanceof E\ClassConstFetch) {
-                if (!$node->class instanceof Node\Name || !$node->name instanceof Node\Identifier) continue;
-                // `->throws(NotEnough::class)`: what the application throws there may be made by a method of its own.
-                if ($node->name->toString() === 'class') {
-                    $exception($node->class->toString());
+            if ($kind === 'member') {
+                if ($name === 'class') {
+                    $exception($class);
                     continue;
                 }
                 try {
-                    $constant = new ReflectionClassConstant($node->class->toString(), $node->name->toString());
+                    $constant = new ReflectionClassConstant($class, $name);
                     if ($constant->isEnumCase() || ($value = $json($constant->getValue())) === false) continue;
-                    $found['constants'][$node->class->toString().'::'.$node->name->toString()] ??= $value;
+                    $found['constants'][$class.'::'.$name] ??= $value;
                 } catch (Throwable) {
                 }
                 continue;
             }
-            if ($node instanceof E\New_ && $node->class instanceof Node\Name) {
-                $exception($class = $node->class->toString());
+            if ($kind === 'new') {
+                $exception($class);
                 if (class_exists($class) && is_subclass_of($class, 'Illuminate\Support\Collection') && !str_starts_with($class, 'Illuminate\\')) $found['collections'][$class] = true;
             }
-            $found['signatures'] += signatures($node, $said['names'], $models);
+            $found['signatures'] += signatures($read, $said['names'], $models);
         }
     }
     $found['classes'] = array_diff_key($declared, $twice);
@@ -2140,9 +2154,10 @@ function testUses(string $root, array $testClasses, array $possibleClasses, arra
  * @param list<string> $models
  * @return array<string, list<array{string, string}>>
  */
-function signatures(Node $node, array $names, array $models): array
+function signatures(array $read, array $names, array $models): array
 {
-    if (!$node instanceof E\CallLike || !$named = namedArguments($node)) return [];
+    if (empty($read[3]) || $read[0] === 'catch') return [];
+    [$kind, $class, $method, $named] = $read;
     return array_map(static fn (ReflectionFunctionAbstract $function): array => array_map(static function (ReflectionParameter $param): array {
         try {
             $default = $param->isDefaultValueAvailable() ? $param->getDefaultValue() : '';
@@ -2150,7 +2165,7 @@ function signatures(Node $node, array $names, array $models): array
             return [$param->name, ''];
         }
         return [$param->name, $param->isDefaultValueAvailable() && plainValue($default) ? var_export($default, true) : ''];
-    }, array_values(array_filter($function->getParameters(), static fn (ReflectionParameter $param) => !$param->isVariadic()))), calledWith($node, $named, $models) ?: calledOnNamed($node, $named, $names));
+    }, array_values(array_filter($function->getParameters(), static fn (ReflectionParameter $param) => !$param->isVariadic()))), calledWith($kind, $class, $method, $named, $models) ?: ($kind === 'method' ? calledOnNamed($method, $named, $names) : []));
 }
 
 /**
@@ -2161,33 +2176,22 @@ function signatures(Node $node, array $names, array $models): array
  * @param list<string> $models
  * @return array<string, ReflectionFunctionAbstract>
  */
-function calledWith(E\CallLike $node, array $named, array $models): array
+function calledWith(string $kind, ?string $class, string $method, array $named, array $models): array
 {
     $short = static fn (string $class): string => substr((string) strrchr('\\'.$class, '\\'), 1);
     try {
-        if ($node instanceof E\FuncCall && $node->name instanceof Node\Name) {
-            $name = $node->name->toString();
-            return function_exists($name) ? [$name => new ReflectionFunction($name)] : [];
-        }
-        if ($node instanceof E\New_ && $node->class instanceof Node\Name) {
-            $class = $node->class->toString();
+        if ($kind === 'function') return function_exists($method) ? [$method => new ReflectionFunction($method)] : [];
+        if ($kind === 'new') {
             $constructor = class_exists($class) ? (new ReflectionClass($class))->getConstructor() : null;
             return $constructor ? [$short($class).'::__construct' => $constructor] : [];
         }
-        if ($node instanceof E\StaticCall && $node->class instanceof Node\Name && $node->name instanceof Node\Identifier) {
-            $class = $node->class->toString();
-            $method = $node->name->toString();
+        if ($kind === 'static') {
             if (!class_exists($class)) return [];
             $on = method_exists($class, $method) || !is_subclass_of($class, Illuminate\Support\Facades\Facade::class) ? $class : get_class($class::getFacadeRoot());
             return method_exists($on, $method) ? [$short($class).'::'.$method => new ReflectionMethod($on, $method)] : [];
         }
-        if (($node instanceof E\MethodCall || $node instanceof E\NullsafeMethodCall) && $node->name instanceof Node\Identifier) {
-            $method = $node->name->toString();
-            // `resolve(Search::class)->find(term: 'x')`: a service that the application makes.
-            $made = $node->var instanceof E\FuncCall && $node->var->name instanceof Node\Name && in_array($node->var->name->getLast(), ['resolve', 'app'], true) ? ($node->var->args[0]->value ?? null) : null;
-            if ($made instanceof E\ClassConstFetch && $made->class instanceof Node\Name && method_exists($made->class->toString(), $method)) {
-                return [$short($made->class->toString()).'::'.$method => new ReflectionMethod($made->class->toString(), $method)];
-            }
+        if ($kind === 'method') {
+            if ($class !== null && method_exists($class, $method)) return [$short($class).'::'.$method => new ReflectionMethod($class, $method)];
             foreach ([Illuminate\Database\Eloquent\Builder::class, Illuminate\Database\Query\Builder::class, Illuminate\Database\Eloquent\Model::class, Illuminate\Support\Collection::class, Illuminate\Http\Client\PendingRequest::class,
                 Illuminate\Testing\TestResponse::class, Illuminate\Http\Testing\FileFactory::class, Illuminate\Database\Eloquent\Factories\Factory::class, Illuminate\Support\Stringable::class, Illuminate\Filesystem\FilesystemAdapter::class] as $class) {
                 if (!method_exists($class, $method)) continue;
@@ -2214,10 +2218,8 @@ function calledWith(E\CallLike $node, array $named, array $models): array
  *
  * @return array<string, ReflectionMethod>
  */
-function calledOnNamed(E\CallLike $node, array $named, array $names): array
+function calledOnNamed(string $method, array $named, array $names): array
 {
-    if (!($node instanceof E\MethodCall || $node instanceof E\NullsafeMethodCall) || !$node->name instanceof Node\Identifier) return [];
-    $method = $node->name->toString();
     $found = [];
     foreach ($names as $class) {
         try {
