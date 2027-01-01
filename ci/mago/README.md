@@ -264,3 +264,18 @@ holds a path, reader and unmatched `[category, start, end, value]` entries.
 An `errors` row instead gives the two diagnostics, with null for acceptance.
 The five probes run even with no corpus directories. No public project or
 extracted literal dump is tracked.
+
+## Verification
+
+The standalone comparison built with the locked release graph and passed
+format and Clippy with warnings denied. The repository passed
+`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+`php migration/test.php` and `migration/verify-rust.sh` with PostgreSQL 17.12
+(127 shared cases, one exclusion control, 131 with Rust data and the
+expected failure and fallback checks). The concurrent `cargo test --no-fail-fast`
+had one failure, `a_pending_image_does_not_delay_completed_negative_reads`.
+The browser group and then all library tests passed separately with
+`--test-threads=1` (53 passed, one ignored in the library). The Playwright
+download returned HTTP 403, so these checks used system Chromium 156
+with Playwright 1.65.1. The other migration verification scripts were
+not run. The experiment changes only files under `ci/mago`.
