@@ -475,8 +475,10 @@ extracted literal dump is tracked.
 
 ## Verification
 
-The standalone comparison built with the locked release graph and passed
-format and Clippy with warnings denied. The repository passed
+All three isolated binaries built with the locked release graph. Their
+format, release Clippy with warnings denied, release test builds, Python
+compilation and PHP syntax checks passed. The experiment changes only
+files under `ci/mago`. The repository passed
 `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
 `php migration/test.php` and `migration/verify-rust.sh` with PostgreSQL 17.12
 (127 shared cases, one exclusion control, 131 with Rust data and the
@@ -485,5 +487,25 @@ had one failure, `a_pending_image_does_not_delay_completed_negative_reads`.
 The browser group and then all library tests passed separately with
 `--test-threads=1` (53 passed, one ignored in the library). The Playwright
 download returned HTTP 403, so these checks used system Chromium 156
-with Playwright 1.65.1. Further checks are in progress. The experiment
-changes only files under `ci/mago`.
+with Playwright 1.65.1. The requested browser was Chromium 159.
+
+The model fixture check agreed after each of 21 steps on SQLite,
+PostgreSQL and MariaDB 11.8.9. The mobile check used TypeScript 7.1.2.
+For the process fixtures a temporary PHP 8.4.27 executable needed a
+library search path for libargon2, because the test clears its child's
+environment. The process checks then passed.
+
+Four migration checks also failed when rerun against `migration/`
+extracted directly from b2ad17b with the same dependencies.
+
+| Check | Observation on the unchanged translator |
+|---|---|
+| verify-dynamic | Mutation of the loop bound returned 0, expected 2 |
+| verify-helpers | Unknown named argument returned 0, expected 2 |
+| verify-packages | All 23 negative cases failed, but the diagnostic count for Box::fill differed |
+| verify-sources | Found two occurrences of fake_disk_guard(), expected one |
+
+The snapshot test ran its four translated cases successfully, then
+Chromium blocked the local image comparison HTML with
+`ERR_BLOCKED_BY_ADMINISTRATOR`. No assertions or browser policies were
+changed.
