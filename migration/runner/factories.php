@@ -234,35 +234,60 @@ final class Kept
         return $this->now[$key][0];
     }
 
-    /** The translated body and the names it refers to, with the constants it inlined.
-     * Classes that use traits also depend on other files. Read those afresh. */
+    /** A translation can also include members of other files. Remember which
+     * symbols it looked up, including unsuccessful lookups. */
+    public function translated(string $what, string $file, FactoryTranslator $translator, Closure $write): mixed
+    {
+        $key = $what.' '.$this->content($file);
+        $old = $this->now[$key] ?? $this->before[$key] ?? null;
+        if ($old && $old[2] === $this->dependencies($old[2]) && $translator->stillReads($old[1])) {
+            $this->now[$key] = $old;
+            return $old[0];
+        }
+        $dependencies = [];
+        [$source, $constants] = $translator->reading($write, $dependencies);
+        $this->now[$key] = [$source, $constants, $this->dependencies($dependencies)];
+        return $source;
+    }
+
+    /** Resolve traits and scope helpers again. A parent can gain or lose a
+     * method, or Composer can now resolve a trait to a different file. */
+    private function dependencies(array $symbols): array
+    {
+        foreach ($symbols as $symbol => $_) {
+            if (str_contains($symbol, '::')) {
+                [$class, $method] = explode('::', $symbol);
+                $part = method_exists($class, $method) ? new ReflectionMethod($class, $method) : null;
+            } else {
+                $part = trait_exists($symbol) ? new ReflectionClass($symbol) : null;
+            }
+            $file = $part?->getFileName();
+            $symbols[$symbol] = $file ? [$file, $part->getStartLine(), $part->getEndLine(), $this->content($file)] : null;
+        }
+        return $symbols;
+    }
+
+    /** A seeder, an operation, or another data class that testUses also needs. */
     public function seeder(string $class, string $file, FactoryTranslator $translator, string $root, PhpParser\Parser $parser, bool $operation = false): ?array
     {
-        $key = ($operation ? 'operation ' : 'seeder ').$class.' '.$this->content($file);
-        $previous = $this->before[$key] ?? null;
-        if ($previous && $translator->stillReads($previous[1])) {
-            $this->now[$key] = $previous;
-            return $previous[0];
-        }
-        try {
-            $tree = tree($file, $parser);
-        } catch (Throwable $error) {
-            if ($operation && !$error instanceof PhpParser\Error) throw $error;
-            return null;
-        }
-        $finder = new PhpParser\NodeFinder;
-        $node = $operation
-            ? $finder->findFirst($tree, static fn (Node $node) => $node instanceof T\Return_ && $node->expr instanceof E\New_ && $node->expr->class instanceof T\Class_)?->expr->class
-            : $finder->findFirst($tree, static fn (Node $node) => $node instanceof T\Class_ && $node->name && $node->namespacedName->toString() === $class);
-        if (!$node) return null;
-        $single = !$node->getTraitUses();
-        if (!$single) $node = withTraits($node, $root, $parser);
-        [$body, $constants] = $translator->reading(static fn () => $translator->classBody($node, $class));
-        $names = [];
-        foreach ((new PhpParser\NodeFinder)->findInstanceOf([$node], Node\Name\FullyQualified::class) as $name) $names[$name->toString()] = true;
-        $result = [$body, array_keys($names), $node->extends?->toString()];
-        if ($single) $this->now[$key] = [$result, $constants];
-        return $result;
+        return $this->translated(($operation ? 'operation ' : 'seeder ').$class, $file, $translator, static function (array &$dependencies) use ($class, $file, $parser, $root, $operation, $translator) {
+            try {
+                $tree = tree($file, $parser);
+            } catch (Throwable $error) {
+                if ($operation && !$error instanceof PhpParser\Error) throw $error;
+                return null;
+            }
+            $finder = new PhpParser\NodeFinder;
+            $node = $operation
+                ? $finder->findFirst($tree, static fn (Node $node) => $node instanceof T\Return_ && $node->expr instanceof E\New_ && $node->expr->class instanceof T\Class_)?->expr->class
+                : $finder->findFirst($tree, static fn (Node $node) => $node instanceof T\Class_ && $node->name && $node->namespacedName->toString() === $class);
+            if (!$node) return null;
+            $node = withTraits($node, $root, $parser, $dependencies);
+            $body = $translator->classBody($node, $class);
+            $names = [];
+            foreach ($finder->findInstanceOf([$node], Node\Name\FullyQualified::class) as $name) $names[$name->toString()] = true;
+            return [$body, array_keys($names), $node->extends?->toString()];
+        });
     }
 
     private function content(string $file): string
@@ -452,11 +477,11 @@ final class FactoryTranslator
         return ltrim((string) preg_replace('/^.*?\bclass\s+\w+/s', '', $source, 1));
     }
 
-    /** @return array{?string, array<string, array{string, string, string}>} what $write gives, and the constants that it read */
-    public function reading(Closure $write): array
+    /** @return array{mixed, array<string, array{string, string, string}>} what $write gives, and the constants that it read */
+    public function reading(Closure $write, array &$dependencies = []): array
     {
         $this->read = [];
-        return [$write(), $this->read];
+        return [$write($dependencies), $this->read];
     }
 
     /** @param array<string, array{string, string, string}> $read whether those constants say the same in this run */
@@ -1201,7 +1226,7 @@ foreach ($servers as $class => $uri) $rust .= '    '.rustTuple($class, $uri).",\
 $rust .= "];\n\n/// Their tools, prompts and resources: class, kind, and the name or the address.\npub static MCP: &[(&str, &str, &str)] = &[\n";
 foreach ($primitives as $class => [$kind, $name]) $rust .= '    '.rustTuple($class, $kind, $name).",\n";
 $rust .= "];\n\n/// The scopes of the models, in PHP: model, name (`scope:` and the method for one that the test calls) and what it does to a query.\npub static SCOPES: &[(&str, &str, &str)] = &[\n";
-foreach (array_keys($models) as $class) foreach (scopes($class, $parser, $translator) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
+foreach (array_keys($models) as $class) foreach (scopes($class, $parser, $translator, $kept) as $name => $source) $rust .= '    '.rustTuple($class, (string) $name, $source).",\n";
 $rust .= "];\n\n/// What a method of an enum, of a model or of the tests declares to return: a list or a collection.\npub static LIST_TYPES: &[(&str, &str)] = &[\n";
 foreach (listTypes([...array_filter($classes, static fn ($class) => isset($models[$class]) || enum_exists($class)), ...array_keys($testClasses)]) as $method => $type) $rust .= '    '.rustTuple((string) $method, $type).",\n";
 $rust .= "];\n\n/// The same of the other classes of the application, and the enum that a method of theirs gives.\npub static CLASS_TYPES: &[(&str, &str)] = &[\n";
@@ -1282,7 +1307,7 @@ fwrite(STDOUT, sprintf("Wrote %d models, %d factories and %d enum cases and cons
  * A class with what the traits of the project give it, as its own. A trait of a package, or one with other names for
  * its methods, stays: the evaluator says that it has none.
  */
-function withTraits(T\Class_ $node, string $root, PhpParser\Parser $parser): T\Class_
+function withTraits(T\Class_ $node, string $root, PhpParser\Parser $parser, array &$dependencies = []): T\Class_
 {
     $node = clone $node;
     $has = static fn (string $kind, string $name): bool => (bool) array_filter($node->stmts, static fn (Node $member): bool => match ($kind) {
@@ -1302,6 +1327,7 @@ function withTraits(T\Class_ $node, string $root, PhpParser\Parser $parser): T\C
                 continue;
             }
             // Its factory() is what the evaluator's own models have.
+            $dependencies[$name] = true;
             $file = trait_exists($name) ? (string) (new ReflectionClass($name))->getFileName() : '';
             if (!str_starts_with($file, $root.'/') || str_starts_with($file, $root.'/vendor/')) {
                 $left[] = $trait;
@@ -1374,8 +1400,12 @@ function seeders(string $root, array $names, array $operations, array $makers, P
         foreach ($names as $one) $wanted[] = $one;
         // What the package's class gives them.
         if (!$parent || isset($found[$parent]) || !class_exists($parent)) continue;
-        $type = (new PhpParser\NodeFinder)->findFirst(parsed((string) (new ReflectionClass($parent))->getFileName(), $parser), static fn (Node $node) => $node instanceof T\Class_ && $node->name && $node->namespacedName->toString() === $parent);
-        if ($type) $found[$parent] = $translator->classBody($type, $parent);
+        $file = (string) (new ReflectionClass($parent))->getFileName();
+        $body = $kept->translated('operation parent '.$parent, $file, $translator, static function () use ($parent, $file, $parser, $translator) {
+            $type = (new PhpParser\NodeFinder)->findFirst(parsed($file, $parser), static fn (Node $node) => $node instanceof T\Class_ && $node->name && $node->namespacedName->toString() === $parent);
+            return $type ? $translator->classBody($type, $parent) : null;
+        });
+        if ($body !== null) $found[$parent] = $body;
     }
     for ($index = 0; isset($wanted[$index]); $index++) {
         $class = $wanted[$index];
@@ -2225,7 +2255,7 @@ function mcpServers(string $root): array
 }
 
 /** @return array<string, string> the scopes of a model whose code the evaluator can run on a query. */
-function scopes(string $class, PhpParser\Parser $parser, FactoryTranslator $translator): array
+function scopes(string $class, PhpParser\Parser $parser, FactoryTranslator $translator, Kept $kept): array
 {
     $found = [];
     $finder = new PhpParser\NodeFinder;
@@ -2233,25 +2263,32 @@ function scopes(string $class, PhpParser\Parser $parser, FactoryTranslator $tran
         if ($scope instanceof Illuminate\Database\Eloquent\SoftDeletingScope) continue;
         $function = $scope instanceof Closure ? new ReflectionFunction($scope) : new ReflectionMethod($scope, 'apply');
         if (!$function->getFileName()) continue;
-        $node = $finder->findFirst(parsed($function->getFileName(), $parser), static fn (Node $node) => ($node instanceof E\Closure || $node instanceof E\ArrowFunction || $node instanceof T\ClassMethod && $node->name->toString() === 'apply') &&
-            $node->getStartLine() === $function->getStartLine());
-        if ($node && ($source = scope($node, $translator, $scope instanceof Closure ? $class : $scope::class, $parser)) !== null) $found[(string) $name] = $source;
+        $owner = $scope instanceof Closure ? $class : $scope::class;
+        $line = $function->getStartLine();
+        $source = $kept->translated("global scope $owner $line", $function->getFileName(), $translator, static function (array &$dependencies) use ($finder, $function, $parser, $line, $translator, $owner) {
+            $node = $finder->findFirst(parsed($function->getFileName(), $parser), static fn (Node $node) => ($node instanceof E\Closure || $node instanceof E\ArrowFunction || $node instanceof T\ClassMethod && $node->name->toString() === 'apply') && $node->getStartLine() === $line);
+            return $node ? scope($node, $translator, $owner, $parser, $dependencies) : null;
+        });
+        if ($source !== null) $found[(string) $name] = $source;
     }
     // scopeActive(), and active() with #[Scope].
     foreach ((new ReflectionClass($class))->getMethods() as $method) {
         $marked = $method->getAttributes('Illuminate\Database\Eloquent\Attributes\Scope') !== [];
         if (!$marked && !preg_match('/^scope[A-Z]/', $method->name) || $method->isStatic() || !$method->getFileName() || str_contains($method->getFileName(), '/vendor/')) continue;
-        if (($node = methodNode($method, $parser)) && ($source = scope($node, $translator, $class, $parser)) !== null) $found['scope:'.($marked ? $method->name : lcfirst(substr($method->name, 5)))] = $source;
+        $source = $kept->translated("scope $class $method->name ".$method->getEndLine(), $method->getFileName(), $translator, static function (array &$dependencies) use ($method, $parser, $translator, $class) {
+            return ($node = methodNode($method, $parser)) ? scope($node, $translator, $class, $parser, $dependencies) : null;
+        });
+        if ($source !== null) $found['scope:'.($marked ? $method->name : lcfirst(substr($method->name, 5)))] = $source;
     }
     return $found;
 }
 
 /** A scope as a function of the query that gives the query with its conditions. */
-function scope(E\Closure|E\ArrowFunction|T\ClassMethod $node, FactoryTranslator $translator, string $class, PhpParser\Parser $parser): ?string
+function scope(E\Closure|E\ArrowFunction|T\ClassMethod $node, FactoryTranslator $translator, string $class, PhpParser\Parser $parser, array &$dependencies): ?string
 {
     if (!$node->params || !is_string($node->params[0]->var->name ?? null)) return null;
     $query = $node->params[0]->var->name;
-    $stmts = scopeStatements($node, $class, $parser);
+    $stmts = scopeStatements($node, $class, $parser, $dependencies);
     $rest = array_slice($node->params, 1);
     // The query is the function's first argument: `$this`, the model, is another thing.
     $reads = (new PhpParser\NodeFinder)->findFirst($stmts, static fn (Node $node) => $node instanceof E\Variable && $node->name === 'this' || $node instanceof E\StaticCall && $node->class instanceof Node\Name && in_array(strtolower($node->class->toString()), ['self', 'static', 'parent'], true));
@@ -2265,22 +2302,24 @@ function scope(E\Closure|E\ArrowFunction|T\ClassMethod $node, FactoryTranslator 
  * @param list<string> $within the methods that lead here
  * @return list<Node\Stmt>
  */
-function scopeStatements(E\Closure|E\ArrowFunction|T\ClassMethod $node, string $class, PhpParser\Parser $parser, array $within = []): array
+function scopeStatements(E\Closure|E\ArrowFunction|T\ClassMethod $node, string $class, PhpParser\Parser $parser, array &$dependencies, array $within = []): array
 {
     $query = $node->params[0]->var->name;
     $stmts = $node instanceof E\ArrowFunction ? [new T\Return_($node->expr)] : ($node->stmts ?? []);
     // `self::constrain($query, ...)`, a static method of the class that only changes the query it is given.
-    $helper = static function (Node $call) use ($query, $class, $parser, $within): ?E\Closure {
+    $helper = static function (Node $call) use ($query, $class, $parser, $within, &$dependencies): ?E\Closure {
         if (!$call instanceof E\StaticCall || !$call->class instanceof Node\Name || !in_array(strtolower($call->class->toString()), ['self', 'static'], true) || !$call->name instanceof Node\Identifier) return null;
         $first = $call->args[0] ?? null;
         $name = $call->name->toString();
-        if (!$first instanceof Node\Arg || $first->name !== null || !$first->value instanceof E\Variable || $first->value->name !== $query || in_array($name, $within, true) || !method_exists($class, $name)) return null;
+        if (!$first instanceof Node\Arg || $first->name !== null || !$first->value instanceof E\Variable || $first->value->name !== $query || in_array($name, $within, true)) return null;
+        $dependencies["$class::$name"] = true;
+        if (!method_exists($class, $name)) return null;
         $method = new ReflectionMethod($class, $name);
         if (!$method->isStatic() || !$method->getFileName() || str_contains($method->getFileName(), '/vendor/')) return null;
         $node = (new PhpParser\NodeFinder)->findFirst(parsed($method->getFileName(), $parser), static fn (Node $node) => $node instanceof T\ClassMethod && $node->name->toString() === $method->name &&
             $node->getStartLine() <= $method->getStartLine() && $node->getEndLine() === $method->getEndLine());
         if (!$node || !is_string($node->params[0]->var->name ?? null) || array_filter($node->params, static fn (Node\Param $param) => $param->byRef)) return null;
-        return new E\Closure(['params' => $node->params, 'stmts' => scopeStatements($node, $class, $parser, [...$within, $name])]);
+        return new E\Closure(['params' => $node->params, 'stmts' => scopeStatements($node, $class, $parser, $dependencies, [...$within, $name])]);
     };
     // The model of a global scope's second argument only names its columns.
     $visitor = new class ($query, $helper) extends PhpParser\NodeVisitorAbstract {
