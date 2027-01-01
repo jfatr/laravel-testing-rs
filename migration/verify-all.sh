@@ -27,6 +27,9 @@ if [[ $# -eq 0 ]]; then
     names+=(verify)
 fi
 
+# Some checks build without incremental data, and the same crate with it is another build. What they all leave is some
+# ten test programs for each one, which without debug information fit in the disk of a small machine.
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}
 cargo build --locked --bin cargo-laravel-test
 target=$(cargo metadata --no-deps --format-version 1 | php -r 'echo json_decode(stream_get_contents(STDIN))->target_directory;')
 export PATH="$target/debug:$PATH"
